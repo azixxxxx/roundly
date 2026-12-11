@@ -1,0 +1,488 @@
+{
+  "schemaVersion": 1,
+  "description": "Roundly Windows 11 taskbar XAML selector profiles verified against Phase 0 TAP visual tree probe.",
+  "profiles": [
+    {
+      "id": "win11-24h2",
+      "displayName": "Windows 11 24H2",
+      "minBuild": 26100,
+      "maxBuild": 26199,
+      "xamlDiagnostics": {
+        "connectionPrefix": "VisualDiagConnection",
+        "maxConnectionIndex": 64
+      },
+      "compositionCapabilities": {
+        "hostBackdropBrush": true,
+        "hostBackdropInsideMaskBrush": false,
+        "visualSurface": true,
+        "shapeVisual": true,
+        "maskBrush": true,
+        "roundedRectangleGeometry": true,
+        "geometricClip": true
+      },
+      "selectors": {
+        "xamlHost": {
+          "type": "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource"
+        },
+        "taskbarFrame": {
+          "type": "Taskbar.TaskbarFrame",
+          "name": "TaskbarFrame"
+        },
+        "rootGrid": {
+          "type": "Windows.UI.Xaml.Controls.Grid",
+          "name": "RootGrid"
+        },
+        "backgroundControl": {
+          "type": "Taskbar.TaskbarBackground",
+          "name": "BackgroundControl"
+        },
+        "backgroundFill": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundFill"
+        },
+        "backgroundStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundStroke"
+        },
+        "screenEdgeStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "ScreenEdgeStroke"
+        },
+        "itemsRepeater": {
+          "type": "Microsoft.UI.Xaml.Controls.ItemsRepeater",
+          "name": "TaskbarFrameRepeater"
+        },
+        "startButton": {
+          "type": "Taskbar.ExperienceToggleButton",
+          "name": "LaunchListButton",
+          "automationId": "StartButton",
+          "panelType": "Taskbar.TaskListButtonPanel",
+          "panelName": "ExperienceToggleButtonRootPanel",
+          "backgroundElement": "BackgroundElement"
+        },
+        "searchButton": {
+          "type": "Taskbar.SearchBoxButton",
+          "name": "SearchBoxButton",
+          "fallbackType": "Taskbar.ExperienceToggleButton",
+          "automationId": "SearchButton"
+        },
+        "taskListButton": {
+          "type": "Taskbar.TaskListButton",
+          "name": "TaskListButton",
+          "iconPanel": "IconPanel",
+          "backgroundElement": "BackgroundElement",
+          "runningIndicator": "RunningIndicator",
+          "iconElement": "Icon"
+        },
+        "systemTrayFrame": {
+          "type": "SystemTray.SystemTrayFrame",
+          "gridName": "SystemTrayFrameGrid",
+          "extensionType": "Taskbar.TaskbarExtensionElement"
+        },
+        "systemTrayStacks": [
+          "NotifyIconStack",
+          "NotificationAreaIcons",
+          "MainStack",
+          "NonActivatableStack",
+          "SecondaryClockStack",
+          "ShowDesktopStack"
+        ],
+        "controlCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "ControlCenterButton",
+          "automationId": "ControlCenterButton",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "notificationCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "NotificationCenterButton",
+          "automationId": "NotificationCenterButton",
+          "backgroundBorder": "BackgroundBorder",
+          "dateTimeContent": "SystemTray.DateTimeIconContent",
+          "timeTextBlock": "TimeInnerTextBlock",
+          "dateTextBlock": "DateInnerTextBlock"
+        },
+        "chevronIconView": {
+          "type": "SystemTray.ChevronIconView",
+          "automationId": "SystemTrayIcon",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "trayOverflow": {
+          "type": "SystemTray.NotificationAreaOverflow",
+          "rootGrid": "OverflowRootGrid",
+          "backgroundBorder": "OverflowFlyoutBackgroundBorder",
+          "itemsControl": "OverflowItemsControl",
+          "itemType": "SystemTray.NotifyIconView",
+          "itemAutomationId": "NotifyItemIcon"
+        }
+      },
+      "notes": "Baseline Windows 11 24H2 (26100) XAML taskbar tree."
+    },
+    {
+      "id": "win11-25h2",
+      "displayName": "Windows 11 25H2",
+      "minBuild": 26200,
+      "maxBuild": 26299,
+      "xamlDiagnostics": {
+        "connectionPrefix": "VisualDiagConnection",
+        "maxConnectionIndex": 64
+      },
+      "compositionCapabilities": {
+        "hostBackdropBrush": true,
+        "hostBackdropInsideMaskBrush": false,
+        "visualSurface": true,
+        "shapeVisual": true,
+        "maskBrush": true,
+        "roundedRectangleGeometry": true,
+        "geometricClip": true
+      },
+      "selectors": {
+        "xamlHost": {
+          "type": "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource"
+        },
+        "taskbarFrame": {
+          "type": "Taskbar.TaskbarFrame",
+          "name": "TaskbarFrame"
+        },
+        "rootGrid": {
+          "type": "Windows.UI.Xaml.Controls.Grid",
+          "name": "RootGrid"
+        },
+        "backgroundControl": {
+          "type": "Taskbar.TaskbarBackground",
+          "name": "BackgroundControl"
+        },
+        "backgroundFill": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundFill"
+        },
+        "backgroundStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundStroke"
+        },
+        "screenEdgeStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "ScreenEdgeStroke"
+        },
+        "itemsRepeater": {
+          "type": "Microsoft.UI.Xaml.Controls.ItemsRepeater",
+          "name": "TaskbarFrameRepeater"
+        },
+        "startButton": {
+          "type": "Taskbar.ExperienceToggleButton",
+          "name": "LaunchListButton",
+          "automationId": "StartButton",
+          "panelType": "Taskbar.TaskListButtonPanel",
+          "panelName": "ExperienceToggleButtonRootPanel",
+          "backgroundElement": "BackgroundElement"
+        },
+        "searchButton": {
+          "type": "Taskbar.SearchBoxButton",
+          "name": "SearchBoxButton",
+          "fallbackType": "Taskbar.ExperienceToggleButton",
+          "automationId": "SearchButton"
+        },
+        "taskListButton": {
+          "type": "Taskbar.TaskListButton",
+          "name": "TaskListButton",
+          "iconPanel": "IconPanel",
+          "backgroundElement": "BackgroundElement",
+          "runningIndicator": "RunningIndicator",
+          "iconElement": "Icon"
+        },
+        "systemTrayFrame": {
+          "type": "SystemTray.SystemTrayFrame",
+          "gridName": "SystemTrayFrameGrid",
+          "extensionType": "Taskbar.TaskbarExtensionElement"
+        },
+        "systemTrayStacks": [
+          "NotifyIconStack",
+          "NotificationAreaIcons",
+          "MainStack",
+          "NonActivatableStack",
+          "SecondaryClockStack",
+          "ShowDesktopStack"
+        ],
+        "controlCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "ControlCenterButton",
+          "automationId": "ControlCenterButton",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "notificationCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "NotificationCenterButton",
+          "automationId": "NotificationCenterButton",
+          "backgroundBorder": "BackgroundBorder",
+          "dateTimeContent": "SystemTray.DateTimeIconContent",
+          "timeTextBlock": "TimeInnerTextBlock",
+          "dateTextBlock": "DateInnerTextBlock"
+        },
+        "chevronIconView": {
+          "type": "SystemTray.ChevronIconView",
+          "automationId": "SystemTrayIcon",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "trayOverflow": {
+          "type": "SystemTray.NotificationAreaOverflow",
+          "rootGrid": "OverflowRootGrid",
+          "backgroundBorder": "OverflowFlyoutBackgroundBorder",
+          "itemsControl": "OverflowItemsControl",
+          "itemType": "SystemTray.NotifyIconView",
+          "itemAutomationId": "NotifyItemIcon"
+        }
+      },
+      "notes": "Windows 11 25H2 (26200) enablement package sharing Germanium shell XAML tree with 24H2."
+    },
+    {
+      "id": "win11-26h2",
+      "displayName": "Windows 11 26H2",
+      "minBuild": 26300,
+      "maxBuild": 27999,
+      "verifiedPhase0": true,
+      "verifiedBuild": "26300.10075",
+      "xamlDiagnostics": {
+        "connectionPrefix": "VisualDiagConnection",
+        "maxConnectionIndex": 64
+      },
+      "compositionCapabilities": {
+        "hostBackdropBrush": true,
+        "hostBackdropInsideMaskBrush": false,
+        "visualSurface": true,
+        "shapeVisual": true,
+        "maskBrush": true,
+        "roundedRectangleGeometry": true,
+        "geometricClip": true
+      },
+      "selectors": {
+        "xamlHost": {
+          "type": "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource"
+        },
+        "taskbarFrame": {
+          "type": "Taskbar.TaskbarFrame",
+          "name": "TaskbarFrame"
+        },
+        "rootGrid": {
+          "type": "Windows.UI.Xaml.Controls.Grid",
+          "name": "RootGrid"
+        },
+        "backgroundControl": {
+          "type": "Taskbar.TaskbarBackground",
+          "name": "BackgroundControl"
+        },
+        "backgroundFill": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundFill"
+        },
+        "backgroundStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundStroke"
+        },
+        "screenEdgeStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "ScreenEdgeStroke"
+        },
+        "gripperControl": {
+          "type": "Taskbar.Gripper",
+          "name": "GripperControl",
+          "shapeName": "Gripper"
+        },
+        "itemsRepeater": {
+          "type": "Microsoft.UI.Xaml.Controls.ItemsRepeater",
+          "name": "TaskbarFrameRepeater"
+        },
+        "startButton": {
+          "type": "Taskbar.ExperienceToggleButton",
+          "name": "LaunchListButton",
+          "automationId": "StartButton",
+          "panelType": "Taskbar.TaskListButtonPanel",
+          "panelName": "ExperienceToggleButtonRootPanel",
+          "backgroundElement": "BackgroundElement",
+          "iconType": "Microsoft.UI.Xaml.Controls.AnimatedVisualPlayer",
+          "iconName": "Icon"
+        },
+        "searchButton": {
+          "type": "Taskbar.SearchBoxButton",
+          "name": "SearchBoxButton",
+          "fallbackType": "Taskbar.ExperienceToggleButton",
+          "automationId": "SearchButton"
+        },
+        "taskListButton": {
+          "type": "Taskbar.TaskListButton",
+          "name": "TaskListButton",
+          "iconPanel": "IconPanel",
+          "backgroundElement": "BackgroundElement",
+          "runningIndicator": "RunningIndicator",
+          "iconElement": "Icon",
+          "dividerElement": "MostRecentlyUsedDivider"
+        },
+        "systemTrayFrame": {
+          "type": "SystemTray.SystemTrayFrame",
+          "gridName": "SystemTrayFrameGrid",
+          "gridType": "Windows.UI.Xaml.Controls.StackPanel",
+          "extensionType": "Taskbar.TaskbarExtensionElement"
+        },
+        "systemTrayStacks": [
+          "NotifyIconStack",
+          "NotificationAreaIcons",
+          "MainStack",
+          "NonActivatableStack",
+          "SecondaryClockStack",
+          "ShowDesktopStack"
+        ],
+        "controlCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "ControlCenterButton",
+          "automationId": "ControlCenterButton",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "notificationCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "NotificationCenterButton",
+          "automationId": "NotificationCenterButton",
+          "backgroundBorder": "BackgroundBorder",
+          "dateTimeContent": "SystemTray.DateTimeIconContent",
+          "dateTimeStackPanel": "DateTimeStackPanel",
+          "timeTextBlock": "TimeInnerTextBlock",
+          "dateTextBlock": "DateInnerTextBlock"
+        },
+        "chevronIconView": {
+          "type": "SystemTray.ChevronIconView",
+          "automationId": "SystemTrayIcon",
+          "containerGrid": "ContainerGrid",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "trayOverflow": {
+          "type": "SystemTray.NotificationAreaOverflow",
+          "rootGrid": "OverflowRootGrid",
+          "backgroundBorder": "OverflowFlyoutBackgroundBorder",
+          "itemsControl": "OverflowItemsControl",
+          "itemType": "SystemTray.NotifyIconView",
+          "itemAutomationId": "NotifyItemIcon"
+        }
+      },
+      "notes": "Directly verified in Phase 0 on Windows 11 26H2 build 26300.10075 (393 XAML nodes captured, supports vertical/edge taskbar with Taskbar.Gripper#GripperControl and StackPanel#SystemTrayFrameGrid)."
+    },
+    {
+      "id": "win11-26h1",
+      "displayName": "Windows 11 26H1",
+      "minBuild": 28000,
+      "maxBuild": 29999,
+      "xamlDiagnostics": {
+        "connectionPrefix": "VisualDiagConnection",
+        "maxConnectionIndex": 64
+      },
+      "compositionCapabilities": {
+        "hostBackdropBrush": true,
+        "hostBackdropInsideMaskBrush": false,
+        "visualSurface": true,
+        "shapeVisual": true,
+        "maskBrush": true,
+        "roundedRectangleGeometry": true,
+        "geometricClip": true
+      },
+      "selectors": {
+        "xamlHost": {
+          "type": "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource"
+        },
+        "taskbarFrame": {
+          "type": "Taskbar.TaskbarFrame",
+          "name": "TaskbarFrame"
+        },
+        "rootGrid": {
+          "type": "Windows.UI.Xaml.Controls.Grid",
+          "name": "RootGrid"
+        },
+        "backgroundControl": {
+          "type": "Taskbar.TaskbarBackground",
+          "name": "BackgroundControl"
+        },
+        "backgroundFill": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundFill"
+        },
+        "backgroundStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "BackgroundStroke"
+        },
+        "screenEdgeStroke": {
+          "type": "Windows.UI.Xaml.Shapes.Rectangle",
+          "name": "ScreenEdgeStroke"
+        },
+        "gripperControl": {
+          "type": "Taskbar.Gripper",
+          "name": "GripperControl",
+          "shapeName": "Gripper"
+        },
+        "itemsRepeater": {
+          "type": "Microsoft.UI.Xaml.Controls.ItemsRepeater",
+          "name": "TaskbarFrameRepeater"
+        },
+        "startButton": {
+          "type": "Taskbar.ExperienceToggleButton",
+          "name": "LaunchListButton",
+          "automationId": "StartButton",
+          "panelType": "Taskbar.TaskListButtonPanel",
+          "panelName": "ExperienceToggleButtonRootPanel",
+          "backgroundElement": "BackgroundElement"
+        },
+        "searchButton": {
+          "type": "Taskbar.SearchBoxButton",
+          "name": "SearchBoxButton",
+          "fallbackType": "Taskbar.ExperienceToggleButton",
+          "automationId": "SearchButton"
+        },
+        "taskListButton": {
+          "type": "Taskbar.TaskListButton",
+          "name": "TaskListButton",
+          "iconPanel": "IconPanel",
+          "backgroundElement": "BackgroundElement",
+          "runningIndicator": "RunningIndicator",
+          "iconElement": "Icon"
+        },
+        "systemTrayFrame": {
+          "type": "SystemTray.SystemTrayFrame",
+          "gridName": "SystemTrayFrameGrid",
+          "extensionType": "Taskbar.TaskbarExtensionElement"
+        },
+        "systemTrayStacks": [
+          "NotifyIconStack",
+          "NotificationAreaIcons",
+          "MainStack",
+          "NonActivatableStack",
+          "SecondaryClockStack",
+          "ShowDesktopStack"
+        ],
+        "controlCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "ControlCenterButton",
+          "automationId": "ControlCenterButton",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "notificationCenterButton": {
+          "type": "SystemTray.OmniButton",
+          "name": "NotificationCenterButton",
+          "automationId": "NotificationCenterButton",
+          "backgroundBorder": "BackgroundBorder",
+          "dateTimeContent": "SystemTray.DateTimeIconContent",
+          "timeTextBlock": "TimeInnerTextBlock",
+          "dateTextBlock": "DateInnerTextBlock"
+        },
+        "chevronIconView": {
+          "type": "SystemTray.ChevronIconView",
+          "automationId": "SystemTrayIcon",
+          "backgroundBorder": "BackgroundBorder"
+        },
+        "trayOverflow": {
+          "type": "SystemTray.NotificationAreaOverflow",
+          "rootGrid": "OverflowRootGrid",
+          "backgroundBorder": "OverflowFlyoutBackgroundBorder",
+          "itemsControl": "OverflowItemsControl",
+          "itemType": "SystemTray.NotifyIconView",
+          "itemAutomationId": "NotifyItemIcon"
+        }
+      },
+      "notes": "Windows 11 26H1 (Bromine 28000+) profile aligned with Phase 0 XAML taskbar contract."
+    }
+  ]
+}

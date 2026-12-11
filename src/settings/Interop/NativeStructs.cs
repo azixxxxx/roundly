@@ -1,0 +1,543 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Roundly.Settings.Interop;
+
+public static class RoundlyProtocol
+{
+    public const uint ProtocolVersion = 1;
+    public const uint MaxShapes = 64;
+    public const uint MaxStates = 8;
+    public const int DynamicStateCount = 7;
+    public const uint MaxProfileSelectorRules = 32;
+
+    public const uint IpcMagic = 0x524E4459u; // "RNDY"
+    public const uint MaxIpcPayloadBytes = 1024u * 1024u;
+
+    public const string DaemonPipeName = "RoundlyDaemonIpc";
+    public const string DaemonPipeFullPath = @"\\.\pipe\RoundlyDaemonIpc";
+}
+
+public enum MaterialKind : uint
+{
+    Clear = 0,
+    Solid = 1,
+    Acrylic = 2,
+    WindowsBlur = 3,
+    MicaEmulated = 4,
+    MicaAltEmulated = 5,
+    LiquidGlassIos26 = 6,
+    LiquidGlassIos27 = 7,
+    Aero7 = 8
+}
+
+public enum LayoutMode : uint
+{
+    Docked = 0,
+    ChromebookPill = 1,
+    Islands = 2,
+    IndividualElements = 3
+}
+
+public enum ElementShapeKind : uint
+{
+    Default = 0,
+    Circle = 1,
+    Square = 2,
+    Squircle = 3,
+    Capsule = 4
+}
+
+public enum RenderTier : uint
+{
+    Auto = 0,
+    T0_Static = 1,
+    T1_CompositionLive = 2,
+    T2_BakedExact = 3,
+    T3_LiveExact = 4
+}
+
+public enum DynamicStateId : uint
+{
+    Desktop = 0,
+    VisibleWindow = 1,
+    MaximizedWindow = 2,
+    StartOpen = 3,
+    SearchOpen = 4,
+    BatterySaver = 5,
+    FullscreenApp = 6,
+    Count = 7
+}
+
+public enum TaskbarEdge : uint
+{
+    Left = 0,
+    Top = 1,
+    Right = 2,
+    Bottom = 3
+}
+
+public enum TaskbarSizeMode : uint
+{
+    Compact = 0,
+    Standard = 1,
+    Spacious = 2,
+    Custom = 3
+}
+
+public enum RoundlyIpcMsgType : uint
+{
+    Ping = 1,
+    GetConfig = 2,
+    SetConfig = 3,
+    GetStatus = 4,
+    ResetTaskbar = 5,
+    ApplyPreset = 6,
+    LayoutUpdate = 7,
+    TransferSurfaceHandle = 8,
+    TapHeartbeat = 9,
+    ExitSafeMode = 10,
+    Hello = 11,
+    Detach = 12,
+    LogBatch = 13,
+    SetSelectorProfile = 14,
+    RoleHealth = 15,
+    Ack = 100,
+    Error = 101
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct GlassMaterialParams
+{
+    public uint Material;          // MaterialKind
+    public uint PreferredTier;     // RenderTier
+    public float Refraction;
+    public float EdgeWidth;
+    public float Dispersion;
+    public float Blur;
+    public float Saturation;
+    public float SmoothK;
+    public float TintR;
+    public float TintG;
+    public float TintB;
+    public float TintOpacity;
+    public float RimDarkening;
+    public float SpecularIntensity;
+    public float SpecularSharpness;
+    public float Fresnel;
+    public float LightDirX;
+    public float LightDirY;
+    public uint AeroReflections;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct ElementStyleParams
+{
+    public uint Shape;             // ElementShapeKind
+    public float CornerRadius;
+    public float SquircleExp;
+    public float Padding;
+    public float Margin;
+    public uint ShowOwnBackdrop;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct LayoutGeometryParams
+{
+    public uint Mode;              // LayoutMode
+    public uint SizeMode;          // TaskbarSizeMode
+    public float CustomThicknessPx;
+    public float OuterMarginEdge;
+    public float OuterMarginEnds;
+    public float IslandGap;
+    public float CapsuleCornerRadius;
+    public float SquircleExp;
+    public uint ClickThroughBetweenIslands;
+    public uint ClickThroughBetweenIcons;
+    public uint FittsEdgeExtend;
+    public uint StyleTrayOverflow;
+    public ElementStyleParams StartButton;
+    public ElementStyleParams AppButtons;
+    public ElementStyleParams TrayArea;
+    public ElementStyleParams NotificationArea;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct StateRuleOverride
+{
+    public uint Enabled;
+    public GlassMaterialParams Material;
+    public LayoutGeometryParams Layout;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyConfigSnapshot
+{
+    public uint ProtocolVersion;
+    public uint Revision;
+    public uint Enabled;
+    public uint ActivePresetIndex;
+    public GlassMaterialParams BaseMaterial;
+    public LayoutGeometryParams BaseLayout;
+    public StateRuleOverride State0;
+    public StateRuleOverride State1;
+    public StateRuleOverride State2;
+    public StateRuleOverride State3;
+    public StateRuleOverride State4;
+    public StateRuleOverride State5;
+    public StateRuleOverride State6;
+
+    public StateRuleOverride GetState(DynamicStateId id) => id switch
+    {
+        DynamicStateId.Desktop => State0,
+        DynamicStateId.VisibleWindow => State1,
+        DynamicStateId.MaximizedWindow => State2,
+        DynamicStateId.StartOpen => State3,
+        DynamicStateId.SearchOpen => State4,
+        DynamicStateId.BatterySaver => State5,
+        DynamicStateId.FullscreenApp => State6,
+        _ => throw new ArgumentOutOfRangeException(nameof(id))
+    };
+
+    public void SetState(DynamicStateId id, in StateRuleOverride value)
+    {
+        switch (id)
+        {
+            case DynamicStateId.Desktop: State0 = value; break;
+            case DynamicStateId.VisibleWindow: State1 = value; break;
+            case DynamicStateId.MaximizedWindow: State2 = value; break;
+            case DynamicStateId.StartOpen: State3 = value; break;
+            case DynamicStateId.SearchOpen: State4 = value; break;
+            case DynamicStateId.BatterySaver: State5 = value; break;
+            case DynamicStateId.FullscreenApp: State6 = value; break;
+            default: throw new ArgumentOutOfRangeException(nameof(id));
+        }
+    }
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyShapeRect
+{
+    public float X;
+    public float Y;
+    public float W;
+    public float H;
+    public float CornerRadius;
+    public float SquircleExp;
+    public uint GroupId;
+    public uint Flags;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyShapeRectRow8
+{
+    public RoundlyShapeRect S0;
+    public RoundlyShapeRect S1;
+    public RoundlyShapeRect S2;
+    public RoundlyShapeRect S3;
+    public RoundlyShapeRect S4;
+    public RoundlyShapeRect S5;
+    public RoundlyShapeRect S6;
+    public RoundlyShapeRect S7;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyShapeRectBlock64
+{
+    public RoundlyShapeRectRow8 R0;
+    public RoundlyShapeRectRow8 R1;
+    public RoundlyShapeRectRow8 R2;
+    public RoundlyShapeRectRow8 R3;
+    public RoundlyShapeRectRow8 R4;
+    public RoundlyShapeRectRow8 R5;
+    public RoundlyShapeRectRow8 R6;
+    public RoundlyShapeRectRow8 R7;
+
+    public unsafe RoundlyShapeRect GetAt(int index)
+    {
+        if ((uint)index >= RoundlyProtocol.MaxShapes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        fixed (RoundlyShapeRectRow8* ptr = &R0)
+        {
+            return ((RoundlyShapeRect*)ptr)[index];
+        }
+    }
+
+    public unsafe void SetAt(int index, in RoundlyShapeRect value)
+    {
+        if ((uint)index >= RoundlyProtocol.MaxShapes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        fixed (RoundlyShapeRectRow8* ptr = &R0)
+        {
+            ((RoundlyShapeRect*)ptr)[index] = value;
+        }
+    }
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyLayoutFrame
+{
+    public uint ProtocolVersion;
+    public uint MonitorIndex;
+    public uint Edge;              // TaskbarEdge
+    public uint Dpi;
+    public uint WidthPx;
+    public uint HeightPx;
+    public float CursorX;
+    public float CursorY;
+    public uint ShapeCount;
+    public RoundlyShapeRectBlock64 Shapes;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public unsafe struct RoundlyStatusSnapshot
+{
+    public uint ProtocolVersion;
+    public uint DaemonPid;
+    public uint ExplorerPid;
+    public uint TapAttached;
+    public uint SafeModeActive;
+    public uint ConflictDetected;
+    public uint ActiveState;       // DynamicStateId
+    public uint ActiveRenderTier;  // RenderTier
+    public uint TaskbarEdge;       // TaskbarEdge
+    public uint LiveWallpaperDetected;
+    public float LastRenderGpuMs;
+    public uint AppliedRevision;
+    public fixed byte ConflictName[64];
+    public fixed byte OsBuild[32];
+
+    public readonly string GetConflictNameString()
+    {
+        fixed (byte* ptr = ConflictName)
+        {
+            return ReadNullTerminatedUtf8(ptr, 64);
+        }
+    }
+
+    public readonly string GetOsBuildString()
+    {
+        fixed (byte* ptr = OsBuild)
+        {
+            return ReadNullTerminatedUtf8(ptr, 32);
+        }
+    }
+
+    private static string ReadNullTerminatedUtf8(byte* ptr, int maxLen)
+    {
+        int len = 0;
+        while (len < maxLen && ptr[len] != 0)
+        {
+            len++;
+        }
+        return len == 0 ? string.Empty : Encoding.UTF8.GetString(ptr, len);
+    }
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyIpcHeader
+{
+    public uint Magic;
+    public uint Version;
+    public uint Type;
+    public uint PayloadSize;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlySurfaceTransferPayload
+{
+    public ulong SurfaceHandleValue;
+    public uint WidthPx;
+    public uint HeightPx;
+    public uint MonitorIndex;
+    public uint Reserved;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public unsafe struct RoundlyTapHelloPayload
+{
+    public uint ProtocolVersion;
+    public uint TapPid;
+    public fixed byte TapVersion[32];
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public unsafe struct RoundlySelectorRule
+{
+    public uint Role;
+    public uint Flags;
+    public fixed byte TypePattern[96];
+    public fixed byte NamePattern[64];
+    public fixed byte AutomationId[64];
+    public fixed byte AncestorType[64];
+    public fixed byte AncestorName[64];
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlySelectorRuleRow8
+{
+    public RoundlySelectorRule R0;
+    public RoundlySelectorRule R1;
+    public RoundlySelectorRule R2;
+    public RoundlySelectorRule R3;
+    public RoundlySelectorRule R4;
+    public RoundlySelectorRule R5;
+    public RoundlySelectorRule R6;
+    public RoundlySelectorRule R7;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlySelectorRuleBlock32
+{
+    public RoundlySelectorRuleRow8 B0;
+    public RoundlySelectorRuleRow8 B1;
+    public RoundlySelectorRuleRow8 B2;
+    public RoundlySelectorRuleRow8 B3;
+
+    public unsafe RoundlySelectorRule GetAt(int index)
+    {
+        if ((uint)index >= RoundlyProtocol.MaxProfileSelectorRules)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        fixed (RoundlySelectorRuleRow8* ptr = &B0)
+        {
+            return ((RoundlySelectorRule*)ptr)[index];
+        }
+    }
+
+    public unsafe void SetAt(int index, in RoundlySelectorRule value)
+    {
+        if ((uint)index >= RoundlyProtocol.MaxProfileSelectorRules)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        fixed (RoundlySelectorRuleRow8* ptr = &B0)
+        {
+            ((RoundlySelectorRule*)ptr)[index] = value;
+        }
+    }
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public unsafe struct RoundlySelectorProfile
+{
+    public uint ProtocolVersion;
+    public uint MinBuild;
+    public uint MaxBuild;
+    public uint Flags;
+    public uint CriticalRoleMask;
+    public uint MaxDiagConnection;
+    public uint RuleCount;
+    public fixed byte ProfileId[32];
+    public fixed byte DisplayName[64];
+    public RoundlySelectorRuleBlock32 Rules;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public unsafe struct RoundlyRoleHealthPayload
+{
+    public uint ProtocolVersion;
+    public uint FoundRoleMask;
+    public uint CriticalRoleMask;
+    public uint TotalNodesSeen;
+    public uint ObservationOnly;
+    public uint StylingAllowed;
+    public fixed byte ProfileId[32];
+}
+
+public sealed record StructSizeCheckItem(string Name, int ExpectedBytes, int MarshalSize, int UnsafeSize)
+{
+    public bool Passed => MarshalSize == ExpectedBytes && UnsafeSize == ExpectedBytes;
+}
+
+public sealed record StructVerificationReport(bool AllPassed, IReadOnlyList<StructSizeCheckItem> Items)
+{
+    public string FormatSummary()
+    {
+        var sb = new StringBuilder();
+        foreach (var item in Items)
+        {
+            sb.Append(item.Passed ? "[OK]   " : "[FAIL] ");
+            sb.Append(item.Name);
+            sb.Append(": expected=");
+            sb.Append(item.ExpectedBytes);
+            sb.Append(" B, Marshal.SizeOf=");
+            sb.Append(item.MarshalSize);
+            sb.Append(" B, sizeof=");
+            sb.Append(item.UnsafeSize);
+            sb.AppendLine(" B");
+        }
+        return sb.ToString();
+    }
+}
+
+public static class NativeStructs
+{
+    public static unsafe StructVerificationReport VerifyStructSizes(bool throwOnMismatch = true)
+    {
+        var items = new List<StructSizeCheckItem>(14)
+        {
+            Check<GlassMaterialParams>(nameof(GlassMaterialParams), 76, sizeof(GlassMaterialParams)),
+            Check<ElementStyleParams>(nameof(ElementStyleParams), 24, sizeof(ElementStyleParams)),
+            Check<LayoutGeometryParams>(nameof(LayoutGeometryParams), 144, sizeof(LayoutGeometryParams)),
+            Check<StateRuleOverride>(nameof(StateRuleOverride), 224, sizeof(StateRuleOverride)),
+            Check<RoundlyConfigSnapshot>(nameof(RoundlyConfigSnapshot), 1804, sizeof(RoundlyConfigSnapshot)),
+            Check<RoundlyShapeRect>(nameof(RoundlyShapeRect), 32, sizeof(RoundlyShapeRect)),
+            Check<RoundlyLayoutFrame>(nameof(RoundlyLayoutFrame), 2084, sizeof(RoundlyLayoutFrame)),
+            Check<RoundlyStatusSnapshot>(nameof(RoundlyStatusSnapshot), 144, sizeof(RoundlyStatusSnapshot)),
+            Check<RoundlyIpcHeader>(nameof(RoundlyIpcHeader), 16, sizeof(RoundlyIpcHeader)),
+            Check<RoundlySurfaceTransferPayload>(nameof(RoundlySurfaceTransferPayload), 24, sizeof(RoundlySurfaceTransferPayload)),
+            Check<RoundlyTapHelloPayload>(nameof(RoundlyTapHelloPayload), 40, sizeof(RoundlyTapHelloPayload)),
+            Check<RoundlySelectorRule>(nameof(RoundlySelectorRule), 360, sizeof(RoundlySelectorRule)),
+            Check<RoundlySelectorProfile>(nameof(RoundlySelectorProfile), 11644, sizeof(RoundlySelectorProfile)),
+            Check<RoundlyRoleHealthPayload>(nameof(RoundlyRoleHealthPayload), 56, sizeof(RoundlyRoleHealthPayload)),
+        };
+
+        bool allPassed = true;
+        foreach (var item in items)
+        {
+            if (!item.Passed)
+            {
+                allPassed = false;
+                break;
+            }
+        }
+
+        var report = new StructVerificationReport(allPassed, items);
+        if (!allPassed && throwOnMismatch)
+        {
+            throw new InvalidOperationException($"Native struct ABI size verification failed:\n{report.FormatSummary()}");
+        }
+        return report;
+    }
+
+    private static StructSizeCheckItem Check<T>(string name, int expected, int unsafeSize) where T : unmanaged
+    {
+        int marshalSize = Marshal.SizeOf<T>();
+        return new StructSizeCheckItem(name, expected, marshalSize, unsafeSize);
+    }
+
+    public static byte[] ToBytes<T>(in T value) where T : unmanaged
+    {
+        int size = Unsafe.SizeOf<T>();
+        var buffer = new byte[size];
+        MemoryMarshal.Write(buffer, in value);
+        return buffer;
+    }
+
+    public static T FromBytes<T>(ReadOnlySpan<byte> bytes) where T : unmanaged
+    {
+        int size = Unsafe.SizeOf<T>();
+        if (bytes.Length < size)
+        {
+            throw new ArgumentException($"Buffer too small for {typeof(T).Name}: {bytes.Length} < {size}");
+        }
+        return MemoryMarshal.Read<T>(bytes);
+    }
+}

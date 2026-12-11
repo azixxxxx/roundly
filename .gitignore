@@ -1,0 +1,21 @@
+# Build outputs & probe/package artifacts
+probes/build/
+build/
+out/
+src/settings/bin/
+src/settings/obj/
+packaging/out/
+.vs/
+*.msix
+*.msixbundle
+*.msixupload
+*.appxsym
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.log
+*.dmp
+*.bmp
+probes/build/*.json

@@ -1,0 +1,330 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Roundly.Settings.Pages.LayoutPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer Padding="28,20,28,28" VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="16" MaxWidth="1040" HorizontalAlignment="Left">
+            <StackPanel Spacing="4">
+                <TextBlock Text="Макет и геометрия панели задач" Style="{StaticResource PageTitleStyle}" />
+                <TextBlock
+                    Text="Режимы отображения, высота панели, отступы, индивидуальная форма элементов, прозрачность зазоров и закон Фиттса."
+                    Style="{StaticResource CaptionMutedStyle}" />
+            </StackPanel>
+
+            <!-- Mode & Size Card -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <Grid ColumnSpacing="20" RowSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Grid.Column="0" Spacing="6">
+                        <TextBlock Text="Режим компоновки" FontWeight="SemiBold" />
+                        <ComboBox
+                            x:Name="LayoutModeCombo"
+                            HorizontalAlignment="Stretch"
+                            SelectionChanged="LayoutModeCombo_SelectionChanged">
+                            <ComboBoxItem Content="Пристыкованная (Docked)" Tag="0" />
+                            <ComboBoxItem Content="Капсула Chromebook (Chromebook Pill)" Tag="1" />
+                            <ComboBoxItem Content="Островки Linux (Islands)" Tag="2" />
+                            <ComboBoxItem Content="Отдельные элементы (Individual Elements)" Tag="3" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="0" Grid.Column="1" Spacing="6">
+                        <TextBlock Text="Размер / высота панели задач" FontWeight="SemiBold" />
+                        <ComboBox
+                            x:Name="SizeModeCombo"
+                            HorizontalAlignment="Stretch"
+                            SelectionChanged="LayoutCombo_SelectionChanged">
+                            <ComboBoxItem Content="Компактная (Compact)" Tag="0" />
+                            <ComboBoxItem Content="Стандартная (Standard)" Tag="1" />
+                            <ComboBoxItem Content="Просторная (Spacious)" Tag="2" />
+                            <ComboBoxItem Content="Своя высота (Custom)" Tag="3" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="1" Grid.ColumnSpan="2">
+                        <Grid>
+                            <TextBlock Text="Своя толщина панели (Custom Thickness, px)" />
+                            <TextBlock x:Name="CustomThicknessValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider
+                            x:Name="CustomThicknessSlider"
+                            Minimum="32"
+                            Maximum="76"
+                            StepFrequency="1"
+                            ValueChanged="LayoutSlider_ValueChanged" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Margins, Gaps & Radii -->
+            <TextBlock Text="Отступы, зазоры и скругление" Style="{StaticResource SectionHeaderStyle}" />
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <Grid ColumnSpacing="24" RowSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Grid.Column="0">
+                        <Grid>
+                            <TextBlock Text="Отступ от края экрана (px)" />
+                            <TextBlock x:Name="OuterMarginEdgeValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="OuterMarginEdgeSlider" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="0" Grid.Column="1">
+                        <Grid>
+                            <TextBlock Text="Отступ по бокам (px)" />
+                            <TextBlock x:Name="OuterMarginEndsValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="OuterMarginEndsSlider" Minimum="0" Maximum="64" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="1" Grid.Column="0">
+                        <Grid>
+                            <TextBlock Text="Зазор между островками (px)" />
+                            <TextBlock x:Name="IslandGapValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="IslandGapSlider" Minimum="0" Maximum="32" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="1" Grid.Column="1">
+                        <Grid>
+                            <TextBlock Text="Радиус капсулы (px)" />
+                            <TextBlock x:Name="CapsuleRadiusValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="CapsuleRadiusSlider" Minimum="0" Maximum="32" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="2" Grid.ColumnSpan="2">
+                        <Grid>
+                            <TextBlock Text="Показатель суперэллипса / сквиркла (Squircle Exp)" />
+                            <TextBlock x:Name="SquircleExpValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="SquircleExpSlider" Minimum="2.0" Maximum="8.0" StepFrequency="0.1" ValueChanged="LayoutSlider_ValueChanged" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Click-through & Fitts's Law -->
+            <TextBlock Text="Эргономика и поведение кликов" Style="{StaticResource SectionHeaderStyle}" />
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <Grid ColumnSpacing="24" RowSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <ToggleSwitch
+                        x:Name="ClickThroughIslandsSwitch"
+                        Grid.Row="0"
+                        Grid.Column="0"
+                        Header="Пропускать клики в зазорах между островками"
+                        OnContent="Вкл"
+                        OffContent="Выкл"
+                        Toggled="LayoutToggle_Toggled" />
+
+                    <ToggleSwitch
+                        x:Name="ClickThroughIconsSwitch"
+                        Grid.Row="0"
+                        Grid.Column="1"
+                        Header="Пропускать клики в зазорах между иконками"
+                        OnContent="Вкл"
+                        OffContent="Выкл"
+                        Toggled="LayoutToggle_Toggled" />
+
+                    <ToggleSwitch
+                        x:Name="FittsEdgeExtendSwitch"
+                        Grid.Row="1"
+                        Grid.Column="0"
+                        Header="Закон Фиттса (зона клика до самого края экрана)"
+                        OnContent="Вкл"
+                        OffContent="Выкл"
+                        Toggled="LayoutToggle_Toggled" />
+
+                    <ToggleSwitch
+                        x:Name="StyleTrayOverflowSwitch"
+                        Grid.Row="1"
+                        Grid.Column="1"
+                        Header="Стилизовать всплывающее окно переполнения трея"
+                        OnContent="Вкл"
+                        OffContent="Выкл"
+                        Toggled="LayoutToggle_Toggled" />
+                </Grid>
+            </Border>
+
+            <!-- Per-Element Shape & Style -->
+            <TextBlock Text="Форма отдельных групп элементов" Style="{StaticResource SectionHeaderStyle}" />
+            <TextBlock
+                Text="Раздельная настройка геометрии (Default / Circle / Square / Squircle / Capsule) для кнопки «Пуск», иконок приложений, трея и области уведомлений."
+                Style="{StaticResource CaptionMutedStyle}" />
+
+            <Grid ColumnSpacing="14" RowSpacing="14">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <!-- Start Button -->
+                <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource SettingsCardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Кнопка «Пуск»" FontSize="15" FontWeight="SemiBold" />
+                        <ComboBox x:Name="StartShapeCombo" Header="Форма" HorizontalAlignment="Stretch" SelectionChanged="LayoutCombo_SelectionChanged">
+                            <ComboBoxItem Content="По умолчанию (Default)" Tag="0" />
+                            <ComboBoxItem Content="Круг (Circle)" Tag="1" />
+                            <ComboBoxItem Content="Квадрат (Square)" Tag="2" />
+                            <ComboBoxItem Content="Сквиркл (Squircle)" Tag="3" />
+                            <ComboBoxItem Content="Капсула (Capsule)" Tag="4" />
+                        </ComboBox>
+                        <Grid>
+                            <TextBlock Text="Радиус углов (px)" />
+                            <TextBlock x:Name="StartRadiusText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="StartRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock x:Name="StartPaddingText" Text="Отступ внутри: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="StartPaddingSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock x:Name="StartMarginText" Text="Отступ снаружи: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="StartMarginSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                        </Grid>
+                        <ToggleSwitch x:Name="StartOwnBackdropSwitch" Header="Собственная стеклянная подложка" OnContent="Да" OffContent="Нет" Toggled="LayoutToggle_Toggled" />
+                    </StackPanel>
+                </Border>
+
+                <!-- App Buttons -->
+                <Border Grid.Row="0" Grid.Column="1" Style="{StaticResource SettingsCardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Иконки приложений" FontSize="15" FontWeight="SemiBold" />
+                        <ComboBox x:Name="AppShapeCombo" Header="Форма" HorizontalAlignment="Stretch" SelectionChanged="LayoutCombo_SelectionChanged">
+                            <ComboBoxItem Content="По умолчанию (Default)" Tag="0" />
+                            <ComboBoxItem Content="Круг (Circle)" Tag="1" />
+                            <ComboBoxItem Content="Квадрат (Square)" Tag="2" />
+                            <ComboBoxItem Content="Сквиркл (Squircle)" Tag="3" />
+                            <ComboBoxItem Content="Капсула (Capsule)" Tag="4" />
+                        </ComboBox>
+                        <Grid>
+                            <TextBlock Text="Радиус углов (px)" />
+                            <TextBlock x:Name="AppRadiusText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="AppRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock x:Name="AppPaddingText" Text="Отступ внутри: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="AppPaddingSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock x:Name="AppMarginText" Text="Отступ снаружи: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="AppMarginSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                        </Grid>
+                        <ToggleSwitch x:Name="AppOwnBackdropSwitch" Header="Собственная стеклянная подложка" OnContent="Да" OffContent="Нет" Toggled="LayoutToggle_Toggled" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Tray Area -->
+                <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource SettingsCardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Системный трей" FontSize="15" FontWeight="SemiBold" />
+                        <ComboBox x:Name="TrayShapeCombo" Header="Форма" HorizontalAlignment="Stretch" SelectionChanged="LayoutCombo_SelectionChanged">
+                            <ComboBoxItem Content="По умолчанию (Default)" Tag="0" />
+                            <ComboBoxItem Content="Круг (Circle)" Tag="1" />
+                            <ComboBoxItem Content="Квадрат (Square)" Tag="2" />
+                            <ComboBoxItem Content="Сквиркл (Squircle)" Tag="3" />
+                            <ComboBoxItem Content="Капсула (Capsule)" Tag="4" />
+                        </ComboBox>
+                        <Grid>
+                            <TextBlock Text="Радиус углов (px)" />
+                            <TextBlock x:Name="TrayRadiusText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="TrayRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock x:Name="TrayPaddingText" Text="Отступ внутри: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="TrayPaddingSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock x:Name="TrayMarginText" Text="Отступ снаружи: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="TrayMarginSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                        </Grid>
+                        <ToggleSwitch x:Name="TrayOwnBackdropSwitch" Header="Собственная стеклянная подложка" OnContent="Да" OffContent="Нет" Toggled="LayoutToggle_Toggled" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Notification Area -->
+                <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource SettingsCardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Область уведомлений и часов" FontSize="15" FontWeight="SemiBold" />
+                        <ComboBox x:Name="NotifShapeCombo" Header="Форма" HorizontalAlignment="Stretch" SelectionChanged="LayoutCombo_SelectionChanged">
+                            <ComboBoxItem Content="По умолчанию (Default)" Tag="0" />
+                            <ComboBoxItem Content="Круг (Circle)" Tag="1" />
+                            <ComboBoxItem Content="Квадрат (Square)" Tag="2" />
+                            <ComboBoxItem Content="Сквиркл (Squircle)" Tag="3" />
+                            <ComboBoxItem Content="Капсула (Capsule)" Tag="4" />
+                        </ComboBox>
+                        <Grid>
+                            <TextBlock Text="Радиус углов (px)" />
+                            <TextBlock x:Name="NotifRadiusText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <Slider x:Name="NotifRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="LayoutSlider_ValueChanged" />
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock x:Name="NotifPaddingText" Text="Отступ внутри: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="NotifPaddingSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock x:Name="NotifMarginText" Text="Отступ снаружи: 2 px" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Slider x:Name="NotifMarginSlider" Minimum="0" Maximum="12" StepFrequency="0.5" ValueChanged="LayoutSlider_ValueChanged" />
+                            </StackPanel>
+                        </Grid>
+                        <ToggleSwitch x:Name="NotifOwnBackdropSwitch" Header="Собственная стеклянная подложка" OnContent="Да" OffContent="Нет" Toggled="LayoutToggle_Toggled" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

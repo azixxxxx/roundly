@@ -1,0 +1,116 @@
+#pragma once
+
+#include "roundly_ipc.h"
+#include "roundly_types.h"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace roundly::tap {
+
+using roundly::TaskbarNodeRole;
+
+struct XamlNodeInfo {
+    uint64_t handle = 0;
+    uint64_t parentHandle = 0;
+    std::wstring type;
+    std::wstring name;
+    std::wstring automationId;
+    std::wstring automationName;
+    bool visible = true;
+};
+
+enum class CombinatorKind : uint8_t {
+    None = 0,       // First segment in selector
+    Child = 1,      // '>' direct logical child (skipping transparent wrappers)
+    Descendant = 2  // whitespace / '>>' any ancestor
+};
+
+enum class AttrMatchKind : uint8_t {
+    None = 0,
+    Exact = 1,
+    Prefix = 2
+};
+
+struct SelectorSegment {
+    CombinatorKind combinatorFromPrev = CombinatorKind::None;
+    std::wstring typePattern;          // Empty or "*" matches any type; matches full or short type name
+    std::wstring namePattern;          // Exact x:Name match if non-empty
+    AttrMatchKind automationIdMatch = AttrMatchKind::None;
+    std::wstring automationIdValue;
+};
+
+struct ParsedSelector {
+    std::vector<SelectorSegment> segments;
+    bool valid = false;
+};
+
+class XamlTreeIndex {
+public:
+    void upsert(XamlNodeInfo node);
+    void remove(uint64_t handle);
+    void clear();
+
+    const XamlNodeInfo* find(uint64_t handle) const;
+    size_t size() const noexcept { return m_nodes.size(); }
+
+    // Returns parent handle skipping transparent wrappers when skipWrappers is true.
+    uint64_t logical_parent(uint64_t handle, bool skipWrappers = true) const;
+
+    // Collects handles from immediate parent upward (nearest first).
+    std::vector<uint64_t> ancestor_handles(uint64_t handle, bool skipWrappers = false) const;
+
+    const std::unordered_map<uint64_t, XamlNodeInfo>& nodes() const noexcept { return m_nodes; }
+
+private:
+    std::unordered_map<uint64_t, XamlNodeInfo> m_nodes;
+};
+
+class SelectorEngine {
+public:
+    // Wrappers inserted by XAML Island hosts that should be skipped for '>' child matching.
+    static bool is_transparent_wrapper(std::wstring_view type);
+
+    // Extracts the short class name after the final '.' (e.g., "Windows.UI.Xaml.Controls.Grid" -> "Grid").
+    static std::wstring_view short_type_name(std::wstring_view fullType);
+
+    // Matches either full type name or short class name (or "*").
+    static bool type_matches(std::wstring_view actualType, std::wstring_view pattern);
+
+    // Parses selector syntax:
+    //   Segment := [Type][#Name][[AutomationId=Val] | [AutomationId^=Prefix]]
+    //   Chain   := Segment ( ('>' | '>>' | whitespace) Segment )*
+    static ParsedSelector parse(std::wstring_view selector);
+
+    static bool matches_segment(const XamlNodeInfo& node, const SelectorSegment& segment);
+    static bool matches(const XamlNodeInfo& node, const XamlTreeIndex& tree, const ParsedSelector& selector);
+    static bool matches(const XamlNodeInfo& node, const XamlTreeIndex& tree, std::wstring_view selector);
+
+    // Classifies a XAML visual tree node using the built-in Windows 11 profile.
+    static TaskbarNodeRole classify_node(const XamlNodeInfo& node, const XamlTreeIndex& tree);
+
+    // Maps TaskbarNodeRole to kRoleBit* mask used by RoundlyRoleHealthPayload.
+    static uint32_t role_to_health_bit(TaskbarNodeRole role) noexcept;
+
+    // Built-in fallback Windows 11 selector profile (used until daemon pushes SetSelectorProfile).
+    static RoundlySelectorProfile make_builtin_default_profile() noexcept;
+
+    // Classifies a XAML node using an explicit selector profile received from the daemon.
+    static TaskbarNodeRole classify_node_with_profile(
+        const XamlNodeInfo& node,
+        const XamlTreeIndex& tree,
+        const RoundlySelectorProfile& profile);
+
+    // Computes role coverage and whether styling is permitted under profile flags.
+    static RoundlyRoleHealthPayload compute_role_health(
+        const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& roleHandles,
+        size_t totalNodes,
+        const RoundlySelectorProfile& profile) noexcept;
+};
+
+} // namespace roundly::tap

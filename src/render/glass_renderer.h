@@ -1,0 +1,203 @@
+#pragma once
+
+#include "roundly_types.h"
+#include "roundly_presets.h"
+#include "wallpaper_baker.h"
+
+#include <Windows.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <winrt/base.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace roundly::render {
+
+struct alignas(16) GlassShapeGpu {
+    float rect[4];
+    float cornerRadius;
+    float squircleExp;
+    float groupId;
+    float flags;
+};
+static_assert(sizeof(GlassShapeGpu) == 32, "GlassShapeGpu size mismatch");
+
+struct alignas(16) GlassParamsGpu {
+    float viewportSize[2];
+    float cursorPos[2];
+    int32_t shapeCount;
+    int32_t materialKind;
+    float refraction;
+    float edgeWidth;
+    float dispersion;
+    float blur;
+    float saturation;
+    float smoothK;
+    float tintColor[4];
+    float rimDarkening;
+    float specularIntensity;
+    float specularSharpness;
+    float fresnel;
+    float lightDir[2];
+    float timeSec;
+    int32_t aeroReflections;
+    float backdropUvRect[4];
+    float backdropBgColor[4];
+};
+static_assert(sizeof(GlassParamsGpu) == 128, "GlassParamsGpu size mismatch");
+
+enum class RenderTargetMode : uint32_t {
+    None = 0,
+    CompositionSwapChain = 1,
+    SurfaceHandleSwapChain = 2,
+    OffscreenTexture = 3
+};
+
+class GlassRenderer {
+public:
+    GlassRenderer() = default;
+    ~GlassRenderer() { Shutdown(); }
+
+    GlassRenderer(const GlassRenderer&) = delete;
+    GlassRenderer& operator=(const GlassRenderer&) = delete;
+
+    // Selects preferred hardware adapter (Intel hardware first, then any hardware GPU, never Basic Render Driver unless none exist).
+    static HRESULT SelectPreferredAdapter(
+        winrt::com_ptr<IDXGIAdapter1>& outAdapter,
+        DXGI_ADAPTER_DESC1* outDesc = nullptr);
+
+    // Initializes D3D11 device + shaders + buffers + composition swapchain (suitable for SwapChainPanel).
+    HRESULT InitializeComposition(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
+
+    // Initializes D3D11 device + shaders + buffers + swapchain bound to a cross-process DComp surface handle.
+    HRESULT InitializeForSurfaceHandle(HANDLE dcompSurfaceHandle, uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
+
+    // Initializes D3D11 device + shaders + buffers + offscreen BGRA8 render target (for tests/headless).
+    HRESULT InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
+
+    void Shutdown();
+
+    HRESULT Resize(uint32_t widthPx, uint32_t heightPx);
+
+    void SetMaterial(const GlassMaterialParams& material);
+    void SetCursor(float x, float y);
+    void SetShapes(const RoundlyShapeRect* shapes, uint32_t count);
+    void SetLayoutFrame(const RoundlyLayoutFrame& frame);
+    void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
+
+    // Backdrop management
+    HRESULT LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge);
+    HRESULT LoadSyntheticBackdrop();
+    void SetCustomBackdrop(
+        ID3D11ShaderResourceView* srv,
+        const UvRect& uvRect,
+        COLORREF bgColor,
+        bool isTiled);
+
+    // Renders a single frame and presents (if backed by a swapchain).
+    // If outGpuMs is non-null, writes the measured GPU render time in milliseconds.
+    HRESULT RenderFrame(float* outGpuMs = nullptr, bool present = true);
+
+    // Clears render target to fully transparent premultiplied (0,0,0,0) and presents.
+    HRESULT ClearTransparent(bool present = true);
+
+    // Flushes any pending GPU timestamp queries and collects their durations in ms.
+    void FlushGpuQueries(std::vector<double>& outDurationsMs);
+
+    // Enables synchronous GPU timestamp waiting inside RenderFrame (for benchmarks/tests only).
+    void SetSyncGpuQueries(bool enabled) { m_syncGpuQueries = enabled; }
+
+    // Reads back the current render target into a CPU BGRA8 buffer (for testing/verification).
+    HRESULT ReadbackPixels(std::vector<uint32_t>& outBgra, uint32_t& outW, uint32_t& outH);
+
+    // Accessors
+    ID3D11Device* Device() const { return m_device.get(); }
+    ID3D11DeviceContext* Context() const { return m_context.get(); }
+    IDXGISwapChain1* SwapChain() const { return m_swapChain.get(); }
+    uint32_t Width() const { return m_width; }
+    uint32_t Height() const { return m_height; }
+    float LastGpuMs() const { return m_lastGpuMs; }
+    bool ShaderLoadedFromFile() const { return m_shaderFromFile; }
+    const std::wstring& AdapterName() const { return m_adapterName; }
+    const std::wstring& ShaderSource() const { return m_shaderSource; }
+    const BakedWallpaper& CurrentWallpaper() const { return m_wallpaper; }
+
+    static bool IsDeviceLostHr(HRESULT hr) noexcept;
+    bool IsDeviceLost() const noexcept { return m_deviceLost; }
+    HRESULT DeviceRemovedReason() const noexcept { return m_deviceRemovedReason; }
+
+    // Builds preview shapes matching a RoundlyConfigSnapshot layout mode.
+    static void BuildPreviewShapes(
+        const RoundlyConfigSnapshot& cfg,
+        uint32_t widthPx,
+        uint32_t heightPx,
+        std::vector<RoundlyShapeRect>& outShapes);
+
+private:
+    static constexpr uint32_t kQuerySlots = 4;
+
+    struct QuerySlot {
+        winrt::com_ptr<ID3D11Query> disjoint;
+        winrt::com_ptr<ID3D11Query> start;
+        winrt::com_ptr<ID3D11Query> end;
+        bool inFlight = false;
+    };
+
+    HRESULT InitializeDeviceAndPipeline(bool forceEmbeddedShader);
+    HRESULT CompileShaders(bool forceEmbeddedShader);
+    HRESULT CreatePipelineResources();
+    HRESULT CreateRenderTargetViewFromSwapChain();
+    HRESULT CreateOffscreenTarget(uint32_t widthPx, uint32_t heightPx);
+    bool CollectQuerySlot(QuerySlot& slot, double& outMs, bool blockUntilReady);
+    void RecordIfDeviceLost(HRESULT hr) noexcept;
+
+    RenderTargetMode m_mode = RenderTargetMode::None;
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+
+    std::wstring m_adapterName;
+    std::wstring m_shaderSource;
+    bool m_shaderFromFile = false;
+
+    winrt::com_ptr<IDXGIAdapter1> m_adapter;
+    winrt::com_ptr<ID3D11Device> m_device;
+    winrt::com_ptr<ID3D11DeviceContext> m_context;
+    winrt::com_ptr<IDXGISwapChain1> m_swapChain;
+    winrt::com_ptr<ID3D11Texture2D> m_offscreenTex;
+    winrt::com_ptr<ID3D11RenderTargetView> m_rtv;
+
+    winrt::com_ptr<ID3D11VertexShader> m_vs;
+    winrt::com_ptr<ID3D11PixelShader> m_ps;
+    winrt::com_ptr<ID3D11Buffer> m_constantBuffer;
+    winrt::com_ptr<ID3D11Buffer> m_shapeBuffer;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_shapeSrv;
+    winrt::com_ptr<ID3D11SamplerState> m_sampler;
+
+    BakedWallpaper m_wallpaper;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_activeBackdropSrv;
+    UvRect m_backdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    COLORREF m_backdropBgColor = RGB(18, 22, 30);
+    bool m_backdropTiled = false;
+
+    GlassMaterialParams m_material = make_material_ios26();
+    std::vector<GlassShapeGpu> m_shapesGpu;
+    bool m_shapesDirty = true;
+    bool m_hasPreviewConfig = false;
+    RoundlyConfigSnapshot m_previewConfig = make_preset_config(0);
+
+    float m_cursorX = 0.0f;
+    float m_cursorY = 0.0f;
+    uint64_t m_frameCounter = 0;
+    uint64_t m_startTickMs = 0;
+
+    QuerySlot m_queries[kQuerySlots]{};
+    float m_lastGpuMs = 0.0f;
+    bool m_hasValidGpuMs = false;
+    bool m_syncGpuQueries = false;
+    bool m_deviceLost = false;
+    HRESULT m_deviceRemovedReason = S_OK;
+};
+
+} // namespace roundly::render

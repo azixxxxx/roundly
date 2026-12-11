@@ -1,0 +1,121 @@
+#pragma once
+
+#include "roundly_types.h"
+
+#include <Windows.h>
+#include <cstdint>
+#include <vector>
+
+namespace roundly::tap {
+
+inline constexpr uint32_t kShapeFlagIsland   = 1u << 0;
+inline constexpr uint32_t kShapeFlagElement  = 1u << 1;
+inline constexpr uint32_t kShapeFlagHovered  = 1u << 2;
+inline constexpr uint32_t kShapeFlagActive   = 1u << 3;
+inline constexpr uint32_t kShapeFlagOverflow = 1u << 4;
+
+enum class TaskbarElementKind : uint32_t {
+    Widgets = 0,
+    StartButton = 1,
+    SearchOrSystem = 2,
+    AppButton = 3,
+    TrayArea = 4,
+    NotificationArea = 5
+};
+
+struct MeasuredElement {
+    TaskbarElementKind kind = TaskbarElementKind::AppButton;
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    bool visible = true;
+    bool hovered = false;
+    bool active = false;
+};
+
+struct LayoutCalcInput {
+    uint32_t monitorIndex = 0;
+    TaskbarEdge edge = TaskbarEdge::Bottom;
+    uint32_t dpi = 96;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    float cursorX = -1.0f;
+    float cursorY = -1.0f;
+    bool autoHideActive = false;
+    float shadowExpandPx = 4.0f;
+    LayoutGeometryParams layout{};
+    std::vector<MeasuredElement> elements;
+};
+
+struct RgnResult {
+    bool useCustomRgn = false;
+    HRGN hrgn = nullptr;
+    std::vector<RECT> rgnRects;
+
+    RgnResult() = default;
+    ~RgnResult() { reset(); }
+
+    RgnResult(const RgnResult&) = delete;
+    RgnResult& operator=(const RgnResult&) = delete;
+
+    RgnResult(RgnResult&& other) noexcept
+        : useCustomRgn(other.useCustomRgn)
+        , hrgn(other.hrgn)
+        , rgnRects(std::move(other.rgnRects)) {
+        other.useCustomRgn = false;
+        other.hrgn = nullptr;
+    }
+
+    RgnResult& operator=(RgnResult&& other) noexcept {
+        if (this != &other) {
+            reset();
+            useCustomRgn = other.useCustomRgn;
+            hrgn = other.hrgn;
+            rgnRects = std::move(other.rgnRects);
+            other.useCustomRgn = false;
+            other.hrgn = nullptr;
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (hrgn) {
+            DeleteObject(hrgn);
+            hrgn = nullptr;
+        }
+        useCustomRgn = false;
+        rgnRects.clear();
+    }
+
+    // Transfers HRGN ownership to caller (e.g., SetWindowRgn).
+    HRGN release_hrgn() noexcept {
+        HRGN h = hrgn;
+        hrgn = nullptr;
+        return h;
+    }
+};
+
+class RgnCalculator {
+public:
+    static bool is_vertical_edge(TaskbarEdge edge) noexcept {
+        return edge == TaskbarEdge::Left || edge == TaskbarEdge::Right;
+    }
+
+    // Returns taskbar thickness in DIPs for the requested TaskbarSizeMode.
+    static float compute_taskbar_thickness_dips(TaskbarSizeMode mode, float customThicknessPx) noexcept;
+
+    // Maps an element kind to its semantic island group id (0..4, forming 3-4 islands in standard layouts).
+    static uint32_t element_group_id(TaskbarElementKind kind) noexcept;
+
+    // Computes RoundlyLayoutFrame (clamped to kMaxShapes == 64).
+    static RoundlyLayoutFrame compute_layout_frame(const LayoutCalcInput& input);
+
+    // Computes window HRGN for click-through + shadow margin + Fitts's Law edge extension across all 4 edges.
+    static RgnResult compute_window_rgn(const LayoutCalcInput& input, const RoundlyLayoutFrame& frame);
+
+    // Evaluates whether a window-local pixel (x, y) is clickable (true) or click-through (false).
+    static bool hit_test(const RgnResult& rgn, int x, int y, uint32_t widthPx, uint32_t heightPx) noexcept;
+};
+
+} // namespace roundly::tap

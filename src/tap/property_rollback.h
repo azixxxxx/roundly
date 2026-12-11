@@ -1,0 +1,127 @@
+#pragma once
+
+#include <Unknwn.h>
+#include <Windows.h>
+
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Hosting.h>
+
+#include <any>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace roundly::tap {
+
+struct PropertyValue {
+    bool isUnset = true;
+    std::any payload;
+
+    static PropertyValue unset() {
+        return PropertyValue{ true, {} };
+    }
+
+    static PropertyValue from(std::any value) {
+        return PropertyValue{ false, std::move(value) };
+    }
+};
+
+struct RollbackStats {
+    size_t restoredValues = 0;
+    size_t clearedValues = 0;
+    size_t restoredVisuals = 0;
+    size_t failedOps = 0;
+};
+
+class IPropertyRollbackBackend {
+public:
+    virtual ~IPropertyRollbackBackend() = default;
+
+    virtual bool read_local_value(uint64_t elementHandle, const std::wstring& propKey, PropertyValue& outValue) noexcept = 0;
+    virtual bool set_value(uint64_t elementHandle, const std::wstring& propKey, const PropertyValue& value) noexcept = 0;
+    virtual bool clear_value(uint64_t elementHandle, const std::wstring& propKey) noexcept = 0;
+
+    virtual bool get_child_visual(uint64_t elementHandle, std::any& outVisual) noexcept = 0;
+    virtual bool set_child_visual(uint64_t elementHandle, const std::any& visual) noexcept = 0;
+};
+
+// Records original ReadLocalValue / ElementChildVisual states on first modification and
+// rolls everything back in reverse order on Reset or TAP Unload.
+class PropertyRollbackJournal {
+public:
+    explicit PropertyRollbackJournal(IPropertyRollbackBackend* backend = nullptr) noexcept;
+
+    void set_backend(IPropertyRollbackBackend* backend) noexcept;
+
+    // Captures original ReadLocalValue on first touch, then applies newValue.
+    bool set_property(uint64_t elementHandle, const std::wstring& propKey, const PropertyValue& newValue) noexcept;
+
+    // Captures original ElementChildVisual on first touch, then applies newVisual.
+    bool set_child_visual(uint64_t elementHandle, const std::any& newVisual) noexcept;
+
+    // Drops tracked entries for a removed XAML node without touching the dead handle.
+    void forget_element(uint64_t elementHandle) noexcept;
+
+    // Rolls back all properties and child visuals tracked for a single element.
+    RollbackStats rollback_element(uint64_t elementHandle) noexcept;
+
+    // Rolls back every tracked property and child visual (LIFO) and clears the journal.
+    RollbackStats rollback_all() noexcept;
+
+    size_t tracked_property_count() const noexcept;
+    size_t tracked_visual_count() const noexcept;
+    bool has_property(uint64_t elementHandle, const std::wstring& propKey) const noexcept;
+
+private:
+    struct PropEntry {
+        uint64_t elementHandle = 0;
+        std::wstring propKey;
+        PropertyValue originalValue;
+    };
+
+    struct VisualEntry {
+        uint64_t elementHandle = 0;
+        std::any originalVisual;
+    };
+
+    static std::wstring make_composite_key(uint64_t elementHandle, const std::wstring& propKey);
+
+    mutable std::mutex m_mutex;
+    IPropertyRollbackBackend* m_backend = nullptr;
+    std::vector<PropEntry> m_propLog;
+    std::unordered_map<std::wstring, size_t> m_propIndex;
+    std::vector<VisualEntry> m_visualLog;
+    std::unordered_map<uint64_t, size_t> m_visualIndex;
+};
+
+// Production WinRT XAML backend using DependencyObject::ReadLocalValue / SetValue / ClearValue
+// and ElementCompositionPreview::GetElementChildVisual / SetElementChildVisual.
+class XamlPropertyRollbackBackend final : public IPropertyRollbackBackend {
+public:
+    void register_property(const std::wstring& propKey, const winrt::Windows::UI::Xaml::DependencyProperty& dp) noexcept;
+    void register_element(uint64_t elementHandle, const winrt::Windows::UI::Xaml::DependencyObject& obj) noexcept;
+    void unregister_element(uint64_t elementHandle) noexcept;
+    void clear_elements() noexcept;
+
+    bool read_local_value(uint64_t elementHandle, const std::wstring& propKey, PropertyValue& outValue) noexcept override;
+    bool set_value(uint64_t elementHandle, const std::wstring& propKey, const PropertyValue& value) noexcept override;
+    bool clear_value(uint64_t elementHandle, const std::wstring& propKey) noexcept override;
+
+    bool get_child_visual(uint64_t elementHandle, std::any& outVisual) noexcept override;
+    bool set_child_visual(uint64_t elementHandle, const std::any& visual) noexcept override;
+
+private:
+    winrt::Windows::UI::Xaml::DependencyObject find_element(uint64_t handle) const noexcept;
+    winrt::Windows::UI::Xaml::DependencyProperty find_property(const std::wstring& propKey) const noexcept;
+
+    mutable std::mutex m_mutex;
+    std::unordered_map<uint64_t, winrt::Windows::UI::Xaml::DependencyObject> m_elements;
+    std::unordered_map<std::wstring, winrt::Windows::UI::Xaml::DependencyProperty> m_properties;
+};
+
+} // namespace roundly::tap

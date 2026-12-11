@@ -1,0 +1,341 @@
+param(
+    [ValidateSet('x64', 'arm64')]
+    [string]$Arch = 'x64',
+    [string]$BuildDir = '',
+    [string]$SettingsDir = '',
+    [string]$OutputDir = '',
+    [string]$Version = '',
+    [string]$Publisher = 'CN=Roundly',
+    [string]$WinAppRuntimeMinVersion = '2.7.0.0',
+    [string]$SignCertThumbprint = '',
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $versionFile = Join-Path $repoRoot 'VERSION'
+    if (Test-Path $versionFile) {
+        $Version = (Get-Content -Path $versionFile -Raw).Trim()
+    } else {
+        $Version = '1.0.0.0'
+    }
+}
+if ([string]::IsNullOrWhiteSpace($BuildDir)) {
+    $BuildDir = Join-Path $repoRoot ("build\${Arch}-release\bin")
+}
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = Join-Path $repoRoot 'packaging\out'
+}
+
+$manifestTemplate = Join-Path $PSScriptRoot 'AppxManifest.xml'
+$profilesJson     = Join-Path $repoRoot 'profiles\win11_profiles.json'
+$shaderHlsl       = Join-Path $repoRoot 'src\render\shaders\roundly_glass.hlsl'
+$settingsProj     = Join-Path $repoRoot 'src\settings\Roundly.Settings.csproj'
+$assetsSrcDir     = Join-Path $repoRoot 'assets'
+
+if (-not (Test-Path $manifestTemplate)) {
+    throw "AppxManifest.xml not found at $manifestTemplate"
+}
+
+# Validate AppxManifest.xml structure
+[xml]$xml = Get-Content -Path $manifestTemplate -Encoding UTF8
+$ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+$ns.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+$ns.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
+$ns.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
+$ns.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
+
+$capNode      = $xml.SelectSingleNode('//rescap:Capability[@Name="runFullTrust"]', $ns)
+$visNode      = $xml.SelectSingleNode('//uap:VisualElements', $ns)
+$startupNode  = $xml.SelectSingleNode('//desktop:StartupTask', $ns)
+$winAppDep    = $xml.SelectSingleNode('//m:PackageDependency[@Name="Microsoft.WindowsAppRuntime.2"]', $ns)
+$tdfNode      = $xml.SelectSingleNode('//m:TargetDeviceFamily[@Name="Windows.Desktop"]', $ns)
+$primaryRes   = $xml.SelectSingleNode('/m:Package/m:Resources/m:Resource[1]', $ns)
+
+if (-not $capNode)     { throw 'AppxManifest.xml missing rescap:Capability Name="runFullTrust"' }
+if (-not $visNode)     { throw 'AppxManifest.xml missing uap:VisualElements' }
+if (-not $startupNode) { throw 'AppxManifest.xml missing desktop:StartupTask' }
+if (-not $winAppDep)   { throw 'AppxManifest.xml missing m:PackageDependency Microsoft.WindowsAppRuntime.2' }
+if (-not $tdfNode -or $tdfNode.GetAttribute('MinVersion') -ne '10.0.26100.0' -or $tdfNode.GetAttribute('MaxVersionTested') -ne '10.0.26100.0') {
+    throw 'AppxManifest.xml TargetDeviceFamily MinVersion and MaxVersionTested must both be 10.0.26100.0'
+}
+if (-not $primaryRes -or $primaryRes.GetAttribute('Language') -ne 'en-US') {
+    throw 'AppxManifest.xml primary <Resource Language="en-US" /> must come first'
+}
+
+# Locate Windows 10/11 SDK tools (x64 host binaries)
+function Find-WindowsSdkTool([string]$toolName) {
+    $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+    if (Test-Path $kitsRoot) {
+        $verDirs = Get-ChildItem -Path $kitsRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending
+        foreach ($v in $verDirs) {
+            $candidate = Join-Path $v.FullName "x64\$toolName"
+            if (Test-Path $candidate) {
+                return $candidate
+            }
+        }
+    }
+    $cmd = Get-Command $toolName -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Find-Dotnet10 {
+    $localDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
+    $globalDotnet = 'C:\Program Files\dotnet\dotnet.exe'
+    foreach ($candidate in @($localDotnet, $globalDotnet)) {
+        if (Test-Path $candidate) {
+            $sdks = & $candidate --list-sdks 2>$null
+            if ($sdks -match '^10\.') {
+                return $candidate
+            }
+        }
+    }
+    return $null
+}
+
+$makeappx = Find-WindowsSdkTool 'makeappx.exe'
+$makepri  = Find-WindowsSdkTool 'makepri.exe'
+$signtool = Find-WindowsSdkTool 'signtool.exe'
+$dotnet   = Find-Dotnet10
+
+if ($dotnet) {
+    $env:DOTNET_ROOT = Split-Path -Parent $dotnet
+    $env:PATH = "$($env:DOTNET_ROOT);$env:PATH"
+}
+
+$stageDir    = Join-Path $OutputDir ("layout_${Arch}")
+if ($Arch -eq 'x64') {
+    # Keep default layout path compatibility while supporting -Arch arm64 side by side
+    $stageDir = Join-Path $OutputDir 'layout'
+}
+$publishDir  = Join-Path $OutputDir ("publish_settings_${Arch}")
+if ($Arch -eq 'x64') {
+    $publishDir = Join-Path $OutputDir 'publish_settings'
+}
+$priCfgPath  = Join-Path $OutputDir ("priconfig_${Arch}.xml")
+$msixPath    = Join-Path $OutputDir ("Roundly_${Arch}.msix")
+$symbolsDir  = Join-Path $OutputDir ("symbols_${Arch}")
+$appxsymPath = Join-Path $OutputDir ("Roundly_${Arch}.appxsym")
+
+$requiredPayloads = @(
+    @{ Name = 'roundlyd.exe';                 Source = (Join-Path $BuildDir 'roundlyd.exe') },
+    @{ Name = 'RoundlyTAP.dll';               Source = (Join-Path $BuildDir 'RoundlyTAP.dll') },
+    @{ Name = 'roundly_render.exe';           Source = (Join-Path $BuildDir 'roundly_render.exe') },
+    @{ Name = 'roundly_render_core.dll';      Source = (Join-Path $BuildDir 'roundly_render_core.dll') },
+    @{ Name = 'shaders\roundly_glass.hlsl';   Source = $shaderHlsl },
+    @{ Name = 'profiles\win11_profiles.json'; Source = $profilesJson }
+)
+
+$requiredAssets = @(
+    'StoreLogo.png',
+    'Square44x44Logo.png',
+    'Square44x44Logo.targetsize-48_altform-unplated.png',
+    'SmallTile.png',
+    'Square150x150Logo.png',
+    'Wide310x150Logo.png',
+    'SplashScreen.png'
+)
+
+Write-Host '=== Roundly MSIX Packaging ==='
+Write-Host "  Manifest:    $manifestTemplate (OK: runFullTrust, uap:VisualElements, StartupTask, WindowsAppRuntime.2 [$WinAppRuntimeMinVersion], 26100, en-US primary)"
+Write-Host "  Arch:        $Arch"
+Write-Host "  Version:     $Version"
+Write-Host "  Publisher:   $Publisher"
+Write-Host "  dotnet 10:   $(if ($dotnet) { $dotnet } else { '<NOT FOUND>' })"
+Write-Host "  makepri:     $(if ($makepri) { $makepri } else { '<NOT FOUND>' })"
+Write-Host "  makeappx:    $(if ($makeappx) { $makeappx } else { '<NOT FOUND>' })"
+Write-Host "  BuildDir:    $BuildDir"
+Write-Host "  SettingsDir: $(if ($SettingsDir) { $SettingsDir } else { "<publish self-contained -> $publishDir>" })"
+Write-Host "  StageDir:    $stageDir"
+Write-Host "  Output MSIX: $msixPath"
+Write-Host "  Output SYM:  $appxsymPath"
+
+if ($DryRun) {
+    Write-Host '--- [DryRun] Payload check ---'
+    $allOk = $true
+    foreach ($p in $requiredPayloads) {
+        $exists = Test-Path $p.Source
+        if (-not $exists) { $allOk = $false }
+        Write-Host ("  [{0}] {1} <- {2}" -f ($(if ($exists) { 'FOUND' } else { 'MISSING' }), $p.Name, $p.Source))
+    }
+    foreach ($asset in $requiredAssets) {
+        $assetPath = Join-Path $assetsSrcDir $asset
+        $exists = Test-Path $assetPath
+        if (-not $exists) { $allOk = $false }
+        Write-Host ("  [{0}] Assets\{1} <- {2}" -f ($(if ($exists) { 'FOUND' } else { 'MISSING' }), $asset, $assetPath))
+    }
+    Write-Host '--- [DryRun] Planned commands ---'
+    Write-Host "  dotnet publish `"$settingsProj`" -c Release -p:Platform=$Arch -r win-$Arch --self-contained true -p:PublishTrimmed=false -o `"$publishDir`""
+    Write-Host "  `"$(if ($makepri) { $makepri } else { 'makepri.exe' })`" createconfig /cf `"$priCfgPath`" /dq en-US_scale-100 /o"
+    Write-Host "  `"$(if ($makepri) { $makepri } else { 'makepri.exe' })`" new /pr `"$stageDir`" /cf `"$priCfgPath`" /mn `"$stageDir\AppxManifest.xml`" /in Roundly.TaskbarGlass /of `"$stageDir\resources.pri`" /o"
+    Write-Host "  `"$(if ($makeappx) { $makeappx } else { 'makeappx.exe' })`" pack /d `"$stageDir`" /p `"$msixPath`" /o"
+    Write-Host "  archive .pdb symbols -> `"$appxsymPath`""
+    if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+        $signDisplay = if ($signtool) { "`"$signtool`"" } else { 'signtool.exe' }
+        Write-Host "  $signDisplay sign /fd SHA256 /sha1 $SignCertThumbprint `"$msixPath`""
+    }
+    if (-not $allOk -or -not $makepri -or -not $makeappx) {
+        throw 'DryRun validation found missing required payloads or SDK tools.'
+    }
+    Write-Host '[DryRun] Validation succeeded.'
+    exit 0
+}
+
+if (-not $makeappx) { throw 'makeappx.exe not found in Windows Kits 10 SDK.' }
+if (-not $makepri)  { throw 'makepri.exe not found in Windows Kits 10 SDK.' }
+
+New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+
+# Publish WinUI 3 Settings self-contained for target architecture unless caller supplied -SettingsDir
+$effectiveSettingsDir = $SettingsDir
+if ([string]::IsNullOrWhiteSpace($effectiveSettingsDir)) {
+    if (-not $dotnet) { throw '.NET 10 SDK not found for dotnet publish.' }
+    if (-not (Test-Path $settingsProj)) { throw "Settings project not found: $settingsProj" }
+    if (Test-Path $publishDir) {
+        Remove-Item -Path $publishDir -Recurse -Force
+    }
+    Write-Host "=== Publishing WinUI 3 Settings (self-contained win-$Arch) ==="
+    & $dotnet publish $settingsProj -c Release -p:Platform=$Arch -r "win-$Arch" --self-contained true -p:PublishTrimmed=false -o $publishDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish failed with exit code $LASTEXITCODE"
+    }
+    $effectiveSettingsDir = $publishDir
+}
+
+if (-not (Test-Path (Join-Path $effectiveSettingsDir 'Roundly.Settings.exe'))) {
+    throw "Roundly.Settings.exe missing in $effectiveSettingsDir"
+}
+
+if (Test-Path $stageDir) {
+    Remove-Item -Path $stageDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'Assets') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'profiles') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'shaders') | Out-Null
+
+# Copy Settings files excluding *.pdb and non-target runtime subfolders
+$allowedRids = @("win-$Arch", "win10-$Arch", 'win')
+$srcRootNorm = (Resolve-Path $effectiveSettingsDir).Path.TrimEnd('\') + '\'
+Get-ChildItem -Path $effectiveSettingsDir -Recurse -File | ForEach-Object {
+    if ($_.Extension -ieq '.pdb') { return }
+    $relPath = $_.FullName.Substring($srcRootNorm.Length)
+    if ($relPath -match '^(?i)runtimes\\([^\\]+)\\') {
+        $rid = $Matches[1].ToLowerInvariant()
+        if ($allowedRids -notcontains $rid) {
+            return
+        }
+    }
+    $dstPath = Join-Path $stageDir $relPath
+    $dstParent = Split-Path -Parent $dstPath
+    if (-not (Test-Path $dstParent)) {
+        New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+    }
+    Copy-Item -Force -Path $_.FullName -Destination $dstPath
+}
+
+# Copy native payloads, shader, and profiles
+foreach ($p in $requiredPayloads) {
+    if (-not (Test-Path $p.Source)) {
+        throw "Required payload missing: $($p.Source)"
+    }
+    $dest = Join-Path $stageDir $p.Name
+    $destDir = Split-Path -Parent $dest
+    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    Copy-Item -Force -Path $p.Source -Destination $dest
+}
+
+# Copy branded Store visual assets
+foreach ($asset in $requiredAssets) {
+    $srcPng = Join-Path $assetsSrcDir $asset
+    if (-not (Test-Path $srcPng)) {
+        throw "Required PNG asset missing in assets/: $srcPng"
+    }
+    Copy-Item -Force -Path $srcPng -Destination (Join-Path $stageDir "Assets\$asset")
+}
+
+# Double-check zero *.pdb files anywhere in layout
+Get-ChildItem -Path $stageDir -Recurse -Filter '*.pdb' -ErrorAction SilentlyContinue | Remove-Item -Force
+
+# Write parameterized AppxManifest.xml
+$identityNode = $xml.SelectSingleNode('/m:Package/m:Identity', $ns)
+$identityNode.SetAttribute('Version', $Version)
+$identityNode.SetAttribute('Publisher', $Publisher)
+$identityNode.SetAttribute('ProcessorArchitecture', $Arch)
+$winAppDep.SetAttribute('MinVersion', $WinAppRuntimeMinVersion)
+$stageManifest = Join-Path $stageDir 'AppxManifest.xml'
+$xml.Save($stageManifest)
+
+# Generate unified resources.pri outside then into $stageDir
+$existingPri = Join-Path $stageDir 'resources.pri'
+if (Test-Path $existingPri) {
+    Remove-Item -Force $existingPri
+}
+Write-Host '=== Running makepri.exe ==='
+& $makepri createconfig /cf $priCfgPath /dq en-US_scale-100 /o
+if ($LASTEXITCODE -ne 0) {
+    throw "makepri.exe createconfig failed with exit code $LASTEXITCODE"
+}
+& $makepri new /pr $stageDir /cf $priCfgPath /mn $stageManifest /in Roundly.TaskbarGlass /of $existingPri /o
+if ($LASTEXITCODE -ne 0) {
+    throw "makepri.exe new failed with exit code $LASTEXITCODE"
+}
+
+Write-Host '=== Running makeappx.exe ==='
+& $makeappx pack /d $stageDir /p $msixPath /o
+if ($LASTEXITCODE -ne 0) {
+    throw "makeappx.exe failed with exit code $LASTEXITCODE"
+}
+if (-not (Test-Path $msixPath) -or ((Get-Item $msixPath).Length -le 0)) {
+    throw "MSIX output file missing or empty: $msixPath"
+}
+
+# Package PDB symbols separately into .appxsym (for Partner Center upload) without touching MSIX layout
+if (Test-Path $symbolsDir) {
+    Remove-Item -Path $symbolsDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $symbolsDir | Out-Null
+
+$nativePdbCandidates = @(
+    (Join-Path $repoRoot ("build\${Arch}-release\src\daemon\roundlyd.pdb")),
+    (Join-Path $repoRoot ("build\${Arch}-release\src\tap\RoundlyTAP.pdb")),
+    (Join-Path $repoRoot ("build\${Arch}-release\src\render\roundly_render.pdb")),
+    (Join-Path $repoRoot ("build\${Arch}-release\src\render\roundly_render_core.pdb")),
+    (Join-Path $effectiveSettingsDir 'Roundly.Settings.pdb')
+)
+foreach ($pdb in $nativePdbCandidates) {
+    if (Test-Path $pdb) {
+        Copy-Item -Force -Path $pdb -Destination (Join-Path $symbolsDir (Split-Path -Leaf $pdb))
+    }
+}
+$collectedPdbs = @(Get-ChildItem -Path $symbolsDir -Filter '*.pdb')
+if ($collectedPdbs.Count -eq 0) {
+    throw "No .pdb symbol files found to create $appxsymPath"
+}
+if (Test-Path $appxsymPath) {
+    Remove-Item -Force $appxsymPath
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory($symbolsDir, $appxsymPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+if (-not (Test-Path $appxsymPath) -or ((Get-Item $appxsymPath).Length -le 0)) {
+    throw "Symbol package missing or empty: $appxsymPath"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+    if (-not $signtool) { throw 'signtool.exe not found in Windows Kits 10 SDK.' }
+    Write-Host '=== Signing MSIX ==='
+    & $signtool sign /fd SHA256 /sha1 $SignCertThumbprint $msixPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool.exe failed with exit code $LASTEXITCODE"
+    }
+}
+
+$msixSize = (Get-Item $msixPath).Length
+$symSize  = (Get-Item $appxsymPath).Length
+Write-Host "MSIX package created: $msixPath ($msixSize bytes)"
+Write-Host "Symbol archive created: $appxsymPath ($symSize bytes, $($collectedPdbs.Count) PDB files)"

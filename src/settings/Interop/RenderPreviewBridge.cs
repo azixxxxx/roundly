@@ -1,0 +1,334 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using Microsoft.UI.Xaml.Controls;
+using WinRT;
+
+namespace Roundly.Settings.Interop;
+
+internal static partial class RoundlyRenderNative
+{
+    internal const string DllName = "roundly_render_core.dll";
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial nint RoundlyPreview_Create(uint widthPx, uint heightPx);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyPreview_BindSwapChainPanel(nint handle, nint swapChainPanelAbi);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static unsafe partial int RoundlyPreview_UpdateConfig(nint handle, RoundlyConfigSnapshot* cfg);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyPreview_UpdateCursor(nint handle, float x, float y);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyPreview_Resize(nint handle, uint widthPx, uint heightPx);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyPreview_RenderFrame(nint handle, out float outGpuMs);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial void RoundlyPreview_Destroy(nint handle);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyWallpaper_ComputeCropRect(
+        int positionEnum,
+        int imgW,
+        int imgH,
+        int monW,
+        int monH,
+        out float outU0,
+        out float outV0,
+        out float outU1,
+        out float outV1);
+}
+
+public sealed class RenderPreviewBridge : IDisposable
+{
+    private static readonly object ResolverLock = new();
+    private static bool _resolverRegistered;
+    private static nint _cachedModuleHandle;
+    private static string _resolvedDllPath = string.Empty;
+
+    private nint _previewHandle;
+    private bool _isBound;
+    private bool _disposed;
+
+    public bool IsNativeLoaded { get; private set; }
+    public bool IsBound => _isBound && _previewHandle != nint.Zero;
+    public float LastGpuMs { get; private set; }
+    public string StatusMessage { get; private set; } = "Ожидание инициализации";
+    public string ResolvedDllPath => _resolvedDllPath;
+
+    public static bool EnsureNativeLibraryLoaded(out string diagnostic)
+    {
+        lock (ResolverLock)
+        {
+            if (!_resolverRegistered)
+            {
+                NativeLibrary.SetDllImportResolver(typeof(RenderPreviewBridge).Assembly, ResolveRenderCoreDll);
+                _resolverRegistered = true;
+            }
+
+            if (_cachedModuleHandle != nint.Zero)
+            {
+                diagnostic = $"Загружен {_resolvedDllPath}";
+                return true;
+            }
+
+            foreach (string candidate in GetCandidateDllPaths())
+            {
+                if (File.Exists(candidate) && NativeLibrary.TryLoad(candidate, out nint handle))
+                {
+                    _cachedModuleHandle = handle;
+                    _resolvedDllPath = candidate;
+                    diagnostic = $"Загружен {candidate}";
+                    return true;
+                }
+            }
+
+            if (NativeLibrary.TryLoad(RoundlyRenderNative.DllName, typeof(RenderPreviewBridge).Assembly, DllImportSearchPath.SafeDirectories, out nint defaultHandle))
+            {
+                _cachedModuleHandle = defaultHandle;
+                _resolvedDllPath = RoundlyRenderNative.DllName;
+                diagnostic = $"Загружен {RoundlyRenderNative.DllName}";
+                return true;
+            }
+
+            diagnostic = "Модуль roundly_render_core.dll не найден — включён интерактивный XAML-предпросмотр";
+            return false;
+        }
+    }
+
+    private static nint ResolveRenderCoreDll(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (!string.Equals(libraryName, RoundlyRenderNative.DllName, StringComparison.OrdinalIgnoreCase))
+        {
+            return nint.Zero;
+        }
+        return _cachedModuleHandle;
+    }
+
+    private static IEnumerable<string> GetCandidateDllPaths()
+    {
+        string baseDir = AppContext.BaseDirectory;
+        yield return Path.Combine(baseDir, RoundlyRenderNative.DllName);
+
+        // Dev-mode search upwards for build\x64-release\bin\roundly_render_core.dll
+        DirectoryInfo? dir = new DirectoryInfo(baseDir);
+        for (int depth = 0; depth < 6 && dir != null; depth++)
+        {
+            yield return Path.Combine(dir.FullName, "build", "x64-release", "bin", RoundlyRenderNative.DllName);
+            yield return Path.Combine(dir.FullName, "build", "x64-release", "src", "render", RoundlyRenderNative.DllName);
+            dir = dir.Parent;
+        }
+    }
+
+    public bool InitializeAndBind(SwapChainPanel panel, uint widthPx, uint heightPx)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        DestroyHandle();
+
+        if (!EnsureNativeLibraryLoaded(out string diag))
+        {
+            IsNativeLoaded = false;
+            StatusMessage = diag;
+            return false;
+        }
+
+        IsNativeLoaded = true;
+        uint safeW = Math.Max(64u, widthPx);
+        uint safeH = Math.Max(48u, heightPx);
+
+        try
+        {
+            _previewHandle = RoundlyRenderNative.RoundlyPreview_Create(safeW, safeH);
+            if (_previewHandle == nint.Zero)
+            {
+                StatusMessage = "RoundlyPreview_Create вернул null — активен XAML-предпросмотр";
+                return false;
+            }
+
+            nint abiPtr = MarshalInspectable<SwapChainPanel>.FromManaged(panel);
+            if (abiPtr == nint.Zero)
+            {
+                DestroyHandle();
+                StatusMessage = "Не удалось получить COM-указатель SwapChainPanel";
+                return false;
+            }
+
+            try
+            {
+                int hr = RoundlyRenderNative.RoundlyPreview_BindSwapChainPanel(_previewHandle, abiPtr);
+                if (hr < 0)
+                {
+                    DestroyHandle();
+                    StatusMessage = $"Ошибка привязки SwapChainPanel (HRESULT 0x{hr:X8})";
+                    return false;
+                }
+            }
+            finally
+            {
+                Marshal.Release(abiPtr);
+            }
+
+            _isBound = true;
+            StatusMessage = "Аппаратный DirectComposition-предпросмотр активен";
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or COMException)
+        {
+            DestroyHandle();
+            IsNativeLoaded = false;
+            StatusMessage = $"Откат на XAML-предпросмотр: {ex.Message}";
+            return false;
+        }
+    }
+
+    public unsafe bool UpdateConfig(in RoundlyConfigSnapshot config)
+    {
+        if (!IsBound)
+        {
+            return false;
+        }
+
+        try
+        {
+            RoundlyConfigSnapshot copy = config;
+            int hr = RoundlyRenderNative.RoundlyPreview_UpdateConfig(_previewHandle, &copy);
+            return hr >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool UpdateCursor(float x, float y)
+    {
+        if (!IsBound)
+        {
+            return false;
+        }
+
+        try
+        {
+            return RoundlyRenderNative.RoundlyPreview_UpdateCursor(_previewHandle, x, y) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool Resize(uint widthPx, uint heightPx)
+    {
+        if (!IsBound)
+        {
+            return false;
+        }
+
+        try
+        {
+            uint safeW = Math.Max(64u, widthPx);
+            uint safeH = Math.Max(48u, heightPx);
+            return RoundlyRenderNative.RoundlyPreview_Resize(_previewHandle, safeW, safeH) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool RenderFrame(out float gpuMs)
+    {
+        gpuMs = 0f;
+        if (!IsBound)
+        {
+            return false;
+        }
+
+        try
+        {
+            int hr = RoundlyRenderNative.RoundlyPreview_RenderFrame(_previewHandle, out gpuMs);
+            if (hr >= 0)
+            {
+                LastGpuMs = gpuMs;
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryComputeWallpaperCropRect(
+        int positionEnum,
+        int imgW,
+        int imgH,
+        int monW,
+        int monH,
+        out float u0,
+        out float v0,
+        out float u1,
+        out float v1)
+    {
+        u0 = 0f;
+        v0 = 0f;
+        u1 = 1f;
+        v1 = 1f;
+
+        if (!EnsureNativeLibraryLoaded(out _))
+        {
+            return false;
+        }
+
+        try
+        {
+            return RoundlyRenderNative.RoundlyWallpaper_ComputeCropRect(
+                positionEnum, imgW, imgH, monW, monH, out u0, out v0, out u1, out v1) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void DestroyHandle()
+    {
+        _isBound = false;
+        if (_previewHandle != nint.Zero)
+        {
+            nint h = _previewHandle;
+            _previewHandle = nint.Zero;
+            try
+            {
+                RoundlyRenderNative.RoundlyPreview_Destroy(h);
+            }
+            catch
+            {
+                // Ignore cleanup exceptions on shutdown
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        DestroyHandle();
+    }
+}
