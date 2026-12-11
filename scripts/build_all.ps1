@@ -216,9 +216,13 @@ if ($RunTests) {
         foreach ($entry in $testEntries) {
             $t = $entry.Path
             if (-not $t -or -not (Test-Path $t)) { throw "Test executable not found: $t" }
-            $argList = $entry.Args
+            [string[]]$argList = @($entry.Args | Where-Object { -not [string]::IsNullOrEmpty($_) })
             Write-Host ("--- Running {0}{1} ---" -f (Split-Path -Leaf $t), $(if ($argList.Count -gt 0) { " $($argList -join ' ')" } else { '' }))
-            & $t @argList
+            if ($argList.Count -gt 0) {
+                & $t @argList
+            } else {
+                & $t
+            }
             if ($LASTEXITCODE -ne 0) {
                 throw "Test $(Split-Path -Leaf $t) failed with exit code $LASTEXITCODE"
             }
