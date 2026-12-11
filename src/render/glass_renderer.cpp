@@ -159,6 +159,44 @@ HRESULT GlassRenderer::SelectPreferredAdapter(
     return DXGI_ERROR_NOT_FOUND;
 }
 
+void GlassRenderer::InspectCreatedDeviceAdapter(
+    ID3D11Device* device,
+    winrt::com_ptr<IDXGIAdapter1>& outAdapter,
+    std::wstring& outAdapterName,
+    bool& outIsSoftware) {
+    outAdapter = nullptr;
+    outAdapterName = L"Default Hardware Adapter";
+    outIsSoftware = false;
+    if (!device) {
+        return;
+    }
+
+    winrt::com_ptr<IDXGIDevice> dxgiDev;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgiDev.put()))) || !dxgiDev) {
+        return;
+    }
+    winrt::com_ptr<IDXGIAdapter> baseAdapter;
+    if (FAILED(dxgiDev->GetAdapter(baseAdapter.put())) || !baseAdapter) {
+        return;
+    }
+    winrt::com_ptr<IDXGIAdapter1> adapter1;
+    if (FAILED(baseAdapter->QueryInterface(IID_PPV_ARGS(adapter1.put()))) || !adapter1) {
+        return;
+    }
+
+    DXGI_ADAPTER_DESC1 actualDesc{};
+    if (FAILED(adapter1->GetDesc1(&actualDesc))) {
+        return;
+    }
+    outAdapter = std::move(adapter1);
+    outAdapterName = actualDesc.Description;
+    outIsSoftware =
+        ((actualDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+        (actualDesc.VendorId == 0x1414u) ||
+        contains_case_insensitive(actualDesc.Description, L"Basic Render Driver") ||
+        contains_case_insensitive(actualDesc.Description, L"WARP");
+}
+
 HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
     Shutdown();
     m_isSoftwareAdapter = false;
@@ -203,8 +241,7 @@ HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
             &flOut,
             m_context.put());
         if (SUCCEEDED(hr)) {
-            m_adapterName = L"Default Hardware Adapter";
-            m_isSoftwareAdapter = false;
+            InspectCreatedDeviceAdapter(m_device.get(), m_adapter, m_adapterName, m_isSoftwareAdapter);
         } else {
             hr = D3D11CreateDevice(
                 nullptr,

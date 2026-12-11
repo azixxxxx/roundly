@@ -44,7 +44,7 @@ public sealed class PresetDescriptor
 
 public static class PresetCatalog
 {
-    public static IReadOnlyList<PresetDescriptor> Presets { get; } =
+    public static IReadOnlyList<PresetDescriptor> Presets { get; } = (PresetDescriptor[])
     [
         new(
             0,

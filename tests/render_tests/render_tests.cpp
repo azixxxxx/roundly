@@ -603,7 +603,10 @@ bool test_m3_strip_crop_multimonitor_and_crossfade() {
     // 6c. Shared D3D11 device across 2 offscreen GlassRenderer pipelines + non-owning Shutdown isolation
     {
         winrt::com_ptr<IDXGIAdapter1> adapter;
-        CHECK(kName, SUCCEEDED(roundly::render::GlassRenderer::SelectPreferredAdapter(adapter)), "SelectPreferredAdapter failed");
+        HRESULT hrAdapter = roundly::render::GlassRenderer::SelectPreferredAdapter(adapter);
+        if (!g_allowWarp) {
+            CHECK(kName, SUCCEEDED(hrAdapter), "SelectPreferredAdapter failed");
+        }
 
         roundly::render::GlassRenderer r1;
         roundly::render::GlassRenderer r2;
@@ -732,7 +735,34 @@ bool test_m4_auto_tier_and_startup_benchmark() {
         CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(forced) == RenderTier::T2_BakedExact, "CLI forcedTier must override auto fallback");
     }
 
-    // 7b. Live 3-frame offscreen mini-benchmark at 2880x48 (actual taskbar strip height)
+    // 7b. Verify InspectCreatedDeviceAdapter flags software/WARP devices even when created without explicit adapter
+    {
+        winrt::com_ptr<ID3D11Device> warpDev;
+        winrt::com_ptr<ID3D11DeviceContext> warpCtx;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        const D3D_FEATURE_LEVEL req[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        HRESULT hrWarp = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_WARP,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            req,
+            static_cast<UINT>(std::size(req)),
+            D3D11_SDK_VERSION,
+            warpDev.put(),
+            &fl,
+            warpCtx.put());
+        CHECK(kName, SUCCEEDED(hrWarp) && warpDev != nullptr, "WARP D3D11CreateDevice failed");
+        if (SUCCEEDED(hrWarp) && warpDev) {
+            winrt::com_ptr<IDXGIAdapter1> warpAdapter;
+            std::wstring warpName;
+            bool warpIsSoftware = false;
+            GlassRenderer::InspectCreatedDeviceAdapter(warpDev.get(), warpAdapter, warpName, warpIsSoftware);
+            CHECK(kName, warpIsSoftware && !warpName.empty(), "InspectCreatedDeviceAdapter must classify WARP/Basic Render Driver as software");
+        }
+    }
+
+    // 7c. Live 3-frame offscreen mini-benchmark at 2880x48 (actual taskbar strip height)
     {
         GlassRenderer r;
         CHECK(kName, SUCCEEDED(r.InitializeOffscreen(2880, 48, false)), "2880x48 offscreen init failed");

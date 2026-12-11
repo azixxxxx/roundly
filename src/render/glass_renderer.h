@@ -82,6 +82,13 @@ public:
         winrt::com_ptr<IDXGIAdapter1>& outAdapter,
         DXGI_ADAPTER_DESC1* outDesc = nullptr);
 
+    // Queries the underlying DXGI adapter of an already-created D3D11 device (catches hardware->Basic Render Driver VM fallbacks).
+    static void InspectCreatedDeviceAdapter(
+        ID3D11Device* device,
+        winrt::com_ptr<IDXGIAdapter1>& outAdapter,
+        std::wstring& outAdapterName,
+        bool& outIsSoftware);
+
     // Initializes D3D11 device + shaders + buffers + composition swapchain (suitable for SwapChainPanel).
     HRESULT InitializeComposition(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
 

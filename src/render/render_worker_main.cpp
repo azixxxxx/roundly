@@ -978,8 +978,8 @@ private:
                 &flOut,
                 m_sharedContext.put());
             if (SUCCEEDED(hr)) {
-                m_sharedAdapterName = L"Default Hardware Adapter";
-                m_isSoftwareAdapter = false;
+                roundly::render::GlassRenderer::InspectCreatedDeviceAdapter(
+                    m_sharedDevice.get(), m_sharedAdapter, m_sharedAdapterName, m_isSoftwareAdapter);
             } else {
                 hr = D3D11CreateDevice(
                     nullptr,
