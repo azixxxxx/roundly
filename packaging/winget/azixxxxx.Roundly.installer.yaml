@@ -13,6 +13,6 @@ ReleaseDate: 2026-12-11
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/azixxxxx/roundly/releases/download/v1.0.0.0/Roundly_1.0.0.0_x64_portable.zip
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: 1249B3511577D795F0D8F3CDC827624CA59405D8B1E814C8B060162C4F566D82
 ManifestType: installer
 ManifestVersion: 1.12.0
