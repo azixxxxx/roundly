@@ -1,3 +1,6 @@
+# Local non-git wiki
+.wiki/
+
 # Build outputs & probe/package artifacts
 probes/build/
 build/

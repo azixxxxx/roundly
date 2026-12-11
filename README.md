@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" width="84" height="84" alt="Roundly logo">
+  <img src="assets/logo.png" width="160" height="160" alt="Roundly logo">
   <h1>Roundly</h1>
   <p><strong>Free and open-source Windows 11 taskbar customization engine with Liquid Glass, modular islands, and event-driven dynamic states.</strong></p>
   <p>
