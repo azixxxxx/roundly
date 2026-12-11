@@ -1,0 +1,1447 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <!-- MainWindow XAML -->
+  <data name="MainHeaderSubtitle.Text" xml:space="preserve">
+    <value>Taskbar Settings</value>
+  </data>
+  <data name="MainConnectionStatusInitial.Text" xml:space="preserve">
+    <value>Checking roundlyd...</value>
+  </data>
+  <data name="MainMasterActiveTitle.Text" xml:space="preserve">
+    <value>Roundly active</value>
+  </data>
+  <data name="MainRevisionInitial.Text" xml:space="preserve">
+    <value>Revision 1</value>
+  </data>
+  <data name="NavPresets.Content" xml:space="preserve">
+    <value>Presets</value>
+  </data>
+  <data name="NavMaterial.Content" xml:space="preserve">
+    <value>Material</value>
+  </data>
+  <data name="NavLayout.Content" xml:space="preserve">
+    <value>Layout</value>
+  </data>
+  <data name="NavRules.Content" xml:space="preserve">
+    <value>Dynamic Rules</value>
+  </data>
+  <data name="NavSystem.Content" xml:space="preserve">
+    <value>System</value>
+  </data>
+  <data name="MainConflictBanner.Title" xml:space="preserve">
+    <value>Conflicting taskbar customization tool detected</value>
+  </data>
+  <data name="MainConflictOpenSystemBtn.Content" xml:space="preserve">
+    <value>Open System &amp; Diagnostics</value>
+  </data>
+  <data name="MainConflictRecheckBtn.Content" xml:space="preserve">
+    <value>Re-check</value>
+  </data>
+  <!-- PresetsPage XAML -->
+  <data name="PresetsPageTitle.Text" xml:space="preserve">
+    <value>Appearance Presets</value>
+  </data>
+  <data name="PresetsPageSubtitle.Text" xml:space="preserve">
+    <value>8 ready-made profiles from roundly_presets.h. Choose a style to immediately apply material, layout, and dynamic rules.</value>
+  </data>
+  <data name="PresetsActiveBadge.Text" xml:space="preserve">
+    <value>Active</value>
+  </data>
+  <!-- MaterialPage XAML -->
+  <data name="MaterialPageTitle.Text" xml:space="preserve">
+    <value>Material &amp; Glass Optics</value>
+  </data>
+  <data name="MaterialPageSubtitle.Text" xml:space="preserve">
+    <value>Live cursor-reactive preview and fine control over refraction, chromatic dispersion, blur, tint, and specular highlights.</value>
+  </data>
+  <data name="MaterialPreviewInitText.Text" xml:space="preserve">
+    <value>Initializing preview...</value>
+  </data>
+  <data name="MaterialPreviewHintText.Text" xml:space="preserve">
+    <value>Hover over the bar to preview specular highlights and refraction</value>
+  </data>
+  <data name="MaterialKindLabel.Text" xml:space="preserve">
+    <value>Material Type</value>
+  </data>
+  <data name="MaterialKindClear.Content" xml:space="preserve">
+    <value>Clear (Transparent)</value>
+  </data>
+  <data name="MaterialKindSolid.Content" xml:space="preserve">
+    <value>Solid</value>
+  </data>
+  <data name="MaterialKindAcrylic.Content" xml:space="preserve">
+    <value>Acrylic</value>
+  </data>
+  <data name="MaterialTierLabel.Text" xml:space="preserve">
+    <value>Preferred Render Tier</value>
+  </data>
+  <data name="MaterialTierAuto.Content" xml:space="preserve">
+    <value>Auto</value>
+  </data>
+  <data name="MaterialTierT0.Content" xml:space="preserve">
+    <value>T0 - Static</value>
+  </data>
+  <data name="MaterialTierT1.Content" xml:space="preserve">
+    <value>T1 - Composition Live</value>
+  </data>
+  <data name="MaterialTierT2.Content" xml:space="preserve">
+    <value>T2 - Baked Exact</value>
+  </data>
+  <data name="MaterialResetDefaultsBtn.Content" xml:space="preserve">
+    <value>Reset Defaults</value>
+  </data>
+  <data name="MaterialOpticsSection.Text" xml:space="preserve">
+    <value>Optics &amp; Blur</value>
+  </data>
+  <data name="MaterialRefractionLabel.Text" xml:space="preserve">
+    <value>Refraction</value>
+  </data>
+  <data name="MaterialOpticalThicknessLabel.Text" xml:space="preserve">
+    <value>Optical Rim Thickness (px)</value>
+  </data>
+  <data name="MaterialDispersionLabel.Text" xml:space="preserve">
+    <value>Chromatic Dispersion</value>
+  </data>
+  <data name="MaterialBlurLabel.Text" xml:space="preserve">
+    <value>Blur Radius</value>
+  </data>
+  <data name="MaterialSaturationLabel.Text" xml:space="preserve">
+    <value>Color Saturation</value>
+  </data>
+  <data name="MaterialSmoothKLabel.Text" xml:space="preserve">
+    <value>Metaball Smoothing (SmoothK)</value>
+  </data>
+  <data name="MaterialTintSection.Text" xml:space="preserve">
+    <value>Tint &amp; Edge</value>
+  </data>
+  <data name="MaterialTintRLabel.Text" xml:space="preserve">
+    <value>Red (R)</value>
+  </data>
+  <data name="MaterialTintGLabel.Text" xml:space="preserve">
+    <value>Green (G)</value>
+  </data>
+  <data name="MaterialTintBLabel.Text" xml:space="preserve">
+    <value>Blue (B)</value>
+  </data>
+  <data name="MaterialTintOpacityLabel.Text" xml:space="preserve">
+    <value>Tint Opacity</value>
+  </data>
+  <data name="MaterialRimDarkeningLabel.Text" xml:space="preserve">
+    <value>Rim Darkening</value>
+  </data>
+  <data name="MaterialSpecularSection.Text" xml:space="preserve">
+    <value>Specular, Fresnel &amp; Aero Reflections</value>
+  </data>
+  <data name="MaterialSpecularIntensityLabel.Text" xml:space="preserve">
+    <value>Specular Intensity</value>
+  </data>
+  <data name="MaterialSpecularSharpnessLabel.Text" xml:space="preserve">
+    <value>Specular Sharpness</value>
+  </data>
+  <data name="MaterialFresnelLabel.Text" xml:space="preserve">
+    <value>Fresnel Effect</value>
+  </data>
+  <data name="MaterialAeroSwitch.Header" xml:space="preserve">
+    <value>Windows 7 Aero Diagonal Reflections</value>
+  </data>
+  <data name="MaterialAeroSwitch.OnContent" xml:space="preserve">
+    <value>Enabled</value>
+  </data>
+  <data name="MaterialAeroSwitch.OffContent" xml:space="preserve">
+    <value>Disabled</value>
+  </data>
+  <data name="MaterialLightDirXLabel.Text" xml:space="preserve">
+    <value>Light Direction X</value>
+  </data>
+  <data name="MaterialLightDirYLabel.Text" xml:space="preserve">
+    <value>Light Direction Y</value>
+  </data>
+  <!-- LayoutPage XAML -->
+  <data name="LayoutPageTitle.Text" xml:space="preserve">
+    <value>Layout &amp; Taskbar Geometry</value>
+  </data>
+  <data name="LayoutPageSubtitle.Text" xml:space="preserve">
+    <value>Display modes, taskbar height, margins, per-element shapes, click-through gaps, and Fitts's law edge extension.</value>
+  </data>
+  <data name="LayoutModeLabel.Text" xml:space="preserve">
+    <value>Layout Mode</value>
+  </data>
+  <data name="LayoutModeDocked.Content" xml:space="preserve">
+    <value>Docked</value>
+  </data>
+  <data name="LayoutModePill.Content" xml:space="preserve">
+    <value>Chromebook Pill</value>
+  </data>
+  <data name="LayoutModeIslands.Content" xml:space="preserve">
+    <value>Linux Islands</value>
+  </data>
+  <data name="LayoutModeIndividual.Content" xml:space="preserve">
+    <value>Individual Elements</value>
+  </data>
+  <data name="LayoutSizeLabel.Text" xml:space="preserve">
+    <value>Taskbar Size / Height</value>
+  </data>
+  <data name="LayoutSizeCompact.Content" xml:space="preserve">
+    <value>Compact</value>
+  </data>
+  <data name="LayoutSizeStandard.Content" xml:space="preserve">
+    <value>Standard</value>
+  </data>
+  <data name="LayoutSizeSpacious.Content" xml:space="preserve">
+    <value>Spacious</value>
+  </data>
+  <data name="LayoutSizeCustom.Content" xml:space="preserve">
+    <value>Custom Height</value>
+  </data>
+  <data name="LayoutCustomThicknessLabel.Text" xml:space="preserve">
+    <value>Custom Taskbar Thickness (px)</value>
+  </data>
+  <data name="LayoutSpacingSection.Text" xml:space="preserve">
+    <value>Margins, Gaps &amp; Corner Radius</value>
+  </data>
+  <data name="LayoutOuterMarginEdgeLabel.Text" xml:space="preserve">
+    <value>Screen Edge Margin (px)</value>
+  </data>
+  <data name="LayoutOuterMarginEndsLabel.Text" xml:space="preserve">
+    <value>Side Margin (px)</value>
+  </data>
+  <data name="LayoutIslandGapLabel.Text" xml:space="preserve">
+    <value>Gap Between Islands (px)</value>
+  </data>
+  <data name="LayoutCapsuleRadiusLabel.Text" xml:space="preserve">
+    <value>Capsule Corner Radius (px)</value>
+  </data>
+  <data name="LayoutSquircleExpLabel.Text" xml:space="preserve">
+    <value>Superellipse Exponent (Squircle Exp)</value>
+  </data>
+  <data name="LayoutErgonomicsSection.Text" xml:space="preserve">
+    <value>Ergonomics &amp; Click Behavior</value>
+  </data>
+  <data name="LayoutClickThroughIslandsSwitch.Header" xml:space="preserve">
+    <value>Click-through in gaps between islands</value>
+  </data>
+  <data name="LayoutClickThroughIslandsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutClickThroughIslandsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutClickThroughIconsSwitch.Header" xml:space="preserve">
+    <value>Click-through in gaps between icons</value>
+  </data>
+  <data name="LayoutClickThroughIconsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutClickThroughIconsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutFittsEdgeSwitch.Header" xml:space="preserve">
+    <value>Fitts's law (extend hit-zone to screen edge)</value>
+  </data>
+  <data name="LayoutFittsEdgeSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutFittsEdgeSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutStyleOverflowSwitch.Header" xml:space="preserve">
+    <value>Style system tray overflow flyout</value>
+  </data>
+  <data name="LayoutStyleOverflowSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutStyleOverflowSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutElementsSection.Text" xml:space="preserve">
+    <value>Per-Element Group Geometry</value>
+  </data>
+  <data name="LayoutElementsSubtitle.Text" xml:space="preserve">
+    <value>Independent geometry (Default / Circle / Square / Squircle / Capsule) for Start button, app icons, tray, and notification area.</value>
+  </data>
+  <data name="LayoutStartGroupTitle.Text" xml:space="preserve">
+    <value>Start Button</value>
+  </data>
+  <data name="LayoutStartShapeCombo.Header" xml:space="preserve">
+    <value>Shape</value>
+  </data>
+  <data name="LayoutStartShapeDefault.Content" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="LayoutStartShapeCircle.Content" xml:space="preserve">
+    <value>Circle</value>
+  </data>
+  <data name="LayoutStartShapeSquare.Content" xml:space="preserve">
+    <value>Square</value>
+  </data>
+  <data name="LayoutStartShapeSquircle.Content" xml:space="preserve">
+    <value>Squircle</value>
+  </data>
+  <data name="LayoutStartShapeCapsule.Content" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="LayoutStartCornerRadiusLabel.Text" xml:space="preserve">
+    <value>Corner Radius (px)</value>
+  </data>
+  <data name="LayoutStartOwnBackdropSwitch.Header" xml:space="preserve">
+    <value>Dedicated glass backdrop</value>
+  </data>
+  <data name="LayoutStartOwnBackdropSwitch.OnContent" xml:space="preserve">
+    <value>Yes</value>
+  </data>
+  <data name="LayoutStartOwnBackdropSwitch.OffContent" xml:space="preserve">
+    <value>No</value>
+  </data>
+  <data name="LayoutAppGroupTitle.Text" xml:space="preserve">
+    <value>App Icons</value>
+  </data>
+  <data name="LayoutAppShapeCombo.Header" xml:space="preserve">
+    <value>Shape</value>
+  </data>
+  <data name="LayoutAppShapeDefault.Content" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="LayoutAppShapeCircle.Content" xml:space="preserve">
+    <value>Circle</value>
+  </data>
+  <data name="LayoutAppShapeSquare.Content" xml:space="preserve">
+    <value>Square</value>
+  </data>
+  <data name="LayoutAppShapeSquircle.Content" xml:space="preserve">
+    <value>Squircle</value>
+  </data>
+  <data name="LayoutAppShapeCapsule.Content" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="LayoutAppCornerRadiusLabel.Text" xml:space="preserve">
+    <value>Corner Radius (px)</value>
+  </data>
+  <data name="LayoutAppOwnBackdropSwitch.Header" xml:space="preserve">
+    <value>Dedicated glass backdrop</value>
+  </data>
+  <data name="LayoutAppOwnBackdropSwitch.OnContent" xml:space="preserve">
+    <value>Yes</value>
+  </data>
+  <data name="LayoutAppOwnBackdropSwitch.OffContent" xml:space="preserve">
+    <value>No</value>
+  </data>
+  <data name="LayoutTrayGroupTitle.Text" xml:space="preserve">
+    <value>System Tray</value>
+  </data>
+  <data name="LayoutTrayShapeCombo.Header" xml:space="preserve">
+    <value>Shape</value>
+  </data>
+  <data name="LayoutTrayShapeDefault.Content" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="LayoutTrayShapeCircle.Content" xml:space="preserve">
+    <value>Circle</value>
+  </data>
+  <data name="LayoutTrayShapeSquare.Content" xml:space="preserve">
+    <value>Square</value>
+  </data>
+  <data name="LayoutTrayShapeSquircle.Content" xml:space="preserve">
+    <value>Squircle</value>
+  </data>
+  <data name="LayoutTrayShapeCapsule.Content" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="LayoutTrayCornerRadiusLabel.Text" xml:space="preserve">
+    <value>Corner Radius (px)</value>
+  </data>
+  <data name="LayoutTrayOwnBackdropSwitch.Header" xml:space="preserve">
+    <value>Dedicated glass backdrop</value>
+  </data>
+  <data name="LayoutTrayOwnBackdropSwitch.OnContent" xml:space="preserve">
+    <value>Yes</value>
+  </data>
+  <data name="LayoutTrayOwnBackdropSwitch.OffContent" xml:space="preserve">
+    <value>No</value>
+  </data>
+  <data name="LayoutNotifGroupTitle.Text" xml:space="preserve">
+    <value>Notifications &amp; Clock</value>
+  </data>
+  <data name="LayoutNotifShapeCombo.Header" xml:space="preserve">
+    <value>Shape</value>
+  </data>
+  <data name="LayoutNotifShapeDefault.Content" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="LayoutNotifShapeCircle.Content" xml:space="preserve">
+    <value>Circle</value>
+  </data>
+  <data name="LayoutNotifShapeSquare.Content" xml:space="preserve">
+    <value>Square</value>
+  </data>
+  <data name="LayoutNotifShapeSquircle.Content" xml:space="preserve">
+    <value>Squircle</value>
+  </data>
+  <data name="LayoutNotifShapeCapsule.Content" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="LayoutNotifCornerRadiusLabel.Text" xml:space="preserve">
+    <value>Corner Radius (px)</value>
+  </data>
+  <data name="LayoutNotifOwnBackdropSwitch.Header" xml:space="preserve">
+    <value>Dedicated glass backdrop</value>
+  </data>
+  <data name="LayoutNotifOwnBackdropSwitch.OnContent" xml:space="preserve">
+    <value>Yes</value>
+  </data>
+  <data name="LayoutNotifOwnBackdropSwitch.OffContent" xml:space="preserve">
+    <value>No</value>
+  </data>
+  <!-- DynamicRulesPage XAML -->
+  <data name="RulesPageTitle.Text" xml:space="preserve">
+    <value>Dynamic State Rules</value>
+  </data>
+  <data name="RulesPageSubtitle.Text" xml:space="preserve">
+    <value>Automatic taskbar material and layout overrides across all 7 Windows system states.</value>
+  </data>
+  <data name="RulesSelectedTitleInitial.Text" xml:space="preserve">
+    <value>Desktop</value>
+  </data>
+  <data name="RulesEnableSwitch.OnContent" xml:space="preserve">
+    <value>Active</value>
+  </data>
+  <data name="RulesEnableSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="RulesCopyFromBaseBtn.Content" xml:space="preserve">
+    <value>Copy Base Settings</value>
+  </data>
+  <data name="RulesResetBtn.Content" xml:space="preserve">
+    <value>Reset Rule</value>
+  </data>
+  <data name="RulesMaterialSection.Text" xml:space="preserve">
+    <value>Material Override</value>
+  </data>
+  <data name="RulesMaterialCombo.Header" xml:space="preserve">
+    <value>Material Type</value>
+  </data>
+  <data name="RulesMatClear.Content" xml:space="preserve">
+    <value>Clear (Transparent)</value>
+  </data>
+  <data name="RulesMatSolid.Content" xml:space="preserve">
+    <value>Solid</value>
+  </data>
+  <data name="RulesMatAcrylic.Content" xml:space="preserve">
+    <value>Acrylic</value>
+  </data>
+  <data name="RulesTierCombo.Header" xml:space="preserve">
+    <value>Render Tier</value>
+  </data>
+  <data name="RulesTierAuto.Content" xml:space="preserve">
+    <value>Auto</value>
+  </data>
+  <data name="RulesTierT0.Content" xml:space="preserve">
+    <value>T0 - Static</value>
+  </data>
+  <data name="RulesTierT1.Content" xml:space="preserve">
+    <value>T1 - Composition Live</value>
+  </data>
+  <data name="RulesTierT2.Content" xml:space="preserve">
+    <value>T2 - Baked Exact</value>
+  </data>
+  <data name="RulesRefractionLabel.Text" xml:space="preserve">
+    <value>Refraction</value>
+  </data>
+  <data name="RulesBlurLabel.Text" xml:space="preserve">
+    <value>Blur Radius</value>
+  </data>
+  <data name="RulesTintOpacityLabel.Text" xml:space="preserve">
+    <value>Tint Opacity</value>
+  </data>
+  <data name="RulesSpecularLabel.Text" xml:space="preserve">
+    <value>Specular Intensity</value>
+  </data>
+  <data name="RulesRimDarkeningLabel.Text" xml:space="preserve">
+    <value>Rim Darkening</value>
+  </data>
+  <data name="RulesAeroSwitch.Header" xml:space="preserve">
+    <value>Windows 7 Aero Reflections</value>
+  </data>
+  <data name="RulesAeroSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="RulesAeroSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="RulesLayoutSection.Text" xml:space="preserve">
+    <value>Layout Override</value>
+  </data>
+  <data name="RulesLayoutModeCombo.Header" xml:space="preserve">
+    <value>Layout Mode</value>
+  </data>
+  <data name="RulesModeDocked.Content" xml:space="preserve">
+    <value>Docked</value>
+  </data>
+  <data name="RulesModePill.Content" xml:space="preserve">
+    <value>Chromebook Pill</value>
+  </data>
+  <data name="RulesModeIslands.Content" xml:space="preserve">
+    <value>Linux Islands</value>
+  </data>
+  <data name="RulesModeIndividual.Content" xml:space="preserve">
+    <value>Individual Elements</value>
+  </data>
+  <data name="RulesSizeModeCombo.Header" xml:space="preserve">
+    <value>Taskbar Size</value>
+  </data>
+  <data name="RulesSizeCompact.Content" xml:space="preserve">
+    <value>Compact</value>
+  </data>
+  <data name="RulesSizeStandard.Content" xml:space="preserve">
+    <value>Standard</value>
+  </data>
+  <data name="RulesSizeSpacious.Content" xml:space="preserve">
+    <value>Spacious</value>
+  </data>
+  <data name="RulesSizeCustom.Content" xml:space="preserve">
+    <value>Custom Height</value>
+  </data>
+  <data name="RulesOuterMarginEdgeLabel.Text" xml:space="preserve">
+    <value>Screen Edge Margin (px)</value>
+  </data>
+  <data name="RulesIslandGapLabel.Text" xml:space="preserve">
+    <value>Gap Between Islands (px)</value>
+  </data>
+  <data name="RulesClickThroughIslandsSwitch.Header" xml:space="preserve">
+    <value>Click-through in island gaps</value>
+  </data>
+  <data name="RulesClickThroughIslandsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="RulesClickThroughIslandsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="RulesFittsEdgeSwitch.Header" xml:space="preserve">
+    <value>Fitts's law (extend to screen edge)</value>
+  </data>
+  <data name="RulesFittsEdgeSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="RulesFittsEdgeSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <!-- SystemPage XAML -->
+  <data name="SystemPageTitle.Text" xml:space="preserve">
+    <value>System &amp; Diagnostics</value>
+  </data>
+  <data name="SystemPageSubtitle.Text" xml:space="preserve">
+    <value>Status of roundlyd, explorer.exe, TAP hook, GPU telemetry, conflicts, safe mode, autostart, diagnostics export, and build info.</value>
+  </data>
+  <data name="SystemRefreshBtn.Content" xml:space="preserve">
+    <value>Refresh Status</value>
+  </data>
+  <data name="SystemConflictBar.Title" xml:space="preserve">
+    <value>Third-party taskbar utility conflict detected</value>
+  </data>
+  <data name="SystemConflictRecheckBtn.Content" xml:space="preserve">
+    <value>Re-check Conflicts</value>
+  </data>
+  <data name="SystemSafeModeBar.Title" xml:space="preserve">
+    <value>Safe Mode is active</value>
+  </data>
+  <data name="SystemSafeModeBar.Message" xml:space="preserve">
+    <value>roundlyd paused taskbar customization after a crash. Click "Exit Safe Mode" when ready to resume.</value>
+  </data>
+  <data name="SystemSafeModeBarExitBtn.Content" xml:space="preserve">
+    <value>Exit Safe Mode</value>
+  </data>
+  <data name="SystemSubsystemsSection.Text" xml:space="preserve">
+    <value>Subsystem Status</value>
+  </data>
+  <data name="SystemDaemonCardLabel.Text" xml:space="preserve">
+    <value>roundlyd Service</value>
+  </data>
+  <data name="SystemDaemonStatusInitial.Text" xml:space="preserve">
+    <value>Offline</value>
+  </data>
+  <data name="SystemTapCardLabel.Text" xml:space="preserve">
+    <value>Explorer &amp; TAP Module</value>
+  </data>
+  <data name="SystemTapStatusInitial.Text" xml:space="preserve">
+    <value>Disconnected</value>
+  </data>
+  <data name="SystemGpuCardLabel.Text" xml:space="preserve">
+    <value>GPU Render</value>
+  </data>
+  <data name="SystemGpuInitial.Text" xml:space="preserve">
+    <value>- ms</value>
+  </data>
+  <data name="SystemTierInitial.Text" xml:space="preserve">
+    <value>Active Tier: -</value>
+  </data>
+  <data name="SystemStateCardLabel.Text" xml:space="preserve">
+    <value>Active State</value>
+  </data>
+  <data name="SystemEdgeInitial.Text" xml:space="preserve">
+    <value>Taskbar Edge: -</value>
+  </data>
+  <data name="SystemConflictCardLabel.Text" xml:space="preserve">
+    <value>Conflict Detector</value>
+  </data>
+  <data name="SystemConflictStatusInitial.Text" xml:space="preserve">
+    <value>No conflicts</value>
+  </data>
+  <data name="SystemLiveWallpaperInitial.Text" xml:space="preserve">
+    <value>Live wallpaper: -</value>
+  </data>
+  <data name="SystemOsCardLabel.Text" xml:space="preserve">
+    <value>OS Environment</value>
+  </data>
+  <data name="SystemAppliedRevInitial.Text" xml:space="preserve">
+    <value>Applied revision: -</value>
+  </data>
+  <data name="SystemManagementSection.Text" xml:space="preserve">
+    <value>Management &amp; Recovery</value>
+  </data>
+  <data name="SystemAutostartTitle.Text" xml:space="preserve">
+    <value>Launch at Windows startup</value>
+  </data>
+  <data name="SystemAutostartDesc.Text" xml:space="preserve">
+    <value>Run background service roundlyd.exe on sign-in (HKCU Run or MSIX StartupTask). Settings UI uses 0 MB when closed.</value>
+  </data>
+  <data name="SystemAutostartSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="SystemAutostartSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="SystemResetTitle.Text" xml:space="preserve">
+    <value>Emergency Taskbar Reset</value>
+  </data>
+  <data name="SystemResetDesc.Text" xml:space="preserve">
+    <value>Immediately removes all Roundly materials, clips, and geometry, restoring the stock Windows taskbar.</value>
+  </data>
+  <data name="SystemExitSafeModeBtn.Content" xml:space="preserve">
+    <value>Exit Safe Mode</value>
+  </data>
+  <data name="SystemResetTaskbarBtn.Content" xml:space="preserve">
+    <value>Reset Taskbar</value>
+  </data>
+  <data name="SystemDiagnosticsSection.Text" xml:space="preserve">
+    <value>Diagnostics Export</value>
+  </data>
+  <data name="SystemDiagnosticsTitle.Text" xml:space="preserve">
+    <value>Export Diagnostics ZIP Bundle</value>
+  </data>
+  <data name="SystemDiagnosticsDesc.Text" xml:space="preserve">
+    <value>Saves a ZIP archive to Downloads containing sanitized runtime status, config.json, logs, and win11_profiles.json without local user paths.</value>
+  </data>
+  <data name="SystemIncludeCrashDumpsCheck.Content" xml:space="preserve">
+    <value>Include crash dumps (*.dmp) [opt-in]</value>
+  </data>
+  <data name="SystemIncludeCrashDumpsHint.Text" xml:space="preserve">
+    <value>Disabled by default: minidumps may contain process memory. Enable only when attaching to a bug report.</value>
+  </data>
+  <data name="SystemExportDiagnosticsBtn.Content" xml:space="preserve">
+    <value>Export Diagnostics ZIP</value>
+  </data>
+  <data name="SystemAboutSection.Text" xml:space="preserve">
+    <value>About &amp; Open Source</value>
+  </data>
+  <data name="SystemAboutLicense.Text" xml:space="preserve">
+    <value>License: GNU General Public License v3.0 (GPL-3.0). All features are free and open source.</value>
+  </data>
+  <data name="SystemPackagingInitial.Text" xml:space="preserve">
+    <value>Install mode: -</value>
+  </data>
+  <data name="SystemAbiSection.Text" xml:space="preserve">
+    <value>ABI Contract Verification</value>
+  </data>
+  <data name="SystemAbiTitle.Text" xml:space="preserve">
+    <value>C# &lt;-&gt; C++ Binary Struct Check</value>
+  </data>
+  <data name="SystemAbiDesc.Text" xml:space="preserve">
+    <value>Click "Verify ABI" to compare sizes of all IPC and shader structs against roundly_types.h and roundly_ipc.h.</value>
+  </data>
+  <data name="SystemVerifyAbiBtn.Content" xml:space="preserve">
+    <value>Verify ABI</value>
+  </data>
+  <!-- C# Runtime Strings -->
+  <data name="MainWindow_Title" xml:space="preserve">
+    <value>Roundly - Taskbar Settings</value>
+  </data>
+  <data name="MainWindow_RevisionFormat" xml:space="preserve">
+    <value>Revision {0}</value>
+  </data>
+  <data name="MainWindow_ConflictMessageFormat" xml:space="preserve">
+    <value>Another taskbar tool is active ({0}). Pause or close it so Roundly can style the taskbar cleanly.</value>
+  </data>
+  <data name="MainWindow_ConflictUnknown" xml:space="preserve">
+    <value>third-party taskbar modifier</value>
+  </data>
+  <data name="Presets_BtnApplied" xml:space="preserve">
+    <value>Applied</value>
+  </data>
+  <data name="Presets_BtnApply" xml:space="preserve">
+    <value>Apply</value>
+  </data>
+  <data name="Presets_InfoApplied" xml:space="preserve">
+    <value>Preset applied</value>
+  </data>
+  <data name="Presets_InfoSavedLocal" xml:space="preserve">
+    <value>Saved locally</value>
+  </data>
+  <data name="Presets_Desc_0" xml:space="preserve">
+    <value>Deep liquid refraction with floating taskbar islands</value>
+  </data>
+  <data name="Presets_Desc_1" xml:space="preserve">
+    <value>Soft frosted glass with crisp rim highlights</value>
+  </data>
+  <data name="Presets_Desc_2" xml:space="preserve">
+    <value>Classic translucent Aero glass along the screen edge</value>
+  </data>
+  <data name="Presets_Desc_3" xml:space="preserve">
+    <value>Single smooth floating pill with frosted glass finish</value>
+  </data>
+  <data name="Presets_Desc_4" xml:space="preserve">
+    <value>Distinct frosted acrylic islands spaced clearly apart</value>
+  </data>
+  <data name="Presets_Desc_5" xml:space="preserve">
+    <value>Floating circular icon buttons with compact system pill</value>
+  </data>
+  <data name="Presets_Desc_6" xml:space="preserve">
+    <value>Completely clear taskbar with ultra-light battery impact</value>
+  </data>
+  <data name="Presets_Desc_7" xml:space="preserve">
+    <value>Dark translucent acrylic inside a floating pill bar</value>
+  </data>
+  <data name="Presets_Name_6" xml:space="preserve">
+    <value>Clear Minimal</value>
+  </data>
+  <data name="Presets_Tag_Islands" xml:space="preserve">
+    <value>Islands</value>
+  </data>
+  <data name="Presets_Tag_Docked" xml:space="preserve">
+    <value>Docked</value>
+  </data>
+  <data name="Presets_Tag_Capsule" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="Presets_Tag_Individual" xml:space="preserve">
+    <value>Individual</value>
+  </data>
+  <data name="Material_PreviewGpuFormat" xml:space="preserve">
+    <value>GPU {0:F2} ms</value>
+  </data>
+  <data name="Layout_PaddingFormat" xml:space="preserve">
+    <value>Inner padding: {0:F1} px</value>
+  </data>
+  <data name="Layout_MarginFormat" xml:space="preserve">
+    <value>Outer margin: {0:F1} px</value>
+  </data>
+  <data name="Rules_InheritsBase" xml:space="preserve">
+    <value>Inherits base style</value>
+  </data>
+  <data name="Rules_StatusOn" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="Rules_StatusBase" xml:space="preserve">
+    <value>Base</value>
+  </data>
+  <data name="Rules_UsesBaseSettings" xml:space="preserve">
+    <value>Using base settings</value>
+  </data>
+  <data name="System_DaemonOffline" xml:space="preserve">
+    <value>Offline</value>
+  </data>
+  <data name="System_DaemonPidOffline" xml:space="preserve">
+    <value>PID: service not running</value>
+  </data>
+  <data name="System_DaemonConnected" xml:space="preserve">
+    <value>Connected</value>
+  </data>
+  <data name="System_TapNoLink" xml:space="preserve">
+    <value>Not connected</value>
+  </data>
+  <data name="System_TapAttached" xml:space="preserve">
+    <value>Attached</value>
+  </data>
+  <data name="System_TapWaiting" xml:space="preserve">
+    <value>Waiting to attach</value>
+  </data>
+  <data name="System_GpuPlaceholder" xml:space="preserve">
+    <value>- ms</value>
+  </data>
+  <data name="System_GpuFormat" xml:space="preserve">
+    <value>{0:F2} ms</value>
+  </data>
+  <data name="System_ActiveTierPrefix" xml:space="preserve">
+    <value>Active Tier: {0}</value>
+  </data>
+  <data name="System_TaskbarEdgePrefix" xml:space="preserve">
+    <value>Taskbar Edge: {0}</value>
+  </data>
+  <data name="System_ConflictUnchecked" xml:space="preserve">
+    <value>Not checked (offline)</value>
+  </data>
+  <data name="System_ConflictDetectedFallback" xml:space="preserve">
+    <value>Conflict detected</value>
+  </data>
+  <data name="System_ConflictNone" xml:space="preserve">
+    <value>No conflicts</value>
+  </data>
+  <data name="System_ConflictBannerMessageFormat" xml:space="preserve">
+    <value>Detected another taskbar modifier ({0}). Pause or close it, then click Refresh.</value>
+  </data>
+  <data name="System_ConflictUnknownModifier" xml:space="preserve">
+    <value>unknown taskbar modifier</value>
+  </data>
+  <data name="System_LiveWallpaperPrefix" xml:space="preserve">
+    <value>Live wallpaper: {0}</value>
+  </data>
+  <data name="System_LiveWallpaperDetected" xml:space="preserve">
+    <value>Live wallpaper: detected</value>
+  </data>
+  <data name="System_LiveWallpaperNone" xml:space="preserve">
+    <value>Live wallpaper: not detected</value>
+  </data>
+  <data name="System_LocalRevFormat" xml:space="preserve">
+    <value>Local revision: {0}</value>
+  </data>
+  <data name="System_AppliedRevFormat" xml:space="preserve">
+    <value>Applied revision: {0}</value>
+  </data>
+  <data name="System_PackagingMsix" xml:space="preserve">
+    <value>Install mode: MSIX package</value>
+  </data>
+  <data name="System_PackagingUnpackaged" xml:space="preserve">
+    <value>Install mode: portable build (Unpackaged)</value>
+  </data>
+  <data name="System_StatusRefreshed" xml:space="preserve">
+    <value>Status updated</value>
+  </data>
+  <data name="System_DaemonUnavailable" xml:space="preserve">
+    <value>Background service is unavailable</value>
+  </data>
+  <data name="System_TaskbarResetDone" xml:space="preserve">
+    <value>Taskbar reset</value>
+  </data>
+  <data name="System_TaskbarResetFailed" xml:space="preserve">
+    <value>Failed to reset taskbar</value>
+  </data>
+  <data name="System_SafeModeExited" xml:space="preserve">
+    <value>Safe Mode exited</value>
+  </data>
+  <data name="System_SafeModeExitFailed" xml:space="preserve">
+    <value>Failed to exit Safe Mode</value>
+  </data>
+  <data name="System_AutostartTitle" xml:space="preserve">
+    <value>Autostart</value>
+  </data>
+  <data name="System_AbiAllMatchedFormat" xml:space="preserve">
+    <value>All {0} ABI structs match byte-for-byte</value>
+  </data>
+  <data name="System_AbiMismatchTitle" xml:space="preserve">
+    <value>ABI struct size mismatch detected</value>
+  </data>
+  <data name="System_AbiReadyMsg" xml:space="preserve">
+    <value>All components match and are ready to work together.</value>
+  </data>
+  <data name="System_AbiCheckDetailsMsg" xml:space="preserve">
+    <value>Check details in the diagnostics list.</value>
+  </data>
+  <data name="System_DiagnosticsReadyTitle" xml:space="preserve">
+    <value>Diagnostics bundle exported</value>
+  </data>
+  <data name="System_DiagnosticsFailedTitle" xml:space="preserve">
+    <value>Diagnostics export failed</value>
+  </data>
+  <data name="System_DiagnosticsExportedFormat" xml:space="preserve">
+    <value>Saved {0} ({1} files, crash dumps {2}).</value>
+  </data>
+  <data name="System_DiagnosticsDumpsIncluded" xml:space="preserve">
+    <value>included</value>
+  </data>
+  <data name="System_DiagnosticsDumpsExcluded" xml:space="preserve">
+    <value>excluded</value>
+  </data>
+  <data name="Diag_ErrorEmptyOutput" xml:space="preserve">
+    <value>Target ZIP path cannot be empty.</value>
+  </data>
+  <data name="AppState_Connecting" xml:space="preserve">
+    <value>Connecting to roundlyd...</value>
+  </data>
+  <data name="AppState_Connected" xml:space="preserve">
+    <value>roundlyd connected</value>
+  </data>
+  <data name="AppState_Offline" xml:space="preserve">
+    <value>Offline (roundlyd not running)</value>
+  </data>
+  <data name="AppState_PresetAppliedFormat" xml:space="preserve">
+    <value>Preset "{0}" applied</value>
+  </data>
+  <data name="AppState_PresetSavedLocalFormat" xml:space="preserve">
+    <value>Preset "{0}" saved locally (offline mode)</value>
+  </data>
+  <data name="Startup_DisabledInSettings" xml:space="preserve">
+    <value>Autostart is disabled by user in Windows Settings (Task Manager -&gt; Startup).</value>
+  </data>
+  <data name="Startup_MsixEnabled" xml:space="preserve">
+    <value>Roundly autostart enabled via MSIX StartupTask.</value>
+  </data>
+  <data name="Startup_DeclinedInWindows" xml:space="preserve">
+    <value>Autostart declined in Windows Settings.</value>
+  </data>
+  <data name="Startup_BlockedByPolicy" xml:space="preserve">
+    <value>Autostart blocked by group policy.</value>
+  </data>
+  <data name="Startup_EnableFailedFormat" xml:space="preserve">
+    <value>Could not enable autostart ({0}).</value>
+  </data>
+  <data name="Startup_PinnedByPolicy" xml:space="preserve">
+    <value>Autostart is enforced by group policy.</value>
+  </data>
+  <data name="Startup_MsixDisabled" xml:space="preserve">
+    <value>MSIX StartupTask autostart disabled.</value>
+  </data>
+  <data name="Startup_MsixErrorFormat" xml:space="preserve">
+    <value>MSIX StartupTask error: {0}</value>
+  </data>
+  <data name="Startup_HkcuOpenFailed" xml:space="preserve">
+    <value>Could not open HKCU Run registry key.</value>
+  </data>
+  <data name="Startup_EnabledPathFormat" xml:space="preserve">
+    <value>Autostart enabled ({0}).</value>
+  </data>
+  <data name="Startup_Disabled" xml:space="preserve">
+    <value>Windows autostart disabled.</value>
+  </data>
+  <data name="Startup_ErrorFormat" xml:space="preserve">
+    <value>Failed to update autostart: {0}</value>
+  </data>
+  <data name="Ipc_Connected" xml:space="preserve">
+    <value>roundlyd connection active</value>
+  </data>
+  <data name="Ipc_InvalidConfigSizeFormat" xml:space="preserve">
+    <value>Invalid config payload size from roundlyd: {0} B (expected {1} B)</value>
+  </data>
+  <data name="Ipc_ConfigLoaded" xml:space="preserve">
+    <value>Configuration loaded</value>
+  </data>
+  <data name="Ipc_SettingsApplied" xml:space="preserve">
+    <value>Settings applied</value>
+  </data>
+  <data name="Ipc_InvalidStatusSizeFormat" xml:space="preserve">
+    <value>Invalid status payload size from roundlyd: {0} B (expected {1} B)</value>
+  </data>
+  <data name="Ipc_StatusUpdated" xml:space="preserve">
+    <value>Status updated</value>
+  </data>
+  <data name="Ipc_TaskbarReset" xml:space="preserve">
+    <value>Taskbar reset</value>
+  </data>
+  <data name="Ipc_PresetApplied" xml:space="preserve">
+    <value>Preset applied</value>
+  </data>
+  <data name="Ipc_SafeModeDisabled" xml:space="preserve">
+    <value>Safe Mode disabled</value>
+  </data>
+  <data name="Ipc_PacketTooLarge" xml:space="preserve">
+    <value>IPC packet size too large</value>
+  </data>
+  <data name="Ipc_DaemonNotRunning" xml:space="preserve">
+    <value>roundlyd service is not running (offline mode)</value>
+  </data>
+  <data name="Ipc_PipeUnavailable" xml:space="preserve">
+    <value>roundlyd pipe unavailable (offline mode)</value>
+  </data>
+  <data name="Ipc_AccessDenied" xml:space="preserve">
+    <value>Access denied to roundlyd pipe</value>
+  </data>
+  <data name="Ipc_ReadHeaderBroken" xml:space="preserve">
+    <value>Connection closed while reading roundlyd response header</value>
+  </data>
+  <data name="Ipc_InvalidHeader" xml:space="preserve">
+    <value>Invalid IPC response header from roundlyd</value>
+  </data>
+  <data name="Ipc_ReadBodyBroken" xml:space="preserve">
+    <value>Connection closed while reading roundlyd response payload</value>
+  </data>
+  <data name="Ipc_DaemonError" xml:space="preserve">
+    <value>roundlyd returned an error</value>
+  </data>
+  <data name="Ipc_Timeout" xml:space="preserve">
+    <value>roundlyd communication timeout</value>
+  </data>
+  <data name="Ipc_ChannelErrorFormat" xml:space="preserve">
+    <value>roundlyd channel error: {0}</value>
+  </data>
+  <data name="Preview_WaitingInit" xml:space="preserve">
+    <value>Waiting for initialization</value>
+  </data>
+  <data name="Preview_LoadedPathFormat" xml:space="preserve">
+    <value>Loaded {0}</value>
+  </data>
+  <data name="Preview_LoadedNameFormat" xml:space="preserve">
+    <value>Loaded {0}</value>
+  </data>
+  <data name="Preview_FallbackNotFound" xml:space="preserve">
+    <value>roundly_render_core.dll not found - interactive XAML preview enabled</value>
+  </data>
+  <data name="Preview_CreateNullFallback" xml:space="preserve">
+    <value>RoundlyPreview_Create returned null - XAML preview active</value>
+  </data>
+  <data name="Preview_NoSwapChainPtr" xml:space="preserve">
+    <value>Could not acquire SwapChainPanel COM pointer</value>
+  </data>
+  <data name="Preview_BindHresultFormat" xml:space="preserve">
+    <value>SwapChainPanel bind failed (HRESULT 0x{0:X8})</value>
+  </data>
+  <data name="Preview_HardwareActive" xml:space="preserve">
+    <value>Hardware DirectComposition preview active</value>
+  </data>
+  <data name="Preview_XamlFallbackFormat" xml:space="preserve">
+    <value>Fallback to XAML preview: {0}</value>
+  </data>
+  <data name="Enum_Material_Clear" xml:space="preserve">
+    <value>Clear (Transparent)</value>
+  </data>
+  <data name="Enum_Material_Solid" xml:space="preserve">
+    <value>Solid</value>
+  </data>
+  <data name="Enum_Material_Acrylic" xml:space="preserve">
+    <value>Acrylic</value>
+  </data>
+  <data name="Enum_Layout_Docked" xml:space="preserve">
+    <value>Docked</value>
+  </data>
+  <data name="Enum_Layout_ChromebookPill" xml:space="preserve">
+    <value>Chromebook Pill</value>
+  </data>
+  <data name="Enum_Layout_Islands" xml:space="preserve">
+    <value>Linux Islands</value>
+  </data>
+  <data name="Enum_Layout_IndividualElements" xml:space="preserve">
+    <value>Individual Elements</value>
+  </data>
+  <data name="Enum_Size_Compact" xml:space="preserve">
+    <value>Compact</value>
+  </data>
+  <data name="Enum_Size_Standard" xml:space="preserve">
+    <value>Standard</value>
+  </data>
+  <data name="Enum_Size_Spacious" xml:space="preserve">
+    <value>Spacious</value>
+  </data>
+  <data name="Enum_Size_Custom" xml:space="preserve">
+    <value>Custom Height</value>
+  </data>
+  <data name="Enum_Shape_Default" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="Enum_Shape_Circle" xml:space="preserve">
+    <value>Circle</value>
+  </data>
+  <data name="Enum_Shape_Square" xml:space="preserve">
+    <value>Square</value>
+  </data>
+  <data name="Enum_Shape_Squircle" xml:space="preserve">
+    <value>Squircle</value>
+  </data>
+  <data name="Enum_Shape_Capsule" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="Enum_Tier_Auto" xml:space="preserve">
+    <value>Auto</value>
+  </data>
+  <data name="Enum_Tier_T0" xml:space="preserve">
+    <value>T0 - Static</value>
+  </data>
+  <data name="Enum_Tier_T1" xml:space="preserve">
+    <value>T1 - Composition Live</value>
+  </data>
+  <data name="Enum_Tier_T2" xml:space="preserve">
+    <value>T2 - Baked Exact</value>
+  </data>
+  <data name="Enum_State_0" xml:space="preserve">
+    <value>Desktop</value>
+  </data>
+  <data name="Enum_State_1" xml:space="preserve">
+    <value>Visible Window</value>
+  </data>
+  <data name="Enum_State_2" xml:space="preserve">
+    <value>Maximized Window</value>
+  </data>
+  <data name="Enum_State_3" xml:space="preserve">
+    <value>Start Menu Open</value>
+  </data>
+  <data name="Enum_State_4" xml:space="preserve">
+    <value>Search Open</value>
+  </data>
+  <data name="Enum_State_5" xml:space="preserve">
+    <value>Battery Saver</value>
+  </data>
+  <data name="Enum_State_6" xml:space="preserve">
+    <value>Fullscreen App</value>
+  </data>
+  <data name="Enum_StateDesc_0" xml:space="preserve">
+    <value>No regular window covers the desktop</value>
+  </data>
+  <data name="Enum_StateDesc_1" xml:space="preserve">
+    <value>At least one unmaximized window is visible on this monitor</value>
+  </data>
+  <data name="Enum_StateDesc_2" xml:space="preserve">
+    <value>Active window is maximized (often paired with Docked mode)</value>
+  </data>
+  <data name="Enum_StateDesc_3" xml:space="preserve">
+    <value>Windows Start menu is open</value>
+  </data>
+  <data name="Enum_StateDesc_4" xml:space="preserve">
+    <value>Windows Search flyout is open</value>
+  </data>
+  <data name="Enum_StateDesc_5" xml:space="preserve">
+    <value>System is running on battery in Energy Saver mode</value>
+  </data>
+  <data name="Enum_StateDesc_6" xml:space="preserve">
+    <value>Fullscreen game or video application is active</value>
+  </data>
+  <data name="Enum_Edge_Left" xml:space="preserve">
+    <value>Left</value>
+  </data>
+  <data name="Enum_Edge_Top" xml:space="preserve">
+    <value>Top</value>
+  </data>
+  <data name="Enum_Edge_Right" xml:space="preserve">
+    <value>Right</value>
+  </data>
+  <data name="Enum_Edge_Bottom" xml:space="preserve">
+    <value>Bottom</value>
+  </data>
+  <data name="AppAboutLicense.Text" xml:space="preserve">
+    <value>Free and open-source software under GNU GPL v3.0.</value>
+  </data>
+  <data name="AppDiagnosticsHeader.Text" xml:space="preserve">
+    <value>Diagnostics &amp; troubleshooting</value>
+  </data>
+  <data name="AppearanceActiveStyleBadge.Text" xml:space="preserve">
+    <value>Selected</value>
+  </data>
+  <data name="AppearanceAdvGlassHeader.Text" xml:space="preserve">
+    <value>Advanced glass optics</value>
+  </data>
+  <data name="AppearanceAdvLayoutHeader.Text" xml:space="preserve">
+    <value>Advanced layout &amp; elements</value>
+  </data>
+  <data name="AppearanceAllStylesHeader.Text" xml:space="preserve">
+    <value>All styles (8)</value>
+  </data>
+  <data name="AppearanceCustomColorBtn.Content" xml:space="preserve">
+    <value>Custom...</value>
+  </data>
+  <data name="AppearanceEnableLabel.Text" xml:space="preserve">
+    <value>Taskbar effects</value>
+  </data>
+  <data name="AppearanceFinishLabel.Text" xml:space="preserve">
+    <value>Glass finish</value>
+  </data>
+  <data name="AppearancePageSubtitle.Text" xml:space="preserve">
+    <value>Pick a ready style or adjust shape, glass finish, and color tint.</value>
+  </data>
+  <data name="AppearancePageTitle.Text" xml:space="preserve">
+    <value>Appearance</value>
+  </data>
+  <data name="AppearancePreviewHint.Text" xml:space="preserve">
+    <value>Move cursor across preview to test glass light</value>
+  </data>
+  <data name="AppearanceShapeCircles.Text" xml:space="preserve">
+    <value>Circles</value>
+  </data>
+  <data name="AppearanceShapeDocked.Text" xml:space="preserve">
+    <value>Classic bar</value>
+  </data>
+  <data name="AppearanceShapeIslands.Text" xml:space="preserve">
+    <value>Islands</value>
+  </data>
+  <data name="AppearanceShapeLabel.Text" xml:space="preserve">
+    <value>Shape</value>
+  </data>
+  <data name="AppearanceShapePill.Text" xml:space="preserve">
+    <value>Floating pill</value>
+  </data>
+  <data name="AppearanceSizeLabel.Text" xml:space="preserve">
+    <value>Size</value>
+  </data>
+  <data name="AppearanceSliderBlur.Text" xml:space="preserve">
+    <value>Background blur</value>
+  </data>
+  <data name="AppearanceSliderHighlight.Text" xml:space="preserve">
+    <value>Glass highlight</value>
+  </data>
+  <data name="AppearanceSliderOpacity.Text" xml:space="preserve">
+    <value>Tint strength</value>
+  </data>
+  <data name="AppearanceSliderRoundness.Text" xml:space="preserve">
+    <value>Corner roundness</value>
+  </data>
+  <data name="AppearanceStylesSection.Text" xml:space="preserve">
+    <value>Ready styles</value>
+  </data>
+  <data name="AppearanceTintLabel.Text" xml:space="preserve">
+    <value>Color tint</value>
+  </data>
+  <data name="AppPageSubtitle.Text" xml:space="preserve">
+    <value>Startup with Windows, instant taskbar restore, and troubleshooting tools.</value>
+  </data>
+  <data name="AppPageTitle.Text" xml:space="preserve">
+    <value>App</value>
+  </data>
+  <data name="AppRestoreButton.Content" xml:space="preserve">
+    <value>Reset taskbar</value>
+  </data>
+  <data name="AppRestoreDesc.Text" xml:space="preserve">
+    <value>Immediately return the taskbar to its standard appearance.</value>
+  </data>
+  <data name="AppRestoreTitle.Text" xml:space="preserve">
+    <value>Restore Windows default taskbar</value>
+  </data>
+  <data name="AppStartupDesc.Text" xml:space="preserve">
+    <value>Apply your taskbar style automatically after sign-in.</value>
+  </data>
+  <data name="AppStartupTitle.Text" xml:space="preserve">
+    <value>Start Roundly when Windows starts</value>
+  </data>
+  <data name="BehaviorAllStatesHeader.Text" xml:space="preserve">
+    <value>All window states &amp; custom rules</value>
+  </data>
+  <data name="BehaviorBatteryDesc.Text" xml:space="preserve">
+    <value>Switch to lightweight transparent mode to extend battery life.</value>
+  </data>
+  <data name="BehaviorBatteryTitle.Text" xml:space="preserve">
+    <value>When Battery Saver is on</value>
+  </data>
+  <data name="BehaviorFullscreenDesc.Text" xml:space="preserve">
+    <value>Pause heavy glass effects whenever a fullscreen app is in focus.</value>
+  </data>
+  <data name="BehaviorFullscreenTitle.Text" xml:space="preserve">
+    <value>During fullscreen apps and games</value>
+  </data>
+  <data name="BehaviorMaxDesc.Text" xml:space="preserve">
+    <value>Automatically dock the taskbar cleanly along the screen edge.</value>
+  </data>
+  <data name="BehaviorMaxTitle.Text" xml:space="preserve">
+    <value>When a window is maximized</value>
+  </data>
+  <data name="BehaviorPageSubtitle.Text" xml:space="preserve">
+    <value>Automatic taskbar rules when windows maximize, Battery Saver turns on, or fullscreen apps run.</value>
+  </data>
+  <data name="BehaviorPageTitle.Text" xml:space="preserve">
+    <value>Behavior</value>
+  </data>
+  <data name="BehaviorStartDesc.Text" xml:space="preserve">
+    <value>Use a softer frosted appearance while Start is open.</value>
+  </data>
+  <data name="BehaviorStartTitle.Text" xml:space="preserve">
+    <value>When Start menu opens</value>
+  </data>
+  <data name="FinishAcrylic.Content" xml:space="preserve">
+    <value>Acrylic</value>
+  </data>
+  <data name="FinishAero7.Content" xml:space="preserve">
+    <value>Aero Glass</value>
+  </data>
+  <data name="FinishClear.Content" xml:space="preserve">
+    <value>Clear</value>
+  </data>
+  <data name="FinishIos26.Content" xml:space="preserve">
+    <value>Liquid Glass 26</value>
+  </data>
+  <data name="FinishIos27.Content" xml:space="preserve">
+    <value>Frosted 27</value>
+  </data>
+  <data name="LayoutClickIconsSwitch.Header" xml:space="preserve">
+    <value>Click-through gaps between icons</value>
+  </data>
+  <data name="LayoutClickIconsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutClickIconsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutClickIslandsSwitch.Header" xml:space="preserve">
+    <value>Click-through gaps between islands</value>
+  </data>
+  <data name="LayoutClickIslandsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutClickIslandsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutElemAppsTitle.Text" xml:space="preserve">
+    <value>App Icons</value>
+  </data>
+  <data name="LayoutElemClockTitle.Text" xml:space="preserve">
+    <value>Clock &amp; Notifications</value>
+  </data>
+  <data name="LayoutElemStartTitle.Text" xml:space="preserve">
+    <value>Start Button</value>
+  </data>
+  <data name="LayoutElemTrayTitle.Text" xml:space="preserve">
+    <value>System Tray</value>
+  </data>
+  <data name="LayoutFittsSwitch.Header" xml:space="preserve">
+    <value>Screen-edge click extension</value>
+  </data>
+  <data name="LayoutFittsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutFittsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="LayoutTrayOverflowSwitch.Header" xml:space="preserve">
+    <value>Style system tray overflow</value>
+  </data>
+  <data name="LayoutTrayOverflowSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="LayoutTrayOverflowSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="MainConflictOpenAppBtn.Content" xml:space="preserve">
+    <value>Open App settings</value>
+  </data>
+  <data name="MaterialEdgeWidthLabel.Text" xml:space="preserve">
+    <value>Refraction Edge Width</value>
+  </data>
+  <data name="MaterialResetDefaults.Content" xml:space="preserve">
+    <value>Reset Finish</value>
+  </data>
+  <data name="MatItemAcrylic.Content" xml:space="preserve">
+    <value>Acrylic</value>
+  </data>
+  <data name="MatItemClear.Content" xml:space="preserve">
+    <value>Clear</value>
+  </data>
+  <data name="MatItemSolid.Content" xml:space="preserve">
+    <value>Solid</value>
+  </data>
+  <data name="NavApp.Content" xml:space="preserve">
+    <value>App</value>
+  </data>
+  <data name="NavAppearance.Content" xml:space="preserve">
+    <value>Appearance</value>
+  </data>
+  <data name="NavBehavior.Content" xml:space="preserve">
+    <value>Behavior</value>
+  </data>
+  <data name="RulesClickIslandsSwitch.Header" xml:space="preserve">
+    <value>Click-through gaps</value>
+  </data>
+  <data name="RulesClickIslandsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="RulesClickIslandsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="RulesFittsSwitch.Header" xml:space="preserve">
+    <value>Screen-edge click extension</value>
+  </data>
+  <data name="RulesFittsSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="RulesFittsSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="RulesMaterialLabel.Text" xml:space="preserve">
+    <value>Glass Finish</value>
+  </data>
+  <data name="RulesOverrideSwitch.OffContent" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="RulesOverrideSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="RulesTierLabel.Text" xml:space="preserve">
+    <value>Rendering Engine</value>
+  </data>
+  <data name="ShapeCapsule.Content" xml:space="preserve">
+    <value>Capsule</value>
+  </data>
+  <data name="ShapeCircle.Content" xml:space="preserve">
+    <value>Circle</value>
+  </data>
+  <data name="ShapeDefault.Content" xml:space="preserve">
+    <value>Default (Inherit)</value>
+  </data>
+  <data name="ShapeSquare.Content" xml:space="preserve">
+    <value>Square</value>
+  </data>
+  <data name="ShapeSquircle.Content" xml:space="preserve">
+    <value>Squircle</value>
+  </data>
+  <data name="Shell_StatusActive" xml:space="preserve">
+    <value>Active</value>
+  </data>
+  <data name="Shell_StatusOffline" xml:space="preserve">
+    <value>Offline</value>
+  </data>
+  <data name="Shell_StatusPaused" xml:space="preserve">
+    <value>Paused</value>
+  </data>
+  <data name="Shell_StatusSafeMode" xml:space="preserve">
+    <value>Safe Mode</value>
+  </data>
+  <data name="ShellStatusConnecting.Text" xml:space="preserve">
+    <value>Connecting...</value>
+  </data>
+  <data name="SystemConflictBanner.Title" xml:space="preserve">
+    <value>Conflicting customization tool detected</value>
+  </data>
+  <data name="SystemConflictCardTitle.Text" xml:space="preserve">
+    <value>Compatibility</value>
+  </data>
+  <data name="SystemExportDiagBtn.Content" xml:space="preserve">
+    <value>Export diagnostics (.zip)</value>
+  </data>
+  <data name="SystemGpuCardTitle.Text" xml:space="preserve">
+    <value>Frame Timing</value>
+  </data>
+  <data name="SystemIncludeDumpsCheck.Content" xml:space="preserve">
+    <value>Include crash dumps (.dmp) in diagnostics archive (optional)</value>
+  </data>
+  <data name="SystemOsCardTitle.Text" xml:space="preserve">
+    <value>Windows Build</value>
+  </data>
+  <data name="SystemSafeModeBanner.Message" xml:space="preserve">
+    <value>Roundly paused automatic styling after repeated Explorer restarts.</value>
+  </data>
+  <data name="SystemSafeModeBanner.Title" xml:space="preserve">
+    <value>Safe Mode Active</value>
+  </data>
+  <data name="SystemServiceCardTitle.Text" xml:space="preserve">
+    <value>Background Service</value>
+  </data>
+  <data name="SystemStateCardTitle.Text" xml:space="preserve">
+    <value>Window State</value>
+  </data>
+  <data name="SystemTapCardTitle.Text" xml:space="preserve">
+    <value>Taskbar Hook</value>
+  </data>
+  <data name="TierItemAuto.Content" xml:space="preserve">
+    <value>Auto (Recommended)</value>
+  </data>
+  <data name="TierItemT0.Content" xml:space="preserve">
+    <value>Minimal / Battery</value>
+  </data>
+  <data name="TierItemT1.Content" xml:space="preserve">
+    <value>Standard Composition</value>
+  </data>
+  <data name="TierItemT2.Content" xml:space="preserve">
+    <value>High Quality Shader</value>
+  </data>
+</root>

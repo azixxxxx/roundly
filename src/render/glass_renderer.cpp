@@ -1,5 +1,6 @@
 #include "glass_renderer.h"
 #include "roundly_glass_embedded.h"
+#include "roundly_visual_constants.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -160,6 +161,7 @@ HRESULT GlassRenderer::SelectPreferredAdapter(
 
 HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
     Shutdown();
+    m_isSoftwareAdapter = false;
 
     DXGI_ADAPTER_DESC1 desc{};
     HRESULT hr = SelectPreferredAdapter(m_adapter, &desc);
@@ -170,6 +172,9 @@ HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
 
     if (SUCCEEDED(hr) && m_adapter) {
         m_adapterName = desc.Description;
+        m_isSoftwareAdapter =
+            ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+            (desc.VendorId == 0x1414u);
         hr = D3D11CreateDevice(
             m_adapter.get(),
             D3D_DRIVER_TYPE_UNKNOWN,
@@ -199,6 +204,7 @@ HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
             m_context.put());
         if (SUCCEEDED(hr)) {
             m_adapterName = L"Default Hardware Adapter";
+            m_isSoftwareAdapter = false;
         } else {
             hr = D3D11CreateDevice(
                 nullptr,
@@ -213,6 +219,7 @@ HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
                 m_context.put());
             if (FAILED(hr)) return hr;
             m_adapterName = L"WARP Fallback";
+            m_isSoftwareAdapter = true;
         }
     }
 
@@ -465,6 +472,128 @@ HRESULT GlassRenderer::InitializeForSurfaceHandle(
     return LoadSyntheticBackdrop();
 }
 
+HRESULT GlassRenderer::InitializeWithSharedDevice(
+    IDXGIAdapter1* adapter,
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    const std::wstring& adapterName,
+    HANDLE dcompSurfaceHandle,
+    uint32_t widthPx,
+    uint32_t heightPx,
+    bool forceEmbeddedShader) {
+    if (!device || !context || !dcompSurfaceHandle) return E_INVALIDARG;
+    widthPx = std::max(1u, widthPx);
+    heightPx = std::max(1u, heightPx);
+
+    Shutdown();
+    m_ownsDevice = false;
+    m_adapter.copy_from(adapter);
+    m_device.copy_from(device);
+    m_context.copy_from(context);
+    m_adapterName = adapterName;
+    m_isSoftwareAdapter = contains_case_insensitive(adapterName, L"WARP") ||
+        contains_case_insensitive(adapterName, L"Basic Render Driver");
+    if (adapter) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            m_isSoftwareAdapter = m_isSoftwareAdapter ||
+                ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+                (desc.VendorId == 0x1414u);
+        }
+    }
+    m_startTickMs = GetTickCount64();
+
+    HRESULT hr = CompileShaders(forceEmbeddedShader);
+    if (FAILED(hr)) return hr;
+
+    hr = CreatePipelineResources();
+    if (FAILED(hr)) return hr;
+
+    winrt::com_ptr<IDXGIDevice> dxgiDev = m_device.try_as<IDXGIDevice>();
+    if (!dxgiDev) return E_NOINTERFACE;
+
+    winrt::com_ptr<IDXGIAdapter> dxgiAdapter;
+    hr = dxgiDev->GetAdapter(dxgiAdapter.put());
+    if (FAILED(hr)) return hr;
+
+    winrt::com_ptr<IDXGIFactory2> factory2;
+    hr = dxgiAdapter->GetParent(IID_PPV_ARGS(factory2.put()));
+    if (FAILED(hr)) return hr;
+
+    auto factoryMedia = factory2.try_as<IDXGIFactoryMedia>();
+    if (!factoryMedia) return E_NOINTERFACE;
+
+    DXGI_SWAP_CHAIN_DESC1 scd{};
+    scd.Width = widthPx;
+    scd.Height = heightPx;
+    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.SampleDesc.Count = 1;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 2;
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+    hr = factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
+        m_device.get(), dcompSurfaceHandle, &scd, nullptr, m_swapChain.put());
+    if (FAILED(hr)) return hr;
+
+    m_mode = RenderTargetMode::SurfaceHandleSwapChain;
+    m_width = widthPx;
+    m_height = heightPx;
+
+    hr = CreateRenderTargetViewFromSwapChain();
+    if (FAILED(hr)) return hr;
+
+    return LoadSyntheticBackdrop();
+}
+
+HRESULT GlassRenderer::InitializeOffscreenWithSharedDevice(
+    IDXGIAdapter1* adapter,
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    const std::wstring& adapterName,
+    uint32_t widthPx,
+    uint32_t heightPx,
+    bool forceEmbeddedShader) {
+    if (!device || !context) return E_INVALIDARG;
+    widthPx = std::max(1u, widthPx);
+    heightPx = std::max(1u, heightPx);
+
+    Shutdown();
+    m_ownsDevice = false;
+    m_adapter.copy_from(adapter);
+    m_device.copy_from(device);
+    m_context.copy_from(context);
+    m_adapterName = adapterName;
+    m_isSoftwareAdapter = contains_case_insensitive(adapterName, L"WARP") ||
+        contains_case_insensitive(adapterName, L"Basic Render Driver");
+    if (adapter) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            m_isSoftwareAdapter = m_isSoftwareAdapter ||
+                ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+                (desc.VendorId == 0x1414u);
+        }
+    }
+    m_startTickMs = GetTickCount64();
+
+    HRESULT hr = CompileShaders(forceEmbeddedShader);
+    if (FAILED(hr)) return hr;
+
+    hr = CreatePipelineResources();
+    if (FAILED(hr)) return hr;
+
+    m_mode = RenderTargetMode::OffscreenTexture;
+    m_width = widthPx;
+    m_height = heightPx;
+
+    hr = CreateOffscreenTarget(widthPx, heightPx);
+    if (FAILED(hr)) return hr;
+
+    return LoadSyntheticBackdrop();
+}
+
 HRESULT GlassRenderer::InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader) {
     widthPx = std::max(1u, widthPx);
     heightPx = std::max(1u, heightPx);
@@ -482,6 +611,109 @@ HRESULT GlassRenderer::InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, 
     return LoadSyntheticBackdrop();
 }
 
+RenderTier GlassRenderer::EvaluateAutoTierPolicy(const AutoTierInput& in) noexcept {
+    if (in.forcedTier != RenderTier::Auto) {
+        return in.forcedTier;
+    }
+    if (in.preferredTier != RenderTier::Auto) {
+        if (in.batterySaverActive &&
+            (in.preferredTier == RenderTier::T2_BakedExact || in.preferredTier == RenderTier::T3_LiveExact)) {
+            return RenderTier::T1_CompositionLive;
+        }
+        return in.preferredTier;
+    }
+    if (in.isSoftwareAdapter ||
+        in.liveWallpaperDetected ||
+        in.batterySaverActive ||
+        in.startupBenchAvgMs > in.maxBudgetPerMonitorMs) {
+        return RenderTier::T1_CompositionLive;
+    }
+    return RenderTier::T2_BakedExact;
+}
+
+HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outAvgGpuMs) {
+    outAvgGpuMs = 0.0;
+    if (!m_device || !m_context || !m_rtv) return E_UNEXPECTED;
+    const uint32_t iters = std::max(1u, frameCount);
+
+    const auto savedShapes = m_shapesGpu;
+    const auto savedMat = m_material;
+    const bool savedSync = m_syncGpuQueries;
+    const float w = static_cast<float>(std::max(64u, m_width));
+    const float h = static_cast<float>(std::max(16u, m_height));
+
+    const float sx = w / 2880.0f;
+    const float sy = h / 96.0f;
+    std::vector<RoundlyShapeRect> benchShapes(24);
+    benchShapes[0] = RoundlyShapeRect{ 24.0f * sx, 8.0f * sy, 260.0f * sx, 80.0f * sy, 40.0f * sy, 2.0f, 1u, 0u };
+    benchShapes[1] = RoundlyShapeRect{ 720.0f * sx, 8.0f * sy, 1440.0f * sx, 80.0f * sy, 26.0f * sy, 4.2f, 2u, 0u };
+    benchShapes[2] = RoundlyShapeRect{ 2460.0f * sx, 8.0f * sy, 396.0f * sx, 80.0f * sy, 40.0f * sy, 2.0f, 3u, 0u };
+    for (uint32_t i = 0; i < 21u; ++i) {
+        const float x = (750.0f + static_cast<float>(i) * 66.0f) * sx;
+        benchShapes[3u + i] = RoundlyShapeRect{
+            x,
+            16.0f * sy,
+            56.0f * sx,
+            64.0f * sy,
+            ((i % 3u) == 0u ? 28.0f : 18.0f) * sy,
+            ((i % 2u) == 0u) ? 4.2f : 2.0f,
+            2u,
+            (i == 7u) ? 1u : 0u
+        };
+    }
+
+    SetShapes(benchShapes.data(), static_cast<uint32_t>(benchShapes.size()));
+    SetMaterial(make_material_ios26());
+
+    // Clear any pre-existing queries, warm PSO cache & iGPU DVFS clock with 8 pipelined frames,
+    // then collect real GPU timestamps from `iters` post-warmup frames via FlushGpuQueries.
+    std::vector<double> discard;
+    FlushGpuQueries(discard);
+
+    SetSyncGpuQueries(false);
+    HRESULT hr = S_OK;
+    for (int wIdx = 0; wIdx < 8; ++wIdx) {
+        hr = RenderFrame(nullptr, false);
+        if (FAILED(hr)) break;
+    }
+    discard.clear();
+    FlushGpuQueries(discard);
+
+    SetSyncGpuQueries(true);
+    std::vector<double> measuredMs;
+    measuredMs.reserve(iters);
+    if (SUCCEEDED(hr)) {
+        for (uint32_t i = 0; i < iters; ++i) {
+            hr = RenderFrame(nullptr, false);
+            if (FAILED(hr)) break;
+            if (((i + 1u) % kQuerySlots) == 0u || (i + 1u) == iters) {
+                FlushGpuQueries(measuredMs);
+            }
+        }
+    }
+
+    std::vector<double> positive;
+    positive.reserve(measuredMs.size());
+    for (double d : measuredMs) {
+        if (d > 0.0) {
+            positive.push_back(d);
+        }
+    }
+
+    SetSyncGpuQueries(savedSync);
+    m_shapesGpu = savedShapes;
+    m_shapesDirty = true;
+    m_material = savedMat;
+
+    if (FAILED(hr)) return hr;
+    if (!positive.empty()) {
+        // Median of post-warmup samples prevents a single DWM preemption spike on iGPU from downgrading tier
+        std::sort(positive.begin(), positive.end());
+        outAvgGpuMs = positive[positive.size() / 2];
+    }
+    return S_OK;
+}
+
 bool GlassRenderer::IsDeviceLostHr(HRESULT hr) noexcept {
     return hr == DXGI_ERROR_DEVICE_REMOVED ||
            hr == DXGI_ERROR_DEVICE_RESET ||
@@ -496,7 +728,7 @@ void GlassRenderer::RecordIfDeviceLost(HRESULT hr) noexcept {
 }
 
 void GlassRenderer::Shutdown() {
-    if (m_context) {
+    if (m_ownsDevice && m_context) {
         m_context->ClearState();
         m_context->Flush();
     }
@@ -506,6 +738,9 @@ void GlassRenderer::Shutdown() {
         q.end = nullptr;
         q.inFlight = false;
     }
+    m_prevBackdropSrv = nullptr;
+    m_crossfadeAlpha = 1.0f;
+    m_activeBlurredSrv = nullptr;
     m_activeBackdropSrv = nullptr;
     m_wallpaper = {};
     m_sampler = nullptr;
@@ -520,6 +755,7 @@ void GlassRenderer::Shutdown() {
     m_context = nullptr;
     m_device = nullptr;
     m_adapter = nullptr;
+    m_ownsDevice = true;
     m_mode = RenderTargetMode::None;
     m_width = 0;
     m_height = 0;
@@ -611,6 +847,7 @@ void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
 
 void GlassRenderer::SetLayoutFrame(const RoundlyLayoutFrame& frame) {
     m_hasPreviewConfig = false;
+    m_dpi = (frame.dpi > 0) ? frame.dpi : 96u;
     m_cursorX = frame.cursorX;
     m_cursorY = frame.cursorY;
     SetShapes(frame.shapes, frame.shapeCount);
@@ -638,18 +875,19 @@ void GlassRenderer::BuildPreviewShapes(
     const LayoutGeometryParams& lay = cfg.baseLayout;
     const LayoutMode mode = static_cast<LayoutMode>(lay.mode);
 
-    const float edgeMargin = std::clamp(lay.outerMarginEdge, 0.0f, H * 0.25f);
-    const float endMargin = std::clamp(lay.outerMarginEnds, 0.0f, W * 0.20f);
-    const float barH = std::max(12.0f, H - edgeMargin * 2.0f);
-    const float barY = edgeMargin;
+    const float uiScale = std::max(1.0f, H / 210.0f);
+    const float barH = std::clamp(H * 0.28f, 44.0f, 124.0f);
+    const float bottomInset = std::max(10.0f, H * 0.085f);
+    const float barY = std::max(8.0f, H - barH - bottomInset);
+    const float endMargin = std::clamp(lay.outerMarginEnds * uiScale, 8.0f * uiScale, W * 0.16f);
     const float baseExp = std::max(lay.squircleExp, 2.0f);
 
     if (mode == LayoutMode::Docked) {
         RoundlyShapeRect r{};
         r.x = 0.0f;
-        r.y = 0.0f;
+        r.y = std::max(0.0f, H - barH);
         r.w = W;
-        r.h = H;
+        r.h = barH;
         r.cornerRadius = 0.0f;
         r.squircleExp = 2.0f;
         r.groupId = 1;
@@ -664,7 +902,7 @@ void GlassRenderer::BuildPreviewShapes(
         r.y = barY;
         r.w = std::max(24.0f, W - endMargin * 2.0f);
         r.h = barH;
-        r.cornerRadius = std::clamp(lay.capsuleCornerRadius, 0.0f, barH * 0.5f);
+        r.cornerRadius = std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barH * 0.5f);
         r.squircleExp = baseExp;
         r.groupId = 1;
         r.flags = 0;
@@ -673,14 +911,14 @@ void GlassRenderer::BuildPreviewShapes(
     }
 
     if (mode == LayoutMode::Islands) {
-        const float gap = std::max(lay.islandGap, 6.0f);
+        const float gap = std::max(lay.islandGap * uiScale, 6.0f * uiScale);
         const float availW = std::max(60.0f, W - endMargin * 2.0f);
-        const float leftW = std::clamp(availW * 0.14f, 44.0f, 220.0f);
-        const float rightW = std::clamp(availW * 0.18f, 64.0f, 320.0f);
+        const float leftW = std::clamp(availW * 0.14f, 44.0f * uiScale, 200.0f * uiScale);
+        const float rightW = std::clamp(availW * 0.18f, 64.0f * uiScale, 260.0f * uiScale);
         const float centerMaxW = std::max(48.0f, availW - leftW - rightW - gap * 2.0f);
-        const float centerW = std::min(centerMaxW, availW * 0.52f);
+        const float centerW = std::min(centerMaxW, availW * 0.50f);
         const float centerX = (W - centerW) * 0.5f;
-        const float radius = std::clamp(lay.capsuleCornerRadius, 0.0f, barH * 0.5f);
+        const float radius = std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barH * 0.5f);
 
         // Island 1: Widgets / Start left
         outShapes.push_back(RoundlyShapeRect{
@@ -698,9 +936,9 @@ void GlassRenderer::BuildPreviewShapes(
     }
 
     // IndividualElements: Start button + row of app buttons + Tray capsule + Notification badge
-    const float btnSize = std::max(16.0f, barH - 4.0f);
+    const float btnSize = std::max(16.0f, barH - 6.0f * uiScale);
     const float btnY = barY + (barH - btnSize) * 0.5f;
-    const float gap = std::max(lay.appButtons.margin * 2.0f, 6.0f);
+    const float gap = std::max(lay.appButtons.margin * 2.0f * uiScale, 6.0f * uiScale);
 
     // Start button (group 1)
     outShapes.push_back(RoundlyShapeRect{
@@ -716,7 +954,7 @@ void GlassRenderer::BuildPreviewShapes(
 
     // Right tray + notification (group 3 & 4)
     const float notifSize = btnSize;
-    const float trayW = std::clamp(W * 0.14f, 64.0f, 180.0f);
+    const float trayW = std::clamp(W * 0.14f, 64.0f * uiScale, 180.0f * uiScale);
     const float notifX = W - endMargin - notifSize;
     const float trayX = notifX - gap - trayW;
 
@@ -746,7 +984,7 @@ void GlassRenderer::BuildPreviewShapes(
     const float leftBound = endMargin + btnSize + gap * 2.0f;
     const float rightBound = trayX - gap * 2.0f;
     const float spanW = std::max(0.0f, rightBound - leftBound);
-    const int maxApps = std::clamp(static_cast<int>(spanW / (btnSize + gap)), 1, 12);
+    const int maxApps = std::clamp(static_cast<int>(spanW / (btnSize + gap)), 1, 10);
     const float totalAppsW = maxApps * btnSize + (maxApps - 1) * gap;
     const float startAppsX = leftBound + (spanW - totalAppsW) * 0.5f;
 
@@ -769,12 +1007,27 @@ void GlassRenderer::BuildPreviewShapes(
 
 HRESULT GlassRenderer::LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge) {
     if (!m_device) return E_UNEXPECTED;
+    const auto monitors = WallpaperBaker::EnumerateDisplayMonitors();
+    RECT targetRect{};
+    if (!monitors.empty()) {
+        const size_t idx = std::min<size_t>(monitorIndex, monitors.size() - 1);
+        targetRect = monitors[idx].rcMonitor;
+    } else {
+        targetRect = RECT{ 0, 0, std::max(1, GetSystemMetrics(SM_CXSCREEN)), std::max(1, GetSystemMetrics(SM_CYSCREEN)) };
+    }
+    return LoadDesktopWallpaperStripForRect(targetRect, edge, 48u);
+}
+
+HRESULT GlassRenderer::LoadDesktopWallpaperStripForRect(const RECT& monRect, TaskbarEdge edge, uint32_t blurMarginPx) {
+    if (!m_device) return E_UNEXPECTED;
     BakedWallpaper wp{};
-    HRESULT hr = WallpaperBaker::LoadForMonitor(m_device.get(), monitorIndex, m_width, m_height, wp);
+    HRESULT hr = WallpaperBaker::LoadStripForMonitor(
+        m_device.get(), monRect, edge, m_width, m_height, blurMarginPx, wp);
     if (FAILED(hr)) return hr;
 
     m_wallpaper = std::move(wp);
     m_activeBackdropSrv = m_wallpaper.srv;
+    m_activeBlurredSrv = m_wallpaper.blurredSrv;
     m_backdropUvRect = WallpaperBaker::ComputeStripUvRect(m_wallpaper, edge, m_width, m_height);
     m_backdropBgColor = m_wallpaper.backgroundColor;
     m_backdropTiled = m_wallpaper.isTiled;
@@ -790,6 +1043,7 @@ HRESULT GlassRenderer::LoadSyntheticBackdrop() {
 
     m_wallpaper = std::move(wp);
     m_activeBackdropSrv = m_wallpaper.srv;
+    m_activeBlurredSrv = m_wallpaper.blurredSrv;
     m_backdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_backdropBgColor = m_wallpaper.backgroundColor;
     m_backdropTiled = false;
@@ -802,9 +1056,28 @@ void GlassRenderer::SetCustomBackdrop(
     COLORREF bgColor,
     bool isTiled) {
     m_activeBackdropSrv.copy_from(srv);
+    m_activeBlurredSrv = nullptr;
     m_backdropUvRect = uvRect;
     m_backdropBgColor = bgColor;
     m_backdropTiled = isTiled;
+}
+
+void GlassRenderer::SetCrossfadeBackdrop(
+    ID3D11ShaderResourceView* prevSrv,
+    const UvRect& prevUv,
+    bool prevTiled,
+    float alpha) {
+    m_prevBackdropSrv.copy_from(prevSrv);
+    m_prevBackdropUvRect = prevUv;
+    m_prevBackdropTiled = prevTiled;
+    m_crossfadeAlpha = std::clamp(alpha, 0.0f, 1.0f);
+}
+
+void GlassRenderer::ClearCrossfade() {
+    m_prevBackdropSrv = nullptr;
+    m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_prevBackdropTiled = false;
+    m_crossfadeAlpha = 1.0f;
 }
 
 bool GlassRenderer::CollectQuerySlot(QuerySlot& slot, double& outMs, bool blockUntilReady) {
@@ -939,6 +1212,21 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->backdropBgColor[1] = static_cast<float>(GetGValue(m_backdropBgColor)) / 255.0f;
         p->backdropBgColor[2] = static_cast<float>(GetBValue(m_backdropBgColor)) / 255.0f;
         p->backdropBgColor[3] = m_backdropTiled ? 1.0f : 0.0f;
+        p->prevBackdropUvRect[0] = m_prevBackdropUvRect.u0;
+        p->prevBackdropUvRect[1] = m_prevBackdropUvRect.v0;
+        p->prevBackdropUvRect[2] = m_prevBackdropUvRect.u1;
+        p->prevBackdropUvRect[3] = m_prevBackdropUvRect.v1;
+        p->crossfadeParams[0] = m_prevBackdropSrv ? m_crossfadeAlpha : 1.0f;
+        p->crossfadeParams[1] = m_prevBackdropTiled ? 1.0f : 0.0f;
+        p->crossfadeParams[2] = m_prevBackdropSrv ? 1.0f : 0.0f;
+        p->crossfadeParams[3] = m_hasPreviewConfig ? 1.0f : 0.0f;
+
+        const float dpiScale = static_cast<float>(m_dpi > 0 ? m_dpi : 96u) / 96.0f;
+        const float shadowExt = roundly::kVisualBleedDips * dpiScale;
+        p->shadowParams[0] = shadowExt;
+        p->shadowParams[1] = std::max(0.75f, shadowExt * 0.30f);
+        p->shadowParams[2] = m_hasPreviewConfig ? 0.34f : 0.28f;
+        p->shadowParams[3] = (m_activeBlurredSrv && !m_prevBackdropSrv) ? 1.0f : 0.0f;
 
         m_context->Unmap(m_constantBuffer.get(), 0);
     }
@@ -963,8 +1251,9 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     ID3D11Buffer* cbs[] = { m_constantBuffer.get() };
     m_context->PSSetConstantBuffers(0, 1, cbs);
 
-    ID3D11ShaderResourceView* srvs[] = { m_shapeSrv.get(), m_activeBackdropSrv.get() };
-    m_context->PSSetShaderResources(0, 2, srvs);
+    ID3D11ShaderResourceView* blurOrRaw = m_activeBlurredSrv ? m_activeBlurredSrv.get() : m_activeBackdropSrv.get();
+    ID3D11ShaderResourceView* srvs[] = { m_shapeSrv.get(), m_activeBackdropSrv.get(), m_prevBackdropSrv.get(), blurOrRaw };
+    m_context->PSSetShaderResources(0, 4, srvs);
 
     ID3D11SamplerState* samps[] = { m_sampler.get() };
     m_context->PSSetSamplers(0, 1, samps);
@@ -972,6 +1261,9 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     m_context->IASetInputLayout(nullptr);
     m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_context->Draw(3, 0);
+
+    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    m_context->PSSetShaderResources(0, 4, nullSrvs);
 
     if (recordTiming) {
         m_context->End(slot.end.get());

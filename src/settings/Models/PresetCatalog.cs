@@ -1,16 +1,46 @@
 using Roundly.Settings.Interop;
+using Roundly.Settings.Services;
 
 namespace Roundly.Settings.Models;
 
-public sealed record PresetDescriptor(
-    uint Index,
-    string Name,
-    string Subtitle,
-    string MaterialBadge,
-    string LayoutBadge,
-    string AccentHex,
-    string SecondaryHex,
-    string GlassTintHex);
+public sealed class PresetDescriptor
+{
+    private readonly string _fixedName;
+    private readonly string? _nameKey;
+    private readonly string _subtitleKey;
+    private readonly string _layoutBadgeKey;
+
+    public PresetDescriptor(
+        uint index,
+        string fixedName,
+        string? nameKey,
+        string subtitleKey,
+        string materialBadge,
+        string layoutBadgeKey,
+        string accentHex,
+        string secondaryHex,
+        string glassTintHex)
+    {
+        Index = index;
+        _fixedName = fixedName;
+        _nameKey = nameKey;
+        _subtitleKey = subtitleKey;
+        MaterialBadge = materialBadge;
+        _layoutBadgeKey = layoutBadgeKey;
+        AccentHex = accentHex;
+        SecondaryHex = secondaryHex;
+        GlassTintHex = glassTintHex;
+    }
+
+    public uint Index { get; }
+    public string Name => _nameKey is not null ? StringsService.Get(_nameKey) : _fixedName;
+    public string Subtitle => StringsService.Get(_subtitleKey);
+    public string MaterialBadge { get; }
+    public string LayoutBadge => StringsService.Get(_layoutBadgeKey);
+    public string AccentHex { get; }
+    public string SecondaryHex { get; }
+    public string GlassTintHex { get; }
+}
 
 public static class PresetCatalog
 {
@@ -19,72 +49,80 @@ public static class PresetCatalog
         new(
             0,
             "iOS 26 Liquid Glass",
-            "Глубокая рефракция, хроматическая дисперсия и плавающие островки",
+            null,
+            "Presets_Desc_0",
             "iOS 26 Glass",
-            "Островки",
+            "Presets_Tag_Islands",
             "#5CA8FF",
             "#A97BFF",
             "#38FFFFFF"),
         new(
             1,
             "iOS 27 Liquid Glass",
-            "Сбалансированное жидкое стекло с мягким размытием и контрастной кромкой",
+            null,
+            "Presets_Desc_1",
             "iOS 27 Glass",
-            "Островки",
+            "Presets_Tag_Islands",
             "#70B8FF",
             "#4AD7C5",
             "#52E8F0FF"),
         new(
             2,
             "Windows 7 Aero Glass",
-            "Классическое полупрозрачное стекло Aero с диагональными бликами и стыковкой",
+            null,
+            "Presets_Desc_2",
             "Aero 7",
-            "Пристыкованная",
+            "Presets_Tag_Docked",
             "#4A90E2",
             "#7EC8F8",
             "#6673ADEB"),
         new(
             3,
             "ChromeOS Pill",
-            "Единая плавающая капсула со скруглением 22 px и оптикой iOS 27",
+            null,
+            "Presets_Desc_3",
             "iOS 27 Glass",
-            "Капсула",
+            "Presets_Tag_Capsule",
             "#5ED3A4",
             "#5496FF",
             "#4CE6EEFA"),
         new(
             4,
             "Linux Islands",
-            "Раздельные матовые акриловые островки с увеличенным зазором 14 px",
+            null,
+            "Presets_Desc_4",
             "Acrylic",
-            "Островки",
+            "Presets_Tag_Islands",
             "#FF8F5A",
             "#C85DFF",
             "#8C24262E"),
         new(
             5,
             "Linux Floating Circles",
-            "Отдельные круглые плавающие элементы с оптикой iOS 26 Liquid Glass",
+            null,
+            "Presets_Desc_5",
             "iOS 26 Glass",
-            "Отдельные",
+            "Presets_Tag_Individual",
             "#FF6BA9",
             "#639BFF",
             "#3CEEF4FF"),
         new(
             6,
             "Clear Minimal",
-            "Полностью прозрачная панель задач с минимальной нагрузкой на GPU (T0)",
+            "Presets_Name_6",
+            "Presets_Desc_6",
             "Clear",
-            "Пристыкованная",
+            "Presets_Tag_Docked",
             "#6E7B8B",
             "#9EB2C4",
             "#1AFFFFFF"),
         new(
             7,
             "Fluent Acrylic",
-            "Тёмный акрил Fluent 2 в компактной плавающей капсуле",
+            null,
+            "Presets_Desc_7",
             "Acrylic",
-            "Капсула",
+            "Presets_Tag_Capsule",
             "#4CC2FF",
             "#3B78E7",
             "#8823262E")
@@ -261,7 +299,7 @@ public static class PresetCatalog
             Mode = (uint)mode,
             SizeMode = (uint)TaskbarSizeMode.Standard,
             CustomThicknessPx = 48.0f,
-            OuterMarginEdge = mode == LayoutMode.Docked ? 0.0f : 6.0f,
+            OuterMarginEdge = mode == LayoutMode.Docked ? 0.0f : 5.0f,
             OuterMarginEnds = mode == LayoutMode.Docked ? 0.0f : 12.0f,
             IslandGap = (mode == LayoutMode.Islands || mode == LayoutMode.IndividualElements) ? 10.0f : 0.0f,
             CapsuleCornerRadius = mode == LayoutMode.ChromebookPill ? 22.0f : 16.0f,
@@ -320,7 +358,10 @@ public static class PresetCatalog
                 cfg.BaseLayout.StartButton.CornerRadius = 20.0f;
                 cfg.BaseLayout.AppButtons.Shape = (uint)ElementShapeKind.Circle;
                 cfg.BaseLayout.AppButtons.CornerRadius = 20.0f;
-                cfg.BaseLayout.NotificationArea.Shape = (uint)ElementShapeKind.Circle;
+                cfg.BaseLayout.TrayArea.Shape = (uint)ElementShapeKind.Capsule;
+                cfg.BaseLayout.TrayArea.SquircleExp = 2.0f;
+                cfg.BaseLayout.NotificationArea.Shape = (uint)ElementShapeKind.Capsule;
+                cfg.BaseLayout.NotificationArea.SquircleExp = 2.0f;
                 cfg.BaseLayout.NotificationArea.CornerRadius = 20.0f;
                 break;
             case 6:
@@ -357,9 +398,9 @@ public static class PresetCatalog
 
     public static string GetMaterialDisplayName(MaterialKind kind) => kind switch
     {
-        MaterialKind.Clear => "Clear (Прозрачный)",
-        MaterialKind.Solid => "Solid (Сплошной)",
-        MaterialKind.Acrylic => "Acrylic (Акрил)",
+        MaterialKind.Clear => StringsService.Get("Enum_Material_Clear"),
+        MaterialKind.Solid => StringsService.Get("Enum_Material_Solid"),
+        MaterialKind.Acrylic => StringsService.Get("Enum_Material_Acrylic"),
         MaterialKind.WindowsBlur => "Windows Blur",
         MaterialKind.MicaEmulated => "Mica",
         MaterialKind.MicaAltEmulated => "Mica Alt",
@@ -371,72 +412,72 @@ public static class PresetCatalog
 
     public static string GetLayoutModeDisplayName(LayoutMode mode) => mode switch
     {
-        LayoutMode.Docked => "Пристыкованная (Docked)",
-        LayoutMode.ChromebookPill => "Капсула Chromebook",
-        LayoutMode.Islands => "Островки Linux",
-        LayoutMode.IndividualElements => "Отдельные элементы",
+        LayoutMode.Docked => StringsService.Get("Enum_Layout_Docked"),
+        LayoutMode.ChromebookPill => StringsService.Get("Enum_Layout_ChromebookPill"),
+        LayoutMode.Islands => StringsService.Get("Enum_Layout_Islands"),
+        LayoutMode.IndividualElements => StringsService.Get("Enum_Layout_IndividualElements"),
         _ => mode.ToString()
     };
 
     public static string GetSizeModeDisplayName(TaskbarSizeMode sizeMode) => sizeMode switch
     {
-        TaskbarSizeMode.Compact => "Компактная (Compact)",
-        TaskbarSizeMode.Standard => "Стандартная (Standard)",
-        TaskbarSizeMode.Spacious => "Просторная (Spacious)",
-        TaskbarSizeMode.Custom => "Своя высота (Custom)",
+        TaskbarSizeMode.Compact => StringsService.Get("Enum_Size_Compact"),
+        TaskbarSizeMode.Standard => StringsService.Get("Enum_Size_Standard"),
+        TaskbarSizeMode.Spacious => StringsService.Get("Enum_Size_Spacious"),
+        TaskbarSizeMode.Custom => StringsService.Get("Enum_Size_Custom"),
         _ => sizeMode.ToString()
     };
 
     public static string GetElementShapeDisplayName(ElementShapeKind shape) => shape switch
     {
-        ElementShapeKind.Default => "По умолчанию (Default)",
-        ElementShapeKind.Circle => "Круг (Circle)",
-        ElementShapeKind.Square => "Квадрат (Square)",
-        ElementShapeKind.Squircle => "Сквиркл (Squircle)",
-        ElementShapeKind.Capsule => "Капсула (Capsule)",
+        ElementShapeKind.Default => StringsService.Get("Enum_Shape_Default"),
+        ElementShapeKind.Circle => StringsService.Get("Enum_Shape_Circle"),
+        ElementShapeKind.Square => StringsService.Get("Enum_Shape_Square"),
+        ElementShapeKind.Squircle => StringsService.Get("Enum_Shape_Squircle"),
+        ElementShapeKind.Capsule => StringsService.Get("Enum_Shape_Capsule"),
         _ => shape.ToString()
     };
 
     public static string GetRenderTierDisplayName(RenderTier tier) => tier switch
     {
-        RenderTier.Auto => "Авто (Auto)",
-        RenderTier.T0_Static => "T0 — Статический",
-        RenderTier.T1_CompositionLive => "T1 — Composition Live",
-        RenderTier.T2_BakedExact => "T2 — Baked Exact",
-        RenderTier.T3_LiveExact => "T3 — Live Exact",
+        RenderTier.Auto => StringsService.Get("Enum_Tier_Auto"),
+        RenderTier.T0_Static => StringsService.Get("Enum_Tier_T0"),
+        RenderTier.T1_CompositionLive => StringsService.Get("Enum_Tier_T1"),
+        RenderTier.T2_BakedExact => StringsService.Get("Enum_Tier_T2"),
+        RenderTier.T3_LiveExact => StringsService.Get("Enum_Tier_Auto"),
         _ => tier.ToString()
     };
 
     public static string GetDynamicStateDisplayName(DynamicStateId state) => state switch
     {
-        DynamicStateId.Desktop => "Рабочий стол",
-        DynamicStateId.VisibleWindow => "Открытое окно",
-        DynamicStateId.MaximizedWindow => "Развёрнутое окно",
-        DynamicStateId.StartOpen => "Открыто меню «Пуск»",
-        DynamicStateId.SearchOpen => "Открыт поиск",
-        DynamicStateId.BatterySaver => "Экономия заряда",
-        DynamicStateId.FullscreenApp => "Полноэкранное приложение",
+        DynamicStateId.Desktop => StringsService.Get("Enum_State_0"),
+        DynamicStateId.VisibleWindow => StringsService.Get("Enum_State_1"),
+        DynamicStateId.MaximizedWindow => StringsService.Get("Enum_State_2"),
+        DynamicStateId.StartOpen => StringsService.Get("Enum_State_3"),
+        DynamicStateId.SearchOpen => StringsService.Get("Enum_State_4"),
+        DynamicStateId.BatterySaver => StringsService.Get("Enum_State_5"),
+        DynamicStateId.FullscreenApp => StringsService.Get("Enum_State_6"),
         _ => state.ToString()
     };
 
     public static string GetDynamicStateDescription(DynamicStateId state) => state switch
     {
-        DynamicStateId.Desktop => "Ни одно обычное окно не перекрывает рабочий стол",
-        DynamicStateId.VisibleWindow => "На текущем мониторе есть видимое неразвёрнутое окно",
-        DynamicStateId.MaximizedWindow => "Активное окно развёрнуто на весь экран (часто удобно стыковать панель)",
-        DynamicStateId.StartOpen => "Пользователь открыл меню «Пуск»",
-        DynamicStateId.SearchOpen => "Пользователь открыл системный поиск Windows",
-        DynamicStateId.BatterySaver => "Система работает от батареи в режиме энергосбережения",
-        DynamicStateId.FullscreenApp => "Запущена игра или видео в полноэкранном режиме",
+        DynamicStateId.Desktop => StringsService.Get("Enum_StateDesc_0"),
+        DynamicStateId.VisibleWindow => StringsService.Get("Enum_StateDesc_1"),
+        DynamicStateId.MaximizedWindow => StringsService.Get("Enum_StateDesc_2"),
+        DynamicStateId.StartOpen => StringsService.Get("Enum_StateDesc_3"),
+        DynamicStateId.SearchOpen => StringsService.Get("Enum_StateDesc_4"),
+        DynamicStateId.BatterySaver => StringsService.Get("Enum_StateDesc_5"),
+        DynamicStateId.FullscreenApp => StringsService.Get("Enum_StateDesc_6"),
         _ => string.Empty
     };
 
     public static string GetTaskbarEdgeDisplayName(TaskbarEdge edge) => edge switch
     {
-        TaskbarEdge.Left => "Слева",
-        TaskbarEdge.Top => "Сверху",
-        TaskbarEdge.Right => "Справа",
-        TaskbarEdge.Bottom => "Снизу",
+        TaskbarEdge.Left => StringsService.Get("Enum_Edge_Left"),
+        TaskbarEdge.Top => StringsService.Get("Enum_Edge_Top"),
+        TaskbarEdge.Right => StringsService.Get("Enum_Edge_Right"),
+        TaskbarEdge.Bottom => StringsService.Get("Enum_Edge_Bottom"),
         _ => edge.ToString()
     };
 }

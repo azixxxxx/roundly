@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml.Controls;
+using Roundly.Settings.Services;
 using WinRT;
 
 namespace Roundly.Settings.Interop;
@@ -28,6 +29,10 @@ internal static partial class RoundlyRenderNative
     [LibraryImport(DllName)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
     internal static partial int RoundlyPreview_Resize(nint handle, uint widthPx, uint heightPx);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyPreview_SetScale(nint handle, float scaleX, float scaleY);
 
     [LibraryImport(DllName)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
@@ -65,7 +70,7 @@ public sealed class RenderPreviewBridge : IDisposable
     public bool IsNativeLoaded { get; private set; }
     public bool IsBound => _isBound && _previewHandle != nint.Zero;
     public float LastGpuMs { get; private set; }
-    public string StatusMessage { get; private set; } = "Ожидание инициализации";
+    public string StatusMessage { get; private set; } = StringsService.Get("Preview_WaitingInit");
     public string ResolvedDllPath => _resolvedDllPath;
 
     public static bool EnsureNativeLibraryLoaded(out string diagnostic)
@@ -80,7 +85,7 @@ public sealed class RenderPreviewBridge : IDisposable
 
             if (_cachedModuleHandle != nint.Zero)
             {
-                diagnostic = $"Загружен {_resolvedDllPath}";
+                diagnostic = StringsService.Format("Preview_LoadedPathFormat", _resolvedDllPath);
                 return true;
             }
 
@@ -90,7 +95,7 @@ public sealed class RenderPreviewBridge : IDisposable
                 {
                     _cachedModuleHandle = handle;
                     _resolvedDllPath = candidate;
-                    diagnostic = $"Загружен {candidate}";
+                    diagnostic = StringsService.Format("Preview_LoadedPathFormat", candidate);
                     return true;
                 }
             }
@@ -99,11 +104,11 @@ public sealed class RenderPreviewBridge : IDisposable
             {
                 _cachedModuleHandle = defaultHandle;
                 _resolvedDllPath = RoundlyRenderNative.DllName;
-                diagnostic = $"Загружен {RoundlyRenderNative.DllName}";
+                diagnostic = StringsService.Format("Preview_LoadedNameFormat", RoundlyRenderNative.DllName);
                 return true;
             }
 
-            diagnostic = "Модуль roundly_render_core.dll не найден — включён интерактивный XAML-предпросмотр";
+            diagnostic = StringsService.Get("Preview_FallbackNotFound");
             return false;
         }
     }
@@ -153,7 +158,7 @@ public sealed class RenderPreviewBridge : IDisposable
             _previewHandle = RoundlyRenderNative.RoundlyPreview_Create(safeW, safeH);
             if (_previewHandle == nint.Zero)
             {
-                StatusMessage = "RoundlyPreview_Create вернул null — активен XAML-предпросмотр";
+                StatusMessage = StringsService.Get("Preview_CreateNullFallback");
                 return false;
             }
 
@@ -161,7 +166,7 @@ public sealed class RenderPreviewBridge : IDisposable
             if (abiPtr == nint.Zero)
             {
                 DestroyHandle();
-                StatusMessage = "Не удалось получить COM-указатель SwapChainPanel";
+                StatusMessage = StringsService.Get("Preview_NoSwapChainPtr");
                 return false;
             }
 
@@ -171,7 +176,7 @@ public sealed class RenderPreviewBridge : IDisposable
                 if (hr < 0)
                 {
                     DestroyHandle();
-                    StatusMessage = $"Ошибка привязки SwapChainPanel (HRESULT 0x{hr:X8})";
+                    StatusMessage = StringsService.Format("Preview_BindHresultFormat", hr);
                     return false;
                 }
             }
@@ -181,14 +186,14 @@ public sealed class RenderPreviewBridge : IDisposable
             }
 
             _isBound = true;
-            StatusMessage = "Аппаратный DirectComposition-предпросмотр активен";
+            StatusMessage = StringsService.Get("Preview_HardwareActive");
             return true;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or COMException)
         {
             DestroyHandle();
             IsNativeLoaded = false;
-            StatusMessage = $"Откат на XAML-предпросмотр: {ex.Message}";
+            StatusMessage = StringsService.Format("Preview_XamlFallbackFormat", ex.Message);
             return false;
         }
     }
@@ -241,6 +246,23 @@ public sealed class RenderPreviewBridge : IDisposable
             uint safeW = Math.Max(64u, widthPx);
             uint safeH = Math.Max(48u, heightPx);
             return RoundlyRenderNative.RoundlyPreview_Resize(_previewHandle, safeW, safeH) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool SetScale(float scaleX, float scaleY)
+    {
+        if (!IsBound || scaleX <= 0f || scaleY <= 0f)
+        {
+            return false;
+        }
+
+        try
+        {
+            return RoundlyRenderNative.RoundlyPreview_SetScale(_previewHandle, scaleX, scaleY) >= 0;
         }
         catch
         {

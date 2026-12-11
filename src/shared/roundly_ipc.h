@@ -39,6 +39,7 @@ enum class RoundlyIpcMsgType : uint32_t {
     LogBatch = 13,
     SetSelectorProfile = 14,
     RoleHealth = 15,
+    WallpaperChanged = 16,
     Ack = 100,
     Error = 101
 };
@@ -145,7 +146,32 @@ struct RoundlyRoleHealthPayload {
     char profileId[32];
 };
 static_assert(sizeof(RoundlyRoleHealthPayload) == 56, "RoundlyRoleHealthPayload size mismatch");
+
+struct RoundlySurfaceRequestPayload {
+    uint32_t targetPid;
+    uint32_t monitorKey;
+    uint32_t widthPx;
+    uint32_t heightPx;
+};
+static_assert(sizeof(RoundlySurfaceRequestPayload) == 16, "RoundlySurfaceRequestPayload size mismatch");
 #pragma pack(pop)
+
+inline uint32_t compute_monitor_rect_key(const RECT& rc) noexcept {
+    // FNV-1a 32-bit hash of (left, top, right, bottom); guaranteed >= 64 so small indices 0..63 remain legacy indices
+    uint32_t h = 2166136261u;
+    auto mix = [&](int32_t v) {
+        const uint32_t u = static_cast<uint32_t>(v);
+        for (int i = 0; i < 4; ++i) {
+            h ^= (u >> (i * 8)) & 0xFFu;
+            h *= 16777619u;
+        }
+    };
+    mix(rc.left);
+    mix(rc.top);
+    mix(rc.right);
+    mix(rc.bottom);
+    return (h < 64u) ? (h + 64u) : h;
+}
 
 struct CurrentUserSecurityAttributes {
     SECURITY_ATTRIBUTES sa{};

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "roundly_chrome_fit.h"
 #include "roundly_types.h"
+#include "roundly_visual_constants.h"
 
 #include <Windows.h>
 #include <cstdint>
@@ -13,6 +15,7 @@ inline constexpr uint32_t kShapeFlagElement  = 1u << 1;
 inline constexpr uint32_t kShapeFlagHovered  = 1u << 2;
 inline constexpr uint32_t kShapeFlagActive   = 1u << 3;
 inline constexpr uint32_t kShapeFlagOverflow = 1u << 4;
+inline constexpr uint32_t kShapeFlagNoBleed  = roundly::kShapeFlagNoBleed;
 
 enum class TaskbarElementKind : uint32_t {
     Widgets = 0,
@@ -20,7 +23,19 @@ enum class TaskbarElementKind : uint32_t {
     SearchOrSystem = 2,
     AppButton = 3,
     TrayArea = 4,
-    NotificationArea = 5
+    NotificationArea = 5,
+    TrayIcon = 6,
+    InputIndicator = 7,
+    Clock = 8,
+    ShowDesktop = 9
+};
+
+struct Box {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    bool valid() const noexcept { return w > 0.5f && h > 0.5f; }
 };
 
 struct MeasuredElement {
@@ -32,6 +47,10 @@ struct MeasuredElement {
     bool visible = true;
     bool hovered = false;
     bool active = false;
+    Box chrome{};
+    Box content{};
+    bool isText = false;
+    uint64_t handle = 0;
 };
 
 struct LayoutCalcInput {
@@ -107,6 +126,9 @@ public:
 
     // Maps an element kind to its semantic island group id (0..4, forming 3-4 islands in standard layouts).
     static uint32_t element_group_id(TaskbarElementKind kind) noexcept;
+
+    // Computes shared ChromeFitPlan matching RoundlyLayoutFrame geometry.
+    static ChromeFitPlan compute_chrome_fit_plan(const LayoutCalcInput& input);
 
     // Computes RoundlyLayoutFrame (clamped to kMaxShapes == 64).
     static RoundlyLayoutFrame compute_layout_frame(const LayoutCalcInput& input);

@@ -5,6 +5,7 @@
 #include <olectl.h>
 #include <ocidl.h>
 #include <xamlom.h>
+#include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -13,10 +14,12 @@
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
 #include <windows.ui.composition.interop.h>
@@ -25,8 +28,11 @@
 #include "roundly_presets.h"
 #include "roundly_types.h"
 
+#include "composition_tree.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
+#include "roundly_chrome_fit.h"
+#include "roundly_visual_constants.h"
 #include "selector_engine.h"
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
@@ -34,10 +40,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 
 #ifndef ROUNDLY_VERSION_STR
@@ -144,8 +152,12 @@ bool ov_send_msg(HANDLE h, RoundlyIpcMsgType type, const void* payload, uint32_t
 const std::wstring kPropOpacity             = L"UIElement.Opacity";
 const std::wstring kPropWidth               = L"FrameworkElement.Width";
 const std::wstring kPropHeight              = L"FrameworkElement.Height";
+const std::wstring kPropMargin              = L"FrameworkElement.Margin";
+const std::wstring kPropHAlign              = L"FrameworkElement.HorizontalAlignment";
+const std::wstring kPropVAlign              = L"FrameworkElement.VerticalAlignment";
 const std::wstring kPropBorderCornerRadius  = L"Border.CornerRadius";
 const std::wstring kPropControlCornerRadius = L"Control.CornerRadius";
+const std::wstring kPropBorderThickness     = L"Border.BorderThickness";
 
 std::atomic<long> g_dllRefCount{ 0 };
 
@@ -299,6 +311,7 @@ public:
                 pUnkSite->QueryInterface(IID_PPV_ARGS(m_vts.put()));
 
                 m_daemonPipeName = roundly::kDaemonPipeName;
+                m_tapPipeName = roundly::kTapPipeName;
                 if (m_diag) {
                     BSTR bInit = nullptr;
                     if (SUCCEEDED(m_diag->GetInitializationData(&bInit)) && bInit) {
@@ -315,6 +328,17 @@ public:
                                 unsigned long pval = wcstoul(initStr.c_str() + pidPos + 5, nullptr, 10);
                                 if (pval > 0) {
                                     parsedDaemonPid = static_cast<DWORD>(pval);
+                                }
+                            }
+                            const size_t tapPipePos = initStr.find(L"|tappipe=");
+                            if (tapPipePos != std::wstring::npos) {
+                                const size_t valStart = tapPipePos + 9;
+                                const size_t valEnd = initStr.find(L'|', valStart);
+                                const std::wstring tapPipeVal = (valEnd == std::wstring::npos)
+                                    ? initStr.substr(valStart)
+                                    : initStr.substr(valStart, valEnd - valStart);
+                                if (tapPipeVal.rfind(L"\\\\.\\pipe\\", 0) == 0) {
+                                    m_tapPipeName = tapPipeVal;
                                 }
                             }
                         }
@@ -401,8 +425,18 @@ public:
 
                 winrt::com_ptr<IInspectable> inspAbi;
                 wux::DependencyObject depObj{ nullptr };
+                HWND detectedRootHwnd = nullptr;
                 if (m_diag && SUCCEEDED(m_diag->GetIInspectableFromHandle(element.Handle, inspAbi.put())) && inspAbi) {
                     try {
+                        if (auto xamlSourceNative = inspAbi.try_as<IDesktopWindowXamlSourceNative>()) {
+                            HWND islandHwnd = nullptr;
+                            if (SUCCEEDED(xamlSourceNative->get_WindowHandle(&islandHwnd)) && islandHwnd) {
+                                HWND topTaskbar = GetAncestor(islandHwnd, GA_ROOT);
+                                if (topTaskbar) {
+                                    detectedRootHwnd = topTaskbar;
+                                }
+                            }
+                        }
                         wf::IInspectable insp{ nullptr };
                         winrt::attach_abi(insp, inspAbi.detach());
                         depObj = insp.try_as<wux::DependencyObject>();
@@ -420,6 +454,12 @@ public:
                 {
                     std::lock_guard<std::mutex> lock(m_treeMutex);
                     m_treeIndex.upsert(info);
+                    if (detectedRootHwnd) {
+                        const uint64_t rootH = m_treeIndex.root_handle(info.handle);
+                        if (rootH != 0) {
+                            m_rootToHwnd[rootH] = detectedRootHwnd;
+                        }
+                    }
                     role = SelectorEngine::classify_node_with_profile(info, m_treeIndex, m_selectorProfile);
                     if (role != TaskbarNodeRole::Unknown) {
                         m_roleHandles[role].insert(info.handle);
@@ -443,6 +483,7 @@ public:
                 }
             } else if (mutationType == Remove) {
                 const uint64_t h = static_cast<uint64_t>(element.Handle);
+                cleanup_persistent_tree_for_handle(h);
                 m_rollback.forget_element(h);
                 m_xamlBackend.unregister_element(h);
 
@@ -451,6 +492,7 @@ public:
                 {
                     std::lock_guard<std::mutex> lock(m_treeMutex);
                     m_treeIndex.remove(h);
+                    m_rootToHwnd.erase(h);
                     m_liveObjects.erase(h);
                     auto it = m_handleRole.find(h);
                     if (it != m_handleRole.end()) {
@@ -520,8 +562,12 @@ private:
             m_xamlBackend.register_property(kPropOpacity, wux::UIElement::OpacityProperty());
             m_xamlBackend.register_property(kPropWidth, wux::FrameworkElement::WidthProperty());
             m_xamlBackend.register_property(kPropHeight, wux::FrameworkElement::HeightProperty());
+            m_xamlBackend.register_property(kPropMargin, wux::FrameworkElement::MarginProperty());
+            m_xamlBackend.register_property(kPropHAlign, wux::FrameworkElement::HorizontalAlignmentProperty());
+            m_xamlBackend.register_property(kPropVAlign, wux::FrameworkElement::VerticalAlignmentProperty());
             m_xamlBackend.register_property(kPropBorderCornerRadius, wux::Controls::Border::CornerRadiusProperty());
             m_xamlBackend.register_property(kPropControlCornerRadius, wux::Controls::Control::CornerRadiusProperty());
+            m_xamlBackend.register_property(kPropBorderThickness, wux::Controls::Border::BorderThicknessProperty());
         } catch (...) {
         }
     }
@@ -629,9 +675,9 @@ private:
     }
 
     template <typename Fn>
-    void dispatch_to_ui(Fn&& fn, bool allowWhenStopping = false) noexcept {
+    bool dispatch_to_ui(Fn&& fn, bool allowWhenStopping = false) noexcept {
         try {
-            if (!allowWhenStopping && m_stopping.load(std::memory_order_acquire)) return;
+            if (!allowWhenStopping && m_stopping.load(std::memory_order_acquire)) return false;
             winrt::com_ptr<RoundlyTapSite> selfRef;
             selfRef.copy_from(this);
             auto wrapped = [selfRef, allowWhenStopping, f = std::forward<Fn>(fn)]() mutable noexcept {
@@ -654,31 +700,37 @@ private:
             if (coreDisp) {
                 try {
                     coreDisp.RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Normal, std::move(wrapped));
-                    return;
+                    return true;
                 } catch (...) {
                 }
             } else if (dq) {
                 try {
-                    dq.TryEnqueue(std::move(wrapped));
-                    return;
+                    if (dq.TryEnqueue(std::move(wrapped))) {
+                        return true;
+                    }
                 } catch (...) {
                 }
             }
         } catch (...) {
         }
+        return false;
     }
 
     void close_external_surface_handle() noexcept {
         std::lock_guard<std::mutex> lock(m_surfaceMutex);
-        if (m_pendingSurfaceHandle) {
-            CloseHandle(m_pendingSurfaceHandle);
-            m_pendingSurfaceHandle = nullptr;
+        for (auto& [monKey, handle] : m_pendingSurfacesByMonitor) {
+            (void)monKey;
+            if (handle) {
+                CloseHandle(handle);
+            }
         }
-        m_boundExternalSurface = nullptr;
+        m_pendingSurfacesByMonitor.clear();
+        m_boundSurfacesByMonitor.clear();
     }
 
     void perform_ui_teardown_on_current_thread() noexcept {
         remove_all_subclasses_and_restore_rgn();
+        cleanup_all_persistent_trees();
         m_rollback.rollback_all();
         m_xamlBackend.clear_elements();
         close_external_surface_handle();
@@ -688,7 +740,7 @@ private:
         try {
             {
                 std::lock_guard<std::mutex> lock(m_outboundMutex);
-                if (m_logQueue.size() >= 64) {
+                if (m_logQueue.size() >= 256) {
                     m_logQueue.pop_front();
                 }
                 m_logQueue.push_back(line);
@@ -811,23 +863,30 @@ private:
             if (uiTid == 0 || uiTid == GetCurrentThreadId()) {
                 perform_ui_teardown_on_current_thread();
             } else {
-                HANDLE doneEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                dispatch_to_ui([this, doneEvt]() {
+                auto doneEvt = std::shared_ptr<void>(
+                    CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                    [](HANDLE h) noexcept { if (h) CloseHandle(h); });
+                const bool queued = dispatch_to_ui([this, doneEvt]() {
                     perform_ui_teardown_on_current_thread();
-                    if (doneEvt) SetEvent(doneEvt);
+                    if (doneEvt) SetEvent(doneEvt.get());
                 }, true);
-                if (doneEvt) {
-                    WaitForSingleObject(doneEvt, 500);
-                    CloseHandle(doneEvt);
+                if (queued && doneEvt) {
+                    WaitForSingleObject(doneEvt.get(), 500);
                 }
             }
 
             {
                 std::lock_guard<std::mutex> lock(m_treeMutex);
                 m_treeIndex.clear();
+                m_rootToHwnd.clear();
                 m_roleHandles.clear();
                 m_handleRole.clear();
                 m_liveObjects.clear();
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                m_pendingLayoutFrames.clear();
+                m_lastSentLayoutsByMonitor.clear();
             }
 
             winrt::com_ptr<IVisualTreeService3> localVts;
@@ -888,39 +947,236 @@ private:
         return out;
     }
 
-    void bind_pending_external_surface(const wuc::Compositor& compositor) noexcept {
+    void bind_pending_external_surfaces(const wuc::Compositor& compositor) noexcept {
         try {
-            HANDLE hToBind = nullptr;
+            std::unordered_map<uint32_t, HANDLE> toBind;
             {
                 std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                if (!m_pendingSurfaceHandle) return;
-                hToBind = m_pendingSurfaceHandle;
-                m_pendingSurfaceHandle = nullptr;
+                if (m_pendingSurfacesByMonitor.empty()) return;
+                toBind.swap(m_pendingSurfacesByMonitor);
             }
-            if (!hToBind) return;
 
             auto interop = compositor.try_as<ABI::Windows::UI::Composition::ICompositorInterop>();
-            if (interop) {
-                wuc::ICompositionSurface surf{ nullptr };
-                HRESULT hr = interop->CreateCompositionSurfaceForHandle(
-                    hToBind,
-                    reinterpret_cast<ABI::Windows::UI::Composition::ICompositionSurface**>(winrt::put_abi(surf)));
-                if (SUCCEEDED(hr) && surf) {
-                    std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                    m_boundExternalSurface = surf;
+            for (auto& [monKey, hToBind] : toBind) {
+                if (!hToBind) continue;
+                if (interop) {
+                    wuc::ICompositionSurface surf{ nullptr };
+                    HRESULT hr = interop->CreateCompositionSurfaceForHandle(
+                        hToBind,
+                        reinterpret_cast<ABI::Windows::UI::Composition::ICompositionSurface**>(winrt::put_abi(surf)));
+                    if (SUCCEEDED(hr) && surf) {
+                        std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                        m_boundSurfacesByMonitor.insert_or_assign(monKey, surf);
+                    }
+                }
+                CloseHandle(hToBind);
+            }
+        } catch (...) {
+        }
+    }
+
+    wuc::ICompositionSurface get_bound_surface_for_monitor(uint32_t monitorKey, bool isPrimaryTaskbar) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+            auto it = m_boundSurfacesByMonitor.find(monitorKey);
+            if (it != m_boundSurfacesByMonitor.end() && it->second) {
+                return it->second;
+            }
+            if (isPrimaryTaskbar) {
+                auto legacyIt = m_boundSurfacesByMonitor.find(0u);
+                if (legacyIt != m_boundSurfacesByMonitor.end() && legacyIt->second) {
+                    return legacyIt->second;
                 }
             }
-            CloseHandle(hToBind);
+        } catch (...) {
+        }
+        return nullptr;
+    }
+
+    void cleanup_persistent_tree_for_handle(uint64_t h) noexcept {
+        try {
+            auto it = m_persistentTrees.find(h);
+            if (it != m_persistentTrees.end()) {
+                it->second.detach_hover_events();
+                it->second.tree.reset();
+                m_persistentTrees.erase(it);
+            }
+            for (auto& [k, slot] : m_persistentTrees) {
+                (void)k;
+                if (slot.hoverHostHandle == h) {
+                    slot.detach_hover_events();
+                    slot.hoverHostHandle = 0;
+                    slot.isHovered = false;
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    void cleanup_all_persistent_trees() noexcept {
+        try {
+            for (auto& [k, slot] : m_persistentTrees) {
+                (void)k;
+                slot.detach_hover_events();
+                slot.tree.reset();
+            }
+            m_persistentTrees.clear();
         } catch (...) {
         }
     }
 
     void apply_reset_on_ui_thread() noexcept {
         try {
+            cleanup_all_persistent_trees();
             m_rollback.rollback_all();
             restore_all_window_rgns();
         } catch (...) {
         }
+    }
+
+    void dump_visual_tree_snapshot_once(
+        HWND tbHwnd,
+        const wux::FrameworkElement& taskbarFrame,
+        const wux::FrameworkElement& bgControl,
+        float dpiScale,
+        const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& rolesMap,
+        const std::unordered_map<uint64_t, wux::DependencyObject>& liveSnap) noexcept {
+        try {
+            if (!isPrimaryWindow(tbHwnd) || m_loggedVisualDump.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            const wux::UIElement refEl = bgControl
+                ? bgControl.try_as<wux::UIElement>()
+                : taskbarFrame.try_as<wux::UIElement>();
+            auto frameEl = taskbarFrame.try_as<wux::UIElement>();
+
+            auto narrow = [](const std::wstring& ws) -> std::string {
+                if (ws.empty()) return "";
+                std::string out;
+                out.reserve(ws.size());
+                for (wchar_t ch : ws) {
+                    out.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '?');
+                }
+                return out;
+            };
+
+            auto fmt_box = [&](const wux::FrameworkElement& fe, const wux::UIElement& ref) -> std::string {
+                if (!fe || !ref) return "null";
+                try {
+                    auto xf = fe.TransformToVisual(ref);
+                    wf::Rect r = xf.TransformBounds(wf::Rect{
+                        0.0f, 0.0f,
+                        static_cast<float>(fe.ActualWidth()),
+                        static_cast<float>(fe.ActualHeight()) });
+                    char buf[96]{};
+                    snprintf(buf, sizeof(buf), "[%.1f,%.1f %.1fx%.1f]",
+                        r.X * dpiScale, r.Y * dpiScale, r.Width * dpiScale, r.Height * dpiScale);
+                    return std::string(buf);
+                } catch (...) {
+                    return "xfErr";
+                }
+            };
+
+            auto fmt_fe_props = [&](const wux::FrameworkElement& fe) -> std::string {
+                if (!fe) return "";
+                try {
+                    auto vis = (fe.Visibility() == wux::Visibility::Visible) ? "V" : "C";
+                    double op = fe.Opacity();
+                    double w = fe.Width();
+                    double h = fe.Height();
+                    double aw = fe.ActualWidth();
+                    double ah = fe.ActualHeight();
+                    auto m = fe.Margin();
+                    int ha = static_cast<int>(fe.HorizontalAlignment());
+                    int va = static_cast<int>(fe.VerticalAlignment());
+                    auto aid = narrow(std::wstring(wux::Automation::AutomationProperties::GetAutomationId(fe)));
+                    auto name = narrow(std::wstring(fe.Name()));
+                    char buf[256]{};
+                    snprintf(buf, sizeof(buf),
+                        "vis=%s op=%.2f aw=%.1f ah=%.1f W=%.1f H=%.1f M=(%.1f,%.1f,%.1f,%.1f) A=(%d,%d) name='%s' aid='%s'",
+                        vis, op, aw, ah, std::isnan(w) ? -1.0 : w, std::isnan(h) ? -1.0 : h,
+                        m.Left, m.Top, m.Right, m.Bottom, ha, va, name.c_str(), aid.c_str());
+                    return std::string(buf);
+                } catch (...) {
+                    return "propErr";
+                }
+            };
+
+            RECT wr{}, cr{};
+            if (tbHwnd) {
+                GetWindowRect(tbHwnd, &wr);
+                GetClientRect(tbHwnd, &cr);
+            }
+            char hdr[256]{};
+            snprintf(hdr, sizeof(hdr),
+                "[TAPDUMP] hwnd=%p win=%ldx%ld cli=%ldx%ld dpi=%.2f frameBg=%s bgFrame=%s",
+                tbHwnd, wr.right - wr.left, wr.bottom - wr.top, cr.right, cr.bottom, dpiScale,
+                fmt_box(taskbarFrame, refEl).c_str(), fmt_box(bgControl, frameEl).c_str());
+            queue_tap_log(hdr);
+
+            auto dump_subtree = [&](const char* tag, const wux::DependencyObject& rootObj, int maxDepth, int& budget) {
+                auto rec = [&](auto& self, const wux::DependencyObject& cur, int depth) -> void {
+                    if (!cur || depth > maxDepth || budget <= 0) return;
+                    --budget;
+                    std::string typeStr = narrow(std::wstring(winrt::get_class_name(cur)));
+                    auto fe = cur.try_as<wux::FrameworkElement>();
+                    std::string line = "[TAPDUMP] ";
+                    line += tag;
+                    line += std::string(depth * 2, ' ');
+                    line += typeStr;
+                    if (fe) {
+                        line += " bg=" + fmt_box(fe, refEl) + " " + fmt_fe_props(fe);
+                    }
+                    queue_tap_log(line);
+                    const int cc = wux::Media::VisualTreeHelper::GetChildrenCount(cur);
+                    for (int i = 0; i < cc && budget > 0; ++i) {
+                        self(self, wux::Media::VisualTreeHelper::GetChild(cur, i), depth + 1);
+                    }
+                };
+                rec(rec, rootObj, 0);
+            };
+
+            auto dump_role = [&](const char* rname, TaskbarNodeRole role, bool subtree, int maxDepth, int maxItems) {
+                auto rit = rolesMap.find(role);
+                if (rit == rolesMap.end()) {
+                    queue_tap_log(std::string("[TAPDUMP] role ") + rname + ": <none>");
+                    return;
+                }
+                int dumped = 0;
+                for (uint64_t h : rit->second) {
+                    auto oit = liveSnap.find(h);
+                    if (oit == liveSnap.end() || !oit->second) continue;
+                    auto fe = oit->second.try_as<wux::FrameworkElement>();
+                    queue_tap_log(std::string("[TAPDUMP] role ") + rname + " h=" + std::to_string(h) +
+                        " bg=" + fmt_box(fe, refEl) + " fr=" + fmt_box(fe, frameEl) + " " + fmt_fe_props(fe));
+                    if (subtree && dumped < maxItems) {
+                        int budget = 24;
+                        dump_subtree(rname, oit->second, maxDepth, budget);
+                    }
+                    ++dumped;
+                }
+            };
+
+            dump_role("StartButton", TaskbarNodeRole::StartButton, true, 3, 2);
+            dump_role("SearchOrSystem", TaskbarNodeRole::SearchOrSystemButton, false, 0, 0);
+            dump_role("Widgets", TaskbarNodeRole::WidgetsButton, false, 0, 0);
+            dump_role("AppButton", TaskbarNodeRole::AppButton, true, 2, 1);
+            dump_role("SystemTrayFrame", TaskbarNodeRole::SystemTrayFrame, true, 4, 1);
+            dump_role("TrayChevron", TaskbarNodeRole::TrayChevronButton, true, 2, 1);
+            dump_role("TrayIcon", TaskbarNodeRole::TrayIcon, true, 2, 4);
+            dump_role("ControlCenter", TaskbarNodeRole::ControlCenterButton, true, 2, 1);
+            dump_role("NotificationCenter", TaskbarNodeRole::NotificationCenterButton, true, 3, 1);
+            dump_role("ShowDesktop", TaskbarNodeRole::ShowDesktopButton, false, 0, 0);
+        } catch (...) {
+            queue_tap_log("[TAPDUMP] exception during snapshot");
+        }
+    }
+
+    static bool isPrimaryWindow(HWND hwnd) noexcept {
+        if (!hwnd) return true;
+        wchar_t cls[64]{};
+        GetClassNameW(hwnd, cls, 64);
+        return wcscmp(cls, L"Shell_TrayWnd") == 0;
     }
 
     void apply_current_config_on_ui_thread() noexcept {
@@ -953,183 +1209,466 @@ private:
                 return;
             }
             m_loggedObserveHold.store(false, std::memory_order_release);
+            install_taskbar_subclasses();
 
-            // Pick primary taskbar window
-            HWND primaryHwnd = nullptr;
+            // Snapshot tree grouping by XAML island root (isolates primary & all secondary monitors - fixes D2 & D3)
+            SelectorEngine::RootRoleMap rootRoles;
+            std::unordered_map<uint64_t, HWND> rootHwndSnap;
+            std::unordered_map<uint64_t, wux::DependencyObject> liveSnap;
+            {
+                std::lock_guard<std::mutex> lock(m_treeMutex);
+                rootRoles = SelectorEngine::group_roles_by_root(m_treeIndex, m_handleRole);
+                rootHwndSnap = m_rootToHwnd;
+                liveSnap = m_liveObjects;
+            }
+
+            auto get_role_elements = [&](
+                const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& rolesMap,
+                TaskbarNodeRole role) -> std::vector<std::pair<uint64_t, wux::FrameworkElement>> {
+                std::vector<std::pair<uint64_t, wux::FrameworkElement>> out;
+                auto rit = rolesMap.find(role);
+                if (rit == rolesMap.end()) return out;
+                for (uint64_t h : rit->second) {
+                    auto oit = liveSnap.find(h);
+                    if (oit != liveSnap.end() && oit->second) {
+                        if (auto fe = oit->second.try_as<wux::FrameworkElement>()) {
+                            out.emplace_back(h, fe);
+                        }
+                    }
+                }
+                return out;
+            };
+
+            auto first_role_element = [&](
+                const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& rolesMap,
+                TaskbarNodeRole role,
+                uint64_t* outHandle) -> wux::FrameworkElement {
+                auto list = get_role_elements(rolesMap, role);
+                if (list.empty()) return nullptr;
+                if (outHandle) *outHandle = list.front().first;
+                return list.front().second;
+            };
+
+            // Collect taskbar HWNDs ordered with primary Shell_TrayWnd first, then Shell_SecondaryTrayWnds
+            std::vector<HWND> allTaskbars;
             {
                 std::lock_guard<std::mutex> lock(m_subclassMutex);
                 for (HWND h : m_subclassedHwnds) {
-                    wchar_t cls[64]{};
-                    if (IsWindow(h) && GetClassNameW(h, cls, 64) > 0 && wcscmp(cls, L"Shell_TrayWnd") == 0) {
-                        primaryHwnd = h;
+                    if (IsWindow(h)) allTaskbars.push_back(h);
+                }
+            }
+            if (allTaskbars.empty()) {
+                allTaskbars = enumerate_process_taskbars();
+            }
+            std::sort(allTaskbars.begin(), allTaskbars.end(), [](HWND a, HWND b) {
+                wchar_t ca[64]{}, cb[64]{};
+                GetClassNameW(a, ca, 64);
+                GetClassNameW(b, cb, 64);
+                const bool pa = (wcscmp(ca, L"Shell_TrayWnd") == 0);
+                const bool pb = (wcscmp(cb, L"Shell_TrayWnd") == 0);
+                if (pa != pb) return pa > pb;
+                return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
+            });
+
+            std::unordered_set<HWND> assignedHwnds;
+            std::vector<uint64_t> taskbarRoots;
+            for (const auto& [rootH, rolesMap] : rootRoles) {
+                if (rolesMap.find(TaskbarNodeRole::TaskbarFrame) != rolesMap.end()) {
+                    taskbarRoots.push_back(rootH);
+                }
+            }
+            std::sort(taskbarRoots.begin(), taskbarRoots.end(), [&](uint64_t a, uint64_t b) {
+                HWND ha = nullptr, hb = nullptr;
+                if (auto it = rootHwndSnap.find(a); it != rootHwndSnap.end()) ha = it->second;
+                if (auto it = rootHwndSnap.find(b); it != rootHwndSnap.end()) hb = it->second;
+                wchar_t ca[64]{}, cb[64]{};
+                if (ha) GetClassNameW(ha, ca, 64);
+                if (hb) GetClassNameW(hb, cb, 64);
+                const bool pa = (wcscmp(ca, L"Shell_TrayWnd") == 0);
+                const bool pb = (wcscmp(cb, L"Shell_TrayWnd") == 0);
+                if (pa != pb) return pa > pb;
+                return a < b;
+            });
+
+            // Assign exact HWNDs from IDesktopWindowXamlSourceNative first
+            std::unordered_map<uint64_t, HWND> resolvedHwndByRoot;
+            for (uint64_t rootH : taskbarRoots) {
+                auto it = rootHwndSnap.find(rootH);
+                if (it != rootHwndSnap.end() && IsWindow(it->second)) {
+                    resolvedHwndByRoot[rootH] = it->second;
+                    assignedHwnds.insert(it->second);
+                }
+            }
+            for (uint64_t rootH : taskbarRoots) {
+                if (resolvedHwndByRoot.find(rootH) != resolvedHwndByRoot.end()) continue;
+                for (HWND candidate : allTaskbars) {
+                    if (assignedHwnds.find(candidate) == assignedHwnds.end()) {
+                        resolvedHwndByRoot[rootH] = candidate;
+                        assignedHwnds.insert(candidate);
                         break;
                     }
                 }
-                if (!primaryHwnd && !m_subclassedHwnds.empty()) {
-                    primaryHwnd = *m_subclassedHwnds.begin();
-                }
             }
 
-            const TaskbarEdge edge = detect_taskbar_edge(primaryHwnd);
-            const bool vertical = RgnCalculator::is_vertical_edge(edge);
-            const UINT dpi = primaryHwnd ? GetDpiForWindow(primaryHwnd) : 96u;
-            const float dpiScale = static_cast<float>(dpi > 0 ? dpi : 96u) / 96.0f;
-
-            uint64_t frameHandle = 0;
-            auto taskbarFrame = get_first_element(TaskbarNodeRole::TaskbarFrame, &frameHandle);
-            if (!taskbarFrame) return;
-
-            // 1. Apply TaskbarSizeMode (Compact / Standard / Spacious / Custom)
             const auto sizeMode = static_cast<TaskbarSizeMode>(cfg.baseLayout.sizeMode);
-            const float targetThicknessDips = RgnCalculator::compute_taskbar_thickness_dips(sizeMode, cfg.baseLayout.customThicknessPx);
-            const std::wstring& thicknessProp = vertical ? kPropWidth : kPropHeight;
-            if (sizeMode != TaskbarSizeMode::Standard) {
-                m_rollback.set_property(frameHandle, thicknessProp, PropertyValue::from(winrt::box_value(static_cast<double>(targetThicknessDips))));
-            } else if (m_rollback.has_property(frameHandle, thicknessProp)) {
-                m_rollback.rollback_element(frameHandle);
-            }
-
-            // 2. Suppress native solid/stroke fills via Opacity property (never deleting elements!)
             const auto mode = static_cast<LayoutMode>(cfg.baseLayout.mode);
             const bool suppressNativeChrome = (mode != LayoutMode::Docked) ||
                 (static_cast<MaterialKind>(cfg.baseMaterial.material) != MaterialKind::Solid);
-            auto hide_or_restore_role = [&](TaskbarNodeRole role, bool hide) {
-                for (const auto& [h, fe] : get_all_elements(role)) {
-                    (void)fe;
-                    if (hide) {
-                        m_rollback.set_property(h, kPropOpacity, PropertyValue::from(winrt::box_value(0.0)));
-                    } else if (m_rollback.has_property(h, kPropOpacity)) {
-                        m_rollback.rollback_element(h);
+            const bool autoHideActive = detect_auto_hide_active();
+            const bool batterySaverActive = query_battery_saver_active();
+            const bool animEnabled = should_enable_implicit_animations(
+                query_system_animations_enabled(),
+                batterySaverActive);
+
+            for (uint64_t rootH : taskbarRoots) {
+                const auto& rolesMap = rootRoles[rootH];
+                uint64_t frameHandle = 0;
+                auto taskbarFrame = first_role_element(rolesMap, TaskbarNodeRole::TaskbarFrame, &frameHandle);
+                if (!taskbarFrame) continue;
+
+                HWND tbHwnd = nullptr;
+                if (auto hit = resolvedHwndByRoot.find(rootH); hit != resolvedHwndByRoot.end()) {
+                    tbHwnd = hit->second;
+                }
+
+                wchar_t tbCls[64]{};
+                if (tbHwnd) GetClassNameW(tbHwnd, tbCls, 64);
+                const bool isPrimary = (!tbHwnd) || (wcscmp(tbCls, L"Shell_TrayWnd") == 0);
+
+                uint32_t monitorKey = 0u;
+                if (tbHwnd && IsWindow(tbHwnd)) {
+                    HMONITOR hMon = MonitorFromWindow(tbHwnd, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFOEXW mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                        monitorKey = compute_monitor_rect_key(mi.rcMonitor);
                     }
                 }
-            };
-            hide_or_restore_role(TaskbarNodeRole::BackgroundFill, suppressNativeChrome);
-            hide_or_restore_role(TaskbarNodeRole::BackgroundStroke, suppressNativeChrome);
-            hide_or_restore_role(TaskbarNodeRole::ScreenEdgeStroke, suppressNativeChrome);
 
-            // 3. Measure live XAML elements in physical pixels relative to TaskbarFrame
-            RECT winRc{};
-            uint32_t winW = static_cast<uint32_t>(std::lround(taskbarFrame.ActualWidth() * dpiScale));
-            uint32_t winH = static_cast<uint32_t>(std::lround(taskbarFrame.ActualHeight() * dpiScale));
-            if (primaryHwnd && GetWindowRect(primaryHwnd, &winRc)) {
-                winW = static_cast<uint32_t>(std::max<LONG>(0, winRc.right - winRc.left));
-                winH = static_cast<uint32_t>(std::max<LONG>(0, winRc.bottom - winRc.top));
-            }
+                const TaskbarEdge edge = detect_taskbar_edge(tbHwnd);
+                const bool vertical = RgnCalculator::is_vertical_edge(edge);
+                const UINT dpi = tbHwnd ? GetDpiForWindow(tbHwnd) : 96u;
+                const float dpiScale = static_cast<float>(dpi > 0 ? dpi : 96u) / 96.0f;
 
-            LayoutCalcInput calcInput{};
-            calcInput.monitorIndex = 0;
-            calcInput.edge = edge;
-            calcInput.dpi = dpi > 0 ? dpi : 96u;
-            calcInput.widthPx = winW;
-            calcInput.heightPx = winH;
-            calcInput.autoHideActive = detect_auto_hide_active();
-            calcInput.layout = cfg.baseLayout;
+                // 1. Apply TaskbarSizeMode to this taskbar's TaskbarFrame
+                const float targetThicknessDips = RgnCalculator::compute_taskbar_thickness_dips(sizeMode, cfg.baseLayout.customThicknessPx);
+                const std::wstring& thicknessProp = vertical ? kPropWidth : kPropHeight;
+                if (sizeMode != TaskbarSizeMode::Standard) {
+                    m_rollback.set_property(frameHandle, thicknessProp, PropertyValue::from(winrt::box_value(static_cast<double>(targetThicknessDips))));
+                } else if (m_rollback.has_property(frameHandle, thicknessProp)) {
+                    m_rollback.rollback_element(frameHandle);
+                }
 
-            POINT pt{};
-            if (primaryHwnd && GetCursorPos(&pt)) {
-                ScreenToClient(primaryHwnd, &pt);
-                calcInput.cursorX = static_cast<float>(pt.x);
-                calcInput.cursorY = static_cast<float>(pt.y);
-            }
+                // 2. Suppress native solid/stroke fills ONLY for this taskbar instance
+                auto hide_or_restore_role = [&](TaskbarNodeRole role, bool hide) {
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, role)) {
+                        (void)fe;
+                        if (hide) {
+                            m_rollback.set_property(h, kPropOpacity, PropertyValue::from(winrt::box_value(0.0)));
+                        } else if (m_rollback.has_property(h, kPropOpacity)) {
+                            m_rollback.rollback_element(h);
+                        }
+                    }
+                };
+                hide_or_restore_role(TaskbarNodeRole::BackgroundFill, suppressNativeChrome);
+                hide_or_restore_role(TaskbarNodeRole::BackgroundStroke, suppressNativeChrome);
+                hide_or_restore_role(TaskbarNodeRole::ScreenEdgeStroke, suppressNativeChrome);
 
-            auto append_measured = [&](TaskbarNodeRole role, TaskbarElementKind kind) {
-                for (const auto& [h, fe] : get_all_elements(role)) {
-                    (void)h;
+                uint64_t bgHandle = 0;
+                auto bgControl = first_role_element(rolesMap, TaskbarNodeRole::BackgroundControl, &bgHandle);
+
+                dump_visual_tree_snapshot_once(tbHwnd, taskbarFrame, bgControl, dpiScale, rolesMap, liveSnap);
+
+                // 3. Measure live XAML elements relative to BackgroundControl using TransformBounds + effective visibility
+                RECT winRc{};
+                uint32_t winW = static_cast<uint32_t>(std::lround(taskbarFrame.ActualWidth() * dpiScale));
+                uint32_t winH = static_cast<uint32_t>(std::lround(taskbarFrame.ActualHeight() * dpiScale));
+                if (tbHwnd && GetWindowRect(tbHwnd, &winRc)) {
+                    winW = static_cast<uint32_t>(std::max<LONG>(0, winRc.right - winRc.left));
+                    winH = static_cast<uint32_t>(std::max<LONG>(0, winRc.bottom - winRc.top));
+                }
+
+                LayoutCalcInput calcInput{};
+                calcInput.monitorIndex = monitorKey;
+                calcInput.edge = edge;
+                calcInput.dpi = dpi > 0 ? dpi : 96u;
+                calcInput.widthPx = winW;
+                calcInput.heightPx = winH;
+                calcInput.autoHideActive = autoHideActive;
+                calcInput.shadowExpandPx = roundly::kVisualBleedDips;
+                calcInput.layout = cfg.baseLayout;
+
+                POINT pt{};
+                if (tbHwnd && GetCursorPos(&pt)) {
+                    ScreenToClient(tbHwnd, &pt);
+                    calcInput.cursorX = static_cast<float>(pt.x);
+                    calcInput.cursorY = static_cast<float>(pt.y);
+                }
+
+                const wux::UIElement refEl = bgControl
+                    ? bgControl.try_as<wux::UIElement>()
+                    : taskbarFrame.try_as<wux::UIElement>();
+                const auto frameObj = taskbarFrame.try_as<wux::DependencyObject>();
+
+                auto is_effectively_visible = [&](const wux::FrameworkElement& fe) -> bool {
                     try {
-                        if (fe.Visibility() != wux::Visibility::Visible) continue;
+                        if (!fe || fe.Visibility() != wux::Visibility::Visible || fe.Opacity() <= 0.01) {
+                            return false;
+                        }
+                        wux::DependencyObject cur = fe.try_as<wux::DependencyObject>();
+                        for (int depth = 0; cur && depth < 16; ++depth) {
+                            if (frameObj && winrt::get_abi(cur) == winrt::get_abi(frameObj)) {
+                                break;
+                            }
+                            if (auto curUi = cur.try_as<wux::UIElement>()) {
+                                if (curUi.Visibility() != wux::Visibility::Visible || curUi.Opacity() <= 0.01) {
+                                    return false;
+                                }
+                            }
+                            cur = wux::Media::VisualTreeHelper::GetParent(cur);
+                        }
+                        return true;
+                    } catch (...) {
+                        return false;
+                    }
+                };
+
+                auto measure_box_in_ref = [&](const wux::FrameworkElement& fe) -> Box {
+                    Box b{};
+                    try {
+                        if (!fe || !refEl) return b;
                         const double aw = fe.ActualWidth();
                         const double ah = fe.ActualHeight();
-                        if (aw <= 0.0 || ah <= 0.0) continue;
-                        auto xform = fe.TransformToVisual(taskbarFrame);
-                        wf::Point origin = xform.TransformPoint(wf::Point{ 0.0f, 0.0f });
-                        MeasuredElement me{};
-                        me.kind = kind;
-                        me.x = origin.X * dpiScale;
-                        me.y = origin.Y * dpiScale;
-                        me.w = static_cast<float>(aw) * dpiScale;
-                        me.h = static_cast<float>(ah) * dpiScale;
-                        me.visible = true;
-                        calcInput.elements.push_back(me);
+                        if (aw <= 0.5 || ah <= 0.5) return b;
+                        auto xf = fe.TransformToVisual(refEl);
+                        const wf::Rect r = xf.TransformBounds(wf::Rect{
+                            0.0f, 0.0f, static_cast<float>(aw), static_cast<float>(ah) });
+                        b.x = r.X * dpiScale;
+                        b.y = r.Y * dpiScale;
+                        b.w = r.Width * dpiScale;
+                        b.h = r.Height * dpiScale;
                     } catch (...) {
                     }
-                }
-            };
+                    return b;
+                };
 
-            append_measured(TaskbarNodeRole::WidgetsButton, TaskbarElementKind::Widgets);
-            append_measured(TaskbarNodeRole::StartButton, TaskbarElementKind::StartButton);
-            append_measured(TaskbarNodeRole::SearchOrSystemButton, TaskbarElementKind::SearchOrSystem);
-            append_measured(TaskbarNodeRole::AppButton, TaskbarElementKind::AppButton);
-            append_measured(TaskbarNodeRole::TrayChevronButton, TaskbarElementKind::TrayArea);
-            append_measured(TaskbarNodeRole::ControlCenterButton, TaskbarElementKind::TrayArea);
-            append_measured(TaskbarNodeRole::NotificationCenterButton, TaskbarElementKind::NotificationArea);
-
-            // If ControlCenter/NotificationCenter weren't found individually, fall back to whole SystemTrayFrame
-            bool hasTrayMeasured = false;
-            for (const auto& e : calcInput.elements) {
-                if (e.kind == TaskbarElementKind::TrayArea || e.kind == TaskbarElementKind::NotificationArea) {
-                    hasTrayMeasured = true;
-                    break;
-                }
-            }
-            if (!hasTrayMeasured) {
-                append_measured(TaskbarNodeRole::SystemTrayFrame, TaskbarElementKind::TrayArea);
-            }
-
-            const RoundlyLayoutFrame layoutFrame = RgnCalculator::compute_layout_frame(calcInput);
-
-            // 4. Apply HRGN click-through region to Shell_TrayWnd
-            if (primaryHwnd && IsWindow(primaryHwnd)) {
-                RgnResult rgn = RgnCalculator::compute_window_rgn(calcInput, layoutFrame);
-                if (rgn.useCustomRgn && rgn.hrgn) {
-                    HRGN owned = rgn.release_hrgn();
-                    if (!SetWindowRgn(primaryHwnd, owned, TRUE)) {
-                        DeleteObject(owned);
+                auto has_ancestor_by_name = [&](const wux::DependencyObject& start, const wchar_t* targetName) -> bool {
+                    try {
+                        wux::DependencyObject cur = wux::Media::VisualTreeHelper::GetParent(start);
+                        for (int depth = 0; cur && depth < 10; ++depth) {
+                            if (auto fe = cur.try_as<wux::FrameworkElement>()) {
+                                if (fe.Name() == targetName) return true;
+                            }
+                            cur = wux::Media::VisualTreeHelper::GetParent(cur);
+                        }
+                    } catch (...) {
                     }
-                } else {
-                    SetWindowRgn(primaryHwnd, nullptr, TRUE);
+                    return false;
+                };
+
+                auto find_descendant_chrome = [&](const wux::DependencyObject& rootObj) -> Box {
+                    try {
+                        std::deque<std::pair<wux::DependencyObject, int>> q;
+                        q.emplace_back(rootObj, 0);
+                        while (!q.empty()) {
+                            auto [cur, depth] = q.front();
+                            q.pop_front();
+                            if (!cur || depth > 6) continue;
+                            if (depth > 0) {
+                                if (auto border = cur.try_as<wux::Controls::Border>()) {
+                                    const auto nm = border.Name();
+                                    if ((nm == L"BackgroundElement" || nm == L"BackgroundBorder") &&
+                                        border.Visibility() == wux::Visibility::Visible) {
+                                        Box cb = measure_box_in_ref(border);
+                                        if (cb.valid()) return cb;
+                                    }
+                                }
+                            }
+                            const int cc = wux::Media::VisualTreeHelper::GetChildrenCount(cur);
+                            for (int i = 0; i < cc; ++i) {
+                                q.emplace_back(wux::Media::VisualTreeHelper::GetChild(cur, i), depth + 1);
+                            }
+                        }
+                    } catch (...) {
+                    }
+                    return Box{};
+                };
+
+                auto find_descendant_content = [&](const wux::DependencyObject& rootObj, bool preferText) -> Box {
+                    Box best{};
+                    bool hasBest = false;
+                    auto union_box = [&](const Box& b) {
+                        if (!b.valid()) return;
+                        if (!hasBest) {
+                            best = b;
+                            hasBest = true;
+                        } else {
+                            const float x0 = std::min(best.x, b.x);
+                            const float y0 = std::min(best.y, b.y);
+                            const float x1 = std::max(best.x + best.w, b.x + b.w);
+                            const float y1 = std::max(best.y + best.h, b.y + b.h);
+                            best = Box{ x0, y0, x1 - x0, y1 - y0 };
+                        }
+                    };
+                    try {
+                        std::deque<std::pair<wux::DependencyObject, int>> q;
+                        q.emplace_back(rootObj, 0);
+                        while (!q.empty()) {
+                            auto [cur, depth] = q.front();
+                            q.pop_front();
+                            if (!cur || depth > 10) continue;
+                            if (depth > 0) {
+                                if (auto fe = cur.try_as<wux::FrameworkElement>()) {
+                                    if (fe.Visibility() != wux::Visibility::Visible || fe.Opacity() <= 0.01) {
+                                        continue;
+                                    }
+                                    if (preferText) {
+                                        if (cur.try_as<wux::Controls::TextBlock>()) {
+                                            union_box(measure_box_in_ref(fe));
+                                        }
+                                    } else {
+                                        const auto nm = fe.Name();
+                                        if (nm == L"Icon" || cur.try_as<wux::Controls::FontIcon>() ||
+                                            cur.try_as<wux::Controls::Image>()) {
+                                            Box ib = measure_box_in_ref(fe);
+                                            if (ib.valid()) return ib;
+                                        }
+                                    }
+                                }
+                            }
+                            const int cc = wux::Media::VisualTreeHelper::GetChildrenCount(cur);
+                            for (int i = 0; i < cc; ++i) {
+                                q.emplace_back(wux::Media::VisualTreeHelper::GetChild(cur, i), depth + 1);
+                            }
+                        }
+                    } catch (...) {
+                    }
+                    return best;
+                };
+
+                std::unordered_set<uint64_t> measuredHandles;
+                auto is_ancestor_already_seen = [&](uint64_t h) -> bool {
+                    std::lock_guard<std::mutex> lock(m_treeMutex);
+                    auto ancestors = m_treeIndex.ancestor_handles(h, false);
+                    for (uint64_t anc : ancestors) {
+                        if (measuredHandles.count(anc)) return true;
+                    }
+                    return false;
+                };
+
+                auto append_measured = [&](TaskbarNodeRole role, TaskbarElementKind kind, bool isText) {
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, role)) {
+                        try {
+                            if (measuredHandles.count(h)) continue;
+                            if (kind == TaskbarElementKind::TrayIcon) {
+                                const auto obj = fe.try_as<wux::DependencyObject>();
+                                if (obj && (has_ancestor_by_name(obj, L"ControlCenterButton") ||
+                                            has_ancestor_by_name(obj, L"NotificationCenterButton") ||
+                                            has_ancestor_by_name(obj, L"OverflowRootGrid"))) {
+                                    continue;
+                                }
+                            }
+                            if (kind == TaskbarElementKind::StartButton || kind == TaskbarElementKind::SearchOrSystem ||
+                                kind == TaskbarElementKind::AppButton) {
+                                if (is_ancestor_already_seen(h)) continue;
+                            }
+                            if (!is_effectively_visible(fe)) continue;
+                            const Box outer = measure_box_in_ref(fe);
+                            if (!outer.valid()) continue;
+                            // Reject off-screen recycled virtualized ItemsRepeater buttons (e.g. [-20096, -20088])
+                            if (outer.x + outer.w <= 0.5f || outer.x >= static_cast<float>(winW) - 0.5f ||
+                                outer.y + outer.h <= 0.5f || outer.y >= static_cast<float>(winH) - 0.5f) {
+                                continue;
+                            }
+
+                            MeasuredElement me{};
+                            me.kind = kind;
+                            me.x = outer.x;
+                            me.y = outer.y;
+                            me.w = outer.w;
+                            me.h = outer.h;
+                            me.visible = true;
+                            bool treatAsText = isText;
+                            if (!treatAsText && kind == TaskbarElementKind::TrayIcon) {
+                                if (const auto obj = fe.try_as<wux::DependencyObject>()) {
+                                    treatAsText = has_ancestor_by_name(obj, L"NonActivatableStack");
+                                }
+                            }
+                            me.isText = treatAsText;
+                            me.handle = h;
+                            if (const auto obj = fe.try_as<wux::DependencyObject>()) {
+                                me.chrome = find_descendant_chrome(obj);
+                                me.content = find_descendant_content(obj, treatAsText);
+                            }
+                            calcInput.elements.push_back(me);
+                            measuredHandles.insert(h);
+                        } catch (...) {
+                        }
+                    }
+                };
+
+                append_measured(TaskbarNodeRole::WidgetsButton, TaskbarElementKind::Widgets, false);
+                append_measured(TaskbarNodeRole::StartButton, TaskbarElementKind::StartButton, false);
+                append_measured(TaskbarNodeRole::SearchOrSystemButton, TaskbarElementKind::SearchOrSystem, false);
+                append_measured(TaskbarNodeRole::AppButton, TaskbarElementKind::AppButton, false);
+                append_measured(TaskbarNodeRole::TrayChevronButton, TaskbarElementKind::TrayArea, false);
+                append_measured(TaskbarNodeRole::InputIndicator, TaskbarElementKind::InputIndicator, true);
+                append_measured(TaskbarNodeRole::ControlCenterButton, TaskbarElementKind::TrayArea, false);
+                append_measured(TaskbarNodeRole::NotificationCenterButton, TaskbarElementKind::Clock, true);
+                append_measured(TaskbarNodeRole::TrayIcon, TaskbarElementKind::TrayIcon, false);
+
+                bool hasTrayMeasured = false;
+                for (const auto& e : calcInput.elements) {
+                    if (e.kind == TaskbarElementKind::TrayArea ||
+                        e.kind == TaskbarElementKind::InputIndicator ||
+                        e.kind == TaskbarElementKind::TrayIcon ||
+                        e.kind == TaskbarElementKind::Clock ||
+                        e.kind == TaskbarElementKind::NotificationArea) {
+                        hasTrayMeasured = true;
+                        break;
+                    }
                 }
-            }
-
-            // 5. Attach Composition backdrop visual under Taskbar.TaskbarBackground#BackgroundControl
-            uint64_t bgHandle = 0;
-            auto bgControl = get_first_element(TaskbarNodeRole::BackgroundControl, &bgHandle);
-            if (bgControl) {
-                auto elemVis = wux::Hosting::ElementCompositionPreview::GetElementVisual(bgControl);
-                auto compositor = elemVis.Compositor();
-                bind_pending_external_surface(compositor);
-
-                const float widthDips = static_cast<float>(winW) / dpiScale;
-                const float heightDips = static_cast<float>(winH) / dpiScale;
-
-                wuc::ICompositionSurface extSurface{ nullptr };
-                {
-                    std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                    extSurface = m_boundExternalSurface;
+                if (!hasTrayMeasured) {
+                    append_measured(TaskbarNodeRole::SystemTrayFrame, TaskbarElementKind::TrayArea, false);
                 }
 
-                const auto prefTier = static_cast<RenderTier>(cfg.baseMaterial.preferredTier);
-                const bool useExternalSurface = extSurface &&
-                    (prefTier == RenderTier::Auto || prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact);
+                const RoundlyLayoutFrame layoutFrame = RgnCalculator::compute_layout_frame(calcInput);
 
-                if (useExternalSurface) {
-                    // T2 / T3 out-of-process DComp surface path
-                    auto surfBrush = compositor.CreateSurfaceBrush(extSurface);
-                    surfBrush.Stretch(wuc::CompositionStretch::Fill);
-                    auto sprite = compositor.CreateSpriteVisual();
-                    sprite.Size(wfn::float2{ widthDips, heightDips });
-                    sprite.Brush(surfBrush);
-                    m_rollback.set_child_visual(bgHandle, std::any(wuc::Visual(sprite)));
-                } else {
-                    // T0 / T1 Composition Live path:
-                    // NEVER pass HostBackdropBrush into CompositionMaskBrush.Source (0x80070057)!
-                    // Use CompositionGeometricClip with SquircleGeometrySource instead.
-                    auto rootVis = compositor.CreateContainerVisual();
-                    rootVis.Size(wfn::float2{ widthDips, heightDips });
+                // 4. Apply HRGN click-through region to Shell_TrayWnd AND every Shell_SecondaryTrayWnd (fixes D3)
+                if (tbHwnd && IsWindow(tbHwnd)) {
+                    RgnResult rgn = RgnCalculator::compute_window_rgn(calcInput, layoutFrame);
+                    if (rgn.useCustomRgn && rgn.hrgn) {
+                        HRGN owned = rgn.release_hrgn();
+                        if (!SetWindowRgn(tbHwnd, owned, TRUE)) {
+                            DeleteObject(owned);
+                        }
+                    } else {
+                        SetWindowRgn(tbHwnd, nullptr, TRUE);
+                    }
+                }
+
+                // 5. Attach Composition backdrop visual under this taskbar's BackgroundControl
+                if (bgControl) {
+                    auto elemVis = wux::Hosting::ElementCompositionPreview::GetElementVisual(bgControl);
+                    auto compositor = elemVis.Compositor();
+                    bind_pending_external_surfaces(compositor);
+
+                    const float widthDips = static_cast<float>(winW) / dpiScale;
+                    const float heightDips = static_cast<float>(winH) / dpiScale;
+
+                    wuc::ICompositionSurface extSurface = get_bound_surface_for_monitor(monitorKey, isPrimary);
+                    const auto prefTier = static_cast<RenderTier>(cfg.baseMaterial.preferredTier);
+                    const bool useExternalSurface = extSurface &&
+                        (prefTier == RenderTier::Auto || prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact);
 
                     std::vector<SquircleRect> clipRects;
                     clipRects.reserve(layoutFrame.shapeCount);
+                    bool anyCanBleed = false;
                     for (uint32_t i = 0; i < layoutFrame.shapeCount; ++i) {
                         const auto& s = layoutFrame.shapes[i];
+                        if ((s.flags & roundly::kShapeFlagNoBleed) == 0u) {
+                            anyCanBleed = true;
+                        }
                         clipRects.push_back(SquircleRect{
                             s.x / dpiScale,
                             s.y / dpiScale,
@@ -1140,70 +1679,453 @@ private:
                         });
                     }
 
-                    if (!clipRects.empty() && mode != LayoutMode::Docked) {
-                        if (auto geoClip = create_squircle_geometric_clip(compositor, clipRects)) {
-                            rootVis.Clip(geoClip);
-                        }
-                    }
-
                     const auto matKind = static_cast<MaterialKind>(cfg.baseMaterial.material);
-                    if (matKind != MaterialKind::Clear) {
-                        if (matKind != MaterialKind::Solid) {
-                            auto backdropSprite = compositor.CreateSpriteVisual();
-                            backdropSprite.Size(wfn::float2{ widthDips, heightDips });
-                            backdropSprite.Brush(compositor.CreateHostBackdropBrush());
-                            rootVis.Children().InsertAtTop(backdropSprite);
+                    const bool isSolid = (matKind == MaterialKind::Solid);
+                    const float tintAlpha = (isSolid && cfg.baseMaterial.tintOpacity <= 0.0f)
+                        ? 1.0f : cfg.baseMaterial.tintOpacity;
+                    const winrt::Windows::UI::Color tintCol{
+                        float_to_byte(tintAlpha),
+                        float_to_byte(cfg.baseMaterial.tintR),
+                        float_to_byte(cfg.baseMaterial.tintG),
+                        float_to_byte(cfg.baseMaterial.tintB)
+                    };
+
+                    PersistentTreeSlot& slot = m_persistentTrees[bgHandle];
+                    if (slot.tree.ensure_initialized(compositor)) {
+                        if (!slot.childVisualAttached) {
+                            m_rollback.set_child_visual(bgHandle, std::any(wuc::Visual(slot.tree.root_visual())));
+                            slot.childVisualAttached = true;
                         }
 
-                        if (cfg.baseMaterial.tintOpacity > 0.001f || matKind == MaterialKind::Solid) {
-                            auto tintSprite = compositor.CreateSpriteVisual();
-                            tintSprite.Size(wfn::float2{ widthDips, heightDips });
-                            const float alpha = (matKind == MaterialKind::Solid && cfg.baseMaterial.tintOpacity <= 0.0f)
-                                ? 1.0f : cfg.baseMaterial.tintOpacity;
-                            winrt::Windows::UI::Color tintCol{
-                                float_to_byte(alpha),
-                                float_to_byte(cfg.baseMaterial.tintR),
-                                float_to_byte(cfg.baseMaterial.tintG),
-                                float_to_byte(cfg.baseMaterial.tintB)
-                            };
-                            tintSprite.Brush(compositor.CreateColorBrush(tintCol));
-                            rootVis.Children().InsertAtTop(tintSprite);
+                        const bool hoverEligible = !useExternalSurface &&
+                            matKind != MaterialKind::Clear &&
+                            matKind != MaterialKind::Solid &&
+                            cfg.baseMaterial.specularIntensity > 0.01f &&
+                            !batterySaverActive;
+
+                        slot.lastSpecular = cfg.baseMaterial.specularIntensity;
+                        slot.lastAnimEnabled = animEnabled;
+                        slot.hoverEligible = hoverEligible;
+
+                        VisualUpdateParams vp{};
+                        vp.widthDips = widthDips;
+                        vp.heightDips = heightDips;
+                        vp.dpiScale = dpiScale;
+                        vp.useExternalSurface = useExternalSurface;
+                        vp.externalSurface = extSurface;
+                        vp.materialKind = matKind;
+                        vp.tintColor = tintCol;
+                        vp.tintOpacity = cfg.baseMaterial.tintOpacity;
+                        vp.rimDarkening = cfg.baseMaterial.rimDarkening;
+                        vp.specularIntensity = cfg.baseMaterial.specularIntensity;
+                        vp.fresnel = cfg.baseMaterial.fresnel;
+                        vp.lightDirX = cfg.baseMaterial.lightDirX;
+                        vp.lightDirY = cfg.baseMaterial.lightDirY;
+                        vp.clipEnabled = (!clipRects.empty() && mode != LayoutMode::Docked);
+                        vp.disableShadow = !anyCanBleed;
+                        vp.clipRects = std::move(clipRects);
+                        vp.animationsEnabled = animEnabled;
+                        vp.hoverEligible = hoverEligible;
+
+                        slot.tree.update(vp);
+                        if (!m_loggedT1Caps.exchange(true, std::memory_order_acq_rel)) {
+                            queue_tap_log("T1 capabilities mask=" + std::to_string(slot.tree.capabilities_mask()));
+                        }
+
+                        // Attach compositor-side hover ExpressionAnimation handlers once per TaskbarFrame
+                        if (slot.hoverHostHandle != frameHandle) {
+                            slot.detach_hover_events();
+                        }
+                        if (!slot.enteredToken.value) {
+                            wux::UIElement hostUi = taskbarFrame.try_as<wux::UIElement>();
+                            if (hostUi) {
+                                slot.hoverHost = winrt::make_weak(hostUi);
+                                slot.hoverHostHandle = frameHandle;
+                                try {
+                                    slot.pointerPropSet = wux::Hosting::ElementCompositionPreview::GetPointerPositionPropertySet(hostUi);
+                                    slot.usingFallbackPointer = (slot.pointerPropSet == nullptr);
+                                } catch (...) {
+                                    slot.pointerPropSet = nullptr;
+                                    slot.usingFallbackPointer = true;
+                                }
+                                if (!slot.pointerPropSet) {
+                                    slot.pointerPropSet = compositor.CreatePropertySet();
+                                    slot.pointerPropSet.InsertVector3(L"Position", wfn::float3{ 0.0f, 0.0f, 0.0f });
+                                    slot.usingFallbackPointer = true;
+                                }
+
+                                slot.enteredToken = hostUi.PointerEntered(wux::Input::PointerEventHandler(
+                                    [this, bgHandle](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                        if (m_stopping.load(std::memory_order_acquire)) return;
+                                        auto it = m_persistentTrees.find(bgHandle);
+                                        if (it == m_persistentTrees.end()) return;
+                                        PersistentTreeSlot& s = it->second;
+                                        s.isHovered = true;
+                                        if (s.usingFallbackPointer && s.pointerPropSet) {
+                                            if (auto rel = sender.try_as<wux::UIElement>()) {
+                                                auto pt = args.GetCurrentPoint(rel).Position();
+                                                s.pointerPropSet.InsertVector3(L"Position", wfn::float3{ static_cast<float>(pt.X), static_cast<float>(pt.Y), 0.0f });
+                                            }
+                                        }
+                                        if (s.hoverEligible) {
+                                            s.tree.set_hover_active(true, s.pointerPropSet, s.lastSpecular, s.lastAnimEnabled);
+                                        }
+                                    }));
+
+                                slot.exitedToken = hostUi.PointerExited(wux::Input::PointerEventHandler(
+                                    [this, bgHandle](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
+                                        if (m_stopping.load(std::memory_order_acquire)) return;
+                                        auto it = m_persistentTrees.find(bgHandle);
+                                        if (it == m_persistentTrees.end()) return;
+                                        PersistentTreeSlot& s = it->second;
+                                        s.isHovered = false;
+                                        s.tree.set_hover_active(false, s.pointerPropSet, 0.0f, s.lastAnimEnabled);
+                                    }));
+
+                                if (slot.usingFallbackPointer) {
+                                    slot.movedToken = hostUi.PointerMoved(wux::Input::PointerEventHandler(
+                                        [this, bgHandle](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                            if (m_stopping.load(std::memory_order_acquire)) return;
+                                            auto it = m_persistentTrees.find(bgHandle);
+                                            if (it == m_persistentTrees.end()) return;
+                                            PersistentTreeSlot& s = it->second;
+                                            if (!s.isHovered || !s.hoverEligible || !s.pointerPropSet) return;
+                                            if (auto rel = sender.try_as<wux::UIElement>()) {
+                                                auto pt = args.GetCurrentPoint(rel).Position();
+                                                s.pointerPropSet.InsertVector3(L"Position", wfn::float3{ static_cast<float>(pt.X), static_cast<float>(pt.Y), 0.0f });
+                                            }
+                                        }));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 6. Native chrome fitting & concentric CornerRadius isolated to this TaskbarInstance
+                const ChromeFitPlan fitPlan = RgnCalculator::compute_chrome_fit_plan(calcInput);
+                const wux::Thickness zeroThickness{ 0.0, 0.0, 0.0, 0.0 };
+
+                auto com_identity = [](const wux::DependencyObject& obj) noexcept -> const void* {
+                    if (!obj) return nullptr;
+                    try {
+                        return winrt::get_abi(obj.as<winrt::Windows::Foundation::IUnknown>());
+                    } catch (...) {
+                        return winrt::get_abi(obj);
+                    }
+                };
+
+                std::unordered_map<const void*, float> mainByComId;
+                mainByComId.reserve(calcInput.elements.size());
+                {
+                    std::lock_guard<std::mutex> lock(m_treeMutex);
+                    for (const auto& me : calcInput.elements) {
+                        if (me.handle == 0) continue;
+                        if (auto it = m_liveObjects.find(me.handle); it != m_liveObjects.end() && it->second) {
+                            if (const void* id = com_identity(it->second)) {
+                                mainByComId[id] = vertical ? me.h : me.w;
+                            }
+                        }
+                    }
+                }
+
+                auto find_ancestor_outer_main_dips = [&](const wux::DependencyObject& start, bool checkTrayRoles) -> double {
+                    try {
+                        wux::DependencyObject cur = wux::Media::VisualTreeHelper::GetParent(start);
+                        for (int depth = 0; cur && depth < 6; ++depth) {
+                            if (const void* id = com_identity(cur)) {
+                                if (auto it = mainByComId.find(id); it != mainByComId.end()) {
+                                    return static_cast<double>(it->second) / dpiScale;
+                                }
+                            }
+                            if (checkTrayRoles) {
+                                if (auto cfe = cur.try_as<wux::FrameworkElement>()) {
+                                    const auto nm = cfe.Name();
+                                    if (nm == L"NotificationCenterButton" || nm == L"ControlCenterButton") {
+                                        const double d = vertical ? cfe.ActualHeight() : cfe.ActualWidth();
+                                        if (d > 4.0) return d;
+                                    }
+                                }
+                            }
+                            cur = wux::Media::VisualTreeHelper::GetParent(cur);
+                        }
+                    } catch (...) {
+                    }
+                    return 0.0;
+                };
+
+                if (mode != LayoutMode::Docked) {
+                    const double bandDips = static_cast<double>(fitPlan.bandPx) / dpiScale;
+                    const double chromeDips = static_cast<double>(fitPlan.chromePx) / dpiScale;
+                    const double sysChromeDips = static_cast<double>(fitPlan.sysChromePx) / dpiScale;
+                    const double circleDips = static_cast<double>(fitPlan.circlePx) / dpiScale;
+                    const double chromeRadiusDips = static_cast<double>(fitPlan.chromeRadiusPx) / dpiScale;
+                    const double trayMainInsetDips = static_cast<double>(fitPlan.trayMainInsetPx) / dpiScale;
+                    const double chromeInsetDips = static_cast<double>(fitPlan.insetPx) / dpiScale;
+                    const std::wstring& chromeCrossProp = vertical ? kPropWidth : kPropHeight;
+                    const std::wstring& chromeMainProp = vertical ? kPropHeight : kPropWidth;
+                    const wf::IInspectable centerH = winrt::box_value(wux::HorizontalAlignment::Center);
+                    const wf::IInspectable centerV = winrt::box_value(wux::VerticalAlignment::Center);
+
+                    auto fit_app_chrome = [&](uint64_t h, const wux::FrameworkElement& fe, const ElementStyleParams& st, bool isStartChild) {
+                        const auto shape = static_cast<ElementShapeKind>(st.shape);
+                        m_rollback.set_property(h, kPropBorderThickness, PropertyValue::from(winrt::box_value(zeroThickness)));
+
+                        if (mode == LayoutMode::IndividualElements && shape == ElementShapeKind::Circle) {
+                            const double circleR = circleDips * 0.5;
+                            wux::CornerRadius cr{ circleR, circleR, circleR, circleR };
+                            m_rollback.set_property(h, kPropWidth, PropertyValue::from(winrt::box_value(circleDips)));
+                            m_rollback.set_property(h, kPropHeight, PropertyValue::from(winrt::box_value(circleDips)));
+                            m_rollback.set_property(h, kPropHAlign, PropertyValue::from(centerH));
+                            m_rollback.set_property(h, kPropVAlign, PropertyValue::from(centerV));
+                            m_rollback.set_property(h, kPropBorderCornerRadius, PropertyValue::from(winrt::box_value(cr)));
+                            return;
+                        }
+
+                        const auto obj = fe.try_as<wux::DependencyObject>();
+                        const double slotMainDips = (!isStartChild && obj) ? find_ancestor_outer_main_dips(obj, false) : 0.0;
+                        const double mainDips = (!isStartChild && slotMainDips > bandDips + 24.0)
+                            ? std::max(chromeDips, slotMainDips - 2.0 * chromeInsetDips)
+                            : chromeDips;
+                        const double r = (shape == ElementShapeKind::Square && mode == LayoutMode::IndividualElements)
+                            ? 0.0
+                            : std::min({ chromeRadiusDips, chromeDips * 0.5, mainDips * 0.5 });
+                        wux::CornerRadius cr{ r, r, r, r };
+                        m_rollback.set_property(h, chromeCrossProp, PropertyValue::from(winrt::box_value(chromeDips)));
+                        m_rollback.set_property(h, chromeMainProp, PropertyValue::from(winrt::box_value(mainDips)));
+                        m_rollback.set_property(h, kPropHAlign, PropertyValue::from(centerH));
+                        m_rollback.set_property(h, kPropVAlign, PropertyValue::from(centerV));
+                        m_rollback.set_property(h, kPropBorderCornerRadius, PropertyValue::from(winrt::box_value(cr)));
+                    };
+
+                    auto fit_tray_chrome = [&](uint64_t h, const wux::FrameworkElement& fe, const ElementStyleParams& st) {
+                        const auto shape = static_cast<ElementShapeKind>(st.shape);
+                        m_rollback.set_property(h, kPropBorderThickness, PropertyValue::from(winrt::box_value(zeroThickness)));
+
+                        const auto obj = fe.try_as<wux::DependencyObject>();
+                        const double slotMainDips = obj ? find_ancestor_outer_main_dips(obj, true) : 0.0;
+                        const double trayMainDips = (slotMainDips > 2.0 * trayMainInsetDips + 4.0)
+                            ? std::max(8.0, slotMainDips - 2.0 * trayMainInsetDips)
+                            : 0.0;
+                        const double rBase = (shape == ElementShapeKind::Square && mode == LayoutMode::IndividualElements)
+                            ? 0.0
+                            : chromeRadiusDips;
+                        const double r = (trayMainDips > 0.0)
+                            ? std::min({ rBase, sysChromeDips * 0.5, trayMainDips * 0.5 })
+                            : std::min(rBase, sysChromeDips * 0.5);
+                        wux::CornerRadius cr{ r, r, r, r };
+                        m_rollback.set_property(h, chromeCrossProp, PropertyValue::from(winrt::box_value(sysChromeDips)));
+                        if (trayMainDips > 0.0) {
+                            m_rollback.set_property(h, chromeMainProp, PropertyValue::from(winrt::box_value(trayMainDips)));
+                        }
+                        m_rollback.set_property(h, kPropHAlign, PropertyValue::from(centerH));
+                        m_rollback.set_property(h, kPropVAlign, PropertyValue::from(centerV));
+                        m_rollback.set_property(h, kPropBorderCornerRadius, PropertyValue::from(winrt::box_value(cr)));
+                    };
+
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::AppButtonBackground)) {
+                        const auto obj = fe.try_as<wux::DependencyObject>();
+                        const bool isStartChild = obj && has_ancestor_by_name(obj, L"LaunchListButton");
+                        fit_app_chrome(h, fe, isStartChild ? cfg.baseLayout.startButton : cfg.baseLayout.appButtons, isStartChild);
+                    }
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::TrayButtonBackground)) {
+                        const auto obj = fe.try_as<wux::DependencyObject>();
+                        const bool isClockChild = obj && has_ancestor_by_name(obj, L"NotificationCenterButton");
+                        fit_tray_chrome(h, fe, isClockChild ? cfg.baseLayout.notificationArea : cfg.baseLayout.trayArea);
+                    }
+
+                    const bool isCircleApps = (mode == LayoutMode::IndividualElements) &&
+                        (static_cast<ElementShapeKind>(cfg.baseLayout.appButtons.shape) == ElementShapeKind::Circle);
+                    const int pipFromEdgePx = isCircleApps ? fitPlan.pipFromCirclePx : fitPlan.pipFromChromePx;
+                    const int fittedButtonPx = isCircleApps ? fitPlan.circlePx : fitPlan.chromePx;
+
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::RunningIndicator)) {
+                        int parentCrossPx = fitPlan.crossPx;
+                        try {
+                            if (auto pObj = wux::Media::VisualTreeHelper::GetParent(fe)) {
+                                if (auto pFe = pObj.try_as<wux::FrameworkElement>()) {
+                                    const double parentCrossDips = vertical ? pFe.ActualWidth() : pFe.ActualHeight();
+                                    if (parentCrossDips > 8.0) {
+                                        parentCrossPx = static_cast<int>(std::lround(parentCrossDips * dpiScale));
+                                    }
+                                }
+                            }
+                        } catch (...) {
+                        }
+                        const int marginPx = std::max(0, (parentCrossPx - fittedButtonPx) / 2 + pipFromEdgePx);
+                        const double edgeMarginDips = static_cast<double>(marginPx) / dpiScale;
+                        wux::Thickness pipMargin{ 1.0, 1.0, 1.0, 1.0 };
+                        switch (edge) {
+                            case TaskbarEdge::Left:   pipMargin = wux::Thickness{ edgeMarginDips, 1.0, 1.0, 1.0 }; break;
+                            case TaskbarEdge::Right:  pipMargin = wux::Thickness{ 1.0, 1.0, edgeMarginDips, 1.0 }; break;
+                            case TaskbarEdge::Top:    pipMargin = wux::Thickness{ 1.0, edgeMarginDips, 1.0, 1.0 }; break;
+                            case TaskbarEdge::Bottom: pipMargin = wux::Thickness{ 1.0, 1.0, 1.0, edgeMarginDips }; break;
+                        }
+                        m_rollback.set_property(h, kPropMargin, PropertyValue::from(winrt::box_value(pipMargin)));
+                    }
+                } else {
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::AppButtonBackground)) {
+                        (void)fe;
+                        m_rollback.rollback_element(h);
+                    }
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::TrayButtonBackground)) {
+                        (void)fe;
+                        m_rollback.rollback_element(h);
+                    }
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::RunningIndicator)) {
+                        (void)fe;
+                        m_rollback.rollback_element(h);
+                    }
+                    apply_element_corner_radius(get_role_elements(rolesMap, TaskbarNodeRole::AppButtonBackground), cfg.baseLayout.appButtons);
+                    apply_element_corner_radius(get_role_elements(rolesMap, TaskbarNodeRole::StartButton), cfg.baseLayout.startButton);
+                    apply_element_corner_radius(get_role_elements(rolesMap, TaskbarNodeRole::ControlCenterButton), cfg.baseLayout.trayArea);
+                    apply_element_corner_radius(get_role_elements(rolesMap, TaskbarNodeRole::NotificationCenterButton), cfg.baseLayout.notificationArea);
+                }
+
+                // [FITCHECK] lightweight geometry & VSM border check emitted on changes
+                if (mode != LayoutMode::Docked) {
+                    int viol = 0;
+                    int vsmBorderOverride = 0;
+                    std::string firstViolDiag;
+                    auto record_viol = [&](const char* what, int kind, const Box& b, const RoundlyShapeRect& s) {
+                        ++viol;
+                        if (firstViolDiag.empty()) {
+                            char buf[160]{};
+                            std::snprintf(
+                                buf, sizeof(buf),
+                                "%s(k=%d box=[%.0f,%.0f %.0fx%.0f] shp=[%.0f,%.0f %.0fx%.0f])",
+                                what, kind, b.x, b.y, b.w, b.h, s.x, s.y, s.w, s.h);
+                            firstViolDiag = buf;
+                        }
+                    };
+                    auto check_border_vsm = [&](TaskbarNodeRole role) {
+                        for (const auto& [h, fe] : get_role_elements(rolesMap, role)) {
+                            (void)h;
+                            if (auto b = fe.try_as<wux::Controls::Border>()) {
+                                const auto bt = b.BorderThickness();
+                                if (bt.Left > 0.01 || bt.Top > 0.01 || bt.Right > 0.01 || bt.Bottom > 0.01) {
+                                    ++vsmBorderOverride;
+                                }
+                            }
+                        }
+                    };
+                    check_border_vsm(TaskbarNodeRole::AppButtonBackground);
+                    check_border_vsm(TaskbarNodeRole::TrayButtonBackground);
+
+                    auto find_shape_for_box = [&](const Box& b) -> const RoundlyShapeRect* {
+                        const float cx = b.x + b.w * 0.5f;
+                        const float cy = b.y + b.h * 0.5f;
+                        const RoundlyShapeRect* best = nullptr;
+                        float bestDist = 1e30f;
+                        for (uint32_t si = 0; si < layoutFrame.shapeCount; ++si) {
+                            const auto& s = layoutFrame.shapes[si];
+                            const float scx = s.x + s.w * 0.5f;
+                            const float scy = s.y + s.h * 0.5f;
+                            const float d2 = (cx - scx) * (cx - scx) + (cy - scy) * (cy - scy);
+                            if (cx >= s.x - 4.0f && cx <= s.x + s.w + 4.0f &&
+                                cy >= s.y - 4.0f && cy <= s.y + s.h + 4.0f) {
+                                if (d2 < bestDist) {
+                                    bestDist = d2;
+                                    best = &s;
+                                }
+                            }
+                        }
+                        return best;
+                    };
+
+                    for (const auto& me : calcInput.elements) {
+                        if (me.chrome.valid()) {
+                            if (const auto* sh = find_shape_for_box(me.chrome)) {
+                                if (me.chrome.x < sh->x - 1.5f || me.chrome.y < sh->y - 1.5f ||
+                                    me.chrome.x + me.chrome.w > sh->x + sh->w + 1.5f ||
+                                    me.chrome.y + me.chrome.h > sh->y + sh->h + 1.5f) {
+                                    record_viol("ch", static_cast<int>(me.kind), me.chrome, *sh);
+                                }
+                            }
+                        }
+                        if (me.content.valid()) {
+                            if (const auto* sh = find_shape_for_box(me.content)) {
+                                if (me.content.x < sh->x - 1.0f || me.content.y < sh->y - 1.0f ||
+                                    me.content.x + me.content.w > sh->x + sh->w + 1.0f ||
+                                    me.content.y + me.content.h > sh->y + sh->h + 1.0f) {
+                                    record_viol("cnt", static_cast<int>(me.kind), me.content, *sh);
+                                }
+                            }
                         }
                     }
 
-                    m_rollback.set_child_visual(bgHandle, std::any(wuc::Visual(rootVis)));
-                }
-            }
+                    for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::RunningIndicator)) {
+                        (void)h;
+                        if (!is_effectively_visible(fe)) continue;
+                        const Box pb = measure_box_in_ref(fe);
+                        if (!pb.valid()) continue;
+                        if (const auto* sh = find_shape_for_box(pb)) {
+                            if (pb.x < sh->x - 1.0f || pb.y < sh->y - 1.0f ||
+                                pb.x + pb.w > sh->x + sh->w + 1.0f ||
+                                pb.y + pb.h > sh->y + sh->h + 1.0f) {
+                                record_viol("pip", -1, pb, *sh);
+                            }
+                        }
+                    }
 
-            // 6. Per-element CornerRadius styling
-            apply_element_corner_radius(TaskbarNodeRole::AppButtonBackground, cfg.baseLayout.appButtons);
-            apply_element_corner_radius(TaskbarNodeRole::StartButton, cfg.baseLayout.startButton);
-            apply_element_corner_radius(TaskbarNodeRole::ControlCenterButton, cfg.baseLayout.trayArea);
-            apply_element_corner_radius(TaskbarNodeRole::NotificationCenterButton, cfg.baseLayout.notificationArea);
+                    std::string fitKey =
+                        "m=" + std::to_string(static_cast<uint32_t>(mode)) +
+                        " n=" + std::to_string(layoutFrame.shapeCount) +
+                        " band=" + std::to_string(fitPlan.bandPx) +
+                        " ch=" + std::to_string(fitPlan.chromePx) +
+                        " cir=" + std::to_string(fitPlan.circlePx) +
+                        " mg=" + std::to_string(fitPlan.marginPx) +
+                        " viol=" + std::to_string(viol) +
+                        " vsm=" + std::to_string(vsmBorderOverride);
+                    auto itFit = m_lastFitcheckByMonitor.find(monitorKey);
+                    if (itFit == m_lastFitcheckByMonitor.end() || itFit->second != fitKey) {
+                        m_lastFitcheckByMonitor[monitorKey] = fitKey;
+                        std::string line = "[FITCHECK] mon=" + std::to_string(monitorKey) + " " + fitKey;
+                        if (!firstViolDiag.empty()) {
+                            line += " diag=" + firstViolDiag;
+                        }
+                        queue_tap_log(line);
+                    }
+                } else {
+                    m_lastFitcheckByMonitor.erase(monitorKey);
+                }
+
+                // 8. Queue updated RoundlyLayoutFrame per monitorKey if changed
+                bool changed = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_outboundMutex);
+                    auto lastIt = m_lastSentLayoutsByMonitor.find(layoutFrame.monitorIndex);
+                    if (lastIt == m_lastSentLayoutsByMonitor.end() ||
+                        std::memcmp(&lastIt->second, &layoutFrame, sizeof(RoundlyLayoutFrame)) != 0) {
+                        bool replaced = false;
+                        for (auto& queued : m_pendingLayoutFrames) {
+                            if (queued.monitorIndex == layoutFrame.monitorIndex) {
+                                queued = layoutFrame;
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) {
+                            if (m_pendingLayoutFrames.size() >= 16) m_pendingLayoutFrames.pop_front();
+                            m_pendingLayoutFrames.push_back(layoutFrame);
+                        }
+                        changed = true;
+                    }
+                }
+                if (changed && m_sendEvent) SetEvent(m_sendEvent);
+            }
 
             // 7. SystemTray.NotificationAreaOverflow flyout styling
-            apply_overflow_styling(cfg);
-
-            // 8. Queue updated RoundlyLayoutFrame for IPC delivery to daemon only if changed
-            bool changed = false;
-            {
-                std::lock_guard<std::mutex> lock(m_outboundMutex);
-                if (!m_hasLastSentLayout ||
-                    std::memcmp(&m_lastSentLayoutFrame, &layoutFrame, sizeof(RoundlyLayoutFrame)) != 0) {
-                    m_pendingLayoutFrame = layoutFrame;
-                    m_hasPendingLayoutFrame = true;
-                    changed = true;
-                }
-            }
-            if (changed && m_sendEvent) SetEvent(m_sendEvent);
+            apply_overflow_styling(cfg, animEnabled);
         } catch (...) {
         }
     }
 
-    void apply_element_corner_radius(TaskbarNodeRole role, const ElementStyleParams& style) noexcept {
+    void apply_element_corner_radius(
+        const std::vector<std::pair<uint64_t, wux::FrameworkElement>>& elements,
+        const ElementStyleParams& style) noexcept {
         try {
             const auto shape = static_cast<ElementShapeKind>(style.shape);
-            for (const auto& [h, fe] : get_all_elements(role)) {
+            for (const auto& [h, fe] : elements) {
                 const double minDim = std::min(fe.ActualWidth(), fe.ActualHeight());
                 double radius = style.cornerRadius;
                 if (shape == ElementShapeKind::Circle || shape == ElementShapeKind::Capsule) {
@@ -1222,10 +2144,11 @@ private:
         }
     }
 
-    void apply_overflow_styling(const RoundlyConfigSnapshot& cfg) noexcept {
+    void apply_overflow_styling(const RoundlyConfigSnapshot& cfg, bool animEnabled) noexcept {
         try {
             for (const auto& [h, fe] : get_all_elements(TaskbarNodeRole::OverflowBackgroundBorder)) {
                 if (cfg.baseLayout.styleTrayOverflow == 0) {
+                    cleanup_persistent_tree_for_handle(h);
                     m_rollback.rollback_element(h);
                     continue;
                 }
@@ -1239,34 +2162,31 @@ private:
                 if (w > 1.0f && hDips > 1.0f) {
                     auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(fe);
                     auto compositor = vis.Compositor();
-                    auto container = compositor.CreateContainerVisual();
-                    container.Size(wfn::float2{ w, hDips });
-
-                    std::vector<SquircleRect> clipRects = {
-                        SquircleRect{ 0.0f, 0.0f, w, hDips, radius, cfg.baseLayout.squircleExp }
-                    };
-                    if (auto clip = create_squircle_geometric_clip(compositor, clipRects)) {
-                        container.Clip(clip);
-                    }
-
-                    auto backdrop = compositor.CreateSpriteVisual();
-                    backdrop.Size(wfn::float2{ w, hDips });
-                    backdrop.Brush(compositor.CreateHostBackdropBrush());
-                    container.Children().InsertAtTop(backdrop);
-
-                    if (cfg.baseMaterial.tintOpacity > 0.001f) {
-                        auto tint = compositor.CreateSpriteVisual();
-                        tint.Size(wfn::float2{ w, hDips });
-                        tint.Brush(compositor.CreateColorBrush(winrt::Windows::UI::Color{
+                    PersistentTreeSlot& slot = m_persistentTrees[h];
+                    if (slot.tree.ensure_initialized(compositor)) {
+                        if (!slot.childVisualAttached) {
+                            m_rollback.set_child_visual(h, std::any(wuc::Visual(slot.tree.root_visual())));
+                            slot.childVisualAttached = true;
+                        }
+                        VisualUpdateParams vp{};
+                        vp.widthDips = w;
+                        vp.heightDips = hDips;
+                        vp.useExternalSurface = false;
+                        vp.materialKind = static_cast<MaterialKind>(cfg.baseMaterial.material);
+                        vp.tintColor = winrt::Windows::UI::Color{
                             float_to_byte(cfg.baseMaterial.tintOpacity),
                             float_to_byte(cfg.baseMaterial.tintR),
                             float_to_byte(cfg.baseMaterial.tintG),
                             float_to_byte(cfg.baseMaterial.tintB)
-                        }));
-                        container.Children().InsertAtTop(tint);
+                        };
+                        vp.tintOpacity = cfg.baseMaterial.tintOpacity;
+                        vp.specularIntensity = cfg.baseMaterial.specularIntensity;
+                        vp.clipEnabled = true;
+                        vp.clipRects = { SquircleRect{ 0.0f, 0.0f, w, hDips, radius, cfg.baseLayout.squircleExp } };
+                        vp.animationsEnabled = animEnabled;
+                        vp.hoverEligible = false;
+                        slot.tree.update(vp);
                     }
-
-                    m_rollback.set_child_visual(h, std::any(wuc::Visual(container)));
                 }
             }
         } catch (...) {
@@ -1284,9 +2204,15 @@ private:
             HANDLE ovEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!ovEvent) return;
 
+            std::wstring tapPipeName;
+            {
+                std::lock_guard<std::mutex> lock(m_comMutex);
+                tapPipeName = m_tapPipeName.empty() ? std::wstring(roundly::kTapPipeName) : m_tapPipeName;
+            }
+
             auto make_pipe = [&]() -> HANDLE {
                 return CreateNamedPipeW(
-                    roundly::kTapPipeName,
+                    tapPipeName.c_str(),
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
@@ -1391,33 +2317,41 @@ private:
             HANDLE waitHandles[2] = { m_stopEvent, m_sendEvent };
             while (!m_stopping.load(std::memory_order_acquire)) {
                 bool sendHb = false;
-                std::optional<RoundlyLayoutFrame> toSend;
+                std::vector<RoundlyLayoutFrame> toSendLayouts;
                 std::optional<RoundlyRoleHealthPayload> toSendHealth;
-                std::string logBatch;
+                std::vector<std::string> logChunks;
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
                     if (m_sendHeartbeat) {
                         sendHb = true;
                         m_sendHeartbeat = false;
                     }
-                    if (m_hasPendingLayoutFrame) {
-                        toSend = m_pendingLayoutFrame;
-                        m_hasPendingLayoutFrame = false;
+                    while (!m_pendingLayoutFrames.empty()) {
+                        toSendLayouts.push_back(m_pendingLayoutFrames.front());
+                        m_pendingLayoutFrames.pop_front();
                     }
                     if (m_hasPendingRoleHealth) {
                         toSendHealth = m_pendingRoleHealth;
                         m_hasPendingRoleHealth = false;
                     }
                     if (!m_logQueue.empty()) {
+                        std::string cur;
                         for (const auto& entry : m_logQueue) {
-                            if (!logBatch.empty()) logBatch.push_back('\n');
-                            logBatch += entry;
+                            if (!cur.empty() && cur.size() + 1 + entry.size() > 16384u) {
+                                logChunks.push_back(std::move(cur));
+                                cur.clear();
+                            }
+                            if (!cur.empty()) cur.push_back('\n');
+                            cur += entry;
+                        }
+                        if (!cur.empty()) {
+                            logChunks.push_back(std::move(cur));
                         }
                         m_logQueue.clear();
                     }
                 }
 
-                if (!sendHb && !toSend.has_value() && !toSendHealth.has_value() && logBatch.empty()) {
+                if (!sendHb && toSendLayouts.empty() && !toSendHealth.has_value() && logChunks.empty()) {
                     DWORD wr = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
                     if (wr == WAIT_OBJECT_0) break;
                     continue;
@@ -1436,19 +2370,20 @@ private:
                 if (toSendHealth.has_value()) {
                     send_one_daemon_request(pipeName, RoundlyIpcMsgType::RoleHealth, &(*toSendHealth), sizeof(RoundlyRoleHealthPayload));
                 }
-                if (toSend.has_value()) {
-                    if (send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &(*toSend), sizeof(RoundlyLayoutFrame))) {
+                for (const auto& frame : toSendLayouts) {
+                    if (send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(RoundlyLayoutFrame))) {
                         std::lock_guard<std::mutex> lock(m_outboundMutex);
-                        m_lastSentLayoutFrame = *toSend;
-                        m_hasLastSentLayout = true;
+                        m_lastSentLayoutsByMonitor[frame.monitorIndex] = frame;
                     }
                 }
-                if (!logBatch.empty() && logBatch.size() <= 32768u) {
-                    send_one_daemon_request(
-                        pipeName,
-                        RoundlyIpcMsgType::LogBatch,
-                        logBatch.data(),
-                        static_cast<uint32_t>(logBatch.size()));
+                for (const auto& logBatch : logChunks) {
+                    if (!logBatch.empty() && logBatch.size() <= 32768u) {
+                        send_one_daemon_request(
+                            pipeName,
+                            RoundlyIpcMsgType::LogBatch,
+                            logBatch.data(),
+                            static_cast<uint32_t>(logBatch.size()));
+                    }
                 }
             }
         } catch (...) {
@@ -1477,15 +2412,11 @@ private:
                         std::lock_guard<std::mutex> lock(m_configMutex);
                         m_config.enabled = 0;
                     }
-                    ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
-                    {
-                        std::lock_guard<std::mutex> tlock(m_timerMutex);
-                        m_stopping.store(true, std::memory_order_release);
-                    }
                     clear_daemon_watcher();
-                    if (m_stopEvent) SetEvent(m_stopEvent);
-                    if (m_sendEvent) SetEvent(m_sendEvent);
-                    dispatch_to_ui([this]() {
+                    auto uiDone = std::shared_ptr<void>(
+                        CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                        [](HANDLE h) noexcept { if (h) CloseHandle(h); });
+                    const bool queued = dispatch_to_ui([this, uiDone]() {
                         perform_ui_teardown_on_current_thread();
                         winrt::com_ptr<IVisualTreeService3> localVts;
                         {
@@ -1496,7 +2427,18 @@ private:
                         if (localVts && !m_unadvised.exchange(true, std::memory_order_acq_rel)) {
                             localVts->UnadviseVisualTreeChange(this);
                         }
+                        if (uiDone) SetEvent(uiDone.get());
                     }, true);
+                    if (queued && uiDone) {
+                        WaitForSingleObject(uiDone.get(), 1000);
+                    }
+                    ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                    {
+                        std::lock_guard<std::mutex> tlock(m_timerMutex);
+                        m_stopping.store(true, std::memory_order_release);
+                    }
+                    if (m_stopEvent) SetEvent(m_stopEvent);
+                    if (m_sendEvent) SetEvent(m_sendEvent);
                     break;
                 }
 
@@ -1564,10 +2506,11 @@ private:
                             GetHandleInformation(candidate, &handleFlags) != FALSE) {
                             {
                                 std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                                if (m_pendingSurfaceHandle) {
-                                    CloseHandle(m_pendingSurfaceHandle);
+                                auto it = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
+                                if (it != m_pendingSurfacesByMonitor.end() && it->second) {
+                                    CloseHandle(it->second);
                                 }
-                                m_pendingSurfaceHandle = candidate;
+                                m_pendingSurfacesByMonitor.insert_or_assign(stp.monitorIndex, candidate);
                             }
                             dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
@@ -1636,6 +2579,7 @@ private:
     winrt::Windows::UI::Core::CoreDispatcher m_coreDisp{ nullptr };
     winrt::Windows::System::DispatcherQueue m_dq{ nullptr };
     std::wstring m_daemonPipeName = roundly::kDaemonPipeName;
+    std::wstring m_tapPipeName = roundly::kTapPipeName;
 
     std::mutex m_subclassMutex;
     std::unordered_set<HWND> m_subclassedHwnds;
@@ -1646,28 +2590,64 @@ private:
 
     std::mutex m_treeMutex;
     XamlTreeIndex m_treeIndex;
+    std::unordered_map<uint64_t, HWND> m_rootToHwnd;
     RoundlySelectorProfile m_selectorProfile = SelectorEngine::make_builtin_default_profile();
     std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>> m_roleHandles;
     std::unordered_map<uint64_t, TaskbarNodeRole> m_handleRole;
     std::unordered_map<uint64_t, wux::DependencyObject> m_liveObjects;
     std::atomic<bool> m_loggedObserveHold{ false };
+    std::atomic<bool> m_loggedVisualDump{ false };
+    std::atomic<bool> m_loggedT1Caps{ false };
 
     XamlPropertyRollbackBackend m_xamlBackend;
     PropertyRollbackJournal m_rollback;
+
+    struct PersistentTreeSlot {
+        PersistentGlassVisualTree tree;
+        bool childVisualAttached = false;
+        bool isHovered = false;
+        bool usingFallbackPointer = false;
+        bool hoverEligible = false;
+        bool lastAnimEnabled = true;
+        float lastSpecular = 0.0f;
+        uint64_t hoverHostHandle = 0;
+        wuc::CompositionPropertySet pointerPropSet{ nullptr };
+        winrt::weak_ref<wux::UIElement> hoverHost;
+        winrt::event_token enteredToken{};
+        winrt::event_token exitedToken{};
+        winrt::event_token movedToken{};
+
+        void detach_hover_events() noexcept {
+            try {
+                if (auto el = hoverHost.get()) {
+                    if (enteredToken.value != 0) el.PointerEntered(enteredToken);
+                    if (exitedToken.value != 0) el.PointerExited(exitedToken);
+                    if (movedToken.value != 0) el.PointerMoved(movedToken);
+                }
+            } catch (...) {
+            }
+            enteredToken = {};
+            exitedToken = {};
+            movedToken = {};
+            hoverHost = nullptr;
+            pointerPropSet = nullptr;
+            usingFallbackPointer = false;
+        }
+    };
+    std::unordered_map<uint64_t, PersistentTreeSlot> m_persistentTrees;
 
     std::mutex m_configMutex;
     RoundlyConfigSnapshot m_config{};
 
     std::mutex m_surfaceMutex;
-    HANDLE m_pendingSurfaceHandle = nullptr;
-    wuc::ICompositionSurface m_boundExternalSurface{ nullptr };
+    std::unordered_map<uint32_t, HANDLE> m_pendingSurfacesByMonitor;
+    std::unordered_map<uint32_t, wuc::ICompositionSurface> m_boundSurfacesByMonitor;
 
     std::mutex m_outboundMutex;
     bool m_sendHeartbeat = false;
-    RoundlyLayoutFrame m_pendingLayoutFrame{};
-    bool m_hasPendingLayoutFrame = false;
-    RoundlyLayoutFrame m_lastSentLayoutFrame{};
-    bool m_hasLastSentLayout = false;
+    std::deque<RoundlyLayoutFrame> m_pendingLayoutFrames;
+    std::unordered_map<uint32_t, RoundlyLayoutFrame> m_lastSentLayoutsByMonitor;
+    std::unordered_map<uint32_t, std::string> m_lastFitcheckByMonitor;
     RoundlyRoleHealthPayload m_pendingRoleHealth{};
     bool m_hasPendingRoleHealth = false;
     bool m_hasReportedRoleHealth = false;

@@ -67,7 +67,7 @@ public static class StartupRegistrationService
                     {
                         if (state == StartupTaskState.DisabledByUser)
                         {
-                            return (false, "Автозапуск отключён пользователем в параметрах Windows (Диспетчер задач -> Автозагрузка).");
+                            return (false, StringsService.Get("Startup_DisabledInSettings"));
                         }
                         state = await task.RequestEnableAsync();
                     }
@@ -75,12 +75,12 @@ public static class StartupRegistrationService
                     return state switch
                     {
                         StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy =>
-                            (true, "Автозапуск службы Roundly через MSIX StartupTask включён."),
+                            (true, StringsService.Get("Startup_MsixEnabled")),
                         StartupTaskState.DisabledByUser =>
-                            (false, "Автозапуск отклонён в параметрах Windows."),
+                            (false, StringsService.Get("Startup_DeclinedInWindows")),
                         StartupTaskState.DisabledByPolicy =>
-                            (false, "Автозапуск запрещён групповой политикой."),
-                        _ => (false, $"Не удалось включить автозапуск ({state}).")
+                            (false, StringsService.Get("Startup_BlockedByPolicy")),
+                        _ => (false, StringsService.Format("Startup_EnableFailedFormat", state))
                     };
                 }
                 else
@@ -91,14 +91,14 @@ public static class StartupRegistrationService
                     }
                     else if (task.State == StartupTaskState.EnabledByPolicy)
                     {
-                        return (false, "Автозапуск закреплён групповой политикой.");
+                        return (false, StringsService.Get("Startup_PinnedByPolicy"));
                     }
-                    return (true, "Автозапуск MSIX StartupTask отключён.");
+                    return (true, StringsService.Get("Startup_MsixDisabled"));
                 }
             }
             catch (Exception ex)
             {
-                return (false, $"Ошибка MSIX StartupTask: {ex.Message}");
+                return (false, StringsService.Format("Startup_MsixErrorFormat", ex.Message));
             }
         }
 
@@ -114,14 +114,14 @@ public static class StartupRegistrationService
 
             if (key == null)
             {
-                return (false, "Не удалось открыть ветку реестра автозапуска HKCU.");
+                return (false, StringsService.Get("Startup_HkcuOpenFailed"));
             }
 
             if (enable)
             {
                 string daemonPath = ResolveDaemonExecutablePath();
                 key.SetValue(ValueName, $"\"{daemonPath}\"");
-                return (true, $"Автозапуск включён ({daemonPath}).");
+                return (true, StringsService.Format("Startup_EnabledPathFormat", daemonPath));
             }
             else
             {
@@ -129,12 +129,12 @@ public static class StartupRegistrationService
                 {
                     key.DeleteValue(ValueName, throwOnMissingValue: false);
                 }
-                return (true, "Автозапуск с Windows отключён.");
+                return (true, StringsService.Get("Startup_Disabled"));
             }
         }
         catch (Exception ex)
         {
-            return (false, $"Ошибка изменения автозапуска: {ex.Message}");
+            return (false, StringsService.Format("Startup_ErrorFormat", ex.Message));
         }
     }
 

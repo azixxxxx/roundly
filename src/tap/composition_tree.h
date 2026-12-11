@@ -1,0 +1,169 @@
+#pragma once
+
+#include <Unknwn.h>
+#include <Windows.h>
+
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Composition.h>
+
+#include "roundly_types.h"
+#include "squircle_geometry.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace roundly::tap {
+
+inline constexpr uint32_t kT1CapEffectBrush = 1u << 0;
+inline constexpr uint32_t kT1CapRimShapes   = 1u << 1;
+inline constexpr uint32_t kT1CapShadowMask  = 1u << 2;
+
+// Queries SPI_GETCLIENTAREAANIMATION (returns true on API failure so default UX stays smooth).
+bool query_system_animations_enabled() noexcept;
+
+// Queries GetSystemPowerStatus()->SystemStatusFlag != 0 (true when Windows Battery Saver is active).
+bool query_battery_saver_active() noexcept;
+
+// Implicit animations are enabled only when OS animations are on AND Battery Saver is off.
+inline bool should_enable_implicit_animations(bool systemAnimationsEnabled, bool batterySaverActive) noexcept {
+    return systemAnimationsEnabled && !batterySaverActive;
+}
+
+// Compares two squircle clip vectors with floating-point tolerance to avoid redundant PathGeometry rebuilds.
+bool squircle_rects_approx_equal(
+    const std::vector<SquircleRect>& a,
+    const std::vector<SquircleRect>& b,
+    float eps = 0.05f) noexcept;
+
+struct VisualUpdateParams {
+    float widthDips = 0.0f;
+    float heightDips = 0.0f;
+    float dpiScale = 1.0f;
+    bool useExternalSurface = false;
+    winrt::Windows::UI::Composition::ICompositionSurface externalSurface{ nullptr };
+    MaterialKind materialKind = MaterialKind::LiquidGlassIos26;
+    winrt::Windows::UI::Color tintColor{ 0, 255, 255, 255 };
+    float tintOpacity = 0.0f;
+    float rimDarkening = 0.0f;
+    float specularIntensity = 0.5f;
+    float fresnel = 0.85f;
+    float lightDirX = -0.6f;
+    float lightDirY = -0.8f;
+    bool clipEnabled = false;
+    bool disableShadow = false;
+    std::vector<SquircleRect> clipRects;
+    bool animationsEnabled = true;
+    bool hoverEligible = false;
+};
+
+// Reusable Windows.UI.Composition visual hierarchy for one taskbar or overflow host element (fixes D4).
+// Uses non-clipping m_root so outer AA vector rims (ShapeVisual) and inverse-clipped DropShadow never slice glass corners.
+class PersistentGlassVisualTree {
+public:
+    PersistentGlassVisualTree() = default;
+    ~PersistentGlassVisualTree() { reset(); }
+
+    PersistentGlassVisualTree(const PersistentGlassVisualTree&) = delete;
+    PersistentGlassVisualTree& operator=(const PersistentGlassVisualTree&) = delete;
+
+    // Creates the non-clipping ContainerVisual + shadow/glass/rim hierarchy once for `compositor`.
+    bool ensure_initialized(const winrt::Windows::UI::Composition::Compositor& compositor) noexcept;
+
+    // Updates dimensions, surface/backdrop/effect brushes, clip geometry, vector rims, shadow, and animations in-place.
+    void update(const VisualUpdateParams& params) noexcept;
+
+    // Enables or disables the compositor-side radial hover specular sheen driven by `pointerProps`.
+    void set_hover_active(
+        bool hovered,
+        const winrt::Windows::UI::Composition::CompositionPropertySet& pointerProps,
+        float specularIntensity,
+        bool animationsEnabled) noexcept;
+
+    void reset() noexcept;
+
+    winrt::Windows::UI::Composition::ContainerVisual root_visual() const noexcept { return m_root; }
+    winrt::Windows::UI::Composition::ContainerVisual glass_visual() const noexcept { return m_glass; }
+    winrt::Windows::UI::Composition::SpriteVisual shadow_visual() const noexcept { return m_shadowSprite; }
+    winrt::Windows::UI::Composition::ShapeVisual rim_visual() const noexcept { return m_rimVisual; }
+    winrt::Windows::UI::Composition::SpriteVisual external_visual() const noexcept { return m_externalSprite; }
+    winrt::Windows::UI::Composition::SpriteVisual backdrop_visual() const noexcept { return m_backdropSprite; }
+    winrt::Windows::UI::Composition::SpriteVisual tint_visual() const noexcept { return m_tintSprite; }
+    winrt::Windows::UI::Composition::SpriteVisual highlight_visual() const noexcept { return m_highlightSprite; }
+    winrt::Windows::UI::Composition::ShapeVisual body_visual() const noexcept { return m_bodyVisual; }
+
+    uint32_t creation_count() const noexcept { return m_creationCount; }
+    uint32_t clip_update_count() const noexcept { return m_clipUpdateCount; }
+    uint32_t body_shape_count() const noexcept {
+        return m_bodyVisual ? static_cast<uint32_t>(m_bodyVisual.Shapes().Size()) : 0u;
+    }
+    uint32_t capabilities_mask() const noexcept { return m_capabilitiesMask; }
+    bool animations_enabled() const noexcept { return m_animationsApplied; }
+    bool is_hovered() const noexcept { return m_isHovered; }
+
+private:
+    void apply_implicit_animations(bool enable) noexcept;
+    void try_init_effect_brush() noexcept;
+    void rebuild_geometry_and_rims(const VisualUpdateParams& params);
+
+    winrt::Windows::UI::Composition::Compositor m_compositor{ nullptr };
+    winrt::Windows::UI::Composition::ContainerVisual m_root{ nullptr };
+    winrt::Windows::UI::Composition::ContainerVisual m_glass{ nullptr };
+
+    winrt::Windows::UI::Composition::SpriteVisual m_shadowSprite{ nullptr };
+    winrt::Windows::UI::Composition::DropShadow m_dropShadow{ nullptr };
+    winrt::Windows::UI::Composition::ShapeVisual m_maskShapes{ nullptr };
+    winrt::Windows::UI::Composition::CompositionVisualSurface m_maskSurface{ nullptr };
+    winrt::Windows::UI::Composition::CompositionSurfaceBrush m_maskSurfaceBrush{ nullptr };
+    winrt::Windows::UI::Composition::CompositionColorBrush m_maskFillBrush{ nullptr };
+    winrt::Windows::UI::Composition::CompositionPathGeometry m_shadowInvGeo{ nullptr };
+    winrt::Windows::UI::Composition::CompositionGeometricClip m_shadowInvClip{ nullptr };
+
+    winrt::Windows::UI::Composition::SpriteVisual m_externalSprite{ nullptr };
+    winrt::Windows::UI::Composition::CompositionSurfaceBrush m_externalBrush{ nullptr };
+    void* m_lastExternalSurfaceAbi = nullptr;
+
+    winrt::Windows::UI::Composition::SpriteVisual m_backdropSprite{ nullptr };
+    winrt::Windows::UI::Composition::CompositionBackdropBrush m_hostBackdropBrush{ nullptr };
+    winrt::Windows::UI::Composition::CompositionEffectFactory m_effectFactory{ nullptr };
+    winrt::Windows::UI::Composition::CompositionEffectBrush m_effectBrush{ nullptr };
+
+    winrt::Windows::UI::Composition::SpriteVisual m_tintSprite{ nullptr };
+    winrt::Windows::UI::Composition::CompositionColorBrush m_tintBrush{ nullptr };
+
+    winrt::Windows::UI::Composition::ShapeVisual m_bodyVisual{ nullptr };
+    float m_lastBodySpecular = -1.0f;
+    float m_lastBodyLightX = -99.0f;
+    float m_lastBodyLightY = -99.0f;
+
+    winrt::Windows::UI::Composition::SpriteVisual m_highlightSprite{ nullptr };
+    winrt::Windows::UI::Composition::CompositionRadialGradientBrush m_highlightBrush{ nullptr };
+    winrt::Windows::UI::Composition::ExpressionAnimation m_hoverOffsetExpr{ nullptr };
+
+    winrt::Windows::UI::Composition::ShapeVisual m_rimVisual{ nullptr };
+    winrt::Windows::UI::Composition::CompositionColorBrush m_outerFrameBrush{ nullptr };
+
+    winrt::Windows::UI::Composition::CompositionPathGeometry m_clipPathGeo{ nullptr };
+    winrt::Windows::UI::Composition::CompositionGeometricClip m_clip{ nullptr };
+    bool m_clipAttached = false;
+    bool m_lastShadowVisible = false;
+    std::vector<SquircleRect> m_lastClipRects;
+    float m_lastGeoWidth = 0.0f;
+    float m_lastGeoHeight = 0.0f;
+
+    winrt::Windows::UI::Composition::ImplicitAnimationCollection m_implicitAnims{ nullptr };
+    bool m_hasAppliedAnimationsState = false;
+    bool m_animationsApplied = false;
+
+    float m_widthDips = 0.0f;
+    float m_heightDips = 0.0f;
+    bool m_isHovered = false;
+    uint32_t m_creationCount = 0;
+    uint32_t m_clipUpdateCount = 0;
+    uint32_t m_capabilitiesMask = 0;
+};
+
+} // namespace roundly::tap

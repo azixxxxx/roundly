@@ -46,13 +46,15 @@ bool detect_live_wallpaper() noexcept;
 StateSignals collect_current_state_signals(bool batterySaverActive) noexcept;
 
 // Strictly event-driven monitor:
-// - SetWinEventHook (NO EVENT_OBJECT_LOCATIONCHANGE, zero timer polling)
+// - Targeted top-level SetWinEventHook (NO EVENT_OBJECT_LOCATIONCHANGE / SHOW / HIDE / DESTROY storm)
+// - RegisterShellHookWindow for top-level window lifecycle notifications
 // - RegisterPowerSettingNotification (GUID_POWER_SAVING_STATUS)
 // - TaskbarCreated message support
 class EventDrivenStateMonitor {
 public:
     using StateCallback = std::function<void(const StateSignals&, DynamicStateId)>;
     using TaskbarCreatedCallback = std::function<void()>;
+    using WallpaperChangedCallback = std::function<void()>;
 
     EventDrivenStateMonitor() = default;
     ~EventDrivenStateMonitor();
@@ -60,7 +62,11 @@ public:
     EventDrivenStateMonitor(const EventDrivenStateMonitor&) = delete;
     EventDrivenStateMonitor& operator=(const EventDrivenStateMonitor&) = delete;
 
-    bool start(HWND hostHwnd, StateCallback onStateChanged, TaskbarCreatedCallback onTaskbarCreated = nullptr);
+    bool start(
+        HWND hostHwnd,
+        StateCallback onStateChanged,
+        TaskbarCreatedCallback onTaskbarCreated = nullptr,
+        WallpaperChangedCallback onWallpaperChanged = nullptr);
     void stop();
 
     // Forward host window messages here from WndProc. Returns true if handled.
@@ -88,6 +94,8 @@ private:
 
     HWND hostHwnd_ = nullptr;
     UINT taskbarCreatedMsg_ = 0;
+    UINT shellHookMsg_ = 0;
+    bool shellHookRegistered_ = false;
     HPOWERNOTIFY powerNotify_ = nullptr;
     std::vector<HWINEVENTHOOK> hooks_;
 
@@ -100,6 +108,7 @@ private:
 
     StateCallback onStateChanged_;
     TaskbarCreatedCallback onTaskbarCreated_;
+    WallpaperChangedCallback onWallpaperChanged_;
 
     static EventDrivenStateMonitor* activeInstance_;
 };

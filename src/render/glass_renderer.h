@@ -45,14 +45,28 @@ struct alignas(16) GlassParamsGpu {
     int32_t aeroReflections;
     float backdropUvRect[4];
     float backdropBgColor[4];
+    float prevBackdropUvRect[4];
+    float crossfadeParams[4];
+    float shadowParams[4];
 };
-static_assert(sizeof(GlassParamsGpu) == 128, "GlassParamsGpu size mismatch");
+static_assert(sizeof(GlassParamsGpu) == 176, "GlassParamsGpu size mismatch");
 
 enum class RenderTargetMode : uint32_t {
     None = 0,
     CompositionSwapChain = 1,
     SurfaceHandleSwapChain = 2,
     OffscreenTexture = 3
+};
+
+struct AutoTierInput {
+    RenderTier preferredTier = RenderTier::Auto;
+    RenderTier forcedTier = RenderTier::Auto;
+    bool isSoftwareAdapter = false;
+    bool liveWallpaperDetected = false;
+    bool batterySaverActive = false;
+    double startupBenchAvgMs = 0.0;
+    uint32_t activeMonitorCount = 1;
+    double maxBudgetPerMonitorMs = 2.0;
 };
 
 class GlassRenderer {
@@ -74,6 +88,27 @@ public:
     // Initializes D3D11 device + shaders + buffers + swapchain bound to a cross-process DComp surface handle.
     HRESULT InitializeForSurfaceHandle(HANDLE dcompSurfaceHandle, uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
 
+    // Initializes a pipeline sharing an existing D3D11 device/context (for multi-monitor N pipelines in 1 worker).
+    HRESULT InitializeWithSharedDevice(
+        IDXGIAdapter1* adapter,
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        const std::wstring& adapterName,
+        HANDLE dcompSurfaceHandle,
+        uint32_t widthPx,
+        uint32_t heightPx,
+        bool forceEmbeddedShader = false);
+
+    // Initializes an offscreen pipeline sharing an existing D3D11 device/context (used in tests).
+    HRESULT InitializeOffscreenWithSharedDevice(
+        IDXGIAdapter1* adapter,
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        const std::wstring& adapterName,
+        uint32_t widthPx,
+        uint32_t heightPx,
+        bool forceEmbeddedShader = false);
+
     // Initializes D3D11 device + shaders + buffers + offscreen BGRA8 render target (for tests/headless).
     HRESULT InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
 
@@ -89,12 +124,19 @@ public:
 
     // Backdrop management
     HRESULT LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge);
+    HRESULT LoadDesktopWallpaperStripForRect(const RECT& monRect, TaskbarEdge edge, uint32_t blurMarginPx = 48u);
     HRESULT LoadSyntheticBackdrop();
     void SetCustomBackdrop(
         ID3D11ShaderResourceView* srv,
         const UvRect& uvRect,
         COLORREF bgColor,
         bool isTiled);
+    void SetCrossfadeBackdrop(
+        ID3D11ShaderResourceView* prevSrv,
+        const UvRect& prevUv,
+        bool prevTiled,
+        float alpha);
+    void ClearCrossfade();
 
     // Renders a single frame and presents (if backed by a swapchain).
     // If outGpuMs is non-null, writes the measured GPU render time in milliseconds.
@@ -127,6 +169,13 @@ public:
     static bool IsDeviceLostHr(HRESULT hr) noexcept;
     bool IsDeviceLost() const noexcept { return m_deviceLost; }
     HRESULT DeviceRemovedReason() const noexcept { return m_deviceRemovedReason; }
+    bool IsSoftwareAdapter() const noexcept { return m_isSoftwareAdapter; }
+
+    // Runs 1 warmup + `frameCount` (default 3) synchronous 24-SDF frames at startup to gauge GPU cost.
+    HRESULT RunStartupMiniBenchmark(uint32_t frameCount, double& outAvgGpuMs);
+
+    // Evaluates active RenderTier policy (WARP / >2.0 ms / live wallpaper / Battery Saver -> T1_CompositionLive).
+    static RenderTier EvaluateAutoTierPolicy(const AutoTierInput& in) noexcept;
 
     // Builds preview shapes matching a RoundlyConfigSnapshot layout mode.
     static void BuildPreviewShapes(
@@ -175,11 +224,17 @@ private:
     winrt::com_ptr<ID3D11ShaderResourceView> m_shapeSrv;
     winrt::com_ptr<ID3D11SamplerState> m_sampler;
 
+    bool m_ownsDevice = true;
     BakedWallpaper m_wallpaper;
     winrt::com_ptr<ID3D11ShaderResourceView> m_activeBackdropSrv;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_activeBlurredSrv;
     UvRect m_backdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     COLORREF m_backdropBgColor = RGB(18, 22, 30);
     bool m_backdropTiled = false;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_prevBackdropSrv;
+    UvRect m_prevBackdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    bool m_prevBackdropTiled = false;
+    float m_crossfadeAlpha = 1.0f;
 
     GlassMaterialParams m_material = make_material_ios26();
     std::vector<GlassShapeGpu> m_shapesGpu;
@@ -189,6 +244,7 @@ private:
 
     float m_cursorX = 0.0f;
     float m_cursorY = 0.0f;
+    uint32_t m_dpi = 96u;
     uint64_t m_frameCounter = 0;
     uint64_t m_startTickMs = 0;
 
@@ -198,6 +254,7 @@ private:
     bool m_syncGpuQueries = false;
     bool m_deviceLost = false;
     HRESULT m_deviceRemovedReason = S_OK;
+    bool m_isSoftwareAdapter = false;
 };
 
 } // namespace roundly::render

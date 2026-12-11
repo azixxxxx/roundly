@@ -1,4 +1,5 @@
 #include "tray_icon.h"
+#include "resource.h"
 
 #include <shellapi.h>
 
@@ -13,16 +14,61 @@ namespace {
 
 constexpr UINT kTrayIconUid = 0x524E4459u; // "RNDY"
 
-constexpr std::array<const wchar_t*, 8> kPresetLabels = {
+constexpr std::array<UINT, 8> kPresetResourceIds = {
+    IDS_PRESET_0,
+    IDS_PRESET_1,
+    IDS_PRESET_2,
+    IDS_PRESET_3,
+    IDS_PRESET_4,
+    IDS_PRESET_5,
+    IDS_PRESET_6,
+    IDS_PRESET_7
+};
+
+constexpr std::array<const wchar_t*, 8> kPresetFallbacks = {
     L"iOS 26 Liquid Glass",
     L"iOS 27 Liquid Glass",
     L"Windows 7 Aero Glass",
     L"ChromeOS Pill",
     L"Linux Islands",
     L"Linux Floating Circles",
-    L"Прозрачная (Clear Minimal)",
+    L"Clear Minimal",
     L"Fluent Acrylic"
 };
+
+bool try_read_string_resource(HMODULE hMod, UINT stringId, LANGID langId, std::wstring& out) {
+    if (!hMod) {
+        hMod = GetModuleHandleW(nullptr);
+    }
+    if (!hMod) return false;
+
+    const UINT blockId = (stringId / 16u) + 1u;
+    HRSRC hRes = FindResourceExW(hMod, RT_STRING, MAKEINTRESOURCEW(blockId), langId);
+    if (!hRes) return false;
+
+    HGLOBAL hMem = LoadResource(hMod, hRes);
+    if (!hMem) return false;
+
+    const DWORD byteSize = SizeofResource(hMod, hRes);
+    const wchar_t* ptr = static_cast<const wchar_t*>(LockResource(hMem));
+    if (!ptr || byteSize < sizeof(wchar_t)) return false;
+
+    const wchar_t* end = ptr + (byteSize / sizeof(wchar_t));
+    const UINT indexInBlock = stringId & 15u;
+    for (UINT i = 0; i < 16u && ptr < end; ++i) {
+        const WORD len = static_cast<WORD>(*ptr++);
+        if (ptr + len > end) break;
+        if (i == indexInBlock) {
+            if (len > 0) {
+                out.assign(ptr, len);
+                return true;
+            }
+            return false;
+        }
+        ptr += len;
+    }
+    return false;
+}
 
 bool file_exists_tray(const std::wstring& path) {
     DWORD attrs = GetFileAttributesW(path.c_str());
@@ -249,31 +295,40 @@ void TrayIcon::show_context_menu() {
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
-    AppendMenuW(hMenu, MF_STRING, kCmdOpenSettings, L"Открыть настройки");
+    const std::wstring openText = load_daemon_string(IDS_MENU_OPEN_SETTINGS, L"Open Settings");
+    AppendMenuW(hMenu, MF_STRING, kCmdOpenSettings, openText.c_str());
     SetMenuDefaultItem(hMenu, kCmdOpenSettings, FALSE);
 
     HMENU hPresets = CreatePopupMenu();
     if (hPresets) {
-        for (size_t i = 0; i < kPresetLabels.size(); ++i) {
+        for (size_t i = 0; i < kPresetResourceIds.size(); ++i) {
             UINT flags = MF_STRING;
             if (state_.activePresetIndex == static_cast<uint32_t>(i)) {
                 flags |= MF_CHECKED;
             }
-            AppendMenuW(hPresets, flags, static_cast<UINT>(kCmdPresetBase + i), kPresetLabels[i]);
+            const std::wstring presetLabel = load_daemon_string(kPresetResourceIds[i], kPresetFallbacks[i]);
+            AppendMenuW(hPresets, flags, static_cast<UINT>(kCmdPresetBase + i), presetLabel.c_str());
         }
-        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hPresets), L"Быстрые пресеты");
+        const std::wstring presetsMenuText = load_daemon_string(IDS_MENU_QUICK_PRESETS, L"Quick Presets");
+        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hPresets), presetsMenuText.c_str());
     }
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, kCmdToggleEnable, state_.enabled ? L"Пауза" : L"Включить");
-    AppendMenuW(hMenu, MF_STRING, kCmdResetTaskbar, L"Сбросить вид");
+    const std::wstring toggleText = state_.enabled
+        ? load_daemon_string(IDS_MENU_PAUSE, L"Pause")
+        : load_daemon_string(IDS_MENU_ENABLE, L"Enable");
+    AppendMenuW(hMenu, MF_STRING, kCmdToggleEnable, toggleText.c_str());
+    const std::wstring resetText = load_daemon_string(IDS_MENU_RESET_TASKBAR, L"Reset Appearance");
+    AppendMenuW(hMenu, MF_STRING, kCmdResetTaskbar, resetText.c_str());
 
     if (state_.safeMode) {
-        AppendMenuW(hMenu, MF_STRING, kCmdExitSafeMode, L"Выйти из безопасного режима");
+        const std::wstring exitSafeText = load_daemon_string(IDS_MENU_EXIT_SAFE_MODE, L"Exit Safe Mode");
+        AppendMenuW(hMenu, MF_STRING, kCmdExitSafeMode, exitSafeText.c_str());
     }
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, kCmdExit, L"Выход");
+    const std::wstring exitText = load_daemon_string(IDS_MENU_EXIT, L"Exit");
+    AppendMenuW(hMenu, MF_STRING, kCmdExit, exitText.c_str());
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -298,7 +353,7 @@ void TrayIcon::show_context_menu() {
 void TrayIcon::dispatch_command(UINT cmdId) {
     if (cmdId == kCmdOpenSettings) {
         if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
-    } else if (cmdId >= kCmdPresetBase && cmdId < kCmdPresetBase + kPresetLabels.size()) {
+    } else if (cmdId >= kCmdPresetBase && cmdId < kCmdPresetBase + kPresetResourceIds.size()) {
         if (callbacks_.onSelectPreset) {
             callbacks_.onSelectPreset(static_cast<uint32_t>(cmdId - kCmdPresetBase));
         }
@@ -311,6 +366,31 @@ void TrayIcon::dispatch_command(UINT cmdId) {
     } else if (cmdId == kCmdExit) {
         if (callbacks_.onExit) callbacks_.onExit();
     }
+}
+
+std::wstring load_daemon_string_for_lang(
+    HMODULE moduleHandle,
+    UINT stringId,
+    LANGID langId,
+    const wchar_t* fallback) {
+    std::wstring value;
+    if (try_read_string_resource(moduleHandle, stringId, langId, value)) {
+        return value;
+    }
+    const LANGID enUs = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    if (langId != enUs && try_read_string_resource(moduleHandle, stringId, enUs, value)) {
+        return value;
+    }
+    return fallback ? std::wstring(fallback) : std::wstring();
+}
+
+std::wstring load_daemon_string(UINT stringId, const wchar_t* fallback) {
+    const LANGID uiLang = GetThreadUILanguage();
+    const LANGID preferredLang =
+        (PRIMARYLANGID(uiLang) == LANG_RUSSIAN)
+            ? MAKELANGID(LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA)
+            : MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    return load_daemon_string_for_lang(nullptr, stringId, preferredLang, fallback);
 }
 
 } // namespace roundly::daemon

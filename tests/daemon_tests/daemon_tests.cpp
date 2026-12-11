@@ -1,11 +1,13 @@
 #include "config_store.h"
 #include "ipc_server.h"
 #include "profile_loader.h"
+#include "resource.h"
 #include "roundly_ipc.h"
 #include "roundly_log.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
 #include "state_engine.h"
+#include "tray_icon.h"
 #include "watchdog.h"
 
 #include <Windows.h>
@@ -1021,6 +1023,108 @@ void test_m2_compatibility_and_profiles() {
     }
 }
 
+void test_m3_wallpaper_change_dispatch() {
+    const std::wstring clsName = L"RoundlyTestMsgWnd_" + std::to_wstring(GetCurrentProcessId());
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = clsName.c_str();
+    ATOM atom = RegisterClassExW(&wc);
+    CHECK(atom != 0);
+
+    HWND hwnd = CreateWindowExW(
+        0, clsName.c_str(), L"", 0, 0, 0, 0, 0,
+        HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    CHECK(hwnd != nullptr);
+
+    if (hwnd) {
+        int wallpaperHits = 0;
+        EventDrivenStateMonitor monitor;
+        CHECK(monitor.start(
+            hwnd,
+            [](const StateSignals&, DynamicStateId) {},
+            nullptr,
+            [&wallpaperHits]() { ++wallpaperHits; }));
+
+        monitor.handle_window_message(WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER, 0);
+        CHECK(wallpaperHits == 1);
+
+        monitor.handle_window_message(WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+        CHECK(wallpaperHits == 2);
+
+        monitor.handle_window_message(WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"WindowsThemeElement"));
+        CHECK(wallpaperHits == 3);
+
+        monitor.handle_window_message(WM_SETTINGCHANGE, 0, 0);
+        CHECK(wallpaperHits == 4);
+
+        // Unrelated setting changes and arbitrary messages must NOT fire wallpaper callback
+        monitor.handle_window_message(WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"Environment"));
+        CHECK(wallpaperHits == 4);
+
+        monitor.handle_window_message(WM_USER + 42, 0, 0);
+        CHECK(wallpaperHits == 4);
+
+        monitor.stop();
+        DestroyWindow(hwnd);
+    }
+    if (atom != 0) {
+        UnregisterClassW(clsName.c_str(), wc.hInstance);
+    }
+}
+
+void test_m5_daemon_resources() {
+    std::printf("[TEST] M5 daemon localized resources (en-US / ru-RU)...\n");
+
+    HMODULE hDaemonRes = LoadLibraryExW(ROUNDLYD_EXE_PATH, nullptr, LOAD_LIBRARY_AS_DATAFILE);
+    CHECK(hDaemonRes != nullptr);
+    if (!hDaemonRes) return;
+
+    const LANGID enUs = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    const LANGID ruRu = MAKELANGID(LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA);
+    const LANGID frFr = MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH);
+
+    constexpr UINT kAllIds[] = {
+        IDS_MENU_OPEN_SETTINGS,
+        IDS_MENU_QUICK_PRESETS,
+        IDS_MENU_PAUSE,
+        IDS_MENU_ENABLE,
+        IDS_MENU_RESET_TASKBAR,
+        IDS_MENU_EXIT_SAFE_MODE,
+        IDS_MENU_EXIT,
+        IDS_PRESET_0,
+        IDS_PRESET_1,
+        IDS_PRESET_2,
+        IDS_PRESET_3,
+        IDS_PRESET_4,
+        IDS_PRESET_5,
+        IDS_PRESET_6,
+        IDS_PRESET_7,
+        IDS_TIP_SAFE_MODE,
+        IDS_TIP_CONFLICT,
+        IDS_TIP_PAUSED,
+        IDS_TIP_ACTIVE,
+        IDS_TIP_WAITING
+    };
+
+    for (UINT id : kAllIds) {
+        const std::wstring en = load_daemon_string_for_lang(hDaemonRes, id, enUs, L"MISSING");
+        const std::wstring ru = load_daemon_string_for_lang(hDaemonRes, id, ruRu, L"MISSING");
+        const std::wstring fallbackToEn = load_daemon_string_for_lang(hDaemonRes, id, frFr, L"MISSING");
+        CHECK(!en.empty() && en != L"MISSING");
+        CHECK(!ru.empty() && ru != L"MISSING");
+        CHECK(fallbackToEn == en);
+    }
+
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_OPEN_SETTINGS, enUs, L"") == L"Open Settings");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_OPEN_SETTINGS, ruRu, L"") == L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_ACTIVE, enUs, L"") == L"Roundly - Active");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_CONFLICT, ruRu, L"") == L"Roundly - \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u043A\u043E\u043D\u0444\u043B\u0438\u043A\u0442");
+
+    FreeLibrary(hDaemonRes);
+}
+
 } // namespace
 
 int main() {
@@ -1031,6 +1135,8 @@ int main() {
     test_m1_packaged_path_and_logging();
     test_win11_profiles();
     test_m2_compatibility_and_profiles();
+    test_m3_wallpaper_change_dispatch();
+    test_m5_daemon_resources();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

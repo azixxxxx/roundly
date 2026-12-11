@@ -1,0 +1,266 @@
+using System.Reflection;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Roundly.Settings.Interop;
+using Roundly.Settings.Models;
+using Roundly.Settings.Services;
+
+namespace Roundly.Settings.Pages;
+
+public sealed partial class AppPage : Page, IDisposable
+{
+    private DispatcherQueueTimer? _pollTimer;
+    private bool _suppressAutoStartToggle;
+    private bool _disposed;
+
+    public AppPage()
+    {
+        InitializeComponent();
+        Loaded += AppPage_Loaded;
+        Unloaded += AppPage_Unloaded;
+    }
+
+    private void AppPage_Loaded(object sender, RoutedEventArgs e)
+    {
+        AppStateService.Current.StatusChanged += OnStatusChanged;
+
+        _suppressAutoStartToggle = true;
+        AutoStartSwitch.IsOn = StartupRegistrationService.IsAutoStartEnabled();
+        _suppressAutoStartToggle = false;
+
+        RenderStatus();
+        RenderAboutInfo();
+
+        _ = RefreshAllAsync();
+
+        _pollTimer = DispatcherQueue.CreateTimer();
+        _pollTimer.Interval = TimeSpan.FromSeconds(2);
+        _pollTimer.Tick += async (_, _) => await AppStateService.Current.RefreshStatusAsync();
+        _pollTimer.Start();
+    }
+
+    private void AppPage_Unloaded(object sender, RoutedEventArgs e)
+    {
+        AppStateService.Current.StatusChanged -= OnStatusChanged;
+        Dispose();
+    }
+
+    private async Task RefreshAllAsync()
+    {
+        bool autoStartEnabled = await StartupRegistrationService.IsAutoStartEnabledAsync();
+        await AppStateService.Current.RefreshStatusAsync();
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_disposed) return;
+            _suppressAutoStartToggle = true;
+            AutoStartSwitch.IsOn = autoStartEnabled;
+            _suppressAutoStartToggle = false;
+            RenderStatus();
+            RenderAboutInfo();
+        });
+    }
+
+    private void OnStatusChanged()
+    {
+        DispatcherQueue.TryEnqueue(RenderStatus);
+    }
+
+    private void RenderStatus()
+    {
+        bool online = AppStateService.Current.IsDaemonOnline;
+        RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
+
+        if (!online)
+        {
+            DaemonStatusValue.Text = StringsService.Get("System_DaemonOffline");
+            DaemonPidCaption.Text = StringsService.Get("System_DaemonPidOffline");
+            TapStatusValue.Text = StringsService.Get("System_TapNoLink");
+            ExplorerPidCaption.Text = "explorer.exe PID: -";
+            GpuMsValue.Text = StringsService.Get("System_GpuPlaceholder");
+            RenderTierCaption.Text = StringsService.Format("System_ActiveTierPrefix", "-");
+            ActiveStateValue.Text = "-";
+            TaskbarEdgeCaption.Text = StringsService.Format("System_TaskbarEdgePrefix", "-");
+            ConflictStatusValue.Text = StringsService.Get("System_ConflictUnchecked");
+            LiveWallpaperCaption.Text = StringsService.Format("System_LiveWallpaperPrefix", "-");
+            OsBuildValue.Text = Environment.OSVersion.Version.ToString();
+            PackagingDetailCaption.Text = StartupRegistrationService.IsPackagedApp()
+                ? StringsService.Get("System_PackagingMsix")
+                : StringsService.Get("System_PackagingUnpackaged");
+            ConflictInfoBar.IsOpen = false;
+            ConflictInfoBar.Visibility = Visibility.Collapsed;
+            SafeModeInfoBar.IsOpen = false;
+            SafeModeInfoBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        DaemonStatusValue.Text = StringsService.Get("System_DaemonConnected");
+        DaemonPidCaption.Text = $"PID: {st.DaemonPid}";
+
+        TapStatusValue.Text = st.TapAttached != 0
+            ? StringsService.Get("System_TapAttached")
+            : StringsService.Get("System_TapWaiting");
+        ExplorerPidCaption.Text = st.ExplorerPid != 0 ? $"explorer.exe PID: {st.ExplorerPid}" : "explorer.exe PID: -";
+
+        GpuMsValue.Text = StringsService.Format("System_GpuFormat", st.LastRenderGpuMs);
+        RenderTierCaption.Text = StringsService.Format("System_ActiveTierPrefix", PresetCatalog.GetRenderTierDisplayName((RenderTier)st.ActiveRenderTier));
+
+        ActiveStateValue.Text = PresetCatalog.GetDynamicStateDisplayName((DynamicStateId)st.ActiveState);
+        TaskbarEdgeCaption.Text = StringsService.Format("System_TaskbarEdgePrefix", PresetCatalog.GetTaskbarEdgeDisplayName((TaskbarEdge)st.TaskbarEdge));
+
+        string conflictName = st.GetConflictNameString();
+        bool hasConflict = st.ConflictDetected != 0;
+        ConflictStatusValue.Text = hasConflict
+            ? (string.IsNullOrWhiteSpace(conflictName) ? StringsService.Get("System_ConflictDetectedFallback") : conflictName)
+            : StringsService.Get("System_ConflictNone");
+        ConflictInfoBar.Message = hasConflict
+            ? StringsService.Format(
+                "System_ConflictBannerMessageFormat",
+                string.IsNullOrWhiteSpace(conflictName) ? StringsService.Get("System_ConflictUnknownModifier") : conflictName)
+            : string.Empty;
+        ConflictInfoBar.IsOpen = hasConflict;
+        ConflictInfoBar.Visibility = hasConflict ? Visibility.Visible : Visibility.Collapsed;
+
+        LiveWallpaperCaption.Text = st.LiveWallpaperDetected != 0
+            ? StringsService.Get("System_LiveWallpaperDetected")
+            : StringsService.Get("System_LiveWallpaperNone");
+
+        string osBuild = st.GetOsBuildString();
+        OsBuildValue.Text = string.IsNullOrWhiteSpace(osBuild) ? Environment.OSVersion.Version.ToString() : osBuild;
+        PackagingDetailCaption.Text = StartupRegistrationService.IsPackagedApp()
+            ? StringsService.Get("System_PackagingMsix")
+            : StringsService.Get("System_PackagingUnpackaged");
+
+        bool safeMode = st.SafeModeActive != 0;
+        SafeModeInfoBar.IsOpen = safeMode;
+        SafeModeInfoBar.Visibility = safeMode ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RenderAboutInfo()
+    {
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.0.0.0";
+        AppVersionText.Text = $"Roundly {version}";
+        PackagingModeText.Text = StartupRegistrationService.IsPackagedApp()
+            ? StringsService.Get("System_PackagingMsix")
+            : StringsService.Get("System_PackagingUnpackaged");
+    }
+
+    private void ShowFeedback(InfoBarSeverity severity, string title, string message)
+    {
+        ActionInfoBar.Severity = severity;
+        ActionInfoBar.Title = title;
+        ActionInfoBar.Message = message;
+        ActionInfoBar.IsOpen = true;
+    }
+
+    private async void RefreshStatusButton_Click(object sender, RoutedEventArgs e)
+    {
+        var res = await AppStateService.Current.RefreshStatusAsync();
+        RenderStatus();
+        ShowFeedback(
+            res.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
+            StringsService.Get(res.Success ? "System_StatusRefreshed" : "System_DaemonUnavailable"),
+            res.Message);
+    }
+
+    private async void ResetTaskbarButton_Click(object sender, RoutedEventArgs e)
+    {
+        var res = await AppStateService.Current.ResetTaskbarAsync();
+        RenderStatus();
+        ShowFeedback(
+            res.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
+            StringsService.Get(res.Success ? "System_TaskbarResetDone" : "System_TaskbarResetFailed"),
+            res.Message);
+    }
+
+    private async void ExitSafeModeButton_Click(object sender, RoutedEventArgs e)
+    {
+        var res = await AppStateService.Current.ExitSafeModeAsync();
+        RenderStatus();
+        ShowFeedback(
+            res.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
+            StringsService.Get(res.Success ? "System_SafeModeExited" : "System_SafeModeExitFailed"),
+            res.Message);
+    }
+
+    private async void AutoStartSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressAutoStartToggle) return;
+        bool desired = AutoStartSwitch.IsOn;
+        var (ok, msg) = await StartupRegistrationService.SetAutoStartEnabledAsync(desired);
+        if (!ok)
+        {
+            bool actual = await StartupRegistrationService.IsAutoStartEnabledAsync();
+            _suppressAutoStartToggle = true;
+            AutoStartSwitch.IsOn = actual;
+            _suppressAutoStartToggle = false;
+        }
+        ShowFeedback(ok ? InfoBarSeverity.Success : InfoBarSeverity.Error, StringsService.Get("System_AutostartTitle"), msg);
+    }
+
+    private async void ExportDiagnosticsButton_Click(object sender, RoutedEventArgs e)
+    {
+        ExportDiagnosticsButton.IsEnabled = false;
+        try
+        {
+            bool online = AppStateService.Current.IsDaemonOnline;
+            RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+            RoundlyStatusSnapshot? status = online ? AppStateService.Current.GetStatus() : null;
+            bool includeDumps = IncludeCrashDumpsCheckBox.IsChecked == true;
+            string zipPath = DiagnosticsExportService.BuildDefaultZipPath();
+
+            DiagnosticsExportResult result = await DiagnosticsExportService.ExportAsync(
+                zipPath,
+                cfg,
+                status,
+                online,
+                new DiagnosticsExportOptions { IncludeCrashDumps = includeDumps });
+
+            string dumpsState = StringsService.Get(result.IncludedCrashDumps
+                ? "System_DiagnosticsDumpsIncluded"
+                : "System_DiagnosticsDumpsExcluded");
+            if (result.Success)
+            {
+                string fileName = Path.GetFileName(result.ZipPath);
+                ShowFeedback(
+                    InfoBarSeverity.Success,
+                    StringsService.Get("System_DiagnosticsReadyTitle"),
+                    StringsService.Format("System_DiagnosticsExportedFormat", fileName, result.FileCount, dumpsState));
+            }
+            else
+            {
+                ShowFeedback(
+                    InfoBarSeverity.Error,
+                    StringsService.Get("System_DiagnosticsFailedTitle"),
+                    result.Message);
+            }
+        }
+        finally
+        {
+            ExportDiagnosticsButton.IsEnabled = true;
+        }
+    }
+
+    private void VerifyAbiButton_Click(object sender, RoutedEventArgs e)
+    {
+        StructVerificationReport report = NativeStructs.VerifyStructSizes(throwOnMismatch: false);
+        AbiCheckSummaryText.Text = report.FormatSummary().TrimEnd();
+        ShowFeedback(
+            report.AllPassed ? InfoBarSeverity.Success : InfoBarSeverity.Error,
+            report.AllPassed
+                ? StringsService.Format("System_AbiAllMatchedFormat", report.Items.Count)
+                : StringsService.Get("System_AbiMismatchTitle"),
+            StringsService.Get(report.AllPassed ? "System_AbiReadyMsg" : "System_AbiCheckDetailsMsg"));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_pollTimer != null)
+        {
+            _pollTimer.Stop();
+            _pollTimer = null;
+        }
+    }
+}

@@ -112,7 +112,7 @@ inline LayoutGeometryParams make_default_layout(LayoutMode mode) {
     l.mode = static_cast<uint32_t>(mode);
     l.sizeMode = static_cast<uint32_t>(TaskbarSizeMode::Standard);
     l.customThicknessPx = 48.0f;
-    l.outerMarginEdge = (mode == LayoutMode::Docked) ? 0.0f : 6.0f;
+    l.outerMarginEdge = (mode == LayoutMode::Docked) ? 0.0f : 5.0f;
     l.outerMarginEnds = (mode == LayoutMode::Docked) ? 0.0f : 12.0f;
     l.islandGap = (mode == LayoutMode::Islands || mode == LayoutMode::IndividualElements) ? 10.0f : 0.0f;
     l.capsuleCornerRadius = (mode == LayoutMode::ChromebookPill) ? 22.0f : 16.0f;
@@ -177,7 +177,10 @@ inline RoundlyConfigSnapshot make_preset_config(uint32_t presetIndex) {
             cfg.baseLayout.startButton.cornerRadius = 20.0f;
             cfg.baseLayout.appButtons.shape = static_cast<uint32_t>(ElementShapeKind::Circle);
             cfg.baseLayout.appButtons.cornerRadius = 20.0f;
-            cfg.baseLayout.notificationArea.shape = static_cast<uint32_t>(ElementShapeKind::Circle);
+            cfg.baseLayout.trayArea.shape = static_cast<uint32_t>(ElementShapeKind::Capsule);
+            cfg.baseLayout.trayArea.squircleExp = 2.0f;
+            cfg.baseLayout.notificationArea.shape = static_cast<uint32_t>(ElementShapeKind::Capsule);
+            cfg.baseLayout.notificationArea.squircleExp = 2.0f;
             cfg.baseLayout.notificationArea.cornerRadius = 20.0f;
             break;
         case 6: // Clear Minimal

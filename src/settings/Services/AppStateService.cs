@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 
@@ -16,7 +18,7 @@ public sealed class AppStateService : IDisposable
     public IpcClient Ipc { get; } = new();
 
     public bool IsDaemonOnline { get; private set; }
-    public string ConnectionBannerText { get; private set; } = "Подключение к roundlyd...";
+    public string ConnectionBannerText { get; private set; } = StringsService.Get("AppState_Connecting");
     public string LastActionFeedback { get; private set; } = string.Empty;
 
     public event Action? ConfigChanged;
@@ -48,6 +50,44 @@ public sealed class AppStateService : IDisposable
     public async Task InitializeAsync()
     {
         await RefreshFromDaemonAsync();
+        if (!IsDaemonOnline && !Program.NoAutoLaunchDaemon)
+        {
+            await TryAutoLaunchDaemonAsync();
+        }
+    }
+
+    private async Task TryAutoLaunchDaemonAsync()
+    {
+        try
+        {
+            string daemonExe = Path.Combine(AppContext.BaseDirectory, "roundlyd.exe");
+            if (!File.Exists(daemonExe))
+            {
+                return;
+            }
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = daemonExe,
+                WorkingDirectory = AppContext.BaseDirectory,
+                UseShellExecute = false
+            });
+
+            for (int i = 0; i < 16; i++)
+            {
+                await Task.Delay(150);
+                IpcResult ping = await Ipc.PingAsync();
+                if (ping.Success)
+                {
+                    await RefreshFromDaemonAsync();
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // Stay responsive in offline mode if roundlyd.exe cannot be started
+        }
     }
 
     public async Task RefreshFromDaemonAsync()
@@ -61,12 +101,12 @@ public sealed class AppStateService : IDisposable
                 _config = remoteConfig;
             }
             LocalConfigCache.TrySave(in remoteConfig);
-            UpdateConnectionState(true, "roundlyd подключён");
+            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
             ConfigChanged?.Invoke();
         }
         else if (cfgRes.IsOffline)
         {
-            UpdateConnectionState(false, "Оффлайн (roundlyd не запущен)");
+            UpdateConnectionState(false, StringsService.Get("AppState_Offline"));
         }
         else
         {
@@ -85,12 +125,12 @@ public sealed class AppStateService : IDisposable
             {
                 _status = res.Value;
             }
-            UpdateConnectionState(true, "roundlyd подключён");
+            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
             StatusChanged?.Invoke();
         }
         else
         {
-            UpdateConnectionState(false, res.IsOffline ? "Оффлайн (roundlyd не запущен)" : res.Message);
+            UpdateConnectionState(false, res.IsOffline ? StringsService.Get("AppState_Offline") : res.Message);
             StatusChanged?.Invoke();
         }
         return res;
@@ -145,23 +185,87 @@ public sealed class AppStateService : IDisposable
                 LocalConfigCache.TrySave(in remoteCfg);
                 ConfigChanged?.Invoke();
             }
-            UpdateConnectionState(true, "roundlyd подключён");
-            LastActionFeedback = $"Пресет «{PresetCatalog.Presets[(int)(presetIndex % 8)].Name}» применён";
+            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
+            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name);
             return new IpcResult(true, false, LastActionFeedback);
         }
 
-        UpdateConnectionState(false, ipcRes.IsOffline ? "Оффлайн (roundlyd не запущен)" : ipcRes.Message);
+        UpdateConnectionState(false, ipcRes.IsOffline ? StringsService.Get("AppState_Offline") : ipcRes.Message);
         LocalConfigCache.TrySave(in localPreset, syncMainConfig: true);
         LastActionFeedback = ipcRes.IsOffline
-            ? $"Пресет «{PresetCatalog.Presets[(int)(presetIndex % 8)].Name}» сохранён локально (оффлайн-режим)"
+            ? StringsService.Format("AppState_PresetSavedLocalFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name)
             : ipcRes.Message;
         return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
+    }
+
+    public async Task<IpcResult> ApplyStylePreservingBehaviorAsync(uint presetIndex)
+    {
+        RoundlyConfigSnapshot preset = PresetCatalog.MakePresetConfig(presetIndex);
+        RoundlyConfigSnapshot updated;
+        lock (_sync)
+        {
+            updated = ApplyStylePreservingBehavior(in _config, in preset);
+            _config = updated;
+        }
+
+        LocalConfigCache.TrySave(in updated, syncMainConfig: !IsDaemonOnline);
+        ConfigChanged?.Invoke();
+
+        var ipcRes = await Ipc.SetConfigAsync(updated);
+        if (ipcRes.Success)
+        {
+            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
+            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name);
+            return new IpcResult(true, false, LastActionFeedback);
+        }
+
+        UpdateConnectionState(false, ipcRes.IsOffline ? StringsService.Get("AppState_Offline") : ipcRes.Message);
+        LocalConfigCache.TrySave(in updated, syncMainConfig: true);
+        LastActionFeedback = ipcRes.IsOffline
+            ? StringsService.Format("AppState_PresetSavedLocalFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name)
+            : ipcRes.Message;
+        return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
+    }
+
+    public static RoundlyConfigSnapshot ApplyStylePreservingBehavior(
+        in RoundlyConfigSnapshot current,
+        in RoundlyConfigSnapshot targetPreset)
+    {
+        RoundlyConfigSnapshot updated = current;
+        updated.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+        updated.Revision = current.Revision + 1;
+        updated.ActivePresetIndex = targetPreset.ActivePresetIndex;
+        updated.BaseMaterial = targetPreset.BaseMaterial;
+        updated.BaseLayout = targetPreset.BaseLayout;
+
+        RoundlyConfigSnapshot prevDefault = PresetCatalog.MakePresetConfig(current.ActivePresetIndex);
+        for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
+        {
+            var id = (DynamicStateId)i;
+            StateRuleOverride curRule = current.GetState(id);
+            StateRuleOverride prevRule = prevDefault.GetState(id);
+            StateRuleOverride nextRule = targetPreset.GetState(id);
+            if (AreStateRulesEqual(in curRule, in prevRule))
+            {
+                updated.SetState(id, in nextRule);
+            }
+        }
+        return updated;
+    }
+
+    internal static bool AreStateRulesEqual(in StateRuleOverride a, in StateRuleOverride b)
+    {
+        var copyA = a;
+        var copyB = b;
+        ReadOnlySpan<byte> bytesA = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref copyA, 1));
+        ReadOnlySpan<byte> bytesB = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref copyB, 1));
+        return bytesA.SequenceEqual(bytesB);
     }
 
     public async Task<IpcResult> ResetTaskbarAsync()
     {
         var res = await Ipc.ResetTaskbarAsync();
-        UpdateConnectionState(res.Success, res.Success ? "roundlyd подключён" : res.Message);
+        UpdateConnectionState(res.Success, res.Success ? StringsService.Get("AppState_Connected") : res.Message);
         LastActionFeedback = res.Message;
         await RefreshFromDaemonAsync();
         return res;
@@ -170,7 +274,7 @@ public sealed class AppStateService : IDisposable
     public async Task<IpcResult> ExitSafeModeAsync()
     {
         var res = await Ipc.ExitSafeModeAsync();
-        UpdateConnectionState(res.Success, res.Success ? "roundlyd подключён" : res.Message);
+        UpdateConnectionState(res.Success, res.Success ? StringsService.Get("AppState_Connected") : res.Message);
         LastActionFeedback = res.Message;
         await RefreshStatusAsync();
         return res;
@@ -182,11 +286,11 @@ public sealed class AppStateService : IDisposable
         var res = await Ipc.SetConfigAsync(snapshot);
         if (res.Success)
         {
-            UpdateConnectionState(true, "roundlyd подключён");
+            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
         }
         else if (res.IsOffline)
         {
-            UpdateConnectionState(false, "Оффлайн (roundlyd не запущен)");
+            UpdateConnectionState(false, StringsService.Get("AppState_Offline"));
         }
         LastActionFeedback = res.Message;
         return res;

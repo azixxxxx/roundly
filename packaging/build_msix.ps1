@@ -5,7 +5,9 @@ param(
     [string]$SettingsDir = '',
     [string]$OutputDir = '',
     [string]$Version = '',
+    [string]$IdentityName = 'Roundly.TaskbarGlass',
     [string]$Publisher = 'CN=Roundly',
+    [string]$PublisherDisplayName = 'Roundly',
     [string]$WinAppRuntimeMinVersion = '2.7.0.0',
     [string]$SignCertThumbprint = '',
     [switch]$DryRun
@@ -85,10 +87,13 @@ function Find-WindowsSdkTool([string]$toolName) {
 }
 
 function Find-Dotnet10 {
+    $rootDotnet = if ($env:DOTNET_ROOT) { Join-Path $env:DOTNET_ROOT 'dotnet.exe' } else { $null }
+    $cmdDotnetObj = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+    $cmdDotnet = if ($cmdDotnetObj) { $cmdDotnetObj.Source } else { $null }
     $localDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
     $globalDotnet = 'C:\Program Files\dotnet\dotnet.exe'
-    foreach ($candidate in @($localDotnet, $globalDotnet)) {
-        if (Test-Path $candidate) {
+    foreach ($candidate in @($localDotnet, $rootDotnet, $cmdDotnet, $globalDotnet)) {
+        if ($candidate -and (Test-Path $candidate)) {
             $sdks = & $candidate --list-sdks 2>$null
             if ($sdks -match '^10\.') {
                 return $candidate
@@ -108,6 +113,7 @@ if ($dotnet) {
     $env:PATH = "$($env:DOTNET_ROOT);$env:PATH"
 }
 
+$dotnetPlatform = if ($Arch -eq 'arm64') { 'ARM64' } else { 'x64' }
 $stageDir    = Join-Path $OutputDir ("layout_${Arch}")
 if ($Arch -eq 'x64') {
     # Keep default layout path compatibility while supporting -Arch arm64 side by side
@@ -145,7 +151,8 @@ Write-Host '=== Roundly MSIX Packaging ==='
 Write-Host "  Manifest:    $manifestTemplate (OK: runFullTrust, uap:VisualElements, StartupTask, WindowsAppRuntime.2 [$WinAppRuntimeMinVersion], 26100, en-US primary)"
 Write-Host "  Arch:        $Arch"
 Write-Host "  Version:     $Version"
-Write-Host "  Publisher:   $Publisher"
+Write-Host "  Identity:    $IdentityName"
+Write-Host "  Publisher:   $Publisher ($PublisherDisplayName)"
 Write-Host "  dotnet 10:   $(if ($dotnet) { $dotnet } else { '<NOT FOUND>' })"
 Write-Host "  makepri:     $(if ($makepri) { $makepri } else { '<NOT FOUND>' })"
 Write-Host "  makeappx:    $(if ($makeappx) { $makeappx } else { '<NOT FOUND>' })"
@@ -170,9 +177,9 @@ if ($DryRun) {
         Write-Host ("  [{0}] Assets\{1} <- {2}" -f ($(if ($exists) { 'FOUND' } else { 'MISSING' }), $asset, $assetPath))
     }
     Write-Host '--- [DryRun] Planned commands ---'
-    Write-Host "  dotnet publish `"$settingsProj`" -c Release -p:Platform=$Arch -r win-$Arch --self-contained true -p:PublishTrimmed=false -o `"$publishDir`""
+    Write-Host "  dotnet publish `"$settingsProj`" -c Release -p:Platform=$dotnetPlatform -r win-$Arch --self-contained true -p:PublishTrimmed=false -o `"$publishDir`""
     Write-Host "  `"$(if ($makepri) { $makepri } else { 'makepri.exe' })`" createconfig /cf `"$priCfgPath`" /dq en-US_scale-100 /o"
-    Write-Host "  `"$(if ($makepri) { $makepri } else { 'makepri.exe' })`" new /pr `"$stageDir`" /cf `"$priCfgPath`" /mn `"$stageDir\AppxManifest.xml`" /in Roundly.TaskbarGlass /of `"$stageDir\resources.pri`" /o"
+    Write-Host "  `"$(if ($makepri) { $makepri } else { 'makepri.exe' })`" new /pr `"$stageDir`" /cf `"$priCfgPath`" /mn `"$stageDir\AppxManifest.xml`" /in `"$IdentityName`" /of `"$stageDir\resources.pri`" /o"
     Write-Host "  `"$(if ($makeappx) { $makeappx } else { 'makeappx.exe' })`" pack /d `"$stageDir`" /p `"$msixPath`" /o"
     Write-Host "  archive .pdb symbols -> `"$appxsymPath`""
     if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
@@ -200,7 +207,7 @@ if ([string]::IsNullOrWhiteSpace($effectiveSettingsDir)) {
         Remove-Item -Path $publishDir -Recurse -Force
     }
     Write-Host "=== Publishing WinUI 3 Settings (self-contained win-$Arch) ==="
-    & $dotnet publish $settingsProj -c Release -p:Platform=$Arch -r "win-$Arch" --self-contained true -p:PublishTrimmed=false -o $publishDir
+    & $dotnet publish $settingsProj -c Release -p:Platform=$dotnetPlatform -r "win-$Arch" --self-contained true -p:PublishTrimmed=false -o $publishDir
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet publish failed with exit code $LASTEXITCODE"
     }
@@ -239,6 +246,33 @@ Get-ChildItem -Path $effectiveSettingsDir -Recurse -File | ForEach-Object {
     Copy-Item -Force -Path $_.FullName -Destination $dstPath
 }
 
+# WinUI 3 dotnet publish (-o) omits *.xbf when EnableMsixTooling=false; copy compiled XAML views from win-<Arch> output
+$winUiBinDir = Join-Path $repoRoot "src\settings\bin\$dotnetPlatform\Release\net10.0-windows10.0.26100.0\win-$Arch"
+if (Test-Path $winUiBinDir) {
+    $winUiNorm = (Resolve-Path $winUiBinDir).Path.TrimEnd('\') + '\'
+    Get-ChildItem -Path $winUiBinDir -Recurse -File -Filter '*.xbf' | ForEach-Object {
+        $rel = $_.FullName.Substring($winUiNorm.Length)
+        $dst = Join-Path $stageDir $rel
+        $dstParent = Split-Path -Parent $dst
+        if (-not (Test-Path $dstParent)) {
+            New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+        }
+        Copy-Item -Force -Path $_.FullName -Destination $dst
+    }
+}
+
+foreach ($requiredXbf in @(
+    'App.xbf',
+    'MainWindow.xbf',
+    'Pages\AppearancePage.xbf',
+    'Pages\BehaviorPage.xbf',
+    'Pages\AppPage.xbf'
+)) {
+    if (-not (Test-Path (Join-Path $stageDir $requiredXbf))) {
+        throw "Required WinUI 3 compiled XBF missing in MSIX layout: $requiredXbf"
+    }
+}
+
 # Copy native payloads, shader, and profiles
 foreach ($p in $requiredPayloads) {
     if (-not (Test-Path $p.Source)) {
@@ -262,28 +296,76 @@ foreach ($asset in $requiredAssets) {
 # Double-check zero *.pdb files anywhere in layout
 Get-ChildItem -Path $stageDir -Recurse -Filter '*.pdb' -ErrorAction SilentlyContinue | Remove-Item -Force
 
+# Ensure multi-locale .resw sources are staged and remove any stale Roundly.Settings.pri to avoid PRI collision
+foreach ($lang in @('en-US', 'ru-RU')) {
+    $srcResw = Join-Path $repoRoot "src\settings\Strings\$lang\Resources.resw"
+    $dstResw = Join-Path $stageDir "Strings\$lang\Resources.resw"
+    if (-not (Test-Path $dstResw)) {
+        if (-not (Test-Path $srcResw)) {
+            throw "Required localization file missing: $srcResw"
+        }
+        $dstReswDir = Split-Path -Parent $dstResw
+        if (-not (Test-Path $dstReswDir)) {
+            New-Item -ItemType Directory -Force -Path $dstReswDir | Out-Null
+        }
+        Copy-Item -Force -Path $srcResw -Destination $dstResw
+    }
+}
+$staleSettingsPri = Join-Path $stageDir 'Roundly.Settings.pri'
+if (Test-Path $staleSettingsPri) {
+    Remove-Item -Force $staleSettingsPri
+}
+
 # Write parameterized AppxManifest.xml
 $identityNode = $xml.SelectSingleNode('/m:Package/m:Identity', $ns)
+$identityNode.SetAttribute('Name', $IdentityName)
 $identityNode.SetAttribute('Version', $Version)
 $identityNode.SetAttribute('Publisher', $Publisher)
 $identityNode.SetAttribute('ProcessorArchitecture', $Arch)
+$pubDisplayNode = $xml.SelectSingleNode('/m:Package/m:Properties/m:PublisherDisplayName', $ns)
+if ($pubDisplayNode) {
+    $pubDisplayNode.InnerText = $PublisherDisplayName
+}
 $winAppDep.SetAttribute('MinVersion', $WinAppRuntimeMinVersion)
 $stageManifest = Join-Path $stageDir 'AppxManifest.xml'
 $xml.Save($stageManifest)
 
-# Generate unified resources.pri outside then into $stageDir
+# Generate unified multi-locale resources.pri into $stageDir
+Get-ChildItem -Path $stageDir -Filter 'resources*.pri' -ErrorAction SilentlyContinue | Remove-Item -Force
 $existingPri = Join-Path $stageDir 'resources.pri'
-if (Test-Path $existingPri) {
-    Remove-Item -Force $existingPri
-}
 Write-Host '=== Running makepri.exe ==='
 & $makepri createconfig /cf $priCfgPath /dq en-US_scale-100 /o
 if ($LASTEXITCODE -ne 0) {
     throw "makepri.exe createconfig failed with exit code $LASTEXITCODE"
 }
-& $makepri new /pr $stageDir /cf $priCfgPath /mn $stageManifest /in Roundly.TaskbarGlass /of $existingPri /o
+# Keep all language qualifiers (en-US + ru-RU) inside a single unified resources.pri for single-MSIX installs
+[xml]$priCfgXml = Get-Content -Path $priCfgPath -Raw
+$langAutoNodes = $priCfgXml.SelectNodes("//autoResourcePackage[@qualifier='Language']")
+foreach ($node in @($langAutoNodes)) {
+    [void]$node.ParentNode.RemoveChild($node)
+}
+$priCfgXml.Save($priCfgPath)
+
+& $makepri new /pr $stageDir /cf $priCfgPath /mn $stageManifest /in $IdentityName /of $existingPri /o
 if ($LASTEXITCODE -ne 0) {
     throw "makepri.exe new failed with exit code $LASTEXITCODE"
+}
+
+$priDumpTemp = Join-Path $OutputDir 'pri_dump_verify.xml'
+try {
+    & $makepri dump /if $existingPri /of $priDumpTemp /o
+    if ($LASTEXITCODE -ne 0) {
+        throw "makepri.exe dump failed with exit code $LASTEXITCODE"
+    }
+    $priDumpXml = Get-Content -Path $priDumpTemp -Raw
+    if ($priDumpXml -notmatch '(?i)en-US' -or $priDumpXml -notmatch '(?i)ru-RU') {
+        throw "Multi-locale verification failed: resources.pri must contain both en-US and ru-RU candidates."
+    }
+    Write-Host 'Verified multi-locale candidates (en-US + ru-RU) in resources.pri'
+} finally {
+    if (Test-Path $priDumpTemp) {
+        Remove-Item -Force $priDumpTemp -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host '=== Running makeappx.exe ==='

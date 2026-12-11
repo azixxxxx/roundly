@@ -11,13 +11,17 @@
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <windows.graphics.interop.h>
 
 #include "roundly_ipc.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
+#include "roundly_visual_constants.h"
+#include "squircle_sdf.h"
 
+#include "composition_tree.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
 #include "selector_engine.h"
@@ -289,9 +293,9 @@ void test_rgn_calculator_all_4_edges() {
         RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
         CHECK(frame.protocolVersion == kProtocolVersion);
         CHECK(frame.edge == static_cast<uint32_t>(edge));
-        CHECK(frame.shapeCount == 4); // Start, Apps, Tray, NotificationArea
+        CHECK(frame.shapeCount == 3); // Start, Apps, unified System (Tray + NotificationArea)
 
-        // Verify 4 islands are non-overlapping and separated
+        // Verify 3 islands are non-overlapping and separated
         for (uint32_t i = 0; i + 1 < frame.shapeCount; ++i) {
             if (vertical) {
                 CHECK(frame.shapes[i].y + frame.shapes[i].h <= frame.shapes[i + 1].y);
@@ -304,7 +308,7 @@ void test_rgn_calculator_all_4_edges() {
         RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
         CHECK(rgn.useCustomRgn);
         CHECK(rgn.hrgn != nullptr);
-        CHECK(rgn.rgnRects.size() == 4);
+        CHECK(rgn.rgnRects.size() == 3);
 
         // Hit inside each island center
         for (uint32_t i = 0; i < frame.shapeCount; ++i) {
@@ -313,15 +317,13 @@ void test_rgn_calculator_all_4_edges() {
             CHECK(RgnCalculator::hit_test(rgn, cx, cy, in.widthPx, in.heightPx));
         }
 
-        // Click-through in gap between Start and Apps, Apps and Tray, Tray and Notif
+        // Click-through in gap between Start and Apps, and between Apps and System
         if (vertical) {
             CHECK(!RgnCalculator::hit_test(rgn, 24, 114, in.widthPx, in.heightPx));
             CHECK(!RgnCalculator::hit_test(rgn, 24, 460, in.widthPx, in.heightPx));
-            CHECK(!RgnCalculator::hit_test(rgn, 24, 760, in.widthPx, in.heightPx));
         } else {
             CHECK(!RgnCalculator::hit_test(rgn, 400, 24, in.widthPx, in.heightPx));
             CHECK(!RgnCalculator::hit_test(rgn, 1250, 24, in.widthPx, in.heightPx));
-            CHECK(!RgnCalculator::hit_test(rgn, 1765, 24, in.widthPx, in.heightPx));
         }
 
         // Fitts's Law: outermost screen-edge pixel aligned with each island MUST be hit
@@ -376,7 +378,7 @@ void test_rgn_calculator_all_4_edges() {
         in.layout.clickThroughBetweenIcons = 1;
 
         RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
-        CHECK(frame.shapeCount == 6);
+        CHECK(frame.shapeCount == 5); // Start, 3 App circles/shapes, unified System capsule
         RgnResult rgnIcons = RgnCalculator::compute_window_rgn(in, frame);
         CHECK(rgnIcons.useCustomRgn);
         CHECK(RgnCalculator::hit_test(rgnIcons, 742, 24, in.widthPx, in.heightPx));  // Inside App 0
@@ -414,6 +416,38 @@ void test_rgn_calculator_all_4_edges() {
         CHECK(RgnCalculator::hit_test(rPill, 900, 24, pill.widthPx, pill.heightPx));
         CHECK(!RgnCalculator::hit_test(rPill, 100, 24, pill.widthPx, pill.heightPx));
         CHECK(!RgnCalculator::hit_test(rPill, 1800, 24, pill.widthPx, pill.heightPx));
+    }
+
+    // Vertical packed taskbar at 200% DPI (96x1800, Left): outerMarginEnds must never clip Start or bottom Clock
+    {
+        LayoutCalcInput vPill{};
+        vPill.edge = TaskbarEdge::Left;
+        vPill.dpi = 192;
+        vPill.widthPx = 96;
+        vPill.heightPx = 1800;
+        vPill.layout = make_default_layout(LayoutMode::ChromebookPill);
+        vPill.layout.outerMarginEnds = 20.0f; // 40px @ 192 DPI
+        vPill.elements = {
+            { TaskbarElementKind::StartButton,      4.0f,    4.0f, 88.0f, 72.0f, true, false, false },
+            { TaskbarElementKind::AppButton,        4.0f,  100.0f, 88.0f, 72.0f, true, false, false },
+            { TaskbarElementKind::NotificationArea, 4.0f, 1720.0f, 88.0f, 76.0f, true, false, false },
+        };
+        RoundlyLayoutFrame fVPill = RgnCalculator::compute_layout_frame(vPill);
+        CHECK(fVPill.shapeCount == 1);
+        CHECK(fVPill.shapes[0].y <= 4.0f);
+        CHECK(fVPill.shapes[0].y + fVPill.shapes[0].h >= 1796.0f);
+        RgnResult rVPill = RgnCalculator::compute_window_rgn(vPill, fVPill);
+        CHECK(rVPill.useCustomRgn);
+        CHECK(RgnCalculator::hit_test(rVPill, 48, 12, vPill.widthPx, vPill.heightPx));
+        CHECK(RgnCalculator::hit_test(rVPill, 48, 1790, vPill.widthPx, vPill.heightPx));
+
+        LayoutCalcInput vIslands = vPill;
+        vIslands.layout = make_default_layout(LayoutMode::Islands);
+        vIslands.layout.outerMarginEnds = 12.0f; // 24px @ 192 DPI
+        RoundlyLayoutFrame fVIslands = RgnCalculator::compute_layout_frame(vIslands);
+        CHECK(fVIslands.shapeCount == 3);
+        CHECK(fVIslands.shapes[0].y <= 4.0f);
+        CHECK(fVIslands.shapes[2].y + fVIslands.shapes[2].h >= 1796.0f);
     }
 
     // 64-shape cap test
@@ -905,16 +939,19 @@ void test_tap_dll_com_exports() {
 
             if (mockReady) WaitForSingleObject(mockReady, 2000);
 
+            const std::wstring mockTapPipe =
+                L"\\\\.\\pipe\\RoundlyTapIpcTest_" + std::to_wstring(GetCurrentProcessId());
             winrt::com_ptr<IXamlDiagnostics> mockDiag;
-            mockDiag.attach(new MockXamlDiagnostics(mockDaemonPipe + L"|pid=" + std::to_wstring(GetCurrentProcessId())));
+            mockDiag.attach(new MockXamlDiagnostics(
+                mockDaemonPipe + L"|pid=" + std::to_wstring(GetCurrentProcessId()) + L"|tappipe=" + mockTapPipe));
             CHECK(site->SetSite(mockDiag.get()) == S_OK);
 
-            // Helper to send a raw request to kTapPipeName
-            auto tap_req = [](uint32_t version, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize,
+            // Helper to send a raw request to isolated mockTapPipe
+            auto tap_req = [&mockTapPipe](uint32_t version, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize,
                               RoundlyIpcHeader& outHdr, std::vector<uint8_t>& outPayload) -> bool {
                 HANDLE hp = INVALID_HANDLE_VALUE;
                 for (int i = 0; i < 40; ++i) {
-                    hp = CreateFileW(kTapPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                    hp = CreateFileW(mockTapPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
                     if (hp != INVALID_HANDLE_VALUE) break;
                     Sleep(50);
                 }
@@ -954,6 +991,27 @@ void test_tap_dll_com_exports() {
                 std::vector<uint8_t> respP;
                 CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceHandle, &badSurf, sizeof(badSurf), respH, respP));
                 CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+            }
+
+            // 5b-ext. M3 Multi-monitor TransferSurfaceHandle with monitorKey and matching PID
+            {
+                HANDLE hDummySurface = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                CHECK(hDummySurface != nullptr);
+                if (hDummySurface) {
+                    RoundlySurfaceTransferPayload mmSurf{};
+                    mmSurf.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hDummySurface));
+                    mmSurf.widthPx = 1920;
+                    mmSurf.heightPx = 48;
+                    mmSurf.monitorIndex = compute_monitor_rect_key(RECT{ -1920, 0, 0, 1080 });
+                    mmSurf.reserved = GetCurrentProcessId();
+                    RoundlyIpcHeader respH{};
+                    std::vector<uint8_t> respP;
+                    const bool reqOk = tap_req(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceHandle, &mmSurf, sizeof(mmSurf), respH, respP);
+                    CHECK(reqOk && respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                    if (!reqOk || respH.type != static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                        CloseHandle(hDummySurface);
+                    }
+                }
             }
 
             // Confirm outbound TapHeartbeat & LogBatch arrived at mock daemon
@@ -1037,7 +1095,7 @@ void test_tap_dll_com_exports() {
                 CHECK(sawHealthyObserve);
             }
 
-            // 5c. D6 Version-agnostic Detach (hdr.version = 999) must reply Ack and shut down kTapPipeName
+            // 5c. D6 Version-agnostic Detach (hdr.version = 999) must reply Ack and shut down mockTapPipe
             {
                 RoundlyIpcHeader respH{};
                 std::vector<uint8_t> respP;
@@ -1046,7 +1104,7 @@ void test_tap_dll_com_exports() {
 
                 bool pipeClosed = false;
                 for (int w = 0; w < 20; ++w) {
-                    if (!WaitNamedPipeW(kTapPipeName, 50) && GetLastError() == ERROR_FILE_NOT_FOUND) {
+                    if (!WaitNamedPipeW(mockTapPipe.c_str(), 50) && GetLastError() == ERROR_FILE_NOT_FOUND) {
                         pipeClosed = true;
                         break;
                     }
@@ -1075,6 +1133,617 @@ void test_tap_dll_com_exports() {
     FreeLibrary(mod);
 }
 
+void test_m3_multimonitor_root_isolation() {
+    std::printf("--- M3 Multi-Monitor Root Isolation ---\n");
+
+    XamlTreeIndex tree;
+    // Root 1: Primary monitor TaskbarFrame
+    tree.upsert({ 100, 0, L"Taskbar.TaskbarFrame", L"", L"", L"", true });
+    tree.upsert({ 201, 100, L"Taskbar.TaskbarBackground", L"BackgroundControl", L"", L"", true });
+    tree.upsert({ 202, 100, L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"TaskbarFrameRepeater", L"", L"", true });
+    tree.upsert({ 203, 100, L"SystemTray.SystemTrayFrame", L"", L"", L"", true });
+
+    // Root 2: Secondary monitor TaskbarFrame
+    tree.upsert({ 500, 0, L"Taskbar.TaskbarFrame", L"", L"", L"", true });
+    tree.upsert({ 601, 500, L"Taskbar.TaskbarBackground", L"BackgroundControl", L"", L"", true });
+    tree.upsert({ 602, 500, L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"TaskbarFrameRepeater", L"", L"", true });
+    tree.upsert({ 603, 500, L"SystemTray.SystemTrayFrame", L"", L"", L"", true });
+
+    // Root 3: Tray Overflow root
+    tree.upsert({ 900, 0, L"SystemTray.NotificationAreaOverflow", L"", L"", L"", true });
+    tree.upsert({ 901, 900, L"Windows.UI.Xaml.Controls.Border", L"", L"", L"", true });
+
+    CHECK(tree.root_handle(100) == 100);
+    CHECK(tree.root_handle(202) == 100);
+    CHECK(tree.root_handle(602) == 500);
+    CHECK(tree.root_handle(901) == 900);
+
+    const RoundlySelectorProfile profile = SelectorEngine::make_builtin_default_profile();
+    std::unordered_map<uint64_t, TaskbarNodeRole> handleRoles;
+    for (const auto& [h, node] : tree.nodes()) {
+        const TaskbarNodeRole role = SelectorEngine::classify_node_with_profile(node, tree, profile);
+        if (role != TaskbarNodeRole::Unknown) {
+            handleRoles[h] = role;
+        }
+    }
+
+    const SelectorEngine::RootRoleMap grouped = SelectorEngine::group_roles_by_root(tree, handleRoles);
+    CHECK(grouped.count(100) == 1);
+    CHECK(grouped.count(500) == 1);
+    CHECK(grouped.count(900) == 1);
+
+    const auto& r1 = grouped.at(100);
+    CHECK(r1.at(TaskbarNodeRole::TaskbarFrame).count(100) == 1);
+    CHECK(r1.at(TaskbarNodeRole::BackgroundControl).count(201) == 1);
+    CHECK(r1.at(TaskbarNodeRole::BackgroundControl).count(601) == 0);
+    CHECK(r1.at(TaskbarNodeRole::ItemsRepeater).count(202) == 1);
+    CHECK(r1.at(TaskbarNodeRole::SystemTrayFrame).count(203) == 1);
+
+    const auto& r2 = grouped.at(500);
+    CHECK(r2.at(TaskbarNodeRole::TaskbarFrame).count(500) == 1);
+    CHECK(r2.at(TaskbarNodeRole::BackgroundControl).count(601) == 1);
+    CHECK(r2.at(TaskbarNodeRole::BackgroundControl).count(201) == 0);
+    CHECK(r2.at(TaskbarNodeRole::ItemsRepeater).count(602) == 1);
+    CHECK(r2.at(TaskbarNodeRole::SystemTrayFrame).count(603) == 1);
+
+    const auto& r3 = grouped.at(900);
+    CHECK(r3.at(TaskbarNodeRole::OverflowRoot).count(900) == 1);
+    CHECK(r3.count(TaskbarNodeRole::BackgroundControl) == 0);
+
+    const uint32_t mkPrimary = compute_monitor_rect_key(RECT{ 0, 0, 1920, 1080 });
+    const uint32_t mkSecondary = compute_monitor_rect_key(RECT{ -1920, 0, 0, 1080 });
+    CHECK(mkPrimary >= 64u);
+    CHECK(mkSecondary >= 64u);
+    CHECK(mkPrimary != mkSecondary);
+}
+
+void test_m4_persistent_composition_tree() {
+    std::printf("--- M4 Persistent Composition Tree & Auto-Anim Policy ---\n");
+
+    // 1. Reduce Motion & Battery Saver policy truth table
+    CHECK(should_enable_implicit_animations(true, false) == true);
+    CHECK(should_enable_implicit_animations(false, false) == false);
+    CHECK(should_enable_implicit_animations(true, true) == false);
+    CHECK(should_enable_implicit_animations(false, true) == false);
+
+    // 2. Squircle clip deduplication epsilon helper
+    const std::vector<SquircleRect> clipsA = {
+        { 12.0f, 6.0f, 52.0f, 36.0f, 14.0f, 4.2f },
+        { 120.0f, 6.0f, 200.0f, 36.0f, 14.0f, 4.2f }
+    };
+    const std::vector<SquircleRect> clipsSame = {
+        { 12.01f, 6.0f, 52.0f, 36.0f, 14.0f, 4.2f },
+        { 120.0f, 6.0f, 200.0f, 36.0f, 14.0f, 4.2f }
+    };
+    const std::vector<SquircleRect> clipsChanged = {
+        { 16.0f, 6.0f, 56.0f, 36.0f, 14.0f, 4.2f },
+        { 120.0f, 6.0f, 200.0f, 36.0f, 14.0f, 4.2f }
+    };
+    CHECK(squircle_rects_approx_equal(clipsA, clipsSame));
+    CHECK(!squircle_rects_approx_equal(clipsA, clipsChanged));
+
+    // Ensure DispatcherQueue exists on current thread
+    winrt::Windows::System::DispatcherQueueController dqc{ nullptr };
+    if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
+        DispatcherQueueOptions dqOpt{ sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+        HRESULT hrDqc = CreateDispatcherQueueController(
+            dqOpt, reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(winrt::put_abi(dqc)));
+        CHECK(SUCCEEDED(hrDqc) && dqc != nullptr);
+    }
+
+    winrt::Windows::UI::Composition::Compositor compositor;
+    PersistentGlassVisualTree tree;
+    CHECK(tree.ensure_initialized(compositor));
+    CHECK(tree.creation_count() == 1);
+
+    void* const rootAbi = winrt::get_abi(tree.root_visual());
+    void* const extAbi = winrt::get_abi(tree.external_visual());
+    void* const backdropAbi = winrt::get_abi(tree.backdrop_visual());
+    void* const tintAbi = winrt::get_abi(tree.tint_visual());
+    void* const highlightAbi = winrt::get_abi(tree.highlight_visual());
+    CHECK(rootAbi != nullptr && extAbi != nullptr && backdropAbi != nullptr && tintAbi != nullptr && highlightAbi != nullptr);
+
+    // 3. 50 updates across dimensions, colors, clip geometries, and animation states must NOT recreate visuals (fixes D4)
+    for (int i = 0; i < 50; ++i) {
+        CHECK(tree.ensure_initialized(compositor));
+        VisualUpdateParams vp{};
+        vp.widthDips = 800.0f + static_cast<float>(i * 8);
+        vp.heightDips = 48.0f + static_cast<float>((i % 3) * 4);
+        vp.useExternalSurface = false;
+        vp.materialKind = (i % 5 == 0) ? MaterialKind::Solid : MaterialKind::LiquidGlassIos26;
+        vp.tintColor = winrt::Windows::UI::Color{
+            static_cast<uint8_t>(120 + (i % 60)),
+            static_cast<uint8_t>(40 + i),
+            120,
+            220
+        };
+        vp.tintOpacity = 0.35f;
+        vp.specularIntensity = 0.75f;
+        vp.clipEnabled = (i % 7 != 0);
+        vp.clipRects = (i % 2 == 0) ? clipsA : clipsChanged;
+        vp.animationsEnabled = (i % 2 == 0);
+        vp.hoverEligible = (vp.materialKind != MaterialKind::Solid);
+        tree.update(vp);
+
+        CHECK(tree.creation_count() == 1);
+        CHECK(winrt::get_abi(tree.root_visual()) == rootAbi);
+        CHECK(winrt::get_abi(tree.external_visual()) == extAbi);
+        CHECK(winrt::get_abi(tree.backdrop_visual()) == backdropAbi);
+        CHECK(winrt::get_abi(tree.tint_visual()) == tintAbi);
+        CHECK(winrt::get_abi(tree.highlight_visual()) == highlightAbi);
+    }
+
+    // 4. Identical clip rects must NOT rebuild PathGeometry
+    VisualUpdateParams dedupVp{};
+    dedupVp.widthDips = 1200.0f;
+    dedupVp.heightDips = 48.0f;
+    dedupVp.materialKind = MaterialKind::LiquidGlassIos26;
+    dedupVp.tintColor = winrt::Windows::UI::Color{ 90, 200, 220, 255 };
+    dedupVp.tintOpacity = 0.35f;
+    dedupVp.specularIntensity = 0.8f;
+    dedupVp.clipEnabled = true;
+    dedupVp.clipRects = clipsA;
+    dedupVp.animationsEnabled = true;
+    dedupVp.hoverEligible = true;
+    tree.update(dedupVp);
+    CHECK(tree.body_shape_count() == dedupVp.clipRects.size() * 2u);
+    const uint32_t clipsBefore = tree.clip_update_count();
+    dedupVp.clipRects = clipsSame;
+    tree.update(dedupVp);
+    CHECK(tree.clip_update_count() == clipsBefore);
+
+    // 5. ImplicitAnimationCollection toggling
+    CHECK(tree.animations_enabled());
+    CHECK(tree.root_visual().ImplicitAnimations() != nullptr);
+    dedupVp.animationsEnabled = false;
+    tree.update(dedupVp);
+    CHECK(!tree.animations_enabled());
+    CHECK(tree.root_visual().ImplicitAnimations() == nullptr);
+
+    // 6. Compositor-side hover specular ExpressionAnimation
+    auto ptrProps = compositor.CreatePropertySet();
+    ptrProps.InsertVector3(L"Position", winrt::Windows::Foundation::Numerics::float3{ 160.0f, 24.0f, 0.0f });
+    tree.set_hover_active(true, ptrProps, 0.8f, true);
+    CHECK(tree.is_hovered());
+    CHECK(tree.highlight_visual().IsVisible());
+    CHECK(tree.highlight_visual().Opacity() > 0.0f);
+
+    tree.set_hover_active(false, ptrProps, 0.0f, false);
+    CHECK(!tree.is_hovered());
+    CHECK(tree.highlight_visual().Opacity() == 0.0f);
+    CHECK(!tree.highlight_visual().IsVisible());
+
+    tree.reset();
+    CHECK(tree.root_visual() == nullptr);
+}
+
+void test_geometry_invariants() {
+    std::printf("--- test_geometry_invariants (G1-G10, R1-R5, S1, C1) ---\n");
+
+    // G1-G3: Synthetic 200% DPI 96x1800 left taskbar reproducing live Build 26300.10075 [TAPDUMP]
+    {
+        LayoutCalcInput in{};
+        in.monitorIndex = 0;
+        in.edge = TaskbarEdge::Left;
+        in.dpi = 192;
+        in.widthPx = 96;
+        in.heightPx = 1800;
+        in.shadowExpandPx = 4.0f;
+        in.layout = make_preset_config(0).baseLayout; // Islands (iOS 26)
+        in.layout.clickThroughBetweenIslands = 1;
+        in.layout.fittsEdgeExtend = 0;
+
+        MeasuredElement startBtn{};
+        startBtn.kind = TaskbarElementKind::StartButton;
+        startBtn.x = 0.0f; startBtn.y = 0.0f; startBtn.w = 96.0f; startBtn.h = 110.0f;
+        startBtn.chrome = { 8.0f, 24.0f, 80.0f, 82.0f };
+        startBtn.content = { 24.0f, 41.0f, 48.0f, 48.0f };
+        startBtn.handle = 101;
+        in.elements.push_back(startBtn);
+
+        // Recycled virtualized button off-screen at -20096 must be filtered
+        MeasuredElement recycled{};
+        recycled.kind = TaskbarElementKind::AppButton;
+        recycled.x = -20096.0f; recycled.y = -20088.0f; recycled.w = 96.0f; recycled.h = 88.0f;
+        recycled.visible = true;
+        recycled.handle = 102;
+        in.elements.push_back(recycled);
+
+        for (int i = 0; i < 2; ++i) {
+            MeasuredElement app{};
+            app.kind = TaskbarElementKind::AppButton;
+            app.x = 0.0f;
+            app.y = 740.0f + i * 90.0f;
+            app.w = 96.0f;
+            app.h = 84.0f;
+            app.chrome = { 8.0f, app.y + 4.0f, 80.0f, 76.0f };
+            app.content = { 24.0f, app.y + 18.0f, 48.0f, 48.0f };
+            app.handle = static_cast<uint64_t>(103 + i);
+            in.elements.push_back(app);
+        }
+
+        MeasuredElement lang{};
+        lang.kind = TaskbarElementKind::InputIndicator;
+        lang.x = 0.0f; lang.y = 1472.0f; lang.w = 96.0f; lang.h = 56.0f;
+        lang.chrome = { 8.0f, 1472.0f, 80.0f, 56.0f };
+        lang.content = { 26.0f, 1484.0f, 44.0f, 32.0f };
+        lang.isText = true;
+        lang.handle = 105;
+        in.elements.push_back(lang);
+
+        MeasuredElement clock{};
+        clock.kind = TaskbarElementKind::Clock;
+        clock.x = 0.0f; clock.y = 1528.0f; clock.w = 96.0f; clock.h = 92.0f;
+        clock.chrome = { 8.0f, 1532.0f, 80.0f, 84.0f };
+        clock.content = { 16.0f, 1546.0f, 64.0f, 56.0f };
+        clock.isText = true;
+        clock.handle = 106;
+        in.elements.push_back(clock);
+
+        MeasuredElement showDesk{};
+        showDesk.kind = TaskbarElementKind::ShowDesktop;
+        showDesk.x = 0.0f; showDesk.y = 1790.0f; showDesk.w = 96.0f; showDesk.h = 10.0f;
+        showDesk.handle = 107;
+        in.elements.push_back(showDesk);
+
+        const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+        CHECK(frame.shapeCount == 3);
+
+        // G1: Start island vertical symmetry around its 48x48 icon content [41..89]
+        const RoundlyShapeRect& startShape = frame.shapes[0];
+        const float topPad = startBtn.content.y - startShape.y;
+        const float botPad = (startShape.y + startShape.h) - (startBtn.content.y + startBtn.content.h);
+        CHECK(topPad >= 4.0f && botPad >= 4.0f);
+        CHECK(std::fabs(topPad - botPad) <= 2.0f);
+        CHECK(startShape.x <= startBtn.content.x && startShape.x + startShape.w >= startBtn.content.x + startBtn.content.w);
+
+        // G2 & G3: Unified System island encloses BOTH InputIndicator ("RUS") and Clock text boxes cleanly
+        const RoundlyShapeRect& systemShape = frame.shapes[2];
+        CHECK(systemShape.x <= lang.content.x && systemShape.x + systemShape.w >= lang.content.x + lang.content.w);
+        CHECK(systemShape.y <= lang.content.y && systemShape.y + systemShape.h >= lang.content.y + lang.content.h);
+        CHECK(systemShape.x <= clock.content.x && systemShape.x + systemShape.w >= clock.content.x + clock.content.w);
+        CHECK(systemShape.y <= clock.content.y && systemShape.y + systemShape.h >= clock.content.y + clock.content.h);
+        CHECK(frame.shapes[1].y + frame.shapes[1].h < systemShape.y);
+
+        for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+            const auto& s = frame.shapes[i];
+            CHECK(std::floor(s.x) == s.x && std::floor(s.y) == s.y);
+            CHECK(std::floor(s.w) == s.w && std::floor(s.h) == s.h);
+        }
+
+        // G7-G10: Rectangular-only HRGN (no jagged multi-band curve rects), bleed superset, gap click-through, autoHide
+        const RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
+        CHECK(rgn.useCustomRgn && rgn.hrgn != nullptr);
+        DWORD sz = GetRegionData(rgn.hrgn, 0, nullptr);
+        CHECK(sz >= sizeof(RGNDATAHEADER));
+        std::vector<uint8_t> buf(sz);
+        CHECK(GetRegionData(rgn.hrgn, sz, reinterpret_cast<RGNDATA*>(buf.data())) == sz);
+        const auto* hdr = reinterpret_cast<const RGNDATAHEADER*>(buf.data());
+        CHECK(hdr->nCount >= 3 && hdr->nCount <= 8);
+
+        for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+            const auto& s = frame.shapes[i];
+            CHECK(PtInRegion(rgn.hrgn, static_cast<int>(s.x) + 1, static_cast<int>(s.y) + 1));
+            CHECK(PtInRegion(rgn.hrgn, static_cast<int>(s.x + s.w) - 1, static_cast<int>(s.y + s.h) - 1));
+        }
+        // Gap between Start and Apps is click-through
+        CHECK(!RgnCalculator::hit_test(rgn, 48, 400, in.widthPx, in.heightPx));
+
+        LayoutCalcInput fittsIn = in;
+        fittsIn.layout.fittsEdgeExtend = 1;
+        const RgnResult fittsRgn = RgnCalculator::compute_window_rgn(fittsIn, frame);
+        CHECK(fittsRgn.useCustomRgn && RgnCalculator::hit_test(fittsRgn, 0, static_cast<int>(startShape.y + 10), in.widthPx, in.heightPx));
+
+        LayoutCalcInput hideIn = in;
+        hideIn.autoHideActive = true;
+        const RgnResult hideRgn = RgnCalculator::compute_window_rgn(hideIn, frame);
+        CHECK(!hideRgn.useCustomRgn && hideRgn.hrgn == nullptr);
+    }
+
+    // G4-G6: IndividualElements non-overlap, ContentFit capsule for text, and all 4 edges valid
+    {
+        LayoutCalcInput indIn{};
+        indIn.edge = TaskbarEdge::Left;
+        indIn.dpi = 192;
+        indIn.widthPx = 96;
+        indIn.heightPx = 1800;
+        indIn.layout = make_preset_config(5).baseLayout; // IndividualElements (Circles)
+
+        MeasuredElement s{};
+        s.kind = TaskbarElementKind::StartButton;
+        s.x = 0; s.y = 0; s.w = 96; s.h = 110;
+        s.content = { 24, 41, 48, 48 };
+        indIn.elements.push_back(s);
+
+        MeasuredElement app{};
+        app.kind = TaskbarElementKind::AppButton;
+        app.x = 0; app.y = 700; app.w = 96; app.h = 84;
+        app.content = { 24, 718, 48, 48 };
+        indIn.elements.push_back(app);
+
+        MeasuredElement txt{};
+        txt.kind = TaskbarElementKind::InputIndicator;
+        txt.x = 0; txt.y = 1472; txt.w = 96; txt.h = 56;
+        txt.content = { 26, 1484, 44, 32 };
+        txt.isText = true;
+        indIn.elements.push_back(txt);
+
+        MeasuredElement clk{};
+        clk.kind = TaskbarElementKind::Clock;
+        clk.x = 0; clk.y = 1528; clk.w = 96; clk.h = 92;
+        clk.content = { 16, 1546, 64, 56 };
+        clk.isText = true;
+        indIn.elements.push_back(clk);
+
+        const RoundlyLayoutFrame indFrame = RgnCalculator::compute_layout_frame(indIn);
+        CHECK(indFrame.shapeCount == 3); // Start circle, App circle, unified System capsule
+        CHECK(indFrame.shapes[0].w == indFrame.shapes[0].h && indFrame.shapes[0].cornerRadius == indFrame.shapes[0].w * 0.5f);
+        CHECK(indFrame.shapes[1].w == indFrame.shapes[1].h && indFrame.shapes[1].cornerRadius == indFrame.shapes[1].w * 0.5f);
+        CHECK(indFrame.shapes[2].cornerRadius > 0.0f && indFrame.shapes[2].squircleExp == 2.0f);
+        for (uint32_t i = 0; i < indFrame.shapeCount; ++i) {
+            for (uint32_t j = i + 1; j < indFrame.shapeCount; ++j) {
+                const auto& a = indFrame.shapes[i];
+                const auto& b = indFrame.shapes[j];
+                const bool overlap = !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+                CHECK(!overlap);
+            }
+        }
+
+        const TaskbarEdge edges[4] = { TaskbarEdge::Bottom, TaskbarEdge::Top, TaskbarEdge::Left, TaskbarEdge::Right };
+        for (TaskbarEdge e : edges) {
+            LayoutCalcInput ei{};
+            ei.edge = e;
+            ei.dpi = 96;
+            ei.widthPx = RgnCalculator::is_vertical_edge(e) ? 48u : 1200u;
+            ei.heightPx = RgnCalculator::is_vertical_edge(e) ? 900u : 48u;
+            ei.layout = make_preset_config(0).baseLayout;
+            MeasuredElement me{};
+            me.kind = TaskbarElementKind::AppButton;
+            me.x = RgnCalculator::is_vertical_edge(e) ? 0.0f : 560.0f;
+            me.y = RgnCalculator::is_vertical_edge(e) ? 420.0f : 0.0f;
+            me.w = 48.0f;
+            me.h = 48.0f;
+            ei.elements.push_back(me);
+            const auto ef = RgnCalculator::compute_layout_frame(ei);
+            CHECK(ef.shapeCount == 1);
+            CHECK(ef.shapes[0].x >= 0.0f && ef.shapes[0].y >= 0.0f);
+        }
+    }
+
+    // R1-R5: PropertyRollbackJournal LIFO concentric chrome + RunningIndicator margin nudge
+    {
+        class MockProps final : public IPropertyRollbackBackend {
+        public:
+            std::unordered_map<uint64_t, std::unordered_map<std::wstring, PropertyValue>> vals;
+            std::vector<std::wstring> ops;
+            bool read_local_value(uint64_t h, const std::wstring& k, PropertyValue& out) noexcept override {
+                auto it = vals[h].find(k);
+                out = (it == vals[h].end()) ? PropertyValue::unset() : it->second;
+                return true;
+            }
+            bool set_value(uint64_t h, const std::wstring& k, const PropertyValue& v) noexcept override {
+                vals[h][k] = v;
+                ops.push_back(L"set:" + k);
+                return true;
+            }
+            bool clear_value(uint64_t h, const std::wstring& k) noexcept override {
+                vals[h].erase(k);
+                ops.push_back(L"clear:" + k);
+                return true;
+            }
+            bool get_child_visual(uint64_t, std::any& out) noexcept override { out.reset(); return true; }
+            bool set_child_visual(uint64_t, const std::any&) noexcept override { return true; }
+        };
+
+        MockProps mock;
+        mock.vals[500][L"Margin"] = PropertyValue::from(std::wstring(L"1,1,1,1"));
+        PropertyRollbackJournal j(&mock);
+        CHECK(j.set_property(400, L"Width", PropertyValue::from(36.0)));
+        CHECK(j.set_property(400, L"Height", PropertyValue::from(36.0)));
+        CHECK(j.set_property(400, L"CornerRadius", PropertyValue::from(10.0)));
+        CHECK(j.set_property(500, L"Margin", PropertyValue::from(std::wstring(L"3,1,3,1"))));
+        CHECK(j.tracked_property_count() == 4);
+        mock.ops.clear();
+        const RollbackStats rs = j.rollback_all();
+        CHECK(rs.clearedValues == 3 && rs.restoredValues == 1 && rs.failedOps == 0);
+        CHECK(std::any_cast<std::wstring>(mock.vals[500][L"Margin"].payload) == L"1,1,1,1");
+        CHECK(mock.ops.size() == 4 && mock.ops[0] == L"set:Margin");
+    }
+
+    // S1 & C1: sd_squircle_l2 continuity at corner junction + inverse D2D clip geometry
+    {
+        float nx = 0.0f, ny = 0.0f;
+        const float d = roundly::sd_squircle_l2(16.0f, 32.0f, 32.0f, 32.0f, 16.0f, 4.2f, nx, ny);
+        CHECK(std::fabs(d) <= 0.05f);
+        CHECK(std::fabs(std::hypot(nx, ny) - 1.0f) <= 1e-4f);
+
+        winrt::com_ptr<ID2D1Factory1> factory;
+        CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, reinterpret_cast<void**>(factory.put()))));
+        const std::vector<SquircleRect> shadowBoxes = { { 10.0f, 10.0f, 64.0f, 64.0f, 16.0f, 4.2f } };
+        auto invSrc = make_inverse_squircle_geometry_source(100.0f, 100.0f, shadowBoxes, factory.get());
+        auto invInterop = invSrc.try_as<ABI::Windows::Graphics::IGeometrySource2DInterop>();
+        CHECK(invInterop != nullptr);
+        winrt::com_ptr<ID2D1Geometry> invGeo;
+        CHECK(SUCCEEDED(invInterop->TryGetGeometryUsingFactory(factory.get(), invGeo.put())) && invGeo != nullptr);
+        BOOL insideCenter = TRUE, insideOuter = FALSE;
+        CHECK(SUCCEEDED(invGeo->FillContainsPoint(D2D1::Point2F(42.0f, 42.0f), nullptr, &insideCenter)));
+        CHECK(SUCCEEDED(invGeo->FillContainsPoint(D2D1::Point2F(2.0f, 2.0f), nullptr, &insideOuter)));
+        CHECK(insideCenter == FALSE && insideOuter == TRUE);
+    }
+}
+
+void test_f1_f12_live_tapdump_contract() {
+    std::printf("--- test_f1_f12_live_tapdump_contract (F1-F12 across presets x DPI x edges) ---\n");
+
+    const uint32_t presets[] = { 0u, 1u, 3u, 4u, 5u, 7u };
+    const uint32_t dpis[] = { 96u, 144u, 192u };
+    const TaskbarEdge edges[] = { TaskbarEdge::Left, TaskbarEdge::Top, TaskbarEdge::Right, TaskbarEdge::Bottom };
+
+    for (uint32_t presetIdx : presets) {
+        const RoundlyConfigSnapshot cfg = make_preset_config(presetIdx);
+        for (uint32_t dpi : dpis) {
+            const float s = static_cast<float>(dpi) / 96.0f;
+            for (TaskbarEdge edge : edges) {
+                const bool vertical = RgnCalculator::is_vertical_edge(edge);
+                const float mainLen = 1000.0f * s;
+                const float crossLen = 48.0f * s;
+
+                LayoutCalcInput in{};
+                in.edge = edge;
+                in.dpi = dpi;
+                in.widthPx = static_cast<uint32_t>(std::lround(vertical ? crossLen : mainLen));
+                in.heightPx = static_cast<uint32_t>(std::lround(vertical ? mainLen : crossLen));
+                in.shadowExpandPx = kVisualBleedDips;
+                in.layout = cfg.baseLayout;
+                in.layout.clickThroughBetweenIslands = 1;
+                in.layout.clickThroughBetweenIcons = (cfg.baseLayout.mode == static_cast<uint32_t>(LayoutMode::IndividualElements)) ? 1u : 0u;
+                in.layout.fittsEdgeExtend = 0;
+
+                auto make_item = [&](TaskbarElementKind kind, float mPos, float mSize, float iconOrTextW, float iconOrTextH, bool isText, uint64_t h) {
+                    MeasuredElement el{};
+                    el.kind = kind;
+                    el.visible = true;
+                    el.isText = isText;
+                    el.handle = h;
+                    el.x = vertical ? 0.0f : mPos;
+                    el.y = vertical ? mPos : 0.0f;
+                    el.w = vertical ? crossLen : mSize;
+                    el.h = vertical ? mSize : crossLen;
+                    el.chrome = {
+                        el.x + 4.0f * s,
+                        el.y + 4.0f * s,
+                        std::max(8.0f, el.w - 8.0f * s),
+                        std::max(8.0f, el.h - 8.0f * s)
+                    };
+                    el.content = {
+                        el.x + (el.w - iconOrTextW) * 0.5f,
+                        el.y + (el.h - iconOrTextH) * 0.5f,
+                        iconOrTextW,
+                        iconOrTextH
+                    };
+                    return el;
+                };
+
+                const float iconSz = 24.0f * s;
+                in.elements.push_back(make_item(TaskbarElementKind::StartButton, 8.0f * s, 48.0f * s, iconSz, iconSz, false, 1));
+                in.elements.push_back(make_item(TaskbarElementKind::AppButton, 90.0f * s, 44.0f * s, iconSz, iconSz, false, 2));
+                in.elements.push_back(make_item(TaskbarElementKind::AppButton, 134.0f * s, 44.0f * s, iconSz, iconSz, false, 3));
+                in.elements.push_back(make_item(TaskbarElementKind::AppButton, 178.0f * s, 44.0f * s, iconSz, iconSz, false, 4));
+                in.elements.push_back(make_item(TaskbarElementKind::TrayArea, 760.0f * s, 28.0f * s, 14.0f * s, 14.0f * s, false, 5));
+                in.elements.push_back(make_item(TaskbarElementKind::InputIndicator, 790.0f * s, 28.0f * s, vertical ? 22.0f * s : 24.0f * s, vertical ? 16.0f * s : 18.0f * s, true, 6));
+                in.elements.push_back(make_item(TaskbarElementKind::TrayArea, 820.0f * s, 72.0f * s, 20.0f * s, 20.0f * s, false, 7));
+                in.elements.push_back(make_item(TaskbarElementKind::Clock, 896.0f * s, 54.0f * s, vertical ? 32.0f * s : 44.0f * s, vertical ? 28.0f * s : 32.0f * s, true, 8));
+
+                const ChromeFitPlan plan = RgnCalculator::compute_chrome_fit_plan(in);
+                const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+
+                // F9: Idempotency across repeated calls
+                const RoundlyLayoutFrame frame2 = RgnCalculator::compute_layout_frame(in);
+                CHECK(std::memcmp(&frame, &frame2, sizeof(RoundlyLayoutFrame)) == 0);
+
+                // F6 & F7: Integer bounds & pairwise non-overlap
+                for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                    const auto& a = frame.shapes[i];
+                    CHECK(std::floor(a.x) == a.x && std::floor(a.y) == a.y);
+                    CHECK(std::floor(a.w) == a.w && std::floor(a.h) == a.h);
+                    CHECK(a.w > 0.0f && a.h > 0.0f);
+                    for (uint32_t j = i + 1; j < frame.shapeCount; ++j) {
+                        const auto& b = frame.shapes[j];
+                        const bool overlap = !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+                        CHECK(!overlap);
+                    }
+                }
+
+                // F1 & F5: Chrome & RunningIndicator geometry bounds inside shapes
+                CHECK(plan.chromePx + 2 * plan.insetPx == plan.bandPx);
+                CHECK(plan.sysChromePx + 2 * plan.sysInsetPx == plan.bandPx);
+                CHECK(plan.chromePx >= plan.pipLenPx);
+                CHECK(plan.pipFromChromePx >= 1);
+                {
+                    const float rOuter = static_cast<float>(plan.circlePx) * 0.5f;
+                    const float rx = rOuter - static_cast<float>(plan.pipFromCirclePx);
+                    const float ry = static_cast<float>(plan.pipLenPx) * 0.5f;
+                    CHECK(std::hypot(rx, ry) <= rOuter + 0.5f);
+                }
+
+                const auto mode = static_cast<LayoutMode>(cfg.baseLayout.mode);
+                if (mode == LayoutMode::Islands) {
+                    // F2: 3 islands (Start, Apps, unified System) with >= min gap
+                    CHECK(frame.shapeCount == 3);
+                    const float g01 = vertical
+                        ? (frame.shapes[1].y - (frame.shapes[0].y + frame.shapes[0].h))
+                        : (frame.shapes[1].x - (frame.shapes[0].x + frame.shapes[0].w));
+                    const float g12 = vertical
+                        ? (frame.shapes[2].y - (frame.shapes[1].y + frame.shapes[1].h))
+                        : (frame.shapes[2].x - (frame.shapes[1].x + frame.shapes[1].w));
+                    CHECK(g01 >= kMinIslandGapDips * s - 0.5f);
+                    CHECK(g12 >= kMinIslandGapDips * s - 0.5f);
+
+                    // Content boxes for Start (0) & Clock (7) fit inside their islands
+                    const auto& c0 = in.elements[0].content;
+                    const auto& s0 = frame.shapes[0];
+                    CHECK(c0.x >= s0.x && c0.x + c0.w <= s0.x + s0.w);
+                    CHECK(c0.y >= s0.y && c0.y + c0.h <= s0.y + s0.h);
+
+                    const auto& cClk = in.elements[7].content;
+                    const auto& sSys = frame.shapes[2];
+                    CHECK(cClk.x >= sSys.x && cClk.x + cClk.w <= sSys.x + sSys.w);
+                    CHECK(cClk.y >= sSys.y && cClk.y + cClk.h <= sSys.y + sSys.h);
+                } else if (mode == LayoutMode::ChromebookPill) {
+                    // F3: Single pill capsule with full semicircle end radius and >= 3 DIP chrome inset
+                    CHECK(frame.shapeCount == 1);
+                    CHECK(std::fabs(frame.shapes[0].cornerRadius - static_cast<float>(plan.pillRadiusPx)) <= 1.0f);
+                    CHECK(plan.insetPx >= static_cast<int>(std::lround(2.5f * s)));
+                } else if (mode == LayoutMode::IndividualElements) {
+                    // F4: Start + 3 App circles (diag fit!) + 1 unified System Capsule = 5 shapes
+                    CHECK(frame.shapeCount == 5);
+                    constexpr float kSqrt2 = 1.4142135623730951f;
+                    CHECK(static_cast<float>(plan.circlePx) >= std::ceil(iconSz * kSqrt2 + 2.0f * kIconRingClearanceDips * s) - 0.5f);
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        const auto& cs = frame.shapes[k];
+                        CHECK(std::fabs(cs.w - cs.h) <= 0.5f);
+                        CHECK(std::fabs(cs.cornerRadius - cs.w * 0.5f) <= 0.5f);
+                        CHECK(cs.squircleExp == 2.0f);
+                    }
+                    CHECK(frame.shapes[4].groupId == 3 && frame.shapes[4].squircleExp == 2.0f);
+                }
+
+                // F8, F10-F12: HRGN invariants
+                const RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
+                CHECK(rgn.useCustomRgn && rgn.hrgn != nullptr);
+                CHECK(rgn.rgnRects.size() == frame.shapeCount);
+
+                if (mode != LayoutMode::ChromebookPill) {
+                    const auto& sA = frame.shapes[0];
+                    const auto& sB = frame.shapes[frame.shapeCount - 1];
+                    const int gapMidX = static_cast<int>(vertical ? (sA.x + sA.w * 0.5f) : (sA.x + sA.w + (frame.shapes[1].x - (sA.x + sA.w)) * 0.5f));
+                    const int gapMidY = static_cast<int>(vertical ? (sA.y + sA.h + (frame.shapes[1].y - (sA.y + sA.h)) * 0.5f) : (sA.y + sA.h * 0.5f));
+                    CHECK(!RgnCalculator::hit_test(rgn, gapMidX, gapMidY, in.widthPx, in.heightPx));
+                    const int sysCx = static_cast<int>(sB.x + sB.w * 0.5f);
+                    const int sysCy = static_cast<int>(sB.y + sB.h * 0.5f);
+                    CHECK(RgnCalculator::hit_test(rgn, sysCx, sysCy, in.widthPx, in.heightPx));
+                }
+
+                LayoutCalcInput fittsIn = in;
+                fittsIn.layout.fittsEdgeExtend = 1;
+                const RgnResult fittsRgn = RgnCalculator::compute_window_rgn(fittsIn, frame);
+                int fx = static_cast<int>(frame.shapes[0].x + frame.shapes[0].w * 0.5f);
+                int fy = static_cast<int>(frame.shapes[0].y + frame.shapes[0].h * 0.5f);
+                if (edge == TaskbarEdge::Left) fx = 0;
+                else if (edge == TaskbarEdge::Right) fx = static_cast<int>(in.widthPx) - 1;
+                else if (edge == TaskbarEdge::Top) fy = 0;
+                else fy = static_cast<int>(in.heightPx) - 1;
+                CHECK(RgnCalculator::hit_test(fittsRgn, fx, fy, in.widthPx, in.heightPx));
+
+                LayoutCalcInput hideIn = in;
+                hideIn.autoHideActive = true;
+                const RgnResult hideRgn = RgnCalculator::compute_window_rgn(hideIn, frame);
+                CHECK(!hideRgn.useCustomRgn && hideRgn.hrgn == nullptr);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int wmain() {
@@ -1085,6 +1754,10 @@ int wmain() {
     test_property_rollback();
     test_squircle_geometry_source();
     test_tap_dll_com_exports();
+    test_m3_multimonitor_root_isolation();
+    test_m4_persistent_composition_tree();
+    test_geometry_invariants();
+    test_f1_f12_live_tapdump_contract();
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -9,6 +9,7 @@ add_library(roundly_daemon_core STATIC
     config_store.cpp
     ipc_server.h
     ipc_server.cpp
+    resource.h
     tray_icon.h
     tray_icon.cpp
 )
@@ -31,6 +32,7 @@ target_link_libraries(roundly_daemon_core PUBLIC
 
 add_executable(roundlyd WIN32
     main.cpp
+    roundlyd.rc
 )
 
 target_link_libraries(roundlyd PRIVATE

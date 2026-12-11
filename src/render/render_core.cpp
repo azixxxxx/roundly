@@ -4,8 +4,10 @@
 
 #include <Unknwn.h>
 #include <dxgi.h>
+#include <dxgi1_3.h>
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 
@@ -30,6 +32,8 @@ struct PreviewInstance {
     roundly::render::GlassRenderer renderer;
     winrt::com_ptr<ISwapChainPanelNativeWinUI3> boundWinUI3Panel;
     winrt::com_ptr<ISwapChainPanelNativeUwp> boundUwpPanel;
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
 
     void DetachPanel() {
         if (boundWinUI3Panel) {
@@ -47,6 +51,21 @@ PreviewInstance* to_instance(RoundlyPreviewHandle h) {
     return reinterpret_cast<PreviewInstance*>(h);
 }
 
+HRESULT apply_swapchain_scale(PreviewInstance* inst) {
+    if (!inst) return E_INVALIDARG;
+    IDXGISwapChain1* sc1 = inst->renderer.SwapChain();
+    if (!sc1) return S_FALSE;
+    winrt::com_ptr<IDXGISwapChain2> sc2;
+    HRESULT hr = sc1->QueryInterface(__uuidof(IDXGISwapChain2), sc2.put_void());
+    if (FAILED(hr) || !sc2) {
+        return hr;
+    }
+    DXGI_MATRIX_3X2_F m{};
+    m._11 = std::clamp(inst->scaleX, 0.1f, 4.0f);
+    m._22 = std::clamp(inst->scaleY, 0.1f, 4.0f);
+    return sc2->SetMatrixTransform(&m);
+}
+
 } // namespace
 
 extern "C" {
@@ -62,8 +81,8 @@ ROUNDLY_RENDER_API RoundlyPreviewHandle __stdcall RoundlyPreview_Create(uint32_t
         return nullptr;
     }
 
-    // Attempt to load real desktop wallpaper backdrop; silently keep synthetic backdrop if unavailable
-    inst->renderer.LoadDesktopWallpaperBackdrop(0, roundly::TaskbarEdge::Bottom);
+    // Always use the vivid multi-color synthetic backdrop for Settings preview so glass refraction stays legible.
+    inst->renderer.LoadSyntheticBackdrop();
 
     return inst.release();
 }
@@ -90,6 +109,7 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_BindSwapChainPanel(RoundlyPr
         hr = winui3Panel->SetSwapChain(swapChain);
         if (SUCCEEDED(hr)) {
             inst->boundWinUI3Panel = std::move(winui3Panel);
+            apply_swapchain_scale(inst);
         }
         return hr;
     }
@@ -102,6 +122,7 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_BindSwapChainPanel(RoundlyPr
         hr = uwpPanel->SetSwapChain(swapChain);
         if (SUCCEEDED(hr)) {
             inst->boundUwpPanel = std::move(uwpPanel);
+            apply_swapchain_scale(inst);
         }
         return hr;
     }
@@ -141,7 +162,23 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_Resize(RoundlyPreviewHandle 
     }
 
     std::lock_guard<std::mutex> lock(inst->mutex);
-    return inst->renderer.Resize(widthPx, heightPx);
+    HRESULT hr = inst->renderer.Resize(widthPx, heightPx);
+    if (SUCCEEDED(hr)) {
+        apply_swapchain_scale(inst);
+    }
+    return hr;
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetScale(RoundlyPreviewHandle h, float scaleX, float scaleY) {
+    auto* inst = to_instance(h);
+    if (!inst || scaleX <= 0.0f || scaleY <= 0.0f) {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    inst->scaleX = scaleX;
+    inst->scaleY = scaleY;
+    return apply_swapchain_scale(inst);
 }
 
 ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderFrame(RoundlyPreviewHandle h, float* outGpuMs) {

@@ -1,0 +1,869 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Roundly.Settings.Pages.AppearancePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:pages="using:Roundly.Settings.Pages">
+
+    <ScrollViewer Padding="28,18,28,28" VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="18" MaxWidth="1040" HorizontalAlignment="Stretch">
+            <!-- Header + Master Effects Switch -->
+            <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Spacing="4" VerticalAlignment="Center">
+                    <TextBlock x:Uid="AppearancePageTitle" Text="Appearance" Style="{StaticResource PageTitleStyle}" />
+                    <TextBlock
+                        x:Uid="AppearancePageSubtitle"
+                        Text="Pick a ready style or shape your taskbar, glass finish, and color tint."
+                        Style="{StaticResource CaptionMutedStyle}" />
+                </StackPanel>
+
+                <Border
+                    Grid.Column="1"
+                    VerticalAlignment="Center"
+                    Style="{StaticResource SubtleCardBorderStyle}"
+                    Padding="14,8">
+                    <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                        <TextBlock
+                            x:Uid="AppearanceEnableLabel"
+                            Text="Taskbar effects"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center" />
+                        <ToggleSwitch
+                            x:Name="EnableEffectsSwitch"
+                            OnContent=""
+                            OffContent=""
+                            MinWidth="44"
+                            Toggled="EnableEffectsSwitch_Toggled" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Live Cursor-Reactive Taskbar Preview (pinned top, clean canvas) -->
+            <Border
+                CornerRadius="12"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                Height="188">
+                <Grid
+                    x:Name="PreviewHostGrid"
+                    SizeChanged="PreviewHostGrid_SizeChanged"
+                    PointerMoved="PreviewHostGrid_PointerMoved"
+                    PointerExited="PreviewHostGrid_PointerExited">
+                    <Grid.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                            <GradientStop Color="#1F3C88" Offset="0.0" />
+                            <GradientStop Color="#4E65FF" Offset="0.38" />
+                            <GradientStop Color="#92EFFD" Offset="0.72" />
+                            <GradientStop Color="#C471F5" Offset="1.0" />
+                        </LinearGradientBrush>
+                    </Grid.Background>
+
+                    <Canvas IsHitTestVisible="False">
+                        <Ellipse Width="180" Height="180" Canvas.Left="60" Canvas.Top="-40" Fill="#55FFD166" />
+                        <Ellipse Width="220" Height="220" Canvas.Left="460" Canvas.Top="20" Fill="#44FF6B9D" />
+                        <Ellipse Width="160" Height="160" Canvas.Left="760" Canvas.Top="-30" Fill="#5538EF7D" />
+                    </Canvas>
+
+                    <SwapChainPanel
+                        x:Name="PreviewSwapChainPanel"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Stretch" />
+
+                    <!-- Fallback XAML strip when native preview DLL is absent -->
+                    <Grid x:Name="FallbackPreviewLayer" IsHitTestVisible="False">
+                        <Border
+                            x:Name="FallbackTaskbarBar"
+                            Height="52"
+                            Margin="36,0,36,18"
+                            VerticalAlignment="Bottom"
+                            CornerRadius="16"
+                            BorderThickness="1.2"
+                            Background="#38EBF3FF"
+                            BorderBrush="#AAFFFFFF">
+                            <Grid>
+                                <Border
+                                    x:Name="FallbackSpecularGlow"
+                                    Width="180"
+                                    Height="52"
+                                    HorizontalAlignment="Left"
+                                    CornerRadius="16"
+                                    Opacity="0.6">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                            <GradientStop Color="#00FFFFFF" Offset="0.0" />
+                                            <GradientStop Color="#AAFFFFFF" Offset="0.5" />
+                                            <GradientStop Color="#00FFFFFF" Offset="1.0" />
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
+                                <Border
+                                    x:Name="FallbackAeroStripe"
+                                    Visibility="Collapsed"
+                                    Opacity="0.35">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                            <GradientStop Color="#00FFFFFF" Offset="0.12" />
+                                            <GradientStop Color="#DDFFFFFF" Offset="0.22" />
+                                            <GradientStop Color="#00FFFFFF" Offset="0.30" />
+                                            <GradientStop Color="#00FFFFFF" Offset="0.62" />
+                                            <GradientStop Color="#BBFFFFFF" Offset="0.72" />
+                                            <GradientStop Color="#00FFFFFF" Offset="0.80" />
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
+                                <StackPanel
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Spacing="14">
+                                    <Border Width="26" Height="26" CornerRadius="7" Background="#D838BDF8" />
+                                    <Border Width="26" Height="26" CornerRadius="7" Background="#D8F472B6" />
+                                    <Border Width="26" Height="26" CornerRadius="7" Background="#D8A78BFA" />
+                                    <Border Width="26" Height="26" CornerRadius="7" Background="#D834D399" />
+                                    <Border Width="26" Height="26" CornerRadius="7" Background="#D8FBBF24" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </Grid>
+
+                    <!-- Clean icon overlay aligned over hardware SwapChainPanel -->
+                    <StackPanel
+                        x:Name="NativePreviewIconOverlay"
+                        IsHitTestVisible="False"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Bottom"
+                        Height="52"
+                        Margin="0,0,0,18"
+                        Spacing="14"
+                        Visibility="Collapsed">
+                        <Border Width="26" Height="26" CornerRadius="7" Background="#EC38BDF8" />
+                        <Border Width="26" Height="26" CornerRadius="7" Background="#ECF472B6" />
+                        <Border Width="26" Height="26" CornerRadius="7" Background="#ECA78BFA" />
+                        <Border Width="26" Height="26" CornerRadius="7" Background="#EC34D399" />
+                        <Border Width="26" Height="26" CornerRadius="7" Background="#ECFBBF24" />
+                    </StackPanel>
+
+                    <Border
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Top"
+                        Margin="12"
+                        Padding="10,4"
+                        CornerRadius="12"
+                        Background="#990E1420">
+                        <TextBlock
+                            x:Uid="AppearancePreviewHint"
+                            Text="Move cursor across preview to test glass light"
+                            FontSize="11"
+                            Foreground="#F0F5FF" />
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- Starter Styles (3 clean cards + All styles expander) -->
+            <StackPanel Spacing="10">
+                <TextBlock x:Uid="AppearanceStylesSection" Text="Ready styles" Style="{StaticResource SectionHeaderStyle}" Margin="0" />
+
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Starter Card 0: iOS 26 Liquid Glass -->
+                    <Button
+                        x:Name="StarterCard0"
+                        Grid.Column="0"
+                        Tag="0"
+                        Padding="0"
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Stretch"
+                        CornerRadius="10"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        Click="PresetCardButton_Click">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="64" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" CornerRadius="9,9,0,0">
+                                <Grid.Background>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                        <GradientStop Color="#5CA8FF" Offset="0" />
+                                        <GradientStop Color="#A97BFF" Offset="1" />
+                                    </LinearGradientBrush>
+                                </Grid.Background>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,10" Spacing="8">
+                                    <Border Width="18" Height="16" CornerRadius="6" Background="#66FFFFFF" BorderBrush="#99FFFFFF" BorderThickness="1" />
+                                    <Border Width="54" Height="16" CornerRadius="6" Background="#66FFFFFF" BorderBrush="#99FFFFFF" BorderThickness="1" />
+                                    <Border Width="30" Height="16" CornerRadius="6" Background="#66FFFFFF" BorderBrush="#99FFFFFF" BorderThickness="1" />
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel Grid.Row="1" Padding="12,10,12,12" Spacing="3">
+                                <TextBlock x:Name="StarterTitle0" FontWeight="SemiBold" Text="iOS 26 Liquid Glass" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="StarterSub0" Style="{StaticResource CaptionMutedStyle}" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Grid>
+                    </Button>
+
+                    <!-- Starter Card 1: ChromeOS Pill -->
+                    <Button
+                        x:Name="StarterCard3"
+                        Grid.Column="1"
+                        Tag="3"
+                        Padding="0"
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Stretch"
+                        CornerRadius="10"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        Click="PresetCardButton_Click">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="64" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" CornerRadius="9,9,0,0">
+                                <Grid.Background>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                        <GradientStop Color="#5ED3A4" Offset="0" />
+                                        <GradientStop Color="#5496FF" Offset="1" />
+                                    </LinearGradientBrush>
+                                </Grid.Background>
+                                <Border Width="116" Height="18" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,10" CornerRadius="9" Background="#6CE6EEFA" BorderBrush="#AAFFFFFF" BorderThickness="1" />
+                            </Grid>
+                            <StackPanel Grid.Row="1" Padding="12,10,12,12" Spacing="3">
+                                <TextBlock x:Name="StarterTitle3" FontWeight="SemiBold" Text="ChromeOS Pill" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="StarterSub3" Style="{StaticResource CaptionMutedStyle}" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Grid>
+                    </Button>
+
+                    <!-- Starter Card 2: Clear Minimal -->
+                    <Button
+                        x:Name="StarterCard6"
+                        Grid.Column="2"
+                        Tag="6"
+                        Padding="0"
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Stretch"
+                        CornerRadius="10"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        Click="PresetCardButton_Click">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="64" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" CornerRadius="9,9,0,0">
+                                <Grid.Background>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                        <GradientStop Color="#4E657A" Offset="0" />
+                                        <GradientStop Color="#8FA5BA" Offset="1" />
+                                    </LinearGradientBrush>
+                                </Grid.Background>
+                                <Border Height="16" Margin="14,0,14,8" VerticalAlignment="Bottom" CornerRadius="3" Background="#28FFFFFF" BorderBrush="#66FFFFFF" BorderThickness="1" />
+                            </Grid>
+                            <StackPanel Grid.Row="1" Padding="12,10,12,12" Spacing="3">
+                                <TextBlock x:Name="StarterTitle6" FontWeight="SemiBold" Text="Clear Minimal" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="StarterSub6" Style="{StaticResource CaptionMutedStyle}" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Grid>
+                    </Button>
+                </Grid>
+
+                <Expander
+                    x:Name="AllStylesExpander"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    IsExpanded="False">
+                    <Expander.Header>
+                        <TextBlock x:Uid="AppearanceAllStylesHeader" Text="All styles (8)" FontWeight="SemiBold" />
+                    </Expander.Header>
+                    <ItemsRepeater ItemsSource="{x:Bind PresetCards}" Margin="0,6,0,0">
+                        <ItemsRepeater.Layout>
+                            <UniformGridLayout
+                                MinItemWidth="230"
+                                MinItemHeight="182"
+                                MinColumnSpacing="12"
+                                MinRowSpacing="12"
+                                ItemsStretch="Fill" />
+                        </ItemsRepeater.Layout>
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="pages:PresetCardViewModel">
+                                <Border
+                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{x:Bind CardBorderBrush, Mode=OneWay}"
+                                    BorderThickness="{x:Bind CardBorderThickness, Mode=OneWay}"
+                                    CornerRadius="10">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="64" />
+                                            <RowDefinition Height="*" />
+                                        </Grid.RowDefinitions>
+                                        <Grid Grid.Row="0" CornerRadius="9,9,0,0" Background="{x:Bind PreviewBackdropBrush}">
+                                            <Border
+                                                Height="18"
+                                                Margin="14,0,14,10"
+                                                VerticalAlignment="Bottom"
+                                                CornerRadius="{x:Bind PreviewBarCornerRadius}"
+                                                Background="{x:Bind PreviewGlassBrush}"
+                                                BorderBrush="#77FFFFFF"
+                                                BorderThickness="1" />
+                                            <Border
+                                                HorizontalAlignment="Right"
+                                                VerticalAlignment="Top"
+                                                Margin="8"
+                                                Padding="8,2"
+                                                CornerRadius="10"
+                                                Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                                Visibility="{x:Bind ActiveBadgeVisibility, Mode=OneWay}">
+                                                <TextBlock
+                                                    x:Uid="AppearanceActiveStyleBadge"
+                                                    Text="Selected"
+                                                    FontSize="11"
+                                                    FontWeight="SemiBold"
+                                                    Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                                            </Border>
+                                        </Grid>
+                                        <Grid Grid.Row="1" Padding="12,10,12,12">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="*" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Text="{x:Bind Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Grid.Row="1" Text="{x:Bind Subtitle}" Style="{StaticResource CaptionMutedStyle}" MaxLines="2" Margin="0,3,0,8" />
+                                            <Button
+                                                Grid.Row="2"
+                                                Tag="{x:Bind Index}"
+                                                Content="{x:Bind ActionButtonText, Mode=OneWay}"
+                                                HorizontalAlignment="Stretch"
+                                                Click="PresetCardButton_Click" />
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                </Expander>
+            </StackPanel>
+
+            <!-- Shape Silhouettes & Taskbar Size -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <StackPanel Spacing="14">
+                    <TextBlock x:Uid="AppearanceShapeLabel" Text="Shape" FontWeight="SemiBold" />
+
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Button
+                            x:Name="ShapeDockedBtn"
+                            Grid.Column="0"
+                            Tag="0"
+                            HorizontalAlignment="Stretch"
+                            Padding="10,10"
+                            CornerRadius="8"
+                            BorderThickness="1"
+                            Click="ShapeButton_Click">
+                            <StackPanel Spacing="8" HorizontalAlignment="Center">
+                                <Border Width="90" Height="16" CornerRadius="3" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                <TextBlock x:Uid="AppearanceShapeDocked" Text="Classic bar" HorizontalAlignment="Center" FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
+                            x:Name="ShapePillBtn"
+                            Grid.Column="1"
+                            Tag="1"
+                            HorizontalAlignment="Stretch"
+                            Padding="10,10"
+                            CornerRadius="8"
+                            BorderThickness="1"
+                            Click="ShapeButton_Click">
+                            <StackPanel Spacing="8" HorizontalAlignment="Center">
+                                <Border Width="74" Height="16" CornerRadius="8" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                <TextBlock x:Uid="AppearanceShapePill" Text="Floating pill" HorizontalAlignment="Center" FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
+                            x:Name="ShapeIslandsBtn"
+                            Grid.Column="2"
+                            Tag="2"
+                            HorizontalAlignment="Stretch"
+                            Padding="10,10"
+                            CornerRadius="8"
+                            BorderThickness="1"
+                            Click="ShapeButton_Click">
+                            <StackPanel Spacing="8" HorizontalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                                    <Border Width="16" Height="16" CornerRadius="5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <Border Width="38" Height="16" CornerRadius="5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <Border Width="24" Height="16" CornerRadius="5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                </StackPanel>
+                                <TextBlock x:Uid="AppearanceShapeIslands" Text="Islands" HorizontalAlignment="Center" FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
+                            x:Name="ShapeCirclesBtn"
+                            Grid.Column="3"
+                            Tag="3"
+                            HorizontalAlignment="Stretch"
+                            Padding="10,10"
+                            CornerRadius="8"
+                            BorderThickness="1"
+                            Click="ShapeButton_Click">
+                            <StackPanel Spacing="8" HorizontalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                                    <Border Width="14" Height="14" CornerRadius="7" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <Border Width="14" Height="14" CornerRadius="7" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <Border Width="14" Height="14" CornerRadius="7" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <Border Width="26" Height="14" CornerRadius="7" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                </StackPanel>
+                                <TextBlock x:Uid="AppearanceShapeCircles" Text="Circles" HorizontalAlignment="Center" FontSize="12" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+
+                    <!-- Size bar row -->
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <TextBlock x:Uid="AppearanceSizeLabel" Text="Size" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,4,0" />
+                        <Button x:Name="SizeCompactBtn" Tag="0" x:Uid="LayoutSizeCompact" Content="Compact" Padding="14,5" CornerRadius="14" Click="SizeQuickButton_Click" />
+                        <Button x:Name="SizeStandardBtn" Tag="1" x:Uid="LayoutSizeStandard" Content="Standard" Padding="14,5" CornerRadius="14" Click="SizeQuickButton_Click" />
+                        <Button x:Name="SizeSpaciousBtn" Tag="2" x:Uid="LayoutSizeSpacious" Content="Spacious" Padding="14,5" CornerRadius="14" Click="SizeQuickButton_Click" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Glass Finish, Color Swatches & 4 Core Sliders -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <StackPanel Spacing="16">
+                    <!-- 5 Finish Pills -->
+                    <StackPanel Spacing="8">
+                        <TextBlock x:Uid="AppearanceFinishLabel" Text="Glass finish" FontWeight="SemiBold" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="FinishIos26Btn" Tag="6" x:Uid="FinishIos26" Content="Liquid Glass 26" Padding="14,6" CornerRadius="16" Click="FinishPill_Click" />
+                            <Button x:Name="FinishIos27Btn" Tag="7" x:Uid="FinishIos27" Content="Frosted 27" Padding="14,6" CornerRadius="16" Click="FinishPill_Click" />
+                            <Button x:Name="FinishAcrylicBtn" Tag="2" x:Uid="FinishAcrylic" Content="Acrylic" Padding="14,6" CornerRadius="16" Click="FinishPill_Click" />
+                            <Button x:Name="FinishAero7Btn" Tag="8" x:Uid="FinishAero7" Content="Aero Glass" Padding="14,6" CornerRadius="16" Click="FinishPill_Click" />
+                            <Button x:Name="FinishClearBtn" Tag="0" x:Uid="FinishClear" Content="Clear" Padding="14,6" CornerRadius="16" Click="FinishPill_Click" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- Color Swatches + Custom Color Toggle -->
+                    <StackPanel Spacing="8">
+                        <TextBlock x:Uid="AppearanceTintLabel" Text="Color tint" FontWeight="SemiBold" />
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <Border x:Name="Swatch0Ring" CornerRadius="19" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                <Button Tag="0.94,0.96,1.00" Width="30" Height="30" Padding="0" CornerRadius="15" Background="#FFF0F5FF" Click="SwatchButton_Click" />
+                            </Border>
+                            <Border x:Name="Swatch1Ring" CornerRadius="19" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                <Button Tag="0.72,0.88,1.00" Width="30" Height="30" Padding="0" CornerRadius="15" Background="#FFB8E0FF" Click="SwatchButton_Click" />
+                            </Border>
+                            <Border x:Name="Swatch2Ring" CornerRadius="19" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                <Button Tag="0.29,0.62,0.95" Width="30" Height="30" Padding="0" CornerRadius="15" Background="#FF4A9EF2" Click="SwatchButton_Click" />
+                            </Border>
+                            <Border x:Name="Swatch3Ring" CornerRadius="19" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                <Button Tag="0.95,0.72,0.42" Width="30" Height="30" Padding="0" CornerRadius="15" Background="#FFF2B86B" Click="SwatchButton_Click" />
+                            </Border>
+                            <Border x:Name="Swatch4Ring" CornerRadius="19" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                <Button Tag="0.12,0.14,0.18" Width="30" Height="30" Padding="0" CornerRadius="15" Background="#FF1F242E" Click="SwatchButton_Click" />
+                            </Border>
+                            <Border x:Name="Swatch5Ring" CornerRadius="19" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                <Button Tag="0.32,0.80,0.66" Width="30" Height="30" Padding="0" CornerRadius="15" Background="#FF52CCA8" Click="SwatchButton_Click" />
+                            </Border>
+
+                            <ToggleButton
+                                x:Name="CustomColorToggle"
+                                x:Uid="AppearanceCustomColorBtn"
+                                Content="Custom..."
+                                Padding="12,5"
+                                CornerRadius="16"
+                                Click="CustomColorToggle_Click" />
+                        </StackPanel>
+
+                        <Border
+                            x:Name="CustomTintPanel"
+                            Visibility="Collapsed"
+                            Margin="0,6,0,0"
+                            Padding="12,10"
+                            CornerRadius="8"
+                            Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1">
+                            <Grid ColumnSpacing="14" RowSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="120" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="R" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Slider x:Name="TintRSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock Text="G" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Slider x:Name="TintGSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="B" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Slider x:Name="TintBSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="3" VerticalAlignment="Center" Spacing="4">
+                                    <TextBox x:Name="HexColorBox" PlaceholderText="#E6EEFA" TextChanged="HexColorBox_TextChanged" />
+                                    <Border x:Name="TintSwatchBorder" Height="16" CornerRadius="4" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 4 Consumer Sliders -->
+                    <Grid ColumnSpacing="24" RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="AppearanceSliderOpacity" Text="Tint strength" />
+                                <TextBlock x:Name="QuickOpacityValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="QuickOpacitySlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="QuickSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="0" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="AppearanceSliderBlur" Text="Background blur" />
+                                <TextBlock x:Name="QuickBlurValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="QuickBlurSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="QuickSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="AppearanceSliderRoundness" Text="Corner roundness" />
+                                <TextBlock x:Name="QuickRoundnessValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="QuickRoundnessSlider" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="QuickRoundnessSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="AppearanceSliderHighlight" Text="Glass highlight" />
+                                <TextBlock x:Name="QuickSpecularValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="QuickSpecularSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="QuickSlider_ValueChanged" />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Collapsed Power User Expander 1: Advanced Glass Optics -->
+            <Expander
+                HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Stretch"
+                IsExpanded="False">
+                <Expander.Header>
+                    <TextBlock x:Uid="AppearanceAdvGlassHeader" Text="Advanced glass optics" FontWeight="SemiBold" />
+                </Expander.Header>
+                <StackPanel Spacing="14" Padding="0,6,0,0">
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="6">
+                            <TextBlock x:Uid="MaterialKindLabel" Text="Material Finish" FontWeight="SemiBold" />
+                            <ComboBox x:Name="MaterialKindCombo" HorizontalAlignment="Stretch" SelectionChanged="MaterialKindCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
+                                <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
+                                <ComboBoxItem x:Uid="MatItemAcrylic" Content="Acrylic" Tag="2" />
+                                <ComboBoxItem Content="Windows Blur" Tag="3" />
+                                <ComboBoxItem Content="Mica" Tag="4" />
+                                <ComboBoxItem Content="Mica Alt" Tag="5" />
+                                <ComboBoxItem Content="iOS 26 Liquid Glass" Tag="6" />
+                                <ComboBoxItem Content="iOS 27 Liquid Glass" Tag="7" />
+                                <ComboBoxItem Content="Windows 7 Aero Glass" Tag="8" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="6">
+                            <TextBlock x:Uid="MaterialTierLabel" Text="Rendering Engine" FontWeight="SemiBold" />
+                            <ComboBox x:Name="RenderTierCombo" HorizontalAlignment="Stretch" SelectionChanged="AdvMaterialCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="TierItemAuto" Content="Auto (Recommended)" Tag="0" />
+                                <ComboBoxItem x:Uid="TierItemT0" Content="Minimal / Battery" Tag="1" />
+                                <ComboBoxItem x:Uid="TierItemT1" Content="Standard Composition" Tag="2" />
+                                <ComboBoxItem x:Uid="TierItemT2" Content="High Quality Shader" Tag="3" />
+                            </ComboBox>
+                        </StackPanel>
+                        <Button
+                            Grid.Column="2"
+                            x:Uid="MaterialResetDefaults"
+                            Content="Reset Finish"
+                            VerticalAlignment="Bottom"
+                            Click="ResetMaterialDefaults_Click" />
+                    </Grid>
+
+                    <Grid ColumnSpacing="24" RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialRefractionLabel" Text="Refraction" />
+                                <TextBlock x:Name="RefractionValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="RefractionSlider" Minimum="0" Maximum="40" StepFrequency="0.5" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="0" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialEdgeWidthLabel" Text="Refraction Edge Width" />
+                                <TextBlock x:Name="EdgeWidthValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="EdgeWidthSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialDispersionLabel" Text="Dispersion" />
+                                <TextBlock x:Name="DispersionValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="DispersionSlider" Minimum="0" Maximum="8" StepFrequency="0.1" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="1" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialSaturationLabel" Text="Saturation" />
+                                <TextBlock x:Name="SaturationValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="SaturationSlider" Minimum="0.5" Maximum="2.0" StepFrequency="0.05" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="2" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialSmoothKLabel" Text="Liquid Blend (smooth-min)" />
+                                <TextBlock x:Name="SmoothKValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="SmoothKSlider" Minimum="0" Maximum="20" StepFrequency="0.5" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="2" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialRimDarkeningLabel" Text="Rim Darkening" />
+                                <TextBlock x:Name="RimDarkeningValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="RimDarkeningSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="3" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialSpecularSharpnessLabel" Text="Specular Sharpness" />
+                                <TextBlock x:Name="SpecularSharpnessValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="SpecularSharpnessSlider" Minimum="1" Maximum="64" StepFrequency="1" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="3" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialFresnelLabel" Text="Fresnel Glow" />
+                                <TextBlock x:Name="FresnelValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="FresnelSlider" Minimum="0" Maximum="2" StepFrequency="0.05" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="4" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialLightDirXLabel" Text="Light Angle X" />
+                                <TextBlock x:Name="LightDirXValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="LightDirXSlider" Minimum="-1" Maximum="1" StepFrequency="0.05" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="4" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="MaterialLightDirYLabel" Text="Light Angle Y" />
+                                <TextBlock x:Name="LightDirYValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="LightDirYSlider" Minimum="-1" Maximum="1" StepFrequency="0.05" ValueChanged="AdvMaterialSlider_ValueChanged" />
+                        </StackPanel>
+                    </Grid>
+
+                    <ToggleSwitch
+                        x:Name="AeroReflectionsSwitch"
+                        x:Uid="MaterialAeroSwitch"
+                        Header="Windows 7 Aero Glass reflections"
+                        Toggled="AdvMaterialToggle_Toggled" />
+                </StackPanel>
+            </Expander>
+
+            <!-- Collapsed Power User Expander 2: Advanced Layout & Elements -->
+            <Expander
+                HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Stretch"
+                IsExpanded="False">
+                <Expander.Header>
+                    <TextBlock x:Uid="AppearanceAdvLayoutHeader" Text="Advanced layout &amp; elements" FontWeight="SemiBold" />
+                </Expander.Header>
+                <StackPanel Spacing="14" Padding="0,6,0,0">
+                    <Grid ColumnSpacing="20" RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="6">
+                            <TextBlock x:Uid="LayoutSizeLabel" Text="Taskbar Size" FontWeight="SemiBold" />
+                            <ComboBox x:Name="SizeModeCombo" HorizontalAlignment="Stretch" SelectionChanged="AdvLayoutCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="LayoutSizeCompact" Content="Compact" Tag="0" />
+                                <ComboBoxItem x:Uid="LayoutSizeStandard" Content="Standard" Tag="1" />
+                                <ComboBoxItem x:Uid="LayoutSizeSpacious" Content="Spacious" Tag="2" />
+                                <ComboBoxItem x:Uid="LayoutSizeCustom" Content="Custom Height" Tag="3" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Row="0" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="LayoutCustomThicknessLabel" Text="Custom Thickness (px)" />
+                                <TextBlock x:Name="CustomThicknessValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="CustomThicknessSlider" Minimum="32" Maximum="76" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="LayoutOuterMarginEdgeLabel" Text="Screen Edge Margin (px)" />
+                                <TextBlock x:Name="OuterMarginEdgeValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="OuterMarginEdgeSlider" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="1" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="LayoutOuterMarginEndsLabel" Text="Side Margin (px)" />
+                                <TextBlock x:Name="OuterMarginEndsValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="OuterMarginEndsSlider" Minimum="0" Maximum="64" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="2" Grid.Column="0">
+                            <Grid>
+                                <TextBlock x:Uid="LayoutIslandGapLabel" Text="Island Gap (px)" />
+                                <TextBlock x:Name="IslandGapValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="IslandGapSlider" Minimum="0" Maximum="32" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="2" Grid.Column="1">
+                            <Grid>
+                                <TextBlock x:Uid="LayoutSquircleExpLabel" Text="Squircle Curvature" />
+                                <TextBlock x:Name="SquircleExpValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                            <Slider x:Name="SquircleExpSlider" Minimum="2.0" Maximum="8.0" StepFrequency="0.2" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="3" Grid.Column="0">
+                            <ToggleSwitch x:Name="ClickThroughIslandsSwitch" x:Uid="LayoutClickIslandsSwitch" Header="Click-through gaps between islands" Toggled="AdvLayoutToggle_Toggled" />
+                            <ToggleSwitch x:Name="ClickThroughIconsSwitch" x:Uid="LayoutClickIconsSwitch" Header="Click-through gaps between icons" Toggled="AdvLayoutToggle_Toggled" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="3" Grid.Column="1">
+                            <ToggleSwitch x:Name="FittsEdgeExtendSwitch" x:Uid="LayoutFittsSwitch" Header="Fitts edge click expansion" Toggled="AdvLayoutToggle_Toggled" />
+                            <ToggleSwitch x:Name="StyleTrayOverflowSwitch" x:Uid="LayoutTrayOverflowSwitch" Header="Style system tray overflow" Toggled="AdvLayoutToggle_Toggled" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Per-element overrides -->
+                    <Grid ColumnSpacing="14" RowSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="6">
+                            <TextBlock x:Uid="LayoutElemStartTitle" Text="Start Button" FontWeight="SemiBold" />
+                            <ComboBox x:Name="StartShapeCombo" HorizontalAlignment="Stretch" SelectionChanged="AdvLayoutCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="ShapeDefault" Content="Default (Inherit)" Tag="0" />
+                                <ComboBoxItem x:Uid="ShapeCircle" Content="Circle" Tag="1" />
+                                <ComboBoxItem x:Uid="ShapeSquare" Content="Square" Tag="2" />
+                                <ComboBoxItem x:Uid="ShapeSquircle" Content="Squircle" Tag="3" />
+                                <ComboBoxItem x:Uid="ShapeCapsule" Content="Capsule" Tag="4" />
+                            </ComboBox>
+                            <Slider x:Name="StartRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="0" Grid.Column="1" Spacing="6">
+                            <TextBlock x:Uid="LayoutElemAppsTitle" Text="App Icons" FontWeight="SemiBold" />
+                            <ComboBox x:Name="AppShapeCombo" HorizontalAlignment="Stretch" SelectionChanged="AdvLayoutCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="ShapeDefault" Content="Default (Inherit)" Tag="0" />
+                                <ComboBoxItem x:Uid="ShapeCircle" Content="Circle" Tag="1" />
+                                <ComboBoxItem x:Uid="ShapeSquare" Content="Square" Tag="2" />
+                                <ComboBoxItem x:Uid="ShapeSquircle" Content="Squircle" Tag="3" />
+                                <ComboBoxItem x:Uid="ShapeCapsule" Content="Capsule" Tag="4" />
+                            </ComboBox>
+                            <Slider x:Name="AppRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Grid.Column="0" Spacing="6">
+                            <TextBlock x:Uid="LayoutElemTrayTitle" Text="System Tray" FontWeight="SemiBold" />
+                            <ComboBox x:Name="TrayShapeCombo" HorizontalAlignment="Stretch" SelectionChanged="AdvLayoutCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="ShapeDefault" Content="Default (Inherit)" Tag="0" />
+                                <ComboBoxItem x:Uid="ShapeCircle" Content="Circle" Tag="1" />
+                                <ComboBoxItem x:Uid="ShapeSquare" Content="Square" Tag="2" />
+                                <ComboBoxItem x:Uid="ShapeSquircle" Content="Squircle" Tag="3" />
+                                <ComboBoxItem x:Uid="ShapeCapsule" Content="Capsule" Tag="4" />
+                            </ComboBox>
+                            <Slider x:Name="TrayRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Grid.Column="1" Spacing="6">
+                            <TextBlock x:Uid="LayoutElemClockTitle" Text="Clock &amp; Notifications" FontWeight="SemiBold" />
+                            <ComboBox x:Name="NotifShapeCombo" HorizontalAlignment="Stretch" SelectionChanged="AdvLayoutCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="ShapeDefault" Content="Default (Inherit)" Tag="0" />
+                                <ComboBoxItem x:Uid="ShapeCircle" Content="Circle" Tag="1" />
+                                <ComboBoxItem x:Uid="ShapeSquare" Content="Square" Tag="2" />
+                                <ComboBoxItem x:Uid="ShapeSquircle" Content="Squircle" Tag="3" />
+                                <ComboBoxItem x:Uid="ShapeCapsule" Content="Capsule" Tag="4" />
+                            </ComboBox>
+                            <Slider x:Name="NotifRadiusSlider" Minimum="0" Maximum="28" StepFrequency="1" ValueChanged="AdvLayoutSlider_ValueChanged" />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Expander>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

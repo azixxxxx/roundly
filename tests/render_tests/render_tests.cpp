@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <cstdlib>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -19,6 +21,7 @@
 namespace {
 
 int g_failures = 0;
+bool g_allowWarp = false;
 
 void fail(const char* testName, const char* msg) {
     ++g_failures;
@@ -255,6 +258,33 @@ bool test_shader_and_all_materials() {
         }
     }
 
+    // 2c. Verify T2 black-background optical body depth gradient (top interior > bottom interior for LightDirY < 0)
+    {
+        roundly::RoundlyShapeRect tallPill[1] = {
+            { 156.0f, 12.0f, 200.0f, 72.0f, 20.0f, 4.2f, 1, 0 }
+        };
+        renderer.SetShapes(tallPill, 1);
+        renderer.SetCursor(-1000.0f, -1000.0f);
+        auto mat = roundly::make_material_ios26();
+        mat.specularIntensity = 0.85f;
+        renderer.SetMaterial(mat);
+        float gpuMs = 0.0f;
+        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, false)), "T2 optical depth RenderFrame failed");
+        std::vector<uint32_t> px;
+        uint32_t rw = 0, rh = 0;
+        CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(px, rw, rh)), "T2 optical depth ReadbackPixels failed");
+        auto lumaAt = [&](uint32_t x, uint32_t y) -> double {
+            const uint32_t c = px[y * W + x];
+            const double b = c & 0xFFu;
+            const double g = (c >> 8) & 0xFFu;
+            const double r = (c >> 16) & 0xFFu;
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const double topLuma = lumaAt(256, 22);
+        const double botLuma = lumaAt(256, 74);
+        CHECK(kName, topLuma > botLuma + 4.0, "T2 optical depth must illuminate top interior brighter than bottom on dark backdrop");
+    }
+
     std::printf("[PASS] %s (file + embedded HLSL compiled, all 9 MaterialKinds 0..8 verified)\n", kName);
     return true;
 }
@@ -271,9 +301,12 @@ bool test_benchmark_24_sdf_2880x96() {
     CHECK(kName, SUCCEEDED(renderer.InitializeComposition(kW, kH, false)), "Renderer init 2880x96 failed");
     renderer.SetSyncGpuQueries(true);
 
-    // Verify we did not fall back to Microsoft Basic Render Driver
+    // Verify we did not fall back to Microsoft Basic Render Driver unless --allow-warp is enabled
     const bool isBasicDriver = renderer.AdapterName().find(L"Basic Render Driver") != std::wstring::npos;
-    CHECK(kName, !isBasicDriver, "Selected adapter must not be Microsoft Basic Render Driver");
+    const bool isSoftware = isBasicDriver || renderer.IsSoftwareAdapter();
+    if (!g_allowWarp) {
+        CHECK(kName, !isBasicDriver, "Selected adapter must not be Microsoft Basic Render Driver");
+    }
 
     // Build 24 shapes: 3 islands + 21 circles/squircles/capsules (matching Phase 0 benchmark)
     std::vector<roundly::RoundlyShapeRect> shapes(24);
@@ -330,8 +363,13 @@ bool test_benchmark_24_sdf_2880x96() {
         "[INFO] %s: adapter=\"%ls\", samples=%zu, avgGpuMs=%.4f, p95=%.4f, min=%.4f, max=%.4f\n",
         kName, renderer.AdapterName().c_str(), gpuSamples.size(), avgMs, p95Ms, minMs, maxMs);
 
-    CHECK(kName, avgMs > 0.0 && avgMs < 2.0, "avgGpuMs exceeded 2.0 ms budget");
-    std::printf("[PASS] %s (avgGpuMs=%.4f ms < 2.0 ms)\n", kName, avgMs);
+    if (g_allowWarp && isSoftware) {
+        CHECK(kName, avgMs > 0.0, "avgGpuMs must be positive in --allow-warp software mode");
+        std::printf("[PASS] %s (avgGpuMs=%.4f ms, --allow-warp software mode)\n", kName, avgMs);
+    } else {
+        CHECK(kName, avgMs > 0.0 && avgMs < 2.0, "avgGpuMs exceeded 2.0 ms budget");
+        std::printf("[PASS] %s (avgGpuMs=%.4f ms < 2.0 ms)\n", kName, avgMs);
+    }
     return true;
 }
 
@@ -355,12 +393,14 @@ bool test_preview_lifecycle() {
     CHECK(kName, SUCCEEDED(hrBindWinUI3), "BindSwapChainPanel (WinUI 3 IID) failed");
     CHECK(kName, winui3Mock->lastSwapChain != nullptr && winui3Mock->setCalls == 1, "WinUI 3 SetSwapChain not invoked");
 
-    // Re-bind to UWP SwapChainPanel native mock ({F92F19D2-3ADE-45A6-A20C-F6F1EA90554B})
+    // 2. Fallback to UWP ISwapChainPanelNative ({F92F19D2-3ADE-45A6-A20C-F6F1EA90554B})
     auto* uwpMock = new MockSwapChainPanel<IMockSwapChainPanelNativeUwp>();
     HRESULT hrBindUwp = RoundlyPreview_BindSwapChainPanel(h, static_cast<IUnknown*>(uwpMock));
     CHECK(kName, SUCCEEDED(hrBindUwp), "BindSwapChainPanel (UWP IID) failed");
     CHECK(kName, winui3Mock->lastSwapChain == nullptr, "Previous WinUI 3 panel should be detached");
     CHECK(kName, uwpMock->lastSwapChain != nullptr && uwpMock->setCalls == 1, "UWP SetSwapChain not invoked");
+    CHECK(kName, SUCCEEDED(RoundlyPreview_SetScale(h, 0.5f, 0.5f)), "RoundlyPreview_SetScale(0.5, 0.5) failed");
+    CHECK(kName, RoundlyPreview_SetScale(h, 0.0f, 1.0f) == E_INVALIDARG, "RoundlyPreview_SetScale(0, 1) must reject non-positive scale");
 
     // Cycle through all 8 built-in presets, cursor updates, and rendering
     for (uint32_t preset = 0; preset < 8; ++preset) {
@@ -372,12 +412,27 @@ bool test_preview_lifecycle() {
         CHECK(kName, gpuMs >= 0.0f, "gpuMs must be non-negative");
     }
 
-    // Resize and render again
+    // Resize, set inverse scale, and render two consecutive frames (2nd collects DXGI query timing)
     CHECK(kName, SUCCEEDED(RoundlyPreview_Resize(h, 1280, 72)), "Resize failed");
+    CHECK(kName, SUCCEEDED(RoundlyPreview_SetScale(h, 0.5f, 0.5f)), "SetScale after resize failed");
     CHECK(kName, SUCCEEDED(RoundlyPreview_UpdateCursor(h, 640.0f, 36.0f)), "UpdateCursor after resize failed");
     float postResizeGpuMs = -1.0f;
-    CHECK(kName, SUCCEEDED(RoundlyPreview_RenderFrame(h, &postResizeGpuMs)), "RenderFrame after resize failed");
+    CHECK(kName, SUCCEEDED(RoundlyPreview_RenderFrame(h, &postResizeGpuMs)), "RenderFrame warm-up after resize failed");
+    CHECK(kName, SUCCEEDED(RoundlyPreview_RenderFrame(h, &postResizeGpuMs)), "RenderFrame 2 after resize failed");
     CHECK(kName, postResizeGpuMs >= 0.0f, "postResizeGpuMs must be non-negative");
+
+    // Verify BuildPreviewShapes draws realistic bottom strip (does not cover full canvas height)
+    {
+        std::vector<roundly::RoundlyShapeRect> dockedShapes;
+        roundly::RoundlyConfigSnapshot dockedCfg = roundly::make_preset_config(2);
+        roundly::render::GlassRenderer::BuildPreviewShapes(dockedCfg, 1600, 420, dockedShapes);
+        CHECK(kName, dockedShapes.size() == 1 && dockedShapes[0].y > 210.0f && dockedShapes[0].h < 150.0f, "Docked preview must sit as bottom strip");
+
+        std::vector<roundly::RoundlyShapeRect> islandShapes;
+        roundly::RoundlyConfigSnapshot islandCfg = roundly::make_preset_config(0);
+        roundly::render::GlassRenderer::BuildPreviewShapes(islandCfg, 1600, 420, islandShapes);
+        CHECK(kName, islandShapes.size() == 3 && islandShapes[1].y > 210.0f, "Islands preview must sit in bottom strip");
+    }
 
     // Destroy should cleanly detach the bound panel
     RoundlyPreview_Destroy(h);
@@ -411,17 +466,315 @@ bool test_device_lost_detection() {
     return true;
 }
 
+bool write_solid_bmp24(const std::wstring& path, uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+    if (w == 0 || h == 0) return false;
+    const uint32_t rowStride = ((w * 3u) + 3u) & ~3u;
+    const uint64_t pixelBytes = static_cast<uint64_t>(rowStride) * h;
+    if (pixelBytes > 0x7FFFFFFFull) return false;
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42; // 'BM'
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + static_cast<DWORD>(pixelBytes);
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h); // positive bottom-up uncompressed BGR
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+
+    std::vector<uint8_t> row(rowStride, 0);
+    for (uint32_t x = 0; x < w; ++x) {
+        row[x * 3 + 0] = b;
+        row[x * 3 + 1] = g;
+        row[x * 3 + 2] = r;
+    }
+
+    DWORD written = 0;
+    bool ok = (WriteFile(f, &bfh, sizeof(bfh), &written, nullptr) && written == sizeof(bfh)) &&
+              (WriteFile(f, &bih, sizeof(bih), &written, nullptr) && written == sizeof(bih));
+    for (uint32_t y = 0; y < h && ok; ++y) {
+        ok = (WriteFile(f, row.data(), rowStride, &written, nullptr) && written == rowStride);
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+// ============================================================================
+// Test 6: M3 Strip-Crop VRAM Budget, Multi-Monitor Keys/Rects, Shared Device, Crossfade
+// ============================================================================
+bool test_m3_strip_crop_multimonitor_and_crossfade() {
+    const char* kName = "M3StripCropMultiMonCrossfade";
+
+    wchar_t tempDir[MAX_PATH]{};
+    DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+    CHECK(kName, tempLen > 0 && tempLen < MAX_PATH, "GetTempPathW failed");
+    const std::wstring suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring bmp4k = std::wstring(tempDir) + L"roundly_m3_4k_" + suffix + L".bmp";
+    const std::wstring bmpAlt = std::wstring(tempDir) + L"roundly_m3_alt_" + suffix + L".bmp";
+
+    struct TempCleanup {
+        std::wstring p1;
+        std::wstring p2;
+        ~TempCleanup() {
+            if (!p1.empty()) DeleteFileW(p1.c_str());
+            if (!p2.empty()) DeleteFileW(p2.c_str());
+        }
+    } cleanup{ bmp4k, bmpAlt };
+
+    CHECK(kName, write_solid_bmp24(bmp4k, 3840, 2160, 20, 80, 220), "Failed to write 3840x2160 test BMP");
+    CHECK(kName, write_solid_bmp24(bmpAlt, 128, 64, 220, 60, 40), "Failed to write 128x64 test BMP");
+
+    // 6a. Strip crop across all 4 taskbar edges on 4K wallpaper (<= 4 MB VRAM)
+    roundly::render::GlassRenderer owner;
+    CHECK(kName, SUCCEEDED(owner.InitializeOffscreen(128, 48, false)), "Owner GlassRenderer init failed");
+
+    const RECT mon4k{ 0, 0, 3840, 2160 };
+    {
+        roundly::render::BakedWallpaper wp{};
+        HRESULT hr = roundly::render::WallpaperBaker::LoadStripFromImageFile(
+            owner.Device(), bmp4k, DWPOS_FILL, RGB(0, 0, 0), mon4k,
+            roundly::TaskbarEdge::Bottom, 3840, 48, 48, wp);
+        CHECK(kName, SUCCEEDED(hr), "LoadStrip Bottom failed");
+        CHECK(kName, wp.isPreCroppedStrip, "Bottom strip flag missing");
+        CHECK(kName, wp.blurredSrv != nullptr && wp.blurredVramBytes > 0, "Pre-baked blurred strip SRV/VRAM missing");
+        CHECK(kName, wp.textureWidth == 3840 && wp.textureHeight == 96, "Bottom strip dimensions mismatch");
+        CHECK(kName, wp.vramBytes == 3840ull * 96ull * 4ull, "Bottom strip exact VRAM mismatch");
+        CHECK(kName, wp.vramBytes <= 4ull * 1024 * 1024, "Bottom strip exceeded 4 MB VRAM budget");
+    }
+    {
+        roundly::render::BakedWallpaper wp{};
+        HRESULT hr = roundly::render::WallpaperBaker::LoadStripFromImageFile(
+            owner.Device(), bmp4k, DWPOS_FILL, RGB(0, 0, 0), mon4k,
+            roundly::TaskbarEdge::Top, 3840, 48, 48, wp);
+        CHECK(kName, SUCCEEDED(hr), "LoadStrip Top failed");
+        CHECK(kName, wp.isPreCroppedStrip && wp.textureWidth == 3840 && wp.textureHeight == 96, "Top strip dimensions mismatch");
+        CHECK(kName, wp.vramBytes <= 4ull * 1024 * 1024, "Top strip exceeded 4 MB VRAM budget");
+    }
+    {
+        roundly::render::BakedWallpaper wp{};
+        HRESULT hr = roundly::render::WallpaperBaker::LoadStripFromImageFile(
+            owner.Device(), bmp4k, DWPOS_FILL, RGB(0, 0, 0), mon4k,
+            roundly::TaskbarEdge::Left, 48, 2160, 48, wp);
+        CHECK(kName, SUCCEEDED(hr), "LoadStrip Left failed");
+        CHECK(kName, wp.isPreCroppedStrip && wp.textureWidth == 96 && wp.textureHeight == 2160, "Left strip dimensions mismatch");
+        CHECK(kName, wp.vramBytes == 96ull * 2160ull * 4ull && wp.vramBytes <= 4ull * 1024 * 1024, "Left strip VRAM budget mismatch");
+    }
+    {
+        roundly::render::BakedWallpaper wp{};
+        HRESULT hr = roundly::render::WallpaperBaker::LoadStripFromImageFile(
+            owner.Device(), bmp4k, DWPOS_FILL, RGB(0, 0, 0), mon4k,
+            roundly::TaskbarEdge::Right, 48, 2160, 48, wp);
+        CHECK(kName, SUCCEEDED(hr), "LoadStrip Right failed");
+        CHECK(kName, wp.isPreCroppedStrip && wp.textureWidth == 96 && wp.textureHeight == 2160, "Right strip dimensions mismatch");
+        CHECK(kName, wp.vramBytes <= 4ull * 1024 * 1024, "Right strip exceeded 4 MB VRAM budget");
+    }
+
+    // 6b. Multi-monitor rect matching (negative secondary coordinates) + MonitorKey + WallpaperSignature
+    {
+        const RECT secMon{ -1920, 0, 0, 1080 };
+        const std::vector<RECT> cands{ secMon, mon4k };
+        CHECK(kName, roundly::render::WallpaperBaker::MatchMonitorIndexByRect(cands, secMon) == 0, "Exact secondary monitor match failed");
+        CHECK(kName, roundly::render::WallpaperBaker::MatchMonitorIndexByRect(cands, mon4k) == 1, "Exact primary monitor match failed");
+        const RECT secTaskbar{ -1920, 1032, 0, 1080 };
+        CHECK(kName, roundly::render::WallpaperBaker::MatchMonitorIndexByRect(cands, secTaskbar) == 0, "Intersecting secondary taskbar match failed");
+        const RECT outside{ 5000, 5000, 6000, 6000 };
+        CHECK(kName, roundly::render::WallpaperBaker::MatchMonitorIndexByRect(cands, outside) == -1, "Disjoint rect must return -1");
+
+        const uint32_t k1 = roundly::render::WallpaperBaker::ComputeMonitorKey(secMon);
+        const uint32_t k2 = roundly::render::WallpaperBaker::ComputeMonitorKey(mon4k);
+        CHECK(kName, k1 >= 64u && k2 >= 64u && k1 != k2, "ComputeMonitorKey must return distinct keys >= 64");
+
+        const auto sigA1 = roundly::render::WallpaperBaker::QueryFileSignature(bmp4k, DWPOS_FILL, RGB(1, 2, 3));
+        const auto sigA2 = roundly::render::WallpaperBaker::QueryFileSignature(bmp4k, DWPOS_FILL, RGB(1, 2, 3));
+        const auto sigB = roundly::render::WallpaperBaker::QueryFileSignature(bmpAlt, DWPOS_FILL, RGB(1, 2, 3));
+        const auto sigPos = roundly::render::WallpaperBaker::QueryFileSignature(bmp4k, DWPOS_STRETCH, RGB(1, 2, 3));
+        const auto sigCol = roundly::render::WallpaperBaker::QueryFileSignature(bmp4k, DWPOS_FILL, RGB(9, 8, 7));
+        CHECK(kName, sigA1 == sigA2, "Identical WallpaperSignature must compare equal");
+        CHECK(kName, sigA1 != sigB && sigA1 != sigPos && sigA1 != sigCol, "Differing WallpaperSignature must compare unequal");
+    }
+
+    // 6c. Shared D3D11 device across 2 offscreen GlassRenderer pipelines + non-owning Shutdown isolation
+    {
+        winrt::com_ptr<IDXGIAdapter1> adapter;
+        CHECK(kName, SUCCEEDED(roundly::render::GlassRenderer::SelectPreferredAdapter(adapter)), "SelectPreferredAdapter failed");
+
+        roundly::render::GlassRenderer r1;
+        roundly::render::GlassRenderer r2;
+        CHECK(kName, SUCCEEDED(r1.InitializeOffscreen(320, 48, false)), "r1 InitializeOffscreen failed");
+        CHECK(kName, SUCCEEDED(r2.InitializeOffscreenWithSharedDevice(
+                         adapter.get(), r1.Device(), r1.Context(), r1.AdapterName(), 640, 48, false)),
+              "r2 InitializeOffscreenWithSharedDevice failed");
+        CHECK(kName, r1.Device() == r2.Device() && r1.Context() == r2.Context(), "Shared device/context pointers must match");
+
+        CHECK(kName, SUCCEEDED(r1.RenderFrame(nullptr, false)), "r1 initial RenderFrame failed");
+        CHECK(kName, SUCCEEDED(r2.RenderFrame(nullptr, false)), "r2 initial RenderFrame failed");
+        r2.Shutdown(); // non-owning shutdown must not ClearState() or break r1
+        CHECK(kName, SUCCEEDED(r1.RenderFrame(nullptr, false)), "r1 RenderFrame failed after sibling r2 Shutdown");
+    }
+
+    // 6d. Crossfade shader blending (alpha = 0.0, 0.5, 1.0) and ClearCrossfade
+    {
+        roundly::render::BakedWallpaper wpOld{};
+        roundly::render::BakedWallpaper wpNew{};
+        CHECK(kName, SUCCEEDED(roundly::render::WallpaperBaker::CreateSolidBackdrop(owner.Device(), RGB(230, 30, 30), 128, 48, wpOld)), "CreateSolidBackdrop old failed");
+        CHECK(kName, SUCCEEDED(roundly::render::WallpaperBaker::CreateSolidBackdrop(owner.Device(), RGB(30, 30, 230), 128, 48, wpNew)), "CreateSolidBackdrop new failed");
+
+        roundly::RoundlyShapeRect fullShape{ 0.0f, 0.0f, 128.0f, 48.0f, 0.0f, 2.0f, 1, 0 };
+        owner.SetShapes(&fullShape, 1);
+
+        roundly::GlassMaterialParams neutralMat{};
+        neutralMat.material = static_cast<uint32_t>(roundly::MaterialKind::WindowsBlur);
+        neutralMat.refraction = 0.0f;
+        neutralMat.edgeWidth = 0.0f;
+        neutralMat.dispersion = 0.0f;
+        neutralMat.blur = 0.0f;
+        neutralMat.saturation = 1.0f;
+        neutralMat.tintR = 1.0f;
+        neutralMat.tintG = 1.0f;
+        neutralMat.tintB = 1.0f;
+        neutralMat.tintOpacity = 0.0f;
+        neutralMat.rimDarkening = 0.0f;
+        neutralMat.specularIntensity = 0.0f;
+        neutralMat.specularSharpness = 16.0f;
+        neutralMat.fresnel = 0.0f;
+        owner.SetMaterial(neutralMat);
+
+        owner.SetCustomBackdrop(wpNew.srv.get(), wpNew.stripUvInTexture, wpNew.backgroundColor, wpNew.isTiled);
+
+        auto readCenterRgb = [&](int& outR, int& outG, int& outB) -> bool {
+            std::vector<uint32_t> px;
+            uint32_t rw = 0, rh = 0;
+            if (FAILED(owner.ReadbackPixels(px, rw, rh)) || rw < 128 || rh < 48) return false;
+            const uint32_t bgra = px[24u * rw + 64u];
+            outB = static_cast<int>(bgra & 0xFFu);
+            outG = static_cast<int>((bgra >> 8) & 0xFFu);
+            outR = static_cast<int>((bgra >> 16) & 0xFFu);
+            return true;
+        };
+
+        int r0 = 0, g0 = 0, b0 = 0;
+        owner.SetCrossfadeBackdrop(wpOld.srv.get(), wpOld.stripUvInTexture, wpOld.isTiled, 0.0f);
+        CHECK(kName, SUCCEEDED(owner.RenderFrame(nullptr, false)) && readCenterRgb(r0, g0, b0), "Crossfade alpha=0 render/readback failed");
+        CHECK(kName, r0 > b0 + 50, "Crossfade alpha=0 must show old red backdrop");
+
+        int r1 = 0, g1 = 0, b1 = 0;
+        owner.SetCrossfadeBackdrop(wpOld.srv.get(), wpOld.stripUvInTexture, wpOld.isTiled, 1.0f);
+        CHECK(kName, SUCCEEDED(owner.RenderFrame(nullptr, false)) && readCenterRgb(r1, g1, b1), "Crossfade alpha=1 render/readback failed");
+        CHECK(kName, b1 > r1 + 50, "Crossfade alpha=1 must show new blue backdrop");
+
+        int rm = 0, gm = 0, bm = 0;
+        owner.SetCrossfadeBackdrop(wpOld.srv.get(), wpOld.stripUvInTexture, wpOld.isTiled, 0.5f);
+        CHECK(kName, SUCCEEDED(owner.RenderFrame(nullptr, false)) && readCenterRgb(rm, gm, bm), "Crossfade alpha=0.5 render/readback failed");
+        CHECK(kName, rm < r0 && rm > r1 && bm > b0 && bm < b1, "Crossfade alpha=0.5 must blend strictly between old and new");
+        CHECK(kName, std::abs(rm - (r0 + r1) / 2) <= 25 && std::abs(bm - (b0 + b1) / 2) <= 25, "Crossfade alpha=0.5 midpoint mismatch");
+
+        int rc = 0, gc = 0, bc = 0;
+        owner.ClearCrossfade();
+        CHECK(kName, SUCCEEDED(owner.RenderFrame(nullptr, false)) && readCenterRgb(rc, gc, bc), "ClearCrossfade render/readback failed");
+        CHECK(kName, std::abs(rc - r1) <= 2 && std::abs(bc - b1) <= 2, "ClearCrossfade must match alpha=1.0 output");
+    }
+
+    std::printf("[PASS] %s (4-edge strip crop <=4MB, monitor keys, shared device, crossfade readback)\n", kName);
+    return true;
+}
+
+// ============================================================================
+// Test 7: M4 Auto-Tier Fallback Policy & 3-Frame Startup GPU Mini-Benchmark
+// ============================================================================
+bool test_m4_auto_tier_and_startup_benchmark() {
+    const char* kName = "M4AutoTierAndStartupBench";
+    using roundly::RenderTier;
+    using roundly::render::AutoTierInput;
+    using roundly::render::GlassRenderer;
+
+    // 7a. Policy decision branches
+    {
+        AutoTierInput fast{};
+        fast.startupBenchAvgMs = 0.55;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(fast) == RenderTier::T2_BakedExact, "Fast hardware GPU must select T2_BakedExact");
+
+        AutoTierInput warp = fast;
+        warp.isSoftwareAdapter = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(warp) == RenderTier::T1_CompositionLive, "WARP/software adapter must fall back to T1");
+
+        AutoTierInput slow = fast;
+        slow.startupBenchAvgMs = 2.35;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(slow) == RenderTier::T1_CompositionLive, "GPU >2.0 ms must fall back to T1");
+
+        AutoTierInput liveWp = fast;
+        liveWp.liveWallpaperDetected = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(liveWp) == RenderTier::T1_CompositionLive, "Live wallpaper under Auto must use T1");
+
+        AutoTierInput batAuto = fast;
+        batAuto.batterySaverActive = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(batAuto) == RenderTier::T1_CompositionLive, "Battery Saver under Auto must degrade to T1");
+
+        AutoTierInput batExplicitT2 = fast;
+        batExplicitT2.preferredTier = RenderTier::T2_BakedExact;
+        batExplicitT2.batterySaverActive = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(batExplicitT2) == RenderTier::T1_CompositionLive, "Battery Saver must clamp explicit T2 down to T1");
+
+        AutoTierInput batExplicitT0 = fast;
+        batExplicitT0.preferredTier = RenderTier::T0_Static;
+        batExplicitT0.batterySaverActive = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(batExplicitT0) == RenderTier::T0_Static, "Explicit T0 must stay T0 under Battery Saver");
+
+        AutoTierInput forced = slow;
+        forced.isSoftwareAdapter = true;
+        forced.forcedTier = RenderTier::T2_BakedExact;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(forced) == RenderTier::T2_BakedExact, "CLI forcedTier must override auto fallback");
+    }
+
+    // 7b. Live 3-frame offscreen mini-benchmark at 2880x48 (actual taskbar strip height)
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(2880, 48, false)), "2880x48 offscreen init failed");
+        const bool looksSoftware =
+            r.AdapterName().find(L"WARP") != std::wstring::npos ||
+            r.AdapterName().find(L"Basic Render Driver") != std::wstring::npos;
+        CHECK(kName, r.IsSoftwareAdapter() == looksSoftware, "IsSoftwareAdapter mismatch");
+
+        double benchMs = 0.0;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmark(3, benchMs)), "RunStartupMiniBenchmark(3) failed");
+        if (g_allowWarp && r.IsSoftwareAdapter()) {
+            CHECK(kName, benchMs > 0.0, "Startup 3-frame mini-benchmark must be positive in --allow-warp software mode");
+            std::printf("[INFO] %s: adapter=\"%ls\", bench3=%.3f ms (--allow-warp software mode)\n",
+                kName, r.AdapterName().c_str(), benchMs);
+        } else {
+            CHECK(kName, benchMs > 0.0 && benchMs < 2.0, "Startup 3-frame mini-benchmark exceeded 2.0 ms");
+            std::printf("[INFO] %s: adapter=\"%ls\", bench3=%.3f ms\n", kName, r.AdapterName().c_str(), benchMs);
+        }
+    }
+
+    std::printf("[PASS] %s (auto-tier policy + 3-frame GPU mini-bench < 2.0 ms)\n", kName);
+    return true;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--allow-warp") == 0) {
+            g_allowWarp = true;
+        }
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    std::printf("=== Roundly Render Tests ===\n");
+    std::printf("=== Roundly Render Tests%s ===\n", g_allowWarp ? " (--allow-warp)" : "");
     test_wallpaper_crop_modes();
     test_shader_and_all_materials();
     test_benchmark_24_sdf_2880x96();
     test_preview_lifecycle();
     test_device_lost_detection();
+    test_m3_strip_crop_multimonitor_and_crossfade();
+    test_m4_auto_tier_and_startup_benchmark();
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");

@@ -107,8 +107,14 @@ SquircleGeometrySource::SquircleGeometrySource(
 
 SquircleGeometrySource::SquircleGeometrySource(
     std::vector<SquircleRect> rects,
-    ID2D1Factory* factory)
-    : m_rects(std::move(rects)) {
+    ID2D1Factory* factory,
+    bool inverseOuter,
+    float outerWidth,
+    float outerHeight)
+    : m_rects(std::move(rects))
+    , m_inverseOuter(inverseOuter)
+    , m_outerWidth(outerWidth)
+    , m_outerHeight(outerHeight) {
     if (factory) {
         m_factory.copy_from(factory);
     }
@@ -128,7 +134,16 @@ HRESULT SquircleGeometrySource::build_with_factory(ID2D1Factory* factory, ID2D1G
         hr = pathGeo->Open(sink.put());
         if (FAILED(hr)) return hr;
 
-        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        if (m_inverseOuter && m_outerWidth > 0.0f && m_outerHeight > 0.0f) {
+            sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(m_outerWidth, 0.0f));
+            sink->AddLine(D2D1::Point2F(m_outerWidth, m_outerHeight));
+            sink->AddLine(D2D1::Point2F(0.0f, m_outerHeight));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        } else {
+            sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        }
         for (const auto& rect : m_rects) {
             append_squircle_figure(sink.get(), rect);
         }
@@ -204,6 +219,38 @@ winrt::Windows::Graphics::IGeometrySource2D make_squircle_geometry_source(
     const std::vector<SquircleRect>& rects,
     ID2D1Factory* factory) {
     return winrt::make<SquircleGeometrySource>(rects, factory);
+}
+
+winrt::Windows::Graphics::IGeometrySource2D make_inverse_squircle_geometry_source(
+    float outerWidth,
+    float outerHeight,
+    const std::vector<SquircleRect>& rects,
+    ID2D1Factory* factory) {
+    return winrt::make<SquircleGeometrySource>(rects, factory, true, outerWidth, outerHeight);
+}
+
+std::vector<SquircleRect> offset_squircle_rects(
+    const std::vector<SquircleRect>& rects,
+    float deltaDips) noexcept {
+    std::vector<SquircleRect> out;
+    out.reserve(rects.size());
+    for (const auto& r : rects) {
+        const float w = std::max(1.0f, r.w + 2.0f * deltaDips);
+        const float h = std::max(1.0f, r.h + 2.0f * deltaDips);
+        const float maxR = std::min(w, h) * 0.5f;
+        const float cr = (r.cornerRadius > 0.05f)
+            ? std::clamp(r.cornerRadius + deltaDips, 0.0f, maxR)
+            : 0.0f;
+        out.push_back(SquircleRect{
+            r.x - deltaDips,
+            r.y - deltaDips,
+            w,
+            h,
+            cr,
+            r.squircleExp
+        });
+    }
+    return out;
 }
 
 winrt::Windows::UI::Composition::CompositionGeometricClip create_squircle_geometric_clip(

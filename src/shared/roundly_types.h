@@ -92,7 +92,11 @@ enum class TaskbarNodeRole : uint32_t {
     TrayIcon = 19,
     ShowDesktopButton = 20,
     OverflowRoot = 21,
-    OverflowBackgroundBorder = 22
+    OverflowBackgroundBorder = 22,
+    TrayButtonBackground = 23,
+    RunningIndicator = 24,
+    InputIndicator = 25,
+    TextContent = 26
 };
 
 #pragma pack(push, 4)

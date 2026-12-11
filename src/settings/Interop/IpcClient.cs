@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Roundly.Settings.Services;
 
 namespace Roundly.Settings.Interop;
 
@@ -27,7 +28,7 @@ public sealed class IpcClient
         {
             return new IpcResult(false, resp.IsOffline, resp.Message);
         }
-        return new IpcResult(true, false, "Соединение с roundlyd активно");
+        return new IpcResult(true, false, StringsService.Get("Ipc_Connected"));
     }
 
     public async Task<IpcResult<RoundlyConfigSnapshot>> GetConfigAsync(CancellationToken cancellationToken = default)
@@ -45,11 +46,11 @@ public sealed class IpcClient
                 false,
                 false,
                 default,
-                $"Неверный размер конфигурации от roundlyd: {resp.Payload.Length} B (ожидалось {expectedSize} B)");
+                StringsService.Format("Ipc_InvalidConfigSizeFormat", resp.Payload.Length, expectedSize));
         }
 
         var cfg = NativeStructs.FromBytes<RoundlyConfigSnapshot>(resp.Payload);
-        return new IpcResult<RoundlyConfigSnapshot>(true, false, cfg, "Конфигурация загружена");
+        return new IpcResult<RoundlyConfigSnapshot>(true, false, cfg, StringsService.Get("Ipc_ConfigLoaded"));
     }
 
     public async Task<IpcResult> SetConfigAsync(RoundlyConfigSnapshot config, CancellationToken cancellationToken = default)
@@ -57,7 +58,7 @@ public sealed class IpcClient
         config.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
         byte[] payload = NativeStructs.ToBytes(in config);
         var resp = await SendRequestAsync(RoundlyIpcMsgType.SetConfig, payload, cancellationToken);
-        return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? "Настройки применены" : resp.Message);
+        return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? StringsService.Get("Ipc_SettingsApplied") : resp.Message);
     }
 
     public async Task<IpcResult<RoundlyStatusSnapshot>> GetStatusAsync(CancellationToken cancellationToken = default)
@@ -75,17 +76,17 @@ public sealed class IpcClient
                 false,
                 false,
                 default,
-                $"Неверный размер статуса от roundlyd: {resp.Payload.Length} B (ожидалось {expectedSize} B)");
+                StringsService.Format("Ipc_InvalidStatusSizeFormat", resp.Payload.Length, expectedSize));
         }
 
         var status = NativeStructs.FromBytes<RoundlyStatusSnapshot>(resp.Payload);
-        return new IpcResult<RoundlyStatusSnapshot>(true, false, status, "Статус обновлён");
+        return new IpcResult<RoundlyStatusSnapshot>(true, false, status, StringsService.Get("Ipc_StatusUpdated"));
     }
 
     public async Task<IpcResult> ResetTaskbarAsync(CancellationToken cancellationToken = default)
     {
         var resp = await SendRequestAsync(RoundlyIpcMsgType.ResetTaskbar, ReadOnlyMemory<byte>.Empty, cancellationToken);
-        return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? "Панель задач сброшена" : resp.Message);
+        return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? StringsService.Get("Ipc_TaskbarReset") : resp.Message);
     }
 
     public async Task<IpcResult<RoundlyConfigSnapshot?>> ApplyPresetAsync(uint presetIndex, CancellationToken cancellationToken = default)
@@ -102,16 +103,16 @@ public sealed class IpcClient
         if (resp.Payload.Length == Unsafe.SizeOf<RoundlyConfigSnapshot>())
         {
             var updated = NativeStructs.FromBytes<RoundlyConfigSnapshot>(resp.Payload);
-            return new IpcResult<RoundlyConfigSnapshot?>(true, false, updated, "Пресет применён");
+            return new IpcResult<RoundlyConfigSnapshot?>(true, false, updated, StringsService.Get("Ipc_PresetApplied"));
         }
 
-        return new IpcResult<RoundlyConfigSnapshot?>(true, false, null, "Пресет применён");
+        return new IpcResult<RoundlyConfigSnapshot?>(true, false, null, StringsService.Get("Ipc_PresetApplied"));
     }
 
     public async Task<IpcResult> ExitSafeModeAsync(CancellationToken cancellationToken = default)
     {
         var resp = await SendRequestAsync(RoundlyIpcMsgType.ExitSafeMode, ReadOnlyMemory<byte>.Empty, cancellationToken);
-        return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? "Безопасный режим отключён" : resp.Message);
+        return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? StringsService.Get("Ipc_SafeModeDisabled") : resp.Message);
     }
 
     private readonly record struct RawResponse(bool Success, bool IsOffline, RoundlyIpcMsgType MsgType, byte[] Payload, string Message);
@@ -123,7 +124,7 @@ public sealed class IpcClient
     {
         if ((uint)payload.Length > RoundlyProtocol.MaxIpcPayloadBytes)
         {
-            return new RawResponse(false, false, RoundlyIpcMsgType.Error, Array.Empty<byte>(), "Слишком большой размер IPC-пакета");
+            return new RawResponse(false, false, RoundlyIpcMsgType.Error, Array.Empty<byte>(), StringsService.Get("Ipc_PacketTooLarge"));
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -145,19 +146,19 @@ public sealed class IpcClient
             catch (TimeoutException)
             {
                 IsConnected = false;
-                LastError = "Служба roundlyd не запущена (оффлайн-режим)";
+                LastError = StringsService.Get("Ipc_DaemonNotRunning");
                 return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
             }
             catch (IOException)
             {
                 IsConnected = false;
-                LastError = "Канал roundlyd недоступен (оффлайн-режим)";
+                LastError = StringsService.Get("Ipc_PipeUnavailable");
                 return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
             }
             catch (UnauthorizedAccessException)
             {
                 IsConnected = false;
-                LastError = "Нет прав доступа к каналу roundlyd";
+                LastError = StringsService.Get("Ipc_AccessDenied");
                 return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
             }
 
@@ -181,7 +182,7 @@ public sealed class IpcClient
             if (!await ReadExactAsync(pipe, respHeaderBytes, ioCts.Token).ConfigureAwait(false))
             {
                 IsConnected = false;
-                LastError = "Обрыв соединения при чтении заголовка ответа roundlyd";
+                LastError = StringsService.Get("Ipc_ReadHeaderBroken");
                 return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
             }
 
@@ -191,7 +192,7 @@ public sealed class IpcClient
                 respHeader.PayloadSize > RoundlyProtocol.MaxIpcPayloadBytes)
             {
                 IsConnected = false;
-                LastError = "Некорректный заголовок ответа IPC от roundlyd";
+                LastError = StringsService.Get("Ipc_InvalidHeader");
                 return new RawResponse(false, false, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
             }
 
@@ -202,7 +203,7 @@ public sealed class IpcClient
             if (respPayload.Length > 0 && !await ReadExactAsync(pipe, respPayload, ioCts.Token).ConfigureAwait(false))
             {
                 IsConnected = false;
-                LastError = "Обрыв соединения при чтении тела ответа roundlyd";
+                LastError = StringsService.Get("Ipc_ReadBodyBroken");
                 return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
             }
 
@@ -214,7 +215,7 @@ public sealed class IpcClient
             {
                 string errText = respPayload.Length > 0
                     ? Encoding.UTF8.GetString(respPayload).TrimEnd('\0')
-                    : "roundlyd вернул ошибку";
+                    : StringsService.Get("Ipc_DaemonError");
                 LastError = errText;
                 return new RawResponse(false, false, respType, respPayload, errText);
             }
@@ -224,13 +225,13 @@ public sealed class IpcClient
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             IsConnected = false;
-            LastError = "Таймаут обмена с roundlyd";
+            LastError = StringsService.Get("Ipc_Timeout");
             return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
         }
         catch (IOException ex)
         {
             IsConnected = false;
-            LastError = $"Ошибка канала roundlyd: {ex.Message}";
+            LastError = StringsService.Format("Ipc_ChannelErrorFormat", ex.Message);
             return new RawResponse(false, true, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
         }
         finally

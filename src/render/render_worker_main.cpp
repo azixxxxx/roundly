@@ -1,5 +1,7 @@
 #include <Unknwn.h>
 #include <Windows.h>
+#include <ShlObj.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <dcomp.h>
@@ -25,10 +27,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace wgc = winrt::Windows::Graphics::Capture;
@@ -36,6 +40,10 @@ namespace wgdx = winrt::Windows::Graphics::DirectX;
 namespace wgdx11 = winrt::Windows::Graphics::DirectX::Direct3D11;
 
 namespace {
+
+constexpr ULONGLONG kWallpaperDebounceMs = 300ULL;
+constexpr ULONGLONG kCrossfadeDurationMs = 300ULL;
+constexpr uint32_t kDefaultBlurMarginPx = 48u;
 
 std::atomic<bool> g_stopRequested{ false };
 std::atomic<HANDLE> g_stopEvent{ nullptr };
@@ -187,9 +195,182 @@ struct ScopedHandle {
     bool valid() const { return h != nullptr && h != INVALID_HANDLE_VALUE; }
 };
 
+// Event-driven watcher for wallpaper/theme/slideshow changes (0.0% idle CPU, zero polling timers):
+// - RegNotifyChangeKeyValue on HKCU\Control Panel\Desktop
+// - RegNotifyChangeKeyValue on HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers
+// - Overlapped ReadDirectoryChangesW on %APPDATA%\Microsoft\Windows\Themes
+class WallpaperChangeWatcher {
+public:
+    WallpaperChangeWatcher() = default;
+    ~WallpaperChangeWatcher() { Stop(); }
+
+    WallpaperChangeWatcher(const WallpaperChangeWatcher&) = delete;
+    WallpaperChangeWatcher& operator=(const WallpaperChangeWatcher&) = delete;
+
+    void Start() {
+        Stop();
+
+        regDesktopEvt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (regDesktopEvt_ &&
+            RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_NOTIFY, &regDesktopKey_) == ERROR_SUCCESS) {
+            arm_registry_watch(regDesktopKey_, regDesktopEvt_);
+        }
+
+        regWallpapersEvt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (regWallpapersEvt_ &&
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+                0,
+                KEY_NOTIFY,
+                &regWallpapersKey_) == ERROR_SUCCESS) {
+            arm_registry_watch(regWallpapersKey_, regWallpapersEvt_);
+        }
+
+        std::wstring themesDir = resolve_themes_dir();
+        if (!themesDir.empty()) {
+            themesEvt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            themesDir_ = CreateFileW(
+                themesDir.c_str(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                nullptr);
+            if (themesDir_ != INVALID_HANDLE_VALUE && themesEvt_) {
+                arm_directory_watch();
+            } else if (themesDir_ != INVALID_HANDLE_VALUE) {
+                CloseHandle(themesDir_);
+                themesDir_ = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    void Stop() {
+        if (themesDir_ != INVALID_HANDLE_VALUE) {
+            if (themesPending_) {
+                CancelIoEx(themesDir_, &themesOv_);
+                DWORD dummy = 0;
+                GetOverlappedResult(themesDir_, &themesOv_, &dummy, TRUE);
+                themesPending_ = false;
+            }
+            CloseHandle(themesDir_);
+            themesDir_ = INVALID_HANDLE_VALUE;
+        }
+        if (themesEvt_) {
+            CloseHandle(themesEvt_);
+            themesEvt_ = nullptr;
+        }
+        if (regDesktopKey_) {
+            RegCloseKey(regDesktopKey_);
+            regDesktopKey_ = nullptr;
+        }
+        if (regDesktopEvt_) {
+            CloseHandle(regDesktopEvt_);
+            regDesktopEvt_ = nullptr;
+        }
+        if (regWallpapersKey_) {
+            RegCloseKey(regWallpapersKey_);
+            regWallpapersKey_ = nullptr;
+        }
+        if (regWallpapersEvt_) {
+            CloseHandle(regWallpapersEvt_);
+            regWallpapersEvt_ = nullptr;
+        }
+    }
+
+    void AppendWaitHandles(std::vector<HANDLE>& handles) const {
+        if (regDesktopKey_ && regDesktopEvt_) handles.push_back(regDesktopEvt_);
+        if (regWallpapersKey_ && regWallpapersEvt_) handles.push_back(regWallpapersEvt_);
+        if (themesDir_ != INVALID_HANDLE_VALUE && themesEvt_ && themesPending_) handles.push_back(themesEvt_);
+    }
+
+    bool HandleSignaled(HANDLE signaled) {
+        if (signaled && signaled == regDesktopEvt_ && regDesktopKey_) {
+            ResetEvent(regDesktopEvt_);
+            arm_registry_watch(regDesktopKey_, regDesktopEvt_);
+            return true;
+        }
+        if (signaled && signaled == regWallpapersEvt_ && regWallpapersKey_) {
+            ResetEvent(regWallpapersEvt_);
+            arm_registry_watch(regWallpapersKey_, regWallpapersEvt_);
+            return true;
+        }
+        if (signaled && signaled == themesEvt_ && themesDir_ != INVALID_HANDLE_VALUE) {
+            DWORD bytes = 0;
+            if (themesPending_) {
+                GetOverlappedResult(themesDir_, &themesOv_, &bytes, FALSE);
+                themesPending_ = false;
+            }
+            ResetEvent(themesEvt_);
+            arm_directory_watch();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static std::wstring resolve_themes_dir() {
+        PWSTR appData = nullptr;
+        std::wstring base;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
+            base = appData;
+            CoTaskMemFree(appData);
+        } else {
+            wchar_t buf[MAX_PATH]{};
+            DWORD len = GetEnvironmentVariableW(L"APPDATA", buf, static_cast<DWORD>(std::size(buf)));
+            if (len > 0 && len < std::size(buf)) {
+                base.assign(buf, len);
+            }
+        }
+        if (base.empty()) return {};
+        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+            base.pop_back();
+        }
+        return base + L"\\Microsoft\\Windows\\Themes";
+    }
+
+    static void arm_registry_watch(HKEY key, HANDLE evt) {
+        if (!key || !evt) return;
+        RegNotifyChangeKeyValue(
+            key,
+            TRUE,
+            REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME,
+            evt,
+            TRUE);
+    }
+
+    void arm_directory_watch() {
+        if (themesDir_ == INVALID_HANDLE_VALUE || !themesEvt_) return;
+        ResetEvent(themesEvt_);
+        themesOv_ = {};
+        themesOv_.hEvent = themesEvt_;
+        DWORD bytes = 0;
+        BOOL ok = ReadDirectoryChangesW(
+            themesDir_,
+            themesBuf_,
+            sizeof(themesBuf_),
+            TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+            &bytes,
+            &themesOv_,
+            nullptr);
+        themesPending_ = (ok != FALSE) || (GetLastError() == ERROR_IO_PENDING);
+    }
+
+    HKEY regDesktopKey_ = nullptr;
+    HANDLE regDesktopEvt_ = nullptr;
+    HKEY regWallpapersKey_ = nullptr;
+    HANDLE regWallpapersEvt_ = nullptr;
+    HANDLE themesDir_ = INVALID_HANDLE_VALUE;
+    HANDLE themesEvt_ = nullptr;
+    OVERLAPPED themesOv_{};
+    bool themesPending_ = false;
+    DWORD themesBuf_[1024]{};
+};
+
 // Optional Tier-3 per-window WGC borderless backdrop capture.
-// Falls back cleanly to Tier-2 baked wallpaper if no top-level window overlaps the taskbar strip
-// or if WGC borderless capture is unavailable.
 class WgcWindowBackdrop {
 public:
     WgcWindowBackdrop() : m_frameEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
@@ -210,7 +391,8 @@ public:
         try {
             auto status = wgc::GraphicsCaptureAccess::RequestAccessAsync(
                 wgc::GraphicsCaptureAccessKind::Borderless).get();
-            m_borderlessGranted = (status == winrt::Windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus::Allowed);
+            m_borderlessGranted =
+                (status == winrt::Windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus::Allowed);
         } catch (...) {
             m_borderlessGranted = false;
         }
@@ -272,7 +454,6 @@ public:
 
             m_targetHwnd = targetHwnd;
             m_item = item;
-            m_contentSize = size;
             m_frameDirty.store(true, std::memory_order_release);
             m_session.StartCapture();
             return true;
@@ -282,7 +463,6 @@ public:
         }
     }
 
-    // Pulls the newest WGC frame (if arrived) and copies into a reusable SRV texture.
     bool TryUpdateLatestFrame(
         ID3D11Device* device,
         ID3D11DeviceContext* ctx,
@@ -377,7 +557,6 @@ public:
         m_targetHwnd = nullptr;
     }
 
-    // Finds the topmost visible normal application window overlapping the taskbar strip.
     static HWND FindWindowBehindTaskbar(const RECT& stripRect) {
         struct SearchCtx {
             RECT strip;
@@ -431,12 +610,47 @@ private:
     wgc::GraphicsCaptureSession m_session{ nullptr };
     HANDLE m_frameEvent = nullptr;
     std::atomic<bool> m_frameDirty{ false };
-    winrt::Windows::Graphics::SizeInt32 m_contentSize{};
     winrt::com_ptr<ID3D11Texture2D> m_copyTex;
     winrt::com_ptr<ID3D11ShaderResourceView> m_copySrv;
     uint32_t m_copyW = 0;
     uint32_t m_copyH = 0;
 };
+
+struct MonitorPipeline {
+    uint32_t monitorKey = 0;
+    RECT monitorRect{};
+    roundly::TaskbarEdge edge = roundly::TaskbarEdge::Bottom;
+    ScopedHandle localSurface;
+    roundly::render::GlassRenderer renderer;
+    WgcWindowBackdrop wgc;
+    roundly::render::WallpaperSignature lastSignature{};
+    bool hasExplicitLayout = false;
+
+    // 300 ms atomic crossfade state
+    bool crossfading = false;
+    ULONGLONG crossfadeStartMs = 0;
+    roundly::render::BakedWallpaper prevWallpaper{};
+};
+
+bool query_live_taskbar_appbar(uint32_t& outW, uint32_t& outH, roundly::TaskbarEdge& outEdge) {
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    if (!SHAppBarMessage(ABM_GETTASKBARPOS, &abd) ||
+        abd.rc.right <= abd.rc.left ||
+        abd.rc.bottom <= abd.rc.top) {
+        return false;
+    }
+    switch (abd.uEdge) {
+        case ABE_LEFT:   outEdge = roundly::TaskbarEdge::Left; break;
+        case ABE_TOP:    outEdge = roundly::TaskbarEdge::Top; break;
+        case ABE_RIGHT:  outEdge = roundly::TaskbarEdge::Right; break;
+        case ABE_BOTTOM:
+        default:         outEdge = roundly::TaskbarEdge::Bottom; break;
+    }
+    outW = static_cast<uint32_t>(abd.rc.right - abd.rc.left);
+    outH = static_cast<uint32_t>(abd.rc.bottom - abd.rc.top);
+    return true;
+}
 
 struct RenderWorkerOptions {
     std::wstring pipeName = roundly::kRenderPipeName;
@@ -454,68 +668,66 @@ public:
         : m_opt(opt), m_config(roundly::make_preset_config(0)) {}
 
     ~RenderWorker() {
-        m_wgc.Stop();
-        m_renderer.Shutdown();
-        m_localSurface.reset();
+        m_wpWatcher.Stop();
+        m_pipelines.clear();
+        if (m_sharedContext) {
+            m_sharedContext->ClearState();
+            m_sharedContext->Flush();
+            m_sharedContext = nullptr;
+        }
+        m_sharedDevice = nullptr;
+        m_sharedAdapter = nullptr;
     }
 
     HRESULT Initialize() {
-        uint32_t w = m_opt.initialWidth;
-        uint32_t h = std::max(16u, m_opt.initialHeight);
-        if (w == 0) {
-            w = static_cast<uint32_t>(std::max(640, GetSystemMetrics(SM_CXSCREEN)));
-        }
-
-        // 1. Create cross-process DComp surface handle
-        HANDLE surfHandle = nullptr;
-        HRESULT hr = DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &surfHandle);
-        if (FAILED(hr) || !surfHandle) {
-            fwprintf(stderr, L"[roundly_render] DCompositionCreateSurfaceHandle failed: 0x%08X\n", static_cast<unsigned>(hr));
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-        m_localSurface.reset(surfHandle);
-
-        // 2. Initialize D3D11 GlassRenderer bound to the composition surface handle
-        hr = m_renderer.InitializeForSurfaceHandle(m_localSurface.h, w, h);
+        HRESULT hr = InitSharedD3DDevice();
         if (FAILED(hr)) {
-            fwprintf(stderr, L"[roundly_render] InitializeForSurfaceHandle failed: 0x%08X\n", static_cast<unsigned>(hr));
+            fwprintf(stderr, L"[roundly_render] InitSharedD3DDevice failed: 0x%08X\n", static_cast<unsigned>(hr));
             return hr;
         }
 
-        m_monitorIndex = m_opt.monitorIndex;
-        m_edge = roundly::TaskbarEdge::Bottom;
+        const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
+        RECT initRect{};
+        if (!monitors.empty()) {
+            const size_t idx = std::min<size_t>(m_opt.monitorIndex, monitors.size() - 1);
+            initRect = monitors[idx].rcMonitor;
+            m_primaryMonitorKey = monitors[idx].monitorKey;
+        } else {
+            const LONG cx = std::max(640, GetSystemMetrics(SM_CXSCREEN));
+            const LONG cy = std::max(480, GetSystemMetrics(SM_CYSCREEN));
+            initRect = RECT{ 0, 0, cx, cy };
+            m_primaryMonitorKey = roundly::render::WallpaperBaker::ComputeMonitorKey(initRect);
+        }
+
+        uint32_t w = (m_opt.initialWidth > 0)
+            ? m_opt.initialWidth
+            : static_cast<uint32_t>(std::max<LONG>(640, initRect.right - initRect.left));
+        uint32_t h = std::max(16u, m_opt.initialHeight);
+        roundly::TaskbarEdge initEdge = roundly::TaskbarEdge::Bottom;
+        if (!m_opt.selfTest && m_opt.initialWidth == 0) {
+            uint32_t appW = 0;
+            uint32_t appH = 0;
+            roundly::TaskbarEdge appEdge = roundly::TaskbarEdge::Bottom;
+            if (query_live_taskbar_appbar(appW, appH, appEdge)) {
+                w = appW;
+                h = appH;
+                initEdge = appEdge;
+            }
+        }
+
+        MonitorPipeline* primary = GetOrCreatePipeline(m_primaryMonitorKey, w, h, initEdge);
+        if (!primary) {
+            fwprintf(stderr, L"[roundly_render] Failed to create primary monitor pipeline\n");
+            return E_FAIL;
+        }
+
         m_liveWallpaperDetected = roundly::render::WallpaperBaker::DetectLiveWallpaper();
-
-        // 3. Load T2 baked desktop wallpaper backdrop
-        m_renderer.LoadDesktopWallpaperBackdrop(m_monitorIndex, m_edge);
-        m_renderer.SetConfigForPreview(m_config);
-
+        primary->renderer.RunStartupMiniBenchmark(3, m_startupBenchAvgMs);
+        SYSTEM_POWER_STATUS sps{};
+        m_batterySaverActive = (GetSystemPowerStatus(&sps) && sps.SystemStatusFlag != 0);
         m_activeTier = ResolveActiveTier();
         float gpuMs = 0.0f;
-        m_renderer.RenderFrame(&gpuMs, true);
-        return S_OK;
-    }
-
-    HRESULT DuplicateSurfaceForProcess(DWORD targetPid, uint64_t& outHandleValue) {
-        if (!m_localSurface.valid() || targetPid == 0) {
-            return E_INVALIDARG;
-        }
-        ScopedHandle hTarget(OpenProcess(PROCESS_DUP_HANDLE, FALSE, targetPid));
-        if (!hTarget.valid()) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        HANDLE dup = nullptr;
-        if (!DuplicateHandle(
-                GetCurrentProcess(),
-                m_localSurface.h,
-                hTarget.h,
-                &dup,
-                0,
-                FALSE,
-                DUPLICATE_SAME_ACCESS)) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        outHandleValue = reinterpret_cast<uint64_t>(dup);
+        primary->renderer.RenderFrame(&gpuMs, true);
         return S_OK;
     }
 
@@ -535,6 +747,7 @@ public:
 
         g_stopEvent.store(stopEvent.h, std::memory_order_release);
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+        m_wpWatcher.Start();
 
         auto startConnect = [&](HANDLE pipe, OVERLAPPED& ov, bool& outImmediate) -> bool {
             ResetEvent(connectEvent.h);
@@ -568,25 +781,59 @@ public:
             return 2;
         }
 
-        HANDLE wgcEvent = m_wgc.FrameEvent();
         while (!g_stopRequested.load(std::memory_order_acquire)) {
             if (!immediate) {
-                HANDLE waitHandles[3] = { stopEvent.h, connectEvent.h, wgcEvent };
-                const DWORD waitCount = wgcEvent ? 3u : 2u;
-                DWORD w = WaitForMultipleObjects(waitCount, waitHandles, FALSE, INFINITE);
+                std::vector<HANDLE> waitHandles;
+                waitHandles.push_back(stopEvent.h);
+                waitHandles.push_back(connectEvent.h);
+                m_wpWatcher.AppendWaitHandles(waitHandles);
+
+                std::vector<std::pair<HANDLE, MonitorPipeline*>> wgcHandles;
+                for (auto& [key, pipePtr] : m_pipelines) {
+                    (void)key;
+                    if (waitHandles.size() >= MAXIMUM_WAIT_OBJECTS) break;
+                    HANDLE wEv = pipePtr ? pipePtr->wgc.FrameEvent() : nullptr;
+                    if (wEv) {
+                        waitHandles.push_back(wEv);
+                        wgcHandles.emplace_back(wEv, pipePtr.get());
+                    }
+                }
+
+                const DWORD waitTimeoutMs = ComputeWaitTimeoutMs();
+                DWORD w = WaitForMultipleObjects(
+                    static_cast<DWORD>(waitHandles.size()),
+                    waitHandles.data(),
+                    FALSE,
+                    waitTimeoutMs);
+
+                if (w == WAIT_TIMEOUT) {
+                    ProcessPendingTimersAndCrossfades();
+                    continue;
+                }
                 if (w == WAIT_OBJECT_0) {
                     CancelIoEx(hPipe, &ovConnect);
                     DWORD cancelBytes = 0;
                     GetOverlappedResult(hPipe, &ovConnect, &cancelBytes, TRUE);
                     break;
                 }
-                if (wgcEvent && w == WAIT_OBJECT_0 + 2) {
-                    ResetEvent(wgcEvent);
-                    if (m_activeTier == roundly::RenderTier::T3_LiveExact &&
-                        m_config.enabled != 0 &&
-                        m_wgc.HasPendingFrame()) {
-                        RefreshBackdropAndRender();
+                if (w >= WAIT_OBJECT_0 + 2 && w < WAIT_OBJECT_0 + waitHandles.size()) {
+                    HANDLE signaled = waitHandles[w - WAIT_OBJECT_0];
+                    if (m_wpWatcher.HandleSignaled(signaled)) {
+                        ScheduleWallpaperDebounce();
+                    } else {
+                        for (auto& [wEv, pipePtr] : wgcHandles) {
+                            if (signaled == wEv && pipePtr) {
+                                ResetEvent(wEv);
+                                if (m_activeTier == roundly::RenderTier::T3_LiveExact &&
+                                    m_config.enabled != 0 &&
+                                    pipePtr->wgc.HasPendingFrame()) {
+                                    RefreshBackdropAndRender(*pipePtr);
+                                }
+                                break;
+                            }
+                        }
                     }
+                    ProcessPendingTimersAndCrossfades();
                     continue;
                 }
                 if (w != WAIT_OBJECT_0 + 1) {
@@ -595,6 +842,7 @@ public:
                     GetOverlappedResult(hPipe, &ovConnect, &cancelBytes, TRUE);
                     break;
                 }
+
                 DWORD dummy = 0;
                 if (!GetOverlappedResult(hPipe, &ovConnect, &dummy, FALSE)) {
                     CloseHandle(hPipe);
@@ -606,7 +854,7 @@ public:
                 }
             }
 
-            // Pre-create next listening instance BEFORE servicing/disconnecting the current client (zero 0-instance race)
+            // Pre-create next listening instance BEFORE servicing/disconnecting current client
             HANDLE nextPipe = create_render_pipe_instance(m_opt.pipeName, &secAttr.sa);
             OVERLAPPED nextOv{};
             bool nextImmediate = false;
@@ -619,6 +867,8 @@ public:
             FlushFileBuffers(hPipe);
             DisconnectNamedPipe(hPipe);
             CloseHandle(hPipe);
+
+            ProcessPendingTimersAndCrossfades();
 
             hPipe = nextPipe;
             ovConnect = nextOv;
@@ -640,61 +890,330 @@ public:
             }
             CloseHandle(hPipe);
         }
+        m_wpWatcher.Stop();
         g_stopEvent.store(nullptr, std::memory_order_release);
         return m_deviceLostExit ? 3 : 0;
     }
 
     int RunSelfTest() {
+        MonitorPipeline* primary = GetPrimaryPipeline();
+        if (!primary) return 10;
+
         uint64_t dupVal = 0;
-        HRESULT hrDup = DuplicateSurfaceForProcess(GetCurrentProcessId(), dupVal);
+        HRESULT hrDup = DuplicateSurfaceForProcess(*primary, GetCurrentProcessId(), dupVal);
         if (FAILED(hrDup) || dupVal == 0) {
             fwprintf(stderr, L"[roundly_render] Self-test DuplicateHandle failed: 0x%08X\n", static_cast<unsigned>(hrDup));
             return 10;
         }
         CloseHandle(reinterpret_cast<HANDLE>(dupVal));
 
-        m_renderer.SetSyncGpuQueries(true);
+        primary->renderer.SetSyncGpuQueries(true);
         float gpuMs = 0.0f;
-        HRESULT hrRender = m_renderer.RenderFrame(&gpuMs, true);
+        HRESULT hrRender = primary->renderer.RenderFrame(&gpuMs, true);
         if (FAILED(hrRender)) {
             fwprintf(stderr, L"[roundly_render] Self-test RenderFrame failed: 0x%08X\n", static_cast<unsigned>(hrRender));
             return 11;
         }
-        wprintf(L"[roundly_render] Self-test OK (adapter=%ls, %ux%u, gpu=%.3f ms, liveWp=%d)\n",
-            m_renderer.AdapterName().c_str(),
-            m_renderer.Width(),
-            m_renderer.Height(),
+        std::vector<double> stDurs;
+        primary->renderer.FlushGpuQueries(stDurs);
+        if (!stDurs.empty()) {
+            gpuMs = static_cast<float>(stDurs.back());
+        }
+        const double vramMb = static_cast<double>(primary->renderer.CurrentWallpaper().vramBytes) / (1024.0 * 1024.0);
+        wprintf(L"[roundly_render] Self-test OK (adapter=%ls, %ux%u, stripVram=%.2f MB, bench3=%.3f ms, tier=%u, gpu=%.3f ms, liveWp=%d)\n",
+            primary->renderer.AdapterName().c_str(),
+            primary->renderer.Width(),
+            primary->renderer.Height(),
+            vramMb,
+            m_startupBenchAvgMs,
+            static_cast<unsigned>(m_activeTier),
             gpuMs,
             m_liveWallpaperDetected ? 1 : 0);
         return 0;
     }
 
 private:
-    roundly::RenderTier ResolveActiveTier() const {
-        if (m_opt.forcedTier != roundly::RenderTier::Auto) {
-            return m_opt.forcedTier;
+    HRESULT InitSharedD3DDevice() {
+        m_isSoftwareAdapter = false;
+        DXGI_ADAPTER_DESC1 desc{};
+        HRESULT hr = roundly::render::GlassRenderer::SelectPreferredAdapter(m_sharedAdapter, &desc);
+        const UINT createFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        const D3D_FEATURE_LEVEL flReq[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0
+        };
+        D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
+
+        if (SUCCEEDED(hr) && m_sharedAdapter) {
+            m_sharedAdapterName = desc.Description;
+            m_isSoftwareAdapter =
+                ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+                (desc.VendorId == 0x1414u);
+            hr = D3D11CreateDevice(
+                m_sharedAdapter.get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                createFlags,
+                flReq,
+                static_cast<UINT>(std::size(flReq)),
+                D3D11_SDK_VERSION,
+                m_sharedDevice.put(),
+                &flOut,
+                m_sharedContext.put());
         }
-        const auto pref = static_cast<roundly::RenderTier>(m_config.baseMaterial.preferredTier);
-        if (pref == roundly::RenderTier::T3_LiveExact) {
-            return roundly::RenderTier::T3_LiveExact;
+
+        if (FAILED(hr) || !m_sharedDevice) {
+            m_sharedAdapter = nullptr;
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_HARDWARE,
+                nullptr,
+                createFlags,
+                flReq,
+                static_cast<UINT>(std::size(flReq)),
+                D3D11_SDK_VERSION,
+                m_sharedDevice.put(),
+                &flOut,
+                m_sharedContext.put());
+            if (SUCCEEDED(hr)) {
+                m_sharedAdapterName = L"Default Hardware Adapter";
+                m_isSoftwareAdapter = false;
+            } else {
+                hr = D3D11CreateDevice(
+                    nullptr,
+                    D3D_DRIVER_TYPE_WARP,
+                    nullptr,
+                    createFlags,
+                    flReq,
+                    static_cast<UINT>(std::size(flReq)),
+                    D3D11_SDK_VERSION,
+                    m_sharedDevice.put(),
+                    &flOut,
+                    m_sharedContext.put());
+                if (FAILED(hr)) return hr;
+                m_sharedAdapterName = L"WARP Fallback";
+                m_isSoftwareAdapter = true;
+            }
         }
-        if (pref == roundly::RenderTier::T0_Static ||
-            pref == roundly::RenderTier::T1_CompositionLive ||
-            pref == roundly::RenderTier::T2_BakedExact) {
-            return pref;
-        }
-        // Auto selects T1 CompositionLive when live wallpaper is active, otherwise T2 baked wallpaper.
-        if (m_liveWallpaperDetected) {
-            return roundly::RenderTier::T1_CompositionLive;
-        }
-        return roundly::RenderTier::T2_BakedExact;
+        return S_OK;
     }
 
-    RECT ComputeStripScreenRect() const {
-        const RECT mon = m_renderer.CurrentWallpaper().monitorRect;
-        const LONG w = static_cast<LONG>(m_renderer.Width());
-        const LONG h = static_cast<LONG>(m_renderer.Height());
-        switch (m_edge) {
+    uint32_t NormalizeMonitorKey(uint32_t requestedKey) const {
+        if (requestedKey == 0) {
+            return m_primaryMonitorKey;
+        }
+        if (requestedKey < 64u) {
+            const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
+            if (!monitors.empty()) {
+                const size_t idx = std::min<size_t>(requestedKey, monitors.size() - 1);
+                return monitors[idx].monitorKey;
+            }
+            return m_primaryMonitorKey;
+        }
+        return requestedKey;
+    }
+
+    RECT ResolveMonitorRectForKey(uint32_t monitorKey, uint32_t fallbackW, uint32_t fallbackH) const {
+        const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
+        for (const auto& m : monitors) {
+            if (m.monitorKey == monitorKey) {
+                return m.rcMonitor;
+            }
+        }
+        if (!monitors.empty()) {
+            return monitors.front().rcMonitor;
+        }
+        return RECT{
+            0, 0,
+            static_cast<LONG>(std::max(640u, fallbackW)),
+            static_cast<LONG>(std::max<uint32_t>(480u, fallbackH * 10u))
+        };
+    }
+
+    MonitorPipeline* GetPrimaryPipeline() {
+        auto it = m_pipelines.find(m_primaryMonitorKey);
+        if (it != m_pipelines.end()) return it->second.get();
+        if (!m_pipelines.empty()) return m_pipelines.begin()->second.get();
+        return nullptr;
+    }
+
+    MonitorPipeline* GetOrCreatePipeline(
+        uint32_t rawMonitorKey,
+        uint32_t widthPx,
+        uint32_t heightPx,
+        roundly::TaskbarEdge edge,
+        bool explicitLayout = false) {
+        const uint32_t key = NormalizeMonitorKey(rawMonitorKey);
+        auto it = m_pipelines.find(key);
+        if (it != m_pipelines.end()) {
+            MonitorPipeline* existing = it->second.get();
+            const bool sizeChanged = widthPx > 0 && heightPx > 0 &&
+                (widthPx != existing->renderer.Width() || heightPx != existing->renderer.Height());
+            bool edgeChanged = explicitLayout && (edge != existing->edge);
+            if (edgeChanged) {
+                existing->edge = edge;
+            } else if (sizeChanged && !explicitLayout) {
+                const bool targetVertical = (heightPx > widthPx);
+                const bool edgeVertical =
+                    (existing->edge == roundly::TaskbarEdge::Left || existing->edge == roundly::TaskbarEdge::Right);
+                if (targetVertical != edgeVertical) {
+                    uint32_t appW = 0;
+                    uint32_t appH = 0;
+                    roundly::TaskbarEdge appEdge = existing->edge;
+                    if (query_live_taskbar_appbar(appW, appH, appEdge)) {
+                        const bool appVertical =
+                            (appEdge == roundly::TaskbarEdge::Left || appEdge == roundly::TaskbarEdge::Right);
+                        if (appVertical == targetVertical && appEdge != existing->edge) {
+                            existing->edge = appEdge;
+                            edgeChanged = true;
+                        }
+                    }
+                    if (!edgeChanged) {
+                        existing->edge = targetVertical ? roundly::TaskbarEdge::Left : roundly::TaskbarEdge::Bottom;
+                        edgeChanged = true;
+                    }
+                }
+            }
+            if (sizeChanged) {
+                HRESULT hrResize = existing->renderer.Resize(widthPx, heightPx);
+                HandleDeviceLostIfNeeded(existing->renderer, hrResize);
+            }
+            if (sizeChanged || edgeChanged) {
+                existing->renderer.LoadDesktopWallpaperStripForRect(existing->monitorRect, existing->edge, kDefaultBlurMarginPx);
+                existing->lastSignature = existing->renderer.CurrentWallpaper().signature;
+                char resizeMsg[160]{};
+                std::snprintf(
+                    resizeMsg,
+                    sizeof(resizeMsg),
+                    "Resized MonitorPipeline key=0x%08X (%ux%u, edge=%u, stripVram=%llu B)",
+                    key,
+                    existing->renderer.Width(),
+                    existing->renderer.Height(),
+                    static_cast<unsigned>(existing->edge),
+                    static_cast<unsigned long long>(existing->renderer.CurrentWallpaper().vramBytes));
+                roundly::log::global_logger().log(roundly::log::LogLevel::Info, "render", resizeMsg);
+            }
+            return existing;
+        }
+
+        const RECT monRect = ResolveMonitorRectForKey(key, widthPx, heightPx);
+        uint32_t w = widthPx;
+        uint32_t h = heightPx;
+        roundly::TaskbarEdge initialEdge = edge;
+        if (!explicitLayout && (w == 0 || h == 0)) {
+            APPBARDATA abd{};
+            abd.cbSize = sizeof(abd);
+            if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd) &&
+                abd.rc.right > abd.rc.left &&
+                abd.rc.bottom > abd.rc.top) {
+                switch (abd.uEdge) {
+                    case ABE_LEFT:   initialEdge = roundly::TaskbarEdge::Left; break;
+                    case ABE_TOP:    initialEdge = roundly::TaskbarEdge::Top; break;
+                    case ABE_RIGHT:  initialEdge = roundly::TaskbarEdge::Right; break;
+                    case ABE_BOTTOM:
+                    default:         initialEdge = roundly::TaskbarEdge::Bottom; break;
+                }
+                if (w == 0) w = static_cast<uint32_t>(abd.rc.right - abd.rc.left);
+                if (h == 0) h = static_cast<uint32_t>(abd.rc.bottom - abd.rc.top);
+            }
+        }
+        if (w == 0) {
+            w = static_cast<uint32_t>(std::max<LONG>(640, monRect.right - monRect.left));
+        }
+        if (h == 0) {
+            h = 48u;
+        }
+
+        HANDLE surfHandle = nullptr;
+        HRESULT hr = DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &surfHandle);
+        if (FAILED(hr) || !surfHandle) {
+            return nullptr;
+        }
+
+        auto pipe = std::make_unique<MonitorPipeline>();
+        pipe->monitorKey = key;
+        pipe->monitorRect = monRect;
+        pipe->edge = initialEdge;
+        pipe->localSurface.reset(surfHandle);
+
+        hr = pipe->renderer.InitializeWithSharedDevice(
+            m_sharedAdapter.get(),
+            m_sharedDevice.get(),
+            m_sharedContext.get(),
+            m_sharedAdapterName,
+            pipe->localSurface.h,
+            w,
+            h);
+        if (FAILED(hr)) {
+            return nullptr;
+        }
+
+        pipe->renderer.LoadDesktopWallpaperStripForRect(pipe->monitorRect, pipe->edge, kDefaultBlurMarginPx);
+        pipe->lastSignature = pipe->renderer.CurrentWallpaper().signature;
+        pipe->renderer.SetConfigForPreview(m_config);
+
+        MonitorPipeline* raw = pipe.get();
+        m_pipelines.insert_or_assign(key, std::move(pipe));
+
+        char logMsg[160]{};
+        std::snprintf(
+            logMsg,
+            sizeof(logMsg),
+            "Created MonitorPipeline key=0x%08X (%ux%u, stripVram=%llu B)",
+            key,
+            w,
+            h,
+            static_cast<unsigned long long>(raw->renderer.CurrentWallpaper().vramBytes));
+        roundly::log::global_logger().log(roundly::log::LogLevel::Info, "render", logMsg);
+        return raw;
+    }
+
+    HRESULT DuplicateSurfaceForProcess(MonitorPipeline& pipe, DWORD targetPid, uint64_t& outHandleValue) {
+        if (!pipe.localSurface.valid() || targetPid == 0) {
+            return E_INVALIDARG;
+        }
+        ScopedHandle hTarget(OpenProcess(PROCESS_DUP_HANDLE, FALSE, targetPid));
+        if (!hTarget.valid()) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        HANDLE dup = nullptr;
+        if (!DuplicateHandle(
+                GetCurrentProcess(),
+                pipe.localSurface.h,
+                hTarget.h,
+                &dup,
+                0,
+                FALSE,
+                DUPLICATE_SAME_ACCESS)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        outHandleValue = reinterpret_cast<uint64_t>(dup);
+        return S_OK;
+    }
+
+    roundly::RenderTier ResolveActiveTier() const {
+        SYSTEM_POWER_STATUS sps{};
+        const bool batterySaver = (GetSystemPowerStatus(&sps) && sps.SystemStatusFlag != 0) || m_batterySaverActive;
+
+        roundly::render::AutoTierInput policy{};
+        policy.preferredTier = static_cast<roundly::RenderTier>(m_config.baseMaterial.preferredTier);
+        policy.forcedTier = m_opt.forcedTier;
+        policy.isSoftwareAdapter = m_isSoftwareAdapter;
+        policy.liveWallpaperDetected = m_liveWallpaperDetected;
+        policy.batterySaverActive = batterySaver;
+        policy.startupBenchAvgMs = m_startupBenchAvgMs;
+        policy.activeMonitorCount = static_cast<uint32_t>(std::max<size_t>(1, m_pipelines.size()));
+        policy.maxBudgetPerMonitorMs = 2.0;
+        return roundly::render::GlassRenderer::EvaluateAutoTierPolicy(policy);
+    }
+
+    RECT ComputeStripScreenRect(const MonitorPipeline& pipe) const {
+        const RECT mon = pipe.monitorRect;
+        const LONG w = static_cast<LONG>(pipe.renderer.Width());
+        const LONG h = static_cast<LONG>(pipe.renderer.Height());
+        switch (pipe.edge) {
             case roundly::TaskbarEdge::Top:
                 return RECT{ mon.left, mon.top, mon.left + w, mon.top + h };
             case roundly::TaskbarEdge::Left:
@@ -707,11 +1226,11 @@ private:
         }
     }
 
-    void HandleDeviceLostIfNeeded(HRESULT hr) {
-        if (!roundly::render::GlassRenderer::IsDeviceLostHr(hr) && !m_renderer.IsDeviceLost()) {
+    void HandleDeviceLostIfNeeded(const roundly::render::GlassRenderer& renderer, HRESULT hr) {
+        if (!roundly::render::GlassRenderer::IsDeviceLostHr(hr) && !renderer.IsDeviceLost()) {
             return;
         }
-        const HRESULT reason = m_renderer.IsDeviceLost() ? m_renderer.DeviceRemovedReason() : hr;
+        const HRESULT reason = renderer.IsDeviceLost() ? renderer.DeviceRemovedReason() : hr;
         char msg[128]{};
         std::snprintf(
             msg,
@@ -728,54 +1247,172 @@ private:
         }
     }
 
-    void RefreshBackdropAndRender() {
+    void ScheduleWallpaperDebounce() {
+        m_wallpaperDebouncePending = true;
+        m_wallpaperDebounceDeadline = GetTickCount64() + kWallpaperDebounceMs;
+    }
+
+    bool HasAnyCrossfade() const {
+        for (const auto& [k, pipe] : m_pipelines) {
+            (void)k;
+            if (pipe && pipe->crossfading) return true;
+        }
+        return false;
+    }
+
+    DWORD ComputeWaitTimeoutMs() const {
+        DWORD timeout = INFINITE;
+        const ULONGLONG now = GetTickCount64();
+        if (m_wallpaperDebouncePending) {
+            timeout = (m_wallpaperDebounceDeadline > now)
+                ? static_cast<DWORD>(m_wallpaperDebounceDeadline - now)
+                : 0u;
+        }
+        if (HasAnyCrossfade()) {
+            timeout = std::min<DWORD>(timeout, 16u);
+        }
+        return timeout;
+    }
+
+    void ReloadChangedWallpapers() {
+        m_liveWallpaperDetected = roundly::render::WallpaperBaker::DetectLiveWallpaper();
+        const ULONGLONG now = GetTickCount64();
+
+        for (auto& [key, pipePtr] : m_pipelines) {
+            (void)key;
+            if (!pipePtr) continue;
+            MonitorPipeline& pipe = *pipePtr;
+
+            roundly::render::WallpaperSignature curSig{};
+            if (roundly::render::WallpaperBaker::QueryCurrentWallpaperSignatureForRect(pipe.monitorRect, curSig) &&
+                curSig == pipe.lastSignature) {
+                continue;
+            }
+
+            roundly::render::BakedWallpaper oldWp = pipe.renderer.CurrentWallpaper();
+            const roundly::render::UvRect oldUv =
+                roundly::render::WallpaperBaker::ComputeStripUvRect(oldWp, pipe.edge, pipe.renderer.Width(), pipe.renderer.Height());
+
+            HRESULT hr = pipe.renderer.LoadDesktopWallpaperStripForRect(pipe.monitorRect, pipe.edge, kDefaultBlurMarginPx);
+            if (FAILED(hr)) continue;
+
+            pipe.lastSignature = pipe.renderer.CurrentWallpaper().signature;
+            if (oldWp.srv && m_config.enabled != 0) {
+                pipe.prevWallpaper = std::move(oldWp);
+                pipe.crossfading = true;
+                pipe.crossfadeStartMs = now;
+                pipe.renderer.SetCrossfadeBackdrop(pipe.prevWallpaper.srv.get(), oldUv, pipe.prevWallpaper.isTiled, 0.0f);
+                float gpuMs = 0.0f;
+                HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.RenderFrame(&gpuMs, true));
+            } else {
+                pipe.renderer.ClearCrossfade();
+                pipe.prevWallpaper = {};
+                pipe.crossfading = false;
+                RefreshBackdropAndRender(pipe);
+            }
+        }
+    }
+
+    void StepCrossfades() {
+        const ULONGLONG now = GetTickCount64();
+        for (auto& [key, pipePtr] : m_pipelines) {
+            (void)key;
+            if (!pipePtr || !pipePtr->crossfading) continue;
+            MonitorPipeline& pipe = *pipePtr;
+
+            const ULONGLONG elapsed = (now >= pipe.crossfadeStartMs) ? (now - pipe.crossfadeStartMs) : 0ULL;
+            const float rawT = std::clamp(
+                static_cast<float>(elapsed) / static_cast<float>(kCrossfadeDurationMs),
+                0.0f,
+                1.0f);
+
+            if (rawT >= 1.0f || m_config.enabled == 0) {
+                pipe.renderer.ClearCrossfade();
+                pipe.prevWallpaper = {};
+                pipe.crossfading = false;
+                RefreshBackdropAndRender(pipe);
+            } else {
+                const float smoothT = rawT * rawT * (3.0f - 2.0f * rawT);
+                const roundly::render::UvRect prevUv = roundly::render::WallpaperBaker::ComputeStripUvRect(
+                    pipe.prevWallpaper, pipe.edge, pipe.renderer.Width(), pipe.renderer.Height());
+                pipe.renderer.SetCrossfadeBackdrop(
+                    pipe.prevWallpaper.srv.get(),
+                    prevUv,
+                    pipe.prevWallpaper.isTiled,
+                    smoothT);
+                float gpuMs = 0.0f;
+                HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.RenderFrame(&gpuMs, true));
+            }
+        }
+    }
+
+    void ProcessPendingTimersAndCrossfades() {
+        if (m_wallpaperDebouncePending && GetTickCount64() >= m_wallpaperDebounceDeadline) {
+            m_wallpaperDebouncePending = false;
+            ReloadChangedWallpapers();
+        }
+        StepCrossfades();
+    }
+
+    void RefreshBackdropAndRender(MonitorPipeline& pipe) {
         if (m_config.enabled == 0) {
-            m_wgc.Stop();
-            HandleDeviceLostIfNeeded(m_renderer.ClearTransparent(true));
+            pipe.wgc.Stop();
+            HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.ClearTransparent(true));
             return;
         }
 
         m_activeTier = ResolveActiveTier();
         if (m_activeTier == roundly::RenderTier::T0_Static ||
             m_activeTier == roundly::RenderTier::T1_CompositionLive) {
-            m_wgc.Stop();
-            HandleDeviceLostIfNeeded(m_renderer.ClearTransparent(true));
+            pipe.wgc.Stop();
+            HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.ClearTransparent(true));
             return;
         }
 
         if (m_activeTier == roundly::RenderTier::T3_LiveExact) {
-            const RECT stripRect = ComputeStripScreenRect();
+            const RECT stripRect = ComputeStripScreenRect(pipe);
             HWND behind = WgcWindowBackdrop::FindWindowBehindTaskbar(stripRect);
             winrt::com_ptr<ID3D11ShaderResourceView> liveSrv;
             roundly::render::UvRect liveUv{};
             if (behind &&
-                m_wgc.EnsureCapturingWindow(m_renderer.Device(), behind) &&
-                m_wgc.TryUpdateLatestFrame(m_renderer.Device(), m_renderer.Context(), stripRect, liveSrv, liveUv)) {
-                m_renderer.SetCustomBackdrop(liveSrv.get(), liveUv, RGB(0, 0, 0), false);
+                pipe.wgc.EnsureCapturingWindow(m_sharedDevice.get(), behind) &&
+                pipe.wgc.TryUpdateLatestFrame(m_sharedDevice.get(), m_sharedContext.get(), stripRect, liveSrv, liveUv)) {
+                pipe.renderer.SetCustomBackdrop(liveSrv.get(), liveUv, RGB(0, 0, 0), false);
             } else {
                 if (!behind) {
-                    m_wgc.Stop();
+                    pipe.wgc.Stop();
                 }
-                // Graceful fallback to T2 baked wallpaper when no window overlaps taskbar
-                const auto& wp = m_renderer.CurrentWallpaper();
+                const auto& wp = pipe.renderer.CurrentWallpaper();
                 if (wp.srv) {
                     auto stripUv = roundly::render::WallpaperBaker::ComputeStripUvRect(
-                        wp, m_edge, m_renderer.Width(), m_renderer.Height());
-                    m_renderer.SetCustomBackdrop(wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled);
+                        wp, pipe.edge, pipe.renderer.Width(), pipe.renderer.Height());
+                    pipe.renderer.SetCustomBackdrop(wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled);
                 }
             }
         } else {
-            m_wgc.Stop();
-            const auto& wp = m_renderer.CurrentWallpaper();
+            pipe.wgc.Stop();
+            const auto& wp = pipe.renderer.CurrentWallpaper();
             if (wp.srv) {
                 auto stripUv = roundly::render::WallpaperBaker::ComputeStripUvRect(
-                    wp, m_edge, m_renderer.Width(), m_renderer.Height());
-                m_renderer.SetCustomBackdrop(wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled);
+                    wp, pipe.edge, pipe.renderer.Width(), pipe.renderer.Height());
+                pipe.renderer.SetCustomBackdrop(wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled);
             }
         }
 
         float gpuMs = 0.0f;
-        HandleDeviceLostIfNeeded(m_renderer.RenderFrame(&gpuMs, true));
+        HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.RenderFrame(&gpuMs, true));
+    }
+
+    void RefreshAllPipelines() {
+        for (auto& [key, pipePtr] : m_pipelines) {
+            (void)key;
+            if (!pipePtr) continue;
+            pipePtr->renderer.SetMaterial(m_config.baseMaterial);
+            if (!pipePtr->hasExplicitLayout) {
+                pipePtr->renderer.SetConfigForPreview(m_config);
+            }
+            RefreshBackdropAndRender(*pipePtr);
+        }
     }
 
     void HandleClientConnection(HANDLE hPipe, HANDLE ioEvent, HANDLE stopEvent) {
@@ -803,11 +1440,7 @@ private:
                         break;
                     }
                     std::memcpy(&m_config, payload.data(), sizeof(m_config));
-                    m_renderer.SetMaterial(m_config.baseMaterial);
-                    if (!m_hasExplicitLayout) {
-                        m_renderer.SetConfigForPreview(m_config);
-                    }
-                    RefreshBackdropAndRender();
+                    RefreshAllPipelines();
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
                     break;
                 }
@@ -820,11 +1453,7 @@ private:
                     uint32_t presetIdx = 0;
                     std::memcpy(&presetIdx, payload.data(), sizeof(presetIdx));
                     m_config = roundly::make_preset_config(presetIdx);
-                    m_renderer.SetMaterial(m_config.baseMaterial);
-                    if (!m_hasExplicitLayout) {
-                        m_renderer.SetConfigForPreview(m_config);
-                    }
-                    RefreshBackdropAndRender();
+                    RefreshAllPipelines();
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
                     break;
                 }
@@ -841,31 +1470,35 @@ private:
                         break;
                     }
 
-                    const bool sizeChanged =
-                        (frame.widthPx > 0 && frame.heightPx > 0) &&
-                        (frame.widthPx != m_renderer.Width() || frame.heightPx != m_renderer.Height());
-                    if (sizeChanged) {
-                        m_renderer.Resize(frame.widthPx, frame.heightPx);
-                    }
-
                     const auto nextEdge = static_cast<roundly::TaskbarEdge>(frame.edge);
-                    if (frame.monitorIndex != m_monitorIndex || nextEdge != m_edge) {
-                        m_monitorIndex = frame.monitorIndex;
-                        m_edge = nextEdge;
-                        m_liveWallpaperDetected = roundly::render::WallpaperBaker::DetectLiveWallpaper();
-                        m_renderer.LoadDesktopWallpaperBackdrop(m_monitorIndex, m_edge);
+                    MonitorPipeline* pipe = GetOrCreatePipeline(frame.monitorIndex, frame.widthPx, frame.heightPx, nextEdge, /*explicitLayout=*/true);
+                    if (!pipe) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        break;
                     }
 
-                    m_hasExplicitLayout = true;
-                    m_renderer.SetLayoutFrame(frame);
-                    RefreshBackdropAndRender();
+                    pipe->hasExplicitLayout = true;
+                    pipe->renderer.SetMaterial(m_config.baseMaterial);
+                    pipe->renderer.SetLayoutFrame(frame);
+                    RefreshBackdropAndRender(*pipe);
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::TransferSurfaceHandle: {
                     ULONG targetPid = 0;
-                    if (payload.size() == sizeof(uint32_t)) {
+                    uint32_t reqMonKey = 0;
+                    uint32_t reqW = 0;
+                    uint32_t reqH = 0;
+
+                    if (payload.size() == sizeof(roundly::RoundlySurfaceRequestPayload)) {
+                        roundly::RoundlySurfaceRequestPayload req{};
+                        std::memcpy(&req, payload.data(), sizeof(req));
+                        targetPid = req.targetPid;
+                        reqMonKey = req.monitorKey;
+                        reqW = req.widthPx;
+                        reqH = req.heightPx;
+                    } else if (payload.size() == sizeof(uint32_t)) {
                         uint32_t requestedPid = 0;
                         std::memcpy(&requestedPid, payload.data(), sizeof(requestedPid));
                         targetPid = requestedPid;
@@ -873,8 +1506,14 @@ private:
                         GetNamedPipeClientProcessId(hPipe, &targetPid);
                     }
 
+                    MonitorPipeline* pipe = GetOrCreatePipeline(reqMonKey, reqW, reqH, roundly::TaskbarEdge::Bottom, /*explicitLayout=*/false);
+                    if (!pipe) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        break;
+                    }
+
                     uint64_t dupHandleVal = 0;
-                    HRESULT hrDup = DuplicateSurfaceForProcess(targetPid, dupHandleVal);
+                    HRESULT hrDup = DuplicateSurfaceForProcess(*pipe, targetPid, dupHandleVal);
                     if (FAILED(hrDup)) {
                         ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
                         break;
@@ -882,23 +1521,30 @@ private:
 
                     roundly::RoundlySurfaceTransferPayload resp{};
                     resp.surfaceHandleValue = dupHandleVal;
-                    resp.widthPx = m_renderer.Width();
-                    resp.heightPx = m_renderer.Height();
-                    resp.monitorIndex = m_monitorIndex;
+                    resp.widthPx = pipe->renderer.Width();
+                    resp.heightPx = pipe->renderer.Height();
+                    resp.monitorIndex = (reqMonKey != 0) ? pipe->monitorKey : 0u;
                     resp.reserved = static_cast<uint32_t>(targetPid);
                     ov_send_message(
                         hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &resp, sizeof(resp), ioEvent, stopEvent);
                     break;
                 }
 
+                case roundly::RoundlyIpcMsgType::WallpaperChanged: {
+                    ScheduleWallpaperDebounce();
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    break;
+                }
+
                 case roundly::RoundlyIpcMsgType::GetStatus: {
+                    MonitorPipeline* primary = GetPrimaryPipeline();
                     roundly::RoundlyStatusSnapshot st{};
                     st.protocolVersion = roundly::kProtocolVersion;
                     st.daemonPid = GetCurrentProcessId();
                     st.activeRenderTier = static_cast<uint32_t>(m_activeTier);
-                    st.taskbarEdge = static_cast<uint32_t>(m_edge);
+                    st.taskbarEdge = primary ? static_cast<uint32_t>(primary->edge) : static_cast<uint32_t>(roundly::TaskbarEdge::Bottom);
                     st.liveWallpaperDetected = m_liveWallpaperDetected ? 1u : 0u;
-                    st.lastRenderGpuMs = m_renderer.LastGpuMs();
+                    st.lastRenderGpuMs = primary ? primary->renderer.LastGpuMs() : 0.0f;
                     st.appliedRevision = m_config.revision;
                     ov_send_message(
                         hPipe, roundly::RoundlyIpcMsgType::GetStatus, &st, sizeof(st), ioEvent, stopEvent);
@@ -906,8 +1552,15 @@ private:
                 }
 
                 case roundly::RoundlyIpcMsgType::ResetTaskbar: {
-                    m_wgc.Stop();
-                    m_renderer.ClearTransparent(true);
+                    for (auto& [key, pipePtr] : m_pipelines) {
+                        (void)key;
+                        if (!pipePtr) continue;
+                        pipePtr->crossfading = false;
+                        pipePtr->prevWallpaper = {};
+                        pipePtr->renderer.ClearCrossfade();
+                        pipePtr->wgc.Stop();
+                        pipePtr->renderer.ClearTransparent(true);
+                    }
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
                     break;
                 }
@@ -921,15 +1574,23 @@ private:
     }
 
     RenderWorkerOptions m_opt;
-    ScopedHandle m_localSurface;
-    roundly::render::GlassRenderer m_renderer;
-    WgcWindowBackdrop m_wgc;
+    winrt::com_ptr<IDXGIAdapter1> m_sharedAdapter;
+    winrt::com_ptr<ID3D11Device> m_sharedDevice;
+    winrt::com_ptr<ID3D11DeviceContext> m_sharedContext;
+    std::wstring m_sharedAdapterName;
+
+    uint32_t m_primaryMonitorKey = 0;
+    std::unordered_map<uint32_t, std::unique_ptr<MonitorPipeline>> m_pipelines;
+    WallpaperChangeWatcher m_wpWatcher;
+    bool m_wallpaperDebouncePending = false;
+    ULONGLONG m_wallpaperDebounceDeadline = 0;
+
     roundly::RoundlyConfigSnapshot m_config;
     roundly::RenderTier m_activeTier = roundly::RenderTier::T2_BakedExact;
-    roundly::TaskbarEdge m_edge = roundly::TaskbarEdge::Bottom;
-    uint32_t m_monitorIndex = 0;
+    bool m_isSoftwareAdapter = false;
+    double m_startupBenchAvgMs = 0.0;
+    bool m_batterySaverActive = false;
     bool m_liveWallpaperDetected = false;
-    bool m_hasExplicitLayout = false;
     bool m_deviceLostExit = false;
 };
 

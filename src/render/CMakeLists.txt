@@ -2,10 +2,11 @@
 set(ROUNDLY_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/roundly_glass.hlsl")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ROUNDLY_SHADER_SRC}")
 
-file(READ "${ROUNDLY_SHADER_SRC}" ROUNDLY_SHADER_TEXT)
+file(READ "${ROUNDLY_SHADER_SRC}" ROUNDLY_SHADER_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "static_cast<char>(0x\\1)," ROUNDLY_SHADER_BYTES "${ROUNDLY_SHADER_HEX}")
 set(ROUNDLY_EMBEDDED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(ROUNDLY_EMBEDDED_HDR "${ROUNDLY_EMBEDDED_DIR}/roundly_glass_embedded.h")
-set(ROUNDLY_EMBEDDED_CONTENT "#pragma once\n\nnamespace roundly::render {\n\ninline constexpr const char* kEmbeddedRoundlyGlassHlsl = R\"ROUNDLY_HLSL(\n${ROUNDLY_SHADER_TEXT}\n)ROUNDLY_HLSL\";\n\n} // namespace roundly::render\n")
+set(ROUNDLY_EMBEDDED_CONTENT "#pragma once\n\nnamespace roundly::render {\n\ninline constexpr const char kEmbeddedRoundlyGlassHlsl[] = {\n${ROUNDLY_SHADER_BYTES}0\n};\n\n} // namespace roundly::render\n")
 
 set(_prev_embedded "")
 if(EXISTS "${ROUNDLY_EMBEDDED_HDR}")

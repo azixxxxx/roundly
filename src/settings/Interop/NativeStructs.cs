@@ -103,6 +103,7 @@ public enum RoundlyIpcMsgType : uint
     LogBatch = 13,
     SetSelectorProfile = 14,
     RoleHealth = 15,
+    WallpaperChanged = 16,
     Ack = 100,
     Error = 101
 }
@@ -451,6 +452,15 @@ public unsafe struct RoundlyRoleHealthPayload
     public fixed byte ProfileId[32];
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlySurfaceRequestPayload
+{
+    public uint TargetPid;
+    public uint MonitorKey;
+    public uint WidthPx;
+    public uint HeightPx;
+}
+
 public sealed record StructSizeCheckItem(string Name, int ExpectedBytes, int MarshalSize, int UnsafeSize)
 {
     public bool Passed => MarshalSize == ExpectedBytes && UnsafeSize == ExpectedBytes;
@@ -481,7 +491,7 @@ public static class NativeStructs
 {
     public static unsafe StructVerificationReport VerifyStructSizes(bool throwOnMismatch = true)
     {
-        var items = new List<StructSizeCheckItem>(14)
+        var items = new List<StructSizeCheckItem>(15)
         {
             Check<GlassMaterialParams>(nameof(GlassMaterialParams), 76, sizeof(GlassMaterialParams)),
             Check<ElementStyleParams>(nameof(ElementStyleParams), 24, sizeof(ElementStyleParams)),
@@ -497,6 +507,7 @@ public static class NativeStructs
             Check<RoundlySelectorRule>(nameof(RoundlySelectorRule), 360, sizeof(RoundlySelectorRule)),
             Check<RoundlySelectorProfile>(nameof(RoundlySelectorProfile), 11644, sizeof(RoundlySelectorProfile)),
             Check<RoundlyRoleHealthPayload>(nameof(RoundlyRoleHealthPayload), 56, sizeof(RoundlyRoleHealthPayload)),
+            Check<RoundlySurfaceRequestPayload>(nameof(RoundlySurfaceRequestPayload), 16, sizeof(RoundlySurfaceRequestPayload)),
         };
 
         bool allPassed = true;

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,7 +16,7 @@ namespace Roundly.Settings.Pages;
 public sealed class DynamicStateItemViewModel : INotifyPropertyChanged
 {
     private bool _enabled;
-    private string _summary = "Наследуется базовый стиль";
+    private string _summary = StringsService.Get("Rules_InheritsBase");
 
     public DynamicStateId StateId { get; }
     public string Title { get; }
@@ -57,15 +58,15 @@ public sealed class DynamicStateItemViewModel : INotifyPropertyChanged
         }
     }
 
-    public string StatusText => _enabled ? "Вкл" : "База";
+    public string StatusText => StringsService.Get(_enabled ? "Rules_StatusOn" : "Rules_StatusBase");
 
     public Brush StatusPillBrush => new SolidColorBrush(_enabled
-        ? Color.FromArgb(255, 0, 120, 212)
-        : Color.FromArgb(40, 128, 128, 128));
+        ? Color.FromArgb(255, 2, 132, 199)
+        : Color.FromArgb(255, 43, 53, 72));
 
     public Brush StatusTextBrush => new SolidColorBrush(_enabled
         ? Color.FromArgb(255, 255, 255, 255)
-        : Color.FromArgb(220, 160, 160, 160));
+        : Color.FromArgb(255, 226, 234, 246));
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -73,14 +74,14 @@ public sealed class DynamicStateItemViewModel : INotifyPropertyChanged
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
-public sealed partial class DynamicRulesPage : Page
+public sealed partial class BehaviorPage : Page
 {
     public ObservableCollection<DynamicStateItemViewModel> StateItems { get; } = new();
 
     private DynamicStateId _selectedState = DynamicStateId.MaximizedWindow;
-    private bool _suppressUiEvents;
+    private bool _suppressUiEvents = true;
 
-    public DynamicRulesPage()
+    public BehaviorPage()
     {
         InitializeComponent();
         for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
@@ -88,19 +89,21 @@ public sealed partial class DynamicRulesPage : Page
             StateItems.Add(new DynamicStateItemViewModel((DynamicStateId)i));
         }
 
-        Loaded += DynamicRulesPage_Loaded;
-        Unloaded += DynamicRulesPage_Unloaded;
+        Loaded += BehaviorPage_Loaded;
+        Unloaded += BehaviorPage_Unloaded;
     }
 
-    private void DynamicRulesPage_Loaded(object sender, RoutedEventArgs e)
+    private void BehaviorPage_Loaded(object sender, RoutedEventArgs e)
     {
+        _suppressUiEvents = true;
         AppStateService.Current.ConfigChanged += OnConfigChanged;
+        RefreshQuickCards();
         RefreshListSummaries();
         StatesListView.SelectedIndex = (int)_selectedState;
         LoadSelectedStateEditor();
     }
 
-    private void DynamicRulesPage_Unloaded(object sender, RoutedEventArgs e)
+    private void BehaviorPage_Unloaded(object sender, RoutedEventArgs e)
     {
         AppStateService.Current.ConfigChanged -= OnConfigChanged;
     }
@@ -109,14 +112,33 @@ public sealed partial class DynamicRulesPage : Page
     {
         DispatcherQueue.TryEnqueue(() =>
         {
+            RefreshQuickCards();
             RefreshListSummaries();
             LoadSelectedStateEditor();
         });
     }
 
+    private void RefreshQuickCards()
+    {
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        bool prevSuppress = _suppressUiEvents;
+        _suppressUiEvents = true;
+        try
+        {
+            MaximizedQuickSwitch.IsOn = cfg.GetState(DynamicStateId.MaximizedWindow).Enabled != 0;
+            BatteryQuickSwitch.IsOn = cfg.GetState(DynamicStateId.BatterySaver).Enabled != 0;
+            StartOpenQuickSwitch.IsOn = cfg.GetState(DynamicStateId.StartOpen).Enabled != 0;
+            FullscreenQuickSwitch.IsOn = cfg.GetState(DynamicStateId.FullscreenApp).Enabled != 0;
+        }
+        finally
+        {
+            _suppressUiEvents = prevSuppress;
+        }
+    }
+
     private void RefreshListSummaries()
     {
-        var cfg = AppStateService.Current.GetConfig();
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         for (int i = 0; i < StateItems.Count; i++)
         {
             var st = cfg.GetState((DynamicStateId)i);
@@ -124,14 +146,14 @@ public sealed partial class DynamicRulesPage : Page
             item.Enabled = st.Enabled != 0;
             item.Summary = st.Enabled != 0
                 ? $"{PresetCatalog.GetMaterialDisplayName((MaterialKind)st.Material.Material)} • {PresetCatalog.GetLayoutModeDisplayName((LayoutMode)st.Layout.Mode)}"
-                : "Используются базовые настройки";
+                : StringsService.Get("Rules_UsesBaseSettings");
         }
     }
 
     private void LoadSelectedStateEditor()
     {
-        var cfg = AppStateService.Current.GetConfig();
-        var rule = cfg.GetState(_selectedState);
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        StateRuleOverride rule = cfg.GetState(_selectedState);
 
         _suppressUiEvents = true;
         try
@@ -144,12 +166,14 @@ public sealed partial class DynamicRulesPage : Page
             RuleMaterialCard.Opacity = enabled ? 1.0 : 0.55;
             RuleLayoutCard.Opacity = enabled ? 1.0 : 0.55;
 
-            // If rule has never been initialized (all zeros), preview values from base config in UI
             var mat = rule.Enabled != 0 || rule.Material.Saturation > 0f ? rule.Material : cfg.BaseMaterial;
             var lay = rule.Enabled != 0 || rule.Layout.CustomThicknessPx > 0f ? rule.Layout : cfg.BaseLayout;
 
             RuleMaterialCombo.SelectedIndex = Math.Clamp((int)mat.Material, 0, RuleMaterialCombo.Items.Count - 1);
-            RuleTierCombo.SelectedIndex = Math.Clamp((int)mat.PreferredTier, 0, RuleTierCombo.Items.Count - 1);
+            int uiTierIndex = (mat.PreferredTier == (uint)RenderTier.T3_LiveExact || mat.PreferredTier >= (uint)RuleTierCombo.Items.Count)
+                ? (int)RenderTier.Auto
+                : (int)mat.PreferredTier;
+            RuleTierCombo.SelectedIndex = uiTierIndex;
             RuleRefractionSlider.Value = mat.Refraction;
             RuleBlurSlider.Value = mat.Blur;
             RuleTintOpacitySlider.Value = mat.TintOpacity;
@@ -164,7 +188,13 @@ public sealed partial class DynamicRulesPage : Page
             RuleClickThroughSwitch.IsOn = lay.ClickThroughBetweenIslands != 0;
             RuleFittsSwitch.IsOn = lay.FittsEdgeExtend != 0;
 
-            UpdateValueTexts(in mat, in lay);
+            RuleRefractionText.Text = $"{mat.Refraction:F1}";
+            RuleBlurText.Text = $"{mat.Blur:F1}";
+            RuleTintOpacityText.Text = $"{mat.TintOpacity:P0}";
+            RuleSpecularText.Text = $"{mat.SpecularIntensity:F2}";
+            RuleRimText.Text = $"{mat.RimDarkening:P0}";
+            RuleOuterMarginText.Text = $"{lay.OuterMarginEdge:F0} px";
+            RuleIslandGapText.Text = $"{lay.IslandGap:F0} px";
         }
         finally
         {
@@ -172,20 +202,77 @@ public sealed partial class DynamicRulesPage : Page
         }
     }
 
-    private void UpdateValueTexts(in GlassMaterialParams mat, in LayoutGeometryParams lay)
+    private void QuickScenarioSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        RuleRefractionText.Text = $"{mat.Refraction:F1}";
-        RuleBlurText.Text = $"{mat.Blur:F1}";
-        RuleTintOpacityText.Text = $"{mat.TintOpacity:P0}";
-        RuleSpecularText.Text = $"{mat.SpecularIntensity:F2}";
-        RuleRimText.Text = $"{mat.RimDarkening:P0}";
-        RuleOuterMarginText.Text = $"{lay.OuterMarginEdge:F0} px";
-        RuleIslandGapText.Text = $"{lay.IslandGap:F0} px";
+        if (_suppressUiEvents || !IsLoaded || sender is not ToggleSwitch sw || sw.Tag is null) return;
+        if (!int.TryParse(sw.Tag.ToString(), CultureInfo.InvariantCulture, out int rawState)) return;
+        var stateId = (DynamicStateId)Math.Clamp(rawState, 0, RoundlyProtocol.DynamicStateCount - 1);
+        bool on = sw.IsOn;
+
+        AppStateService.Current.UpdateConfig(cfg =>
+        {
+            StateRuleOverride existing = cfg.GetState(stateId);
+            bool uninitialized = existing.Material.Saturation <= 0.01f && existing.Layout.CustomThicknessPx <= 0.01f;
+            if (on && uninitialized)
+            {
+                existing = MakeDefaultScenarioRule(stateId, in cfg);
+            }
+            else
+            {
+                existing.Enabled = on ? 1u : 0u;
+                if (existing.Layout.CustomThicknessPx <= 0.01f)
+                {
+                    existing.Layout = cfg.BaseLayout;
+                }
+                if (existing.Material.Saturation <= 0.01f)
+                {
+                    existing.Material = cfg.BaseMaterial;
+                }
+            }
+            cfg.SetState(stateId, in existing);
+            return cfg;
+        }, debouncePush: false);
+    }
+
+    private static StateRuleOverride MakeDefaultScenarioRule(DynamicStateId stateId, in RoundlyConfigSnapshot cfg)
+    {
+        return stateId switch
+        {
+            DynamicStateId.MaximizedWindow => new StateRuleOverride
+            {
+                Enabled = 1,
+                Material = cfg.BaseMaterial,
+                Layout = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked)
+            },
+            DynamicStateId.BatterySaver => new StateRuleOverride
+            {
+                Enabled = 1,
+                Material = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Clear,
+                    PreferredTier = (uint)RenderTier.T0_Static,
+                    Saturation = 1.0f
+                },
+                Layout = cfg.BaseLayout
+            },
+            DynamicStateId.FullscreenApp => new StateRuleOverride
+            {
+                Enabled = 1,
+                Material = PresetCatalog.MakeMaterialClear(),
+                Layout = cfg.BaseLayout
+            },
+            _ => new StateRuleOverride
+            {
+                Enabled = 1,
+                Material = cfg.BaseMaterial,
+                Layout = cfg.BaseLayout
+            }
+        };
     }
 
     private void CommitRuleFromControls(bool debounce = true)
     {
-        if (_suppressUiEvents)
+        if (_suppressUiEvents || !IsLoaded)
         {
             return;
         }
@@ -228,6 +315,7 @@ public sealed partial class DynamicRulesPage : Page
 
     private void StatesListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_suppressUiEvents || !IsLoaded) return;
         if (StatesListView.SelectedIndex >= 0 && StatesListView.SelectedIndex < RoundlyProtocol.DynamicStateCount)
         {
             _selectedState = (DynamicStateId)StatesListView.SelectedIndex;
@@ -237,10 +325,7 @@ public sealed partial class DynamicRulesPage : Page
 
     private void RuleEnabledSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents)
-        {
-            return;
-        }
+        if (_suppressUiEvents || !IsLoaded) return;
         bool enabled = RuleEnabledSwitch.IsOn;
         RuleMaterialCard.Opacity = enabled ? 1.0 : 0.55;
         RuleLayoutCard.Opacity = enabled ? 1.0 : 0.55;
@@ -249,16 +334,19 @@ public sealed partial class DynamicRulesPage : Page
 
     private void RuleControl_Changed(object sender, SelectionChangedEventArgs e)
     {
+        if (_suppressUiEvents || !IsLoaded) return;
         CommitRuleFromControls(debounce: false);
     }
 
     private void RuleSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
+        if (_suppressUiEvents || !IsLoaded) return;
         CommitRuleFromControls(debounce: true);
     }
 
     private void RuleToggle_Toggled(object sender, RoutedEventArgs e)
     {
+        if (_suppressUiEvents || !IsLoaded) return;
         CommitRuleFromControls(debounce: false);
     }
 

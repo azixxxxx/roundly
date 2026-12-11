@@ -1,0 +1,59 @@
+#pragma code_page(65001)
+#include <winresrc.h>
+#include "resource.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+STRINGTABLE
+BEGIN
+    IDS_MENU_OPEN_SETTINGS  "Open Settings"
+    IDS_MENU_QUICK_PRESETS  "Quick Presets"
+    IDS_MENU_PAUSE          "Pause"
+    IDS_MENU_ENABLE         "Enable"
+    IDS_MENU_RESET_TASKBAR  "Reset Appearance"
+    IDS_MENU_EXIT_SAFE_MODE "Exit Safe Mode"
+    IDS_MENU_EXIT           "Exit"
+
+    IDS_PRESET_0            "iOS 26 Liquid Glass"
+    IDS_PRESET_1            "iOS 27 Liquid Glass"
+    IDS_PRESET_2            "Windows 7 Aero Glass"
+    IDS_PRESET_3            "ChromeOS Pill"
+    IDS_PRESET_4            "Linux Islands"
+    IDS_PRESET_5            "Linux Floating Circles"
+    IDS_PRESET_6            "Clear Minimal"
+    IDS_PRESET_7            "Fluent Acrylic"
+
+    IDS_TIP_SAFE_MODE       "Roundly - Safe Mode"
+    IDS_TIP_CONFLICT        "Roundly - Conflict Detected"
+    IDS_TIP_PAUSED          "Roundly - Paused"
+    IDS_TIP_ACTIVE          "Roundly - Active"
+    IDS_TIP_WAITING         "Roundly - Waiting for Taskbar"
+END
+
+LANGUAGE LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA
+
+STRINGTABLE
+BEGIN
+    IDS_MENU_OPEN_SETTINGS  "Открыть настройки"
+    IDS_MENU_QUICK_PRESETS  "Быстрые пресеты"
+    IDS_MENU_PAUSE          "Пауза"
+    IDS_MENU_ENABLE         "Включить"
+    IDS_MENU_RESET_TASKBAR  "Сбросить вид"
+    IDS_MENU_EXIT_SAFE_MODE "Выйти из безопасного режима"
+    IDS_MENU_EXIT           "Выход"
+
+    IDS_PRESET_0            "iOS 26 Liquid Glass"
+    IDS_PRESET_1            "iOS 27 Liquid Glass"
+    IDS_PRESET_2            "Windows 7 Aero Glass"
+    IDS_PRESET_3            "ChromeOS Pill"
+    IDS_PRESET_4            "Linux Islands"
+    IDS_PRESET_5            "Linux Floating Circles"
+    IDS_PRESET_6            "Прозрачная (Clear Minimal)"
+    IDS_PRESET_7            "Fluent Acrylic"
+
+    IDS_TIP_SAFE_MODE       "Roundly - безопасный режим"
+    IDS_TIP_CONFLICT        "Roundly - обнаружен конфликт"
+    IDS_TIP_PAUSED          "Roundly - пауза"
+    IDS_TIP_ACTIVE          "Roundly - активен"
+    IDS_TIP_WAITING         "Roundly - ожидание панели задач"
+END

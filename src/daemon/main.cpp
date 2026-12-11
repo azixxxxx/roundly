@@ -7,6 +7,7 @@
 #include "roundly_types.h"
 #include "state_engine.h"
 #include "tray_icon.h"
+#include "resource.h"
 #include "watchdog.h"
 
 #ifndef ROUNDLY_VERSION_STR
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -320,6 +322,11 @@ public:
             [this]() {
                 tray_.on_taskbar_created();
                 if (hwnd_) PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
+            },
+            [this]() {
+                DispatchItem item{};
+                item.kind = DispatchKind::NotifyWallpaperChanged;
+                enqueue_dispatch(item);
             });
 
         // 8. Initial attachment to explorer.exe + start render helper if available
@@ -343,6 +350,7 @@ private:
         ForwardLayout,
         ForwardSurface,
         RequestAndForwardSurface,
+        NotifyWallpaperChanged,
         ResetAll
     };
 
@@ -353,6 +361,9 @@ private:
         RoundlyLayoutFrame layout{};
         RoundlySurfaceTransferPayload surface{};
         uint32_t targetPid = 0;
+        uint32_t monitorKey = 0;
+        uint32_t widthPx = 0;
+        uint32_t heightPx = 0;
     };
 
     static LRESULT CALLBACK wnd_proc_static(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -483,6 +494,31 @@ private:
             item.kind = DispatchKind::ForwardLayout;
             item.layout = frame;
             enqueue_dispatch(item);
+
+            if (frame.monitorIndex != 0) {
+                uint32_t targetPid = 0;
+                bool needSurface = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    if (status_.explorerPid != 0 &&
+                        status_.safeModeActive == 0 &&
+                        status_.conflictDetected == 0 &&
+                        transferredMonitors_.find(frame.monitorIndex) == transferredMonitors_.end()) {
+                        transferredMonitors_.insert(frame.monitorIndex);
+                        targetPid = status_.explorerPid;
+                        needSurface = true;
+                    }
+                }
+                if (needSurface && targetPid != 0) {
+                    DispatchItem surfItem{};
+                    surfItem.kind = DispatchKind::RequestAndForwardSurface;
+                    surfItem.targetPid = targetPid;
+                    surfItem.monitorKey = frame.monitorIndex;
+                    surfItem.widthPx = frame.widthPx;
+                    surfItem.heightPx = frame.heightPx;
+                    enqueue_dispatch(surfItem);
+                }
+            }
             return true;
         };
         h.onTransferSurfaceHandle = [this](const RoundlySurfaceTransferPayload& payload) {
@@ -507,12 +543,16 @@ private:
                     effectivePid = status_.explorerPid;
                 }
                 attachTransition = !wasAttached || (explorerPid != 0 && prevPid != explorerPid);
+                if (attachTransition) {
+                    transferredMonitors_.clear();
+                }
             }
             if (attachTransition) {
                 if (effectivePid != 0) {
                     DispatchItem surfItem{};
                     surfItem.kind = DispatchKind::RequestAndForwardSurface;
                     surfItem.targetPid = effectivePid;
+                    surfItem.monitorKey = 0;
                     enqueue_dispatch(surfItem);
                 }
                 enqueue_selector_profile_push();
@@ -570,10 +610,29 @@ private:
                 RoundlyIpcHeader respHdr{};
                 std::vector<uint8_t> respPayload;
                 switch (item.kind) {
-                    case DispatchKind::PushConfig:
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
+                    case DispatchKind::PushConfig: {
                         ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
+                        RoundlyConfigSnapshot tapCfg = item.config;
+                        if (tapCfg.baseMaterial.preferredTier == static_cast<uint32_t>(RenderTier::Auto)) {
+                            RoundlyIpcHeader stHdr{};
+                            std::vector<uint8_t> stPayload;
+                            if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::GetStatus, nullptr, 0, stHdr, stPayload, 200) &&
+                                stHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::GetStatus) &&
+                                stPayload.size() == sizeof(RoundlyStatusSnapshot)) {
+                                RoundlyStatusSnapshot renderSt{};
+                                std::memcpy(&renderSt, stPayload.data(), sizeof(renderSt));
+                                {
+                                    std::lock_guard<std::mutex> lock(stateMutex_);
+                                    renderAutoTier_ = static_cast<RenderTier>(renderSt.activeRenderTier);
+                                }
+                                if (renderSt.activeRenderTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive)) {
+                                    tapCfg.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+                                }
+                            }
+                        }
+                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &tapCfg, sizeof(tapCfg), respHdr, respPayload, 500);
                         break;
+                    }
                     case DispatchKind::PushSelectorProfile:
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetSelectorProfile, &item.selectorProfile, sizeof(item.selectorProfile), respHdr, respPayload, 500);
                         break;
@@ -583,15 +642,23 @@ private:
                     case DispatchKind::ForwardSurface:
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &item.surface, sizeof(item.surface), respHdr, respPayload, 500);
                         break;
+                    case DispatchKind::NotifyWallpaperChanged:
+                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500);
+                        break;
                     case DispatchKind::RequestAndForwardSurface: {
                         if (item.targetPid == 0) break;
+                        RoundlySurfaceRequestPayload req{};
+                        req.targetPid = item.targetPid;
+                        req.monitorKey = item.monitorKey;
+                        req.widthPx = item.widthPx;
+                        req.heightPx = item.heightPx;
                         bool gotSurface = false;
                         for (int attempt = 0; attempt < 20 && !dispatchStop_.load(std::memory_order_acquire); ++attempt) {
                             if (ipc_client_request(
                                     kRenderPipeName,
                                     RoundlyIpcMsgType::TransferSurfaceHandle,
-                                    &item.targetPid,
-                                    sizeof(item.targetPid),
+                                    &req,
+                                    sizeof(req),
                                     respHdr,
                                     respPayload,
                                     300)) {
@@ -610,6 +677,9 @@ private:
                             if (transfer.reserved == 0) {
                                 transfer.reserved = item.targetPid;
                             }
+                            if (transfer.monitorIndex == 0 && item.monitorKey != 0) {
+                                transfer.monitorIndex = item.monitorKey;
+                            }
                             RoundlyIpcHeader tapHdr{};
                             std::vector<uint8_t> tapPayload;
                             ipc_client_request(
@@ -620,6 +690,9 @@ private:
                                 tapHdr,
                                 tapPayload,
                                 500);
+                        } else if (item.monitorKey != 0) {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            transferredMonitors_.erase(item.monitorKey);
                         }
                         break;
                     }
@@ -670,8 +743,11 @@ private:
             effectiveSnap.enabled = (eff.enabled && status_.safeModeActive == 0 && status_.conflictDetected == 0) ? 1u : 0u;
             effectiveSnap.baseMaterial = eff.material;
             effectiveSnap.baseLayout = eff.layout;
-            if (lastSignals_.liveWallpaperDetected &&
+            if ((lastSignals_.liveWallpaperDetected || lastSignals_.batterySaver) &&
                 effectiveSnap.baseMaterial.preferredTier == static_cast<uint32_t>(RenderTier::Auto)) {
+                effectiveSnap.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+            } else if (effectiveSnap.baseMaterial.preferredTier == static_cast<uint32_t>(RenderTier::Auto) &&
+                       renderAutoTier_ == RenderTier::T1_CompositionLive) {
                 effectiveSnap.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
             }
             status_.activeRenderTier = effectiveSnap.baseMaterial.preferredTier;
@@ -689,44 +765,58 @@ private:
         s.safeMode = (status_.safeModeActive != 0);
         s.activePresetIndex = config_.activePresetIndex;
         if (s.safeMode) {
-            s.statusTooltip = L"Roundly — безопасный режим";
+            s.statusTooltip = load_daemon_string(IDS_TIP_SAFE_MODE, L"Roundly - Safe Mode");
         } else if (status_.conflictDetected != 0) {
-            s.statusTooltip = L"Roundly — обнаружен конфликт";
+            s.statusTooltip = load_daemon_string(IDS_TIP_CONFLICT, L"Roundly - Conflict Detected");
         } else if (!s.enabled) {
-            s.statusTooltip = L"Roundly — пауза";
+            s.statusTooltip = load_daemon_string(IDS_TIP_PAUSED, L"Roundly - Paused");
         } else if (status_.tapAttached != 0) {
-            s.statusTooltip = L"Roundly — активен";
+            s.statusTooltip = load_daemon_string(IDS_TIP_ACTIVE, L"Roundly - Active");
         } else {
-            s.statusTooltip = L"Roundly — ожидание панели задач";
+            s.statusTooltip = load_daemon_string(IDS_TIP_WAITING, L"Roundly - Waiting for Taskbar");
         }
         return s;
     }
 
     void apply_preset(uint32_t presetIdx) {
+        bool needAttach = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             uint32_t nextRev = config_.revision + 1;
-            uint32_t wasEnabled = config_.enabled;
             config_ = make_preset_config(presetIdx);
             config_.revision = nextRev;
-            config_.enabled = wasEnabled;
+            config_.enabled = 1u;
             configStore_.save(config_);
             status_.appliedRevision = config_.revision;
+            needAttach = (status_.tapAttached == 0 && status_.safeModeActive == 0 && status_.conflictDetected == 0);
         }
         enqueue_effective_config_push();
-        if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
+        if (hwnd_) {
+            PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
+            if (needAttach) {
+                PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
+            }
+        }
     }
 
     void toggle_enabled() {
+        bool needAttach = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             config_.enabled = (config_.enabled != 0) ? 0u : 1u;
             config_.revision += 1;
             configStore_.save(config_);
             status_.appliedRevision = config_.revision;
+            needAttach = (config_.enabled != 0 && status_.tapAttached == 0 &&
+                          status_.safeModeActive == 0 && status_.conflictDetected == 0);
         }
         enqueue_effective_config_push();
-        if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
+        if (hwnd_) {
+            PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
+            if (needAttach) {
+                PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
+            }
+        }
     }
 
     void reset_taskbar() {
@@ -825,6 +915,7 @@ private:
             status_.tapAttached = 0;
             status_.explorerPid = 0;
             status_.safeModeActive = safe ? 1u : 0u;
+            transferredMonitors_.clear();
         }
         roundly::log::global_logger().log(
             safe ? roundly::log::LogLevel::Error : roundly::log::LogLevel::Warn,
@@ -853,6 +944,8 @@ private:
             canRestart = (status_.safeModeActive == 0 && status_.conflictDetected == 0 && config_.enabled != 0);
             explorerPid = status_.explorerPid;
             tapAttached = (status_.tapAttached != 0);
+            transferredMonitors_.clear();
+            renderAutoTier_ = RenderTier::Auto;
         }
         if (!canRestart) {
             return;
@@ -872,6 +965,7 @@ private:
             DispatchItem surfItem{};
             surfItem.kind = DispatchKind::RequestAndForwardSurface;
             surfItem.targetPid = explorerPid;
+            surfItem.monitorKey = 0;
             enqueue_dispatch(surfItem);
             enqueue_effective_config_push();
         }
@@ -998,11 +1092,13 @@ private:
                         watchdog_.clear_injection_marker();
                         status_.tapAttached = 1;
                         status_.explorerPid = explorerPid;
+                        transferredMonitors_.clear();
                     }
                     tray_.update_state(build_tray_state());
                     DispatchItem surfItem{};
                     surfItem.kind = DispatchKind::RequestAndForwardSurface;
                     surfItem.targetPid = explorerPid;
+                    surfItem.monitorKey = 0;
                     enqueue_dispatch(surfItem);
                     enqueue_selector_profile_push();
                     enqueue_effective_config_push();
@@ -1062,6 +1158,7 @@ private:
         }
 
         const std::wstring initData = std::wstring(kDaemonPipeName) + L"|pid=" + std::to_wstring(GetCurrentProcessId());
+        int matchedConn = 0;
         HRESULT finalHr = E_FAIL;
         for (int i = 1; i <= static_cast<int>(maxDiagConn); ++i) {
             wchar_t connBuf[64]{};
@@ -1074,21 +1171,30 @@ private:
                 roundly::kRoundlyTapClsid,
                 initData.c_str());
             if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                matchedConn = i;
                 finalHr = hr;
                 break;
             }
         }
         FreeLibrary(hWux);
 
+        char hrBuf[32]{};
+        std::snprintf(hrBuf, sizeof(hrBuf), "0x%08X", static_cast<unsigned>(finalHr));
+        const std::string connLabel = matchedConn > 0
+            ? ("VisualDiagConnection" + std::to_string(matchedConn))
+            : "none";
+
         if (FAILED(finalHr)) {
             roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
-                "InitializeXamlDiagnosticsEx failed");
+                std::string("InitializeXamlDiagnosticsEx failed (hr=") + hrBuf +
+                ", conn=" + connLabel + ", packaged=" + (packaged ? "1" : "0") + ")");
             // Injection itself did not take place (e.g., XAML endpoint unavailable); clear marker cleanly.
             std::lock_guard<std::mutex> lock(stateMutex_);
             watchdog_.clear_injection_marker();
         } else {
             roundly::log::global_logger().log(roundly::log::LogLevel::Info, "daemon",
-                std::string("InitializeXamlDiagnosticsEx succeeded (packaged=") + (packaged ? "1" : "0") + ")");
+                std::string("InitializeXamlDiagnosticsEx succeeded (hr=") + hrBuf +
+                ", conn=" + connLabel + ", packaged=" + (packaged ? "1" : "0") + ")");
         }
     }
 
@@ -1133,6 +1239,8 @@ private:
     TrayIcon tray_;
 
     std::mutex stateMutex_;
+    std::unordered_set<uint32_t> transferredMonitors_;
+    RenderTier renderAutoTier_ = RenderTier::Auto;
     RoundlyConfigSnapshot config_{};
     RoundlyStatusSnapshot status_{};
     StateSignals lastSignals_{};

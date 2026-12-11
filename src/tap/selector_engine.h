@@ -62,6 +62,9 @@ public:
     // Returns parent handle skipping transparent wrappers when skipWrappers is true.
     uint64_t logical_parent(uint64_t handle, bool skipWrappers = true) const;
 
+    // Returns the top-most ancestor handle in the index (stopping cleanly on missing parent or cycle).
+    uint64_t root_handle(uint64_t handle) const;
+
     // Collects handles from immediate parent upward (nearest first).
     std::vector<uint64_t> ancestor_handles(uint64_t handle, bool skipWrappers = false) const;
 
@@ -111,6 +114,13 @@ public:
         const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& roleHandles,
         size_t totalNodes,
         const RoundlySelectorProfile& profile) noexcept;
+
+    using RootRoleMap = std::unordered_map<uint64_t, std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>>;
+
+    // Groups classified handles by their XAML island root handle (fixes D2/D3 multi-monitor isolation).
+    static RootRoleMap group_roles_by_root(
+        const XamlTreeIndex& tree,
+        const std::unordered_map<uint64_t, TaskbarNodeRole>& handleRoles);
 };
 
 } // namespace roundly::tap

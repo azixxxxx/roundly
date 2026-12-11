@@ -41,7 +41,10 @@ public:
 
     explicit SquircleGeometrySource(
         std::vector<SquircleRect> rects,
-        ID2D1Factory* factory = nullptr);
+        ID2D1Factory* factory = nullptr,
+        bool inverseOuter = false,
+        float outerWidth = 0.0f,
+        float outerHeight = 0.0f);
 
     // Builds an ID2D1PathGeometry for the configured squircle shapes using the provided factory.
     HRESULT build_with_factory(ID2D1Factory* factory, ID2D1Geometry** outGeo) const noexcept;
@@ -56,6 +59,9 @@ private:
     HRESULT ensure_default_geometry() noexcept;
 
     std::vector<SquircleRect> m_rects;
+    bool m_inverseOuter = false;
+    float m_outerWidth = 0.0f;
+    float m_outerHeight = 0.0f;
     mutable std::mutex m_mutex;
     winrt::com_ptr<ID2D1Factory> m_factory;
     winrt::com_ptr<ID2D1Geometry> m_cachedGeo;
@@ -65,6 +71,18 @@ private:
 winrt::Windows::Graphics::IGeometrySource2D make_squircle_geometry_source(
     const std::vector<SquircleRect>& rects,
     ID2D1Factory* factory = nullptr);
+
+// Creates an alternate-fill inverse geometry (outer rectangle minus squircles) for shadow cutout clips.
+winrt::Windows::Graphics::IGeometrySource2D make_inverse_squircle_geometry_source(
+    float outerWidth,
+    float outerHeight,
+    const std::vector<SquircleRect>& rects,
+    ID2D1Factory* factory = nullptr);
+
+// Creates outset/inset squircle rects while preserving concentric corner radii.
+std::vector<SquircleRect> offset_squircle_rects(
+    const std::vector<SquircleRect>& rects,
+    float deltaDips) noexcept;
 
 // Creates a CompositionGeometricClip from one or more squircle rects (safe for HostBackdropBrush).
 winrt::Windows::UI::Composition::CompositionGeometricClip create_squircle_geometric_clip(

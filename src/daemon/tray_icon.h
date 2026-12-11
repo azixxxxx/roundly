@@ -22,8 +22,18 @@ struct TrayMenuState {
     bool enabled = true;
     bool safeMode = false;
     uint32_t activePresetIndex = 0;
-    std::wstring statusTooltip = L"Roundly — активен";
+    std::wstring statusTooltip = L"Roundly";
 };
+
+// Load a localized string from a Win32 STRINGTABLE resource for an explicit LANGID.
+std::wstring load_daemon_string_for_lang(
+    HMODULE moduleHandle,
+    UINT stringId,
+    LANGID langId,
+    const wchar_t* fallback = L"");
+
+// Load a localized string matching the active user UI language (en-US / ru-RU), falling back to en-US and fallback.
+std::wstring load_daemon_string(UINT stringId, const wchar_t* fallback = L"");
 
 // Launch Roundly.Settings.exe on demand (searches exeDir and common sibling build/package paths).
 bool launch_settings_app(const std::wstring& exeDir);

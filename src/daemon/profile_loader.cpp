@@ -408,6 +408,10 @@ void populate_rules_from_selectors(const JsonObject* selectors, RoundlySelectorP
     push_rule(profile, TaskbarNodeRole::NotificationCenterButton, kSelectorRuleFlagNameOrAutoId, "", ncName, ncAutoId, "", "");
     push_rule(profile, TaskbarNodeRole::TrayChevronButton, 0, chevType, "", "", "", "");
     push_rule(profile, TaskbarNodeRole::ShowDesktopButton, kSelectorRuleFlagNameOrAutoId, "", showDesktopStackName, "ShowDesktop", "", "");
+    push_rule(profile, TaskbarNodeRole::TrayButtonBackground, 0, "Border", "BackgroundBorder", "", trayFrameType, "");
+    push_rule(profile, TaskbarNodeRole::RunningIndicator, 0, "Rectangle", "RunningIndicator", "", appBtnType, "");
+    push_rule(profile, TaskbarNodeRole::InputIndicator, 0, "SystemTray.IconView", "", "", "SystemTray.Stack", "NonActivatableStack");
+    push_rule(profile, TaskbarNodeRole::TextContent, 0, "SystemTray.DateTimeIconContent", "", "", "", "");
     push_rule(profile, TaskbarNodeRole::TrayIcon, 0, "SystemTray.IconView", "", "", "", "");
     push_rule(profile, TaskbarNodeRole::TrayIcon, 0, overflowItemType, "", "", "", "");
 }

@@ -62,7 +62,7 @@ flowchart LR
 | **Daemon** | [`src/daemon`](src/daemon) | Tray icon, WinUI IPC server, `config.json` atomic persistence, `win11_profiles.json` loader, conflict scanner, Safe Mode watchdog, event-driven state monitor |
 | **TAP Module** | [`src/tap`](src/tap) | COM `IObjectWithSite` + `IVisualTreeServiceCallback2` host inside `explorer.exe`, LIFO `PropertyRollbackJournal`, `SquircleGeometrySource`, `RgnCalculator`, `RoleHealth` reporter |
 | **Render Engine** | [`src/render`](src/render) | Out-of-process D3D11/DirectComposition surface generator (`roundly_render.exe`), HLSL shader [`roundly_glass.hlsl`](src/render/shaders/roundly_glass.hlsl), shared C ABI library `roundly_render_core.dll` |
-| **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 app (.NET 10, `{x:Bind}` AOT-ready), interactive SwapChain glass preview, ABI contract verifier (`--verify-structs`) |
+| **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 consumer app (.NET 10, `{x:Bind}` AOT-ready, 3 focused pages: `Appearance`, `Behavior`, `App`), pinned live SwapChain glass preview, ABI contract verifier (`--verify-structs`) |
 | **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC & config structs (`roundly_types.h`, `roundly_ipc.h`), 8 presets (`roundly_presets.h`), rotating file logger & MiniDump crash handler (`roundly_log.{h,cpp}`) |
 
 ---
@@ -99,32 +99,44 @@ flowchart LR
 ### Build All Binaries & Run Test Suites
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build_all.ps1 -RunTests
+powershell -ExecutionPolicy Bypass -File .\scripts\build_all.ps1 -Arch x64 -RunTests
 ```
 
-Run standalone self-checks and ABI verification:
+Optional CI/headless WARP test run, full x64 E2E release pipeline, live desktop soak, and elevated WACK wrapper:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_all.ps1 -Arch x64 -RunTests -AllowWarp
+powershell -ExecutionPolicy Bypass -File .\scripts\verify_x64_release.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\live_soak.ps1 -IdleSeconds 15
+powershell -ExecutionPolicy Bypass -File .\scripts\run_wack_x64.ps1 -SelfSign
+```
+
+Run standalone self-checks, performance gate, and ABI verification:
 
 ```powershell
 .\src\settings\bin\x64\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe --verify-structs
 .\build\x64-release\bin\roundlyd.exe --self-check
 .\build\x64-release\bin\roundly_render.exe --self-test
+powershell -ExecutionPolicy Bypass -File .\scripts\perf_gate.ps1 -SkipBuild -IdleSeconds 5
 ```
 
-Build the MSIX package (`0` PDBs inside the package layout) and separate `.appxsym` archive:
+Build the MSIX package (`0` PDBs inside the package layout), separate `.appxsym` archive, and portable `.zip` + `SHA256SUMS.txt`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\packaging\build_msix.ps1
+powershell -ExecutionPolicy Bypass -File .\packaging\build_msix.ps1 -Arch x64
+powershell -ExecutionPolicy Bypass -File .\packaging\build_portable_zip.ps1 -Arch x64
 ```
 
-### Latest Verified Local Check Baseline (`x64`, Release)
-- **WinUI 3 Settings build:** `0` warnings, `0` errors.
-- **`roundly_render_tests.exe`:** all checks passed (`Intel(R) Arc(TM) 140V GPU`, `avgGpuMs=0.6315 ms` `< 2.0 ms`, `DeviceLostDetection` passed).
-- **`roundly_tap_tests.exe`:** `267` checks, `0` failed (build `26300` selectors, all 4 screen edges `HRGN`, LIFO rollback, COM `SquircleGeometrySource`, `RoundlyTAP.dll` `Hello`/`Detach`/`SetSelectorProfile`/`RoleHealth`).
-- **`roundly_daemon_tests.exe`:** `300` passed, `0` failed (state engine, watchdog, Event 1000 attribution, conflict detector, config JSON, ACL Named Pipes, all 4 Win11 profiles).
-- **`--verify-structs`:** `14/14` C# / C++ packed ABI structs match byte-for-byte.
-- **MSIX packaging:** `Roundly_x64.msix` (`0` PDB files in layout) + `Roundly_x64.appxsym` (`5` PDB files).
+### Latest Verified Local Check Baseline (`x64`, Release, Win11 `26300.10075`)
+- **WinUI 3 Settings + Tests build:** `0` warnings, `0` errors.
+- **`roundly_render_tests.exe`:** `7/7` passed (`avgGpuMs=0.4914 ms < 2.0 ms`, `p95=0.6221 ms`, `bench3=0.230 ms < 2.0 ms`, T2 optical depth polarity + `RoundlyPreview_SetScale` + `--allow-warp` CI mode verified).
+- **`roundly_tap_tests.exe`:** `2840/2840` checks, `0` failed (`|tappipe=` isolated against live `explorer.exe`, Build `26300` XAML geometry/rollback/SDF invariants `G1-G10`, `R1-R5`, `S1`, `C1`, `F1-F12` across presets/DPIs/edges, T1 per-island `m_bodyVisual`).
+- **`roundly_daemon_tests.exe`:** `374/374` passed, `0` failed (`state_engine`, `watchdog`, `win11_profiles.json`, Event 1000 attribution, `en-US`/`ru-RU` `.rc` resources).
+- **`Roundly.Settings.Tests.exe`:** `3348/3348` passed, `0` failed (`475/475` `.resw` parity, zero m-dash, zero `{Binding}`, 1:1 `x:Uid`, runtime switching, non-destructive `ApplyStylePreservingBehavior`, diagnostics ZIP, 15/15 ABI).
+- **Authorized Live Desktop Soak (`scripts/live_soak.ps1 -IdleSeconds 15 -ForceDetach`):** PASSED (`explorer.exe` `PID 41252` unchanged, all 8 presets + `Islands` [`rgnRects=3`, unified `System` island & Start/Apps gap] + `ChromebookPill` [`rgnRects=1`] + `IndividualElements` [`rgnRects=2`, unified `System` capsule] + hover `(48,166)` + 16-switch burst, settled `[FITCHECK]` `viol=0 vsm=0`, Settings routes `appearance`/`behavior`/`app`/`rules`/`system` exited cleanly with code `0`, `roundlyd.exe` `0.0000%` idle CPU / `14.87 MB` WS, `roundly_render.exe` `0.0000%` idle CPU / `71.92 MB` WS, `ResetTaskbar` restored `rgnType=0`, graceful `WM_CLOSE`, `0` orphan processes, `0` Event ID `1000` crashes).
+- **End-to-End x64 Release Gate (`scripts/verify_x64_release.ps1`):** `8/8` `perf_gate.ps1` gates (`avg=0.5229 ms`, `p95=1.3723 ms`, `bench3=0.428 ms`, `stripVram=1.05 MB`, `isolatedCpu=0.0000%`, `ws=75.78 MB`), `Roundly_x64.msix` (`66766586` B, `0` PDBs, unified `en-US`+`ru-RU` `resources.pri` + compiled `.xbf`), `Roundly_x64.appxsym` (`21043455` B, `5` PDBs), `Roundly_1.0.0.0_x64_portable.zip` (`65481249` B, `250` entries, `0` PDBs, verified without global `DOTNET_ROOT`/`.dotnet` PATH including first-launch `roundlyd` auto-start), and `SHA256SUMS.txt` (`3/3`).
 
-> Note: ARM64 cross-compilation and live `explorer.exe` injection on systems with active third-party taskbar mods are not covered in the local test suite; see [`docs/RELEASE_PLAN.md`](docs/RELEASE_PLAN.md) for isolation testing details.
+> Note: v1.0 ships `x64` first (`ARM64` build & hardware test are deferred post-v1.0). Elevated `WACK` (`scripts/run_wack_x64.ps1` from an Administrator prompt), Partner Center Store `Identity`/`Publisher`, and `WindowsAppRuntime 2.7.2.0` clean-VM check remain as final pre-tag external steps; see [`docs/RELEASE_PLAN.md`](docs/RELEASE_PLAN.md) and [`packaging/STORE_NOTES.md`](packaging/STORE_NOTES.md).
 
 ---
 
@@ -134,18 +146,18 @@ See [`docs/RELEASE_PLAN.md`](docs/RELEASE_PLAN.md) for the full release audit an
 
 - **M1 (Core & MSIX Hardening):** Done (`LogBatch`, `RoundlyTAP` direct MSIX path, daemon-exit auto-rollback, `Hello`/`Detach`, D3D11 device-lost recovery, `.appxsym`).
 - **M2 (Win11 Compatibility & Profiles):** Done (`win11_profiles.json` loader, build/UBR selection, `RoleHealth` observation mode, `ExplorerPatcher` & `StartAllBack` detection, Event ID `1000` attribution).
-- **M3 (Multi-Monitor & Hot Wallpaper Reload):** Next (`HWND`-scoped taskbar instances, `Shell_SecondaryTrayWnd` shaping, per-monitor D3D pipelines, ~2.3 MB strip textures, slideshow/Spotlight reload).
-- **M4 (Fluidity & GPU Performance):** Planned (persistent Composition visual tree, `ImplicitAnimationCollection`, pointer specular `ExpressionAnimation`, auto-tier downgrade on weak iGPU).
-- **M5 (Product Polish):** Planned (`en-US` / `ru-RU` MRT `.resw` + daemon `.rc` localization, diagnostics ZIP export, conflict onboarding).
-- **M6 (Distribution & CI):** Planned (GitHub Actions `x64` + `ARM64`, GitHub Releases, `winget`, free Microsoft Store listing, WACK, Patch Tuesday runbook).
+- **M3 (Multi-Monitor & Hot Wallpaper Reload):** Done (`HWND`-scoped taskbar instances, `Shell_SecondaryTrayWnd` shaping, per-monitor D3D pipelines, ~1.05 MB strip textures, slideshow/Spotlight reload, 300 ms GPU crossfade).
+- **M4 (Fluidity & GPU Performance):** Done (`PersistentGlassVisualTree`, `ImplicitAnimationCollection`, pointer specular `ExpressionAnimation`, auto-tier downgrade on weak iGPU, `perf_gate.ps1`).
+- **M5 (Product Polish):** Done (`en-US` / `ru-RU` MRT `.resw` + daemon `.rc` localization, diagnostics ZIP export, conflict onboarding, T3 hidden in UI).
+- **M6 (x64 Distribution & CI):** Repo automation & live RC soak ready (`.github/workflows/ci.yml` `x64` matrix + tag release, `build_portable_zip.ps1` + `SHA256SUMS.txt`, `verify_x64_release.ps1`, `run_wack_x64.ps1`, `packaging/winget/` `x64`, [`docs/RUNBOOK_PATCH_TUESDAY.md`](docs/RUNBOOK_PATCH_TUESDAY.md), [`packaging/STORE_NOTES.md`](packaging/STORE_NOTES.md), live `x64` desktop soak passed; pending Partner Center Identity, elevated WACK, and `v1.0.0.0` release tag; ARM64 deferred post-1.0).
 
 ---
 
 ## Distribution & License
 
-Planned v1.0 distribution channels:
-- **GitHub Releases** (portable `.zip`, `.msix`, `.appxsym`, SHA-256 checksums)
-- **winget**
+v1.0 distribution channels:
+- **GitHub Releases** (portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`)
+- **winget** (`packaging/winget/azixxxxx.Roundly.*`)
 - **Microsoft Store** (free open-source listing)
 
-Roundly is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](LICENSE) for details.
+Roundly is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](LICENSE) and [`PRIVACY.md`](PRIVACY.md) for details.

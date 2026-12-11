@@ -10,6 +10,9 @@ public static partial class Program
 {
     private const uint AttachParentProcess = 0xFFFFFFFF;
 
+    public static string InitialPageTag { get; private set; } = "appearance";
+    public static bool NoAutoLaunchDaemon { get; private set; }
+
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool AttachConsole(uint dwProcessId);
@@ -17,6 +20,8 @@ public static partial class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        ParseStartupArgs(args);
+
         if (HasFlag(args, "--verify-structs"))
         {
             if (!Console.IsOutputRedirected)
@@ -82,5 +87,45 @@ public static partial class Program
             }
         }
         return false;
+    }
+
+    private static void ParseStartupArgs(string[] args)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--no-autolaunch-daemon", StringComparison.OrdinalIgnoreCase))
+            {
+                NoAutoLaunchDaemon = true;
+            }
+            else if (arg.StartsWith("--page=", StringComparison.OrdinalIgnoreCase))
+            {
+                SetInitialPageTag(arg["--page=".Length..]);
+            }
+            else if (string.Equals(arg, "--page", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                SetInitialPageTag(args[++i]);
+            }
+        }
+    }
+
+    public static string ResolvePageRoute(string? rawTag)
+    {
+        if (string.IsNullOrWhiteSpace(rawTag))
+        {
+            return "appearance";
+        }
+        return rawTag.Trim().ToLowerInvariant() switch
+        {
+            "appearance" or "presets" or "material" or "layout" => "appearance",
+            "behavior" or "rules" => "behavior",
+            "app" or "system" => "app",
+            _ => "appearance"
+        };
+    }
+
+    private static void SetInitialPageTag(string? rawTag)
+    {
+        InitialPageTag = ResolvePageRoute(rawTag);
     }
 }

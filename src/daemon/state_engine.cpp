@@ -297,7 +297,8 @@ EventDrivenStateMonitor::~EventDrivenStateMonitor() {
 bool EventDrivenStateMonitor::start(
     HWND hostHwnd,
     StateCallback onStateChanged,
-    TaskbarCreatedCallback onTaskbarCreated) {
+    TaskbarCreatedCallback onTaskbarCreated,
+    WallpaperChangedCallback onWallpaperChanged) {
     stop();
 
     if (!hostHwnd || !IsWindow(hostHwnd)) {
@@ -307,7 +308,10 @@ bool EventDrivenStateMonitor::start(
     hostHwnd_ = hostHwnd;
     onStateChanged_ = std::move(onStateChanged);
     onTaskbarCreated_ = std::move(onTaskbarCreated);
+    onWallpaperChanged_ = std::move(onWallpaperChanged);
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+    shellHookMsg_ = RegisterWindowMessageW(L"SHELLHOOK");
+    shellHookRegistered_ = (RegisterShellHookWindow(hostHwnd_) != FALSE);
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -322,13 +326,14 @@ bool EventDrivenStateMonitor::start(
         &GUID_POWER_SAVING_STATUS,
         DEVICE_NOTIFY_WINDOW_HANDLE);
 
-    // Install targeted WinEvent hooks (explicitly excluding EVENT_OBJECT_LOCATIONCHANGE!)
+    // Install targeted top-level system WinEvent hooks ONLY.
+    // Explicitly exclude EVENT_OBJECT_* ranges (LOCATIONCHANGE, STATECHANGE, SHOW/HIDE/DESTROY)
+    // because global out-of-context object hooks flood the message loop with child control/DOM noise.
     const std::pair<DWORD, DWORD> hookRanges[] = {
         { EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND },
+        { EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_SWITCHEND },
         { EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND },
-        { EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND },
-        { EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE },       // DESTROY(0x8001), SHOW(0x8002), HIDE(0x8003)
-        { EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_STATECHANGE }
+        { EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND }
     };
 
     const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -356,6 +361,12 @@ void EventDrivenStateMonitor::stop() {
     }
     hooks_.clear();
 
+    if (shellHookRegistered_ && hostHwnd_) {
+        DeregisterShellHookWindow(hostHwnd_);
+    }
+    shellHookRegistered_ = false;
+    shellHookMsg_ = 0;
+
     if (powerNotify_) {
         UnregisterPowerSettingNotification(powerNotify_);
         powerNotify_ = nullptr;
@@ -373,6 +384,26 @@ void EventDrivenStateMonitor::stop() {
 }
 
 bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (shellHookMsg_ != 0 && msg == shellHookMsg_) {
+        const WORD shellEvent = LOWORD(wParam);
+        const bool isWindowLifecycle =
+            shellEvent == HSHELL_WINDOWCREATED ||
+            shellEvent == HSHELL_WINDOWDESTROYED ||
+            shellEvent == HSHELL_WINDOWACTIVATED ||
+            shellEvent == static_cast<WORD>(HSHELL_RUDEAPPACTIVATED) ||
+            shellEvent == HSHELL_WINDOWREPLACED
+#ifdef HSHELL_MONITORCHANGED
+            || shellEvent == HSHELL_MONITORCHANGED
+#endif
+            ;
+        if (isWindowLifecycle) {
+            const bool refreshLiveWallpaper =
+                (shellEvent == HSHELL_WINDOWCREATED || shellEvent == HSHELL_WINDOWDESTROYED);
+            evaluate_and_notify(false, refreshLiveWallpaper);
+        }
+        return true;
+    }
+
     if (taskbarCreatedMsg_ != 0 && msg == taskbarCreatedMsg_) {
         if (onTaskbarCreated_) {
             onTaskbarCreated_();
@@ -397,6 +428,20 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
 
     if (msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE) {
         evaluate_and_notify(false, true);
+        if (msg == WM_SETTINGCHANGE && onWallpaperChanged_) {
+            bool wallpaperOrThemeChanged =
+                (wParam == SPI_SETDESKWALLPAPER) ||
+                (wParam == 0 && lParam == 0);
+            if (!wallpaperOrThemeChanged && static_cast<uintptr_t>(lParam) >= 0x10000u) {
+                const wchar_t* area = reinterpret_cast<const wchar_t*>(lParam);
+                wallpaperOrThemeChanged =
+                    (_wcsicmp(area, L"ImmersiveColorSet") == 0) ||
+                    (_wcsicmp(area, L"WindowsThemeElement") == 0);
+            }
+            if (wallpaperOrThemeChanged) {
+                onWallpaperChanged_();
+            }
+        }
         return false; // Allow other handlers (e.g. main WndProc) to see it too
     }
 
@@ -430,33 +475,8 @@ void CALLBACK EventDrivenStateMonitor::win_event_proc(
     }
 }
 
-void EventDrivenStateMonitor::on_win_event(DWORD event, HWND hwnd, LONG idObject, LONG idChild) {
-    bool refreshLiveWallpaper = false;
-    if ((event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY) &&
-        idObject == OBJID_WINDOW && idChild == CHILDID_SELF && hwnd) {
-        HWND root = GetAncestor(hwnd, GA_ROOT);
-        std::wstring rootCls = get_window_class(root ? root : hwnd);
-        if (rootCls == L"WorkerW" || rootCls == L"Progman") {
-            refreshLiveWallpaper = true;
-        }
-    }
-
-    // Filter out high-frequency child/control events; only react to top-level window transitions
-    // (and WorkerW/Progman live-wallpaper window changes caught above).
-    if (!refreshLiveWallpaper &&
-        event != EVENT_SYSTEM_FOREGROUND &&
-        event != EVENT_SYSTEM_MOVESIZEEND &&
-        event != EVENT_SYSTEM_MINIMIZESTART &&
-        event != EVENT_SYSTEM_MINIMIZEEND) {
-        if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) {
-            return;
-        }
-        if (hwnd && GetAncestor(hwnd, GA_ROOT) != hwnd) {
-            return;
-        }
-    }
-
-    evaluate_and_notify(false, refreshLiveWallpaper);
+void EventDrivenStateMonitor::on_win_event(DWORD /*event*/, HWND /*hwnd*/, LONG /*idObject*/, LONG /*idChild*/) {
+    evaluate_and_notify(false, false);
 }
 
 void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refreshLiveWallpaper) {

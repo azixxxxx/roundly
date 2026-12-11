@@ -7,6 +7,8 @@ add_library(roundly_tap_core STATIC
     squircle_geometry.cpp
     property_rollback.h
     property_rollback.cpp
+    composition_tree.h
+    composition_tree.cpp
 )
 
 target_include_directories(roundly_tap_core PUBLIC

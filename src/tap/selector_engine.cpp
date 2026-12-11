@@ -280,6 +280,28 @@ uint64_t XamlTreeIndex::logical_parent(uint64_t handle, bool skipWrappers) const
     return 0;
 }
 
+uint64_t XamlTreeIndex::root_handle(uint64_t handle) const {
+    const XamlNodeInfo* node = find(handle);
+    if (!node) return 0;
+
+    uint64_t cur = node->handle;
+    size_t steps = 0;
+    while (steps < kMaxTreeDepth) {
+        const XamlNodeInfo* curNode = find(cur);
+        if (!curNode) break;
+        if (curNode->parentHandle == 0 || curNode->parentHandle == cur) {
+            return curNode->handle;
+        }
+        const XamlNodeInfo* parentNode = find(curNode->parentHandle);
+        if (!parentNode) {
+            return curNode->handle;
+        }
+        cur = parentNode->handle;
+        ++steps;
+    }
+    return cur;
+}
+
 std::vector<uint64_t> XamlTreeIndex::ancestor_handles(uint64_t handle, bool skipWrappers) const {
     std::vector<uint64_t> out;
     const XamlNodeInfo* node = find(handle);
@@ -472,6 +494,10 @@ RoundlySelectorProfile SelectorEngine::make_builtin_default_profile() noexcept {
     add_builtin_rule(profile, TaskbarNodeRole::NotificationCenterButton, kSelectorRuleFlagNameOrAutoId, "", "NotificationCenterButton", "NotificationCenterButton", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::TrayChevronButton, 0, "SystemTray.ChevronIconView", "", "", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::ShowDesktopButton, kSelectorRuleFlagNameOrAutoId, "", "ShowDesktopStack", "ShowDesktop", "", "");
+    add_builtin_rule(profile, TaskbarNodeRole::TrayButtonBackground, 0, "Border", "BackgroundBorder", "", "SystemTray.SystemTrayFrame", "");
+    add_builtin_rule(profile, TaskbarNodeRole::RunningIndicator, 0, "Rectangle", "RunningIndicator", "", "Taskbar.TaskListButton", "");
+    add_builtin_rule(profile, TaskbarNodeRole::InputIndicator, 0, "SystemTray.IconView", "", "", "SystemTray.Stack", "NonActivatableStack");
+    add_builtin_rule(profile, TaskbarNodeRole::TextContent, 0, "SystemTray.DateTimeIconContent", "", "", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::TrayIcon, 0, "SystemTray.IconView", "", "", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::TrayIcon, 0, "SystemTray.NotifyIconView", "", "", "", "");
 
@@ -517,6 +543,19 @@ RoundlyRoleHealthPayload SelectorEngine::compute_role_health(
 
     copy_rule_cstr(payload.profileId, profile.profileId);
     return payload;
+}
+
+SelectorEngine::RootRoleMap SelectorEngine::group_roles_by_root(
+    const XamlTreeIndex& tree,
+    const std::unordered_map<uint64_t, TaskbarNodeRole>& handleRoles) {
+    RootRoleMap grouped;
+    for (const auto& [handle, role] : handleRoles) {
+        if (role == TaskbarNodeRole::Unknown) continue;
+        const uint64_t root = tree.root_handle(handle);
+        if (root == 0) continue;
+        grouped[root][role].insert(handle);
+    }
+    return grouped;
 }
 
 TaskbarNodeRole SelectorEngine::classify_node(const XamlNodeInfo& node, const XamlTreeIndex& tree) {
