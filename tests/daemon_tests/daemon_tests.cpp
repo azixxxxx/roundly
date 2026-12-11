@@ -583,22 +583,59 @@ void test_ipc_named_pipe() {
         CHECK(hInspect != INVALID_HANDLE_VALUE);
         if (hInspect != INVALID_HANDLE_VALUE) {
             PSECURITY_DESCRIPTOR sd = nullptr;
+            PACL pDacl = nullptr;
             DWORD secRes = GetSecurityInfo(
                 hInspect,
                 SE_KERNEL_OBJECT,
                 DACL_SECURITY_INFORMATION,
-                nullptr, nullptr, nullptr, nullptr, &sd);
-            CHECK(secRes == ERROR_SUCCESS && sd != nullptr);
+                nullptr, nullptr, &pDacl, nullptr, &sd);
+            CHECK(secRes == ERROR_SUCCESS && sd != nullptr && pDacl != nullptr);
             if (secRes == ERROR_SUCCESS && sd != nullptr) {
+                std::wstring userSid = get_current_user_sid_string();
+                CHECK(!userSid.empty());
+                if (pDacl != nullptr && !userSid.empty()) {
+                    PSID expectedUserSid = nullptr;
+                    CHECK(ConvertStringSidToSidW(userSid.c_str(), &expectedUserSid) != FALSE && expectedUserSid != nullptr);
+
+                    BYTE worldSidBuf[SECURITY_MAX_SID_SIZE]{};
+                    DWORD worldSidSize = sizeof(worldSidBuf);
+                    CHECK(CreateWellKnownSid(WinWorldSid, nullptr, worldSidBuf, &worldSidSize) != FALSE);
+
+                    ACL_SIZE_INFORMATION aclInfo{};
+                    CHECK(GetAclInformation(pDacl, &aclInfo, sizeof(aclInfo), AclSizeInformation) != FALSE);
+                    CHECK(aclInfo.AceCount >= 1);
+
+                    bool foundUserAce = false;
+                    bool foundWorldAce = false;
+                    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+                        LPVOID acePtr = nullptr;
+                        if (GetAce(pDacl, i, &acePtr) && acePtr) {
+                            auto* hdr = reinterpret_cast<PACE_HEADER>(acePtr);
+                            if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                                auto* allowed = reinterpret_cast<PACCESS_ALLOWED_ACE>(acePtr);
+                                PSID aceSid = reinterpret_cast<PSID>(&allowed->SidStart);
+                                if (expectedUserSid && EqualSid(aceSid, expectedUserSid)) {
+                                    foundUserAce = true;
+                                }
+                                if (EqualSid(aceSid, worldSidBuf)) {
+                                    foundWorldAce = true;
+                                }
+                            }
+                        }
+                    }
+                    CHECK(foundUserAce);
+                    CHECK(!foundWorldAce);
+                    if (expectedUserSid) {
+                        LocalFree(expectedUserSid);
+                    }
+                }
+
                 LPWSTR sddl = nullptr;
                 BOOL ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
                     sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl, nullptr);
                 CHECK(ok && sddl != nullptr);
                 if (ok && sddl != nullptr) {
                     std::wstring daclStr(sddl);
-                    std::wstring userSid = get_current_user_sid_string();
-                    CHECK(!userSid.empty());
-                    CHECK(daclStr.find(userSid) != std::wstring::npos);
                     // Must NOT grant Everyone (WD / S-1-1-0)
                     CHECK(daclStr.find(L";WD)") == std::wstring::npos);
                     CHECK(daclStr.find(L"S-1-1-0") == std::wstring::npos);
