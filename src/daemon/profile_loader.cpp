@@ -378,7 +378,7 @@ void populate_rules_from_selectors(const JsonObject* selectors, RoundlySelectorP
     push_rule(profile, TaskbarNodeRole::BackgroundControl, kSelectorRuleFlagTypeOrName, bgType, bgName, "", "", "");
     push_rule(profile, TaskbarNodeRole::BackgroundFill, 0, fillType, fillName, "", bgType, "");
     push_rule(profile, TaskbarNodeRole::BackgroundStroke, 0, strokeType, strokeName, "", bgType, "");
-    push_rule(profile, TaskbarNodeRole::ScreenEdgeStroke, 0, edgeType, edgeName, "", "", "");
+    push_rule(profile, TaskbarNodeRole::ScreenEdgeStroke, 0, edgeType, edgeName, "", tfType, "");
     push_rule(profile, TaskbarNodeRole::Gripper, kSelectorRuleFlagTypeOrName, gripType, gripName, "", "", "");
     push_rule(profile, TaskbarNodeRole::ItemsRepeater, 0, repType, repName, "", "", "");
 

@@ -142,7 +142,7 @@
     <value>Rim Darkening</value>
   </data>
   <data name="MaterialSpecularSection.Text" xml:space="preserve">
-    <value>Specular, Fresnel &amp; Aero Reflections</value>
+    <value>Specular &amp; Fresnel</value>
   </data>
   <data name="MaterialSpecularIntensityLabel.Text" xml:space="preserve">
     <value>Specular Intensity</value>
@@ -152,15 +152,6 @@
   </data>
   <data name="MaterialFresnelLabel.Text" xml:space="preserve">
     <value>Fresnel Effect</value>
-  </data>
-  <data name="MaterialAeroSwitch.Header" xml:space="preserve">
-    <value>Windows 7 Aero Diagonal Reflections</value>
-  </data>
-  <data name="MaterialAeroSwitch.OnContent" xml:space="preserve">
-    <value>Enabled</value>
-  </data>
-  <data name="MaterialAeroSwitch.OffContent" xml:space="preserve">
-    <value>Disabled</value>
   </data>
   <data name="MaterialLightDirXLabel.Text" xml:space="preserve">
     <value>Light Direction X</value>
@@ -254,15 +245,6 @@
     <value>On</value>
   </data>
   <data name="LayoutFittsEdgeSwitch.OffContent" xml:space="preserve">
-    <value>Off</value>
-  </data>
-  <data name="LayoutStyleOverflowSwitch.Header" xml:space="preserve">
-    <value>Style system tray overflow flyout</value>
-  </data>
-  <data name="LayoutStyleOverflowSwitch.OnContent" xml:space="preserve">
-    <value>On</value>
-  </data>
-  <data name="LayoutStyleOverflowSwitch.OffContent" xml:space="preserve">
     <value>Off</value>
   </data>
   <data name="LayoutElementsSection.Text" xml:space="preserve">
@@ -469,15 +451,6 @@
   </data>
   <data name="RulesRimDarkeningLabel.Text" xml:space="preserve">
     <value>Rim Darkening</value>
-  </data>
-  <data name="RulesAeroSwitch.Header" xml:space="preserve">
-    <value>Windows 7 Aero Reflections</value>
-  </data>
-  <data name="RulesAeroSwitch.OnContent" xml:space="preserve">
-    <value>On</value>
-  </data>
-  <data name="RulesAeroSwitch.OffContent" xml:space="preserve">
-    <value>Off</value>
   </data>
   <data name="RulesLayoutSection.Text" xml:space="preserve">
     <value>Layout Override</value>
@@ -698,28 +671,22 @@
     <value>Saved locally</value>
   </data>
   <data name="Presets_Desc_0" xml:space="preserve">
-    <value>Deep liquid refraction with floating taskbar islands</value>
-  </data>
-  <data name="Presets_Desc_1" xml:space="preserve">
-    <value>Soft frosted glass with crisp rim highlights</value>
-  </data>
-  <data name="Presets_Desc_2" xml:space="preserve">
-    <value>Classic translucent Aero glass along the screen edge</value>
+    <value>Continuous crystal-to-frosted liquid glass with floating islands</value>
   </data>
   <data name="Presets_Desc_3" xml:space="preserve">
     <value>Single smooth floating pill with frosted glass finish</value>
   </data>
   <data name="Presets_Desc_4" xml:space="preserve">
-    <value>Distinct frosted acrylic islands spaced clearly apart</value>
+    <value>Distinct frosted acrylic islands with 12 Linux palettes</value>
   </data>
   <data name="Presets_Desc_5" xml:space="preserve">
-    <value>Floating circular icon buttons with compact system pill</value>
+    <value>Floating crystal glass circles with compact system pill</value>
   </data>
   <data name="Presets_Desc_6" xml:space="preserve">
     <value>Completely clear taskbar with ultra-light battery impact</value>
   </data>
   <data name="Presets_Desc_7" xml:space="preserve">
-    <value>Dark translucent acrylic inside a floating pill bar</value>
+    <value>Modern Windows 11 acrylic inside a compact rounded pill</value>
   </data>
   <data name="Presets_Name_6" xml:space="preserve">
     <value>Clear Minimal</value>
@@ -1133,13 +1100,13 @@
     <value>Selected</value>
   </data>
   <data name="AppearanceAdvGlassHeader.Text" xml:space="preserve">
-    <value>Advanced glass optics</value>
+    <value>Advanced optics</value>
   </data>
   <data name="AppearanceAdvLayoutHeader.Text" xml:space="preserve">
-    <value>Advanced layout &amp; elements</value>
+    <value>Advanced geometry</value>
   </data>
   <data name="AppearanceAllStylesHeader.Text" xml:space="preserve">
-    <value>All styles (8)</value>
+    <value>All styles (6)</value>
   </data>
   <data name="AppearanceCustomColorBtn.Content" xml:space="preserve">
     <value>Custom...</value>
@@ -1252,17 +1219,23 @@
   <data name="FinishAcrylic.Content" xml:space="preserve">
     <value>Acrylic</value>
   </data>
-  <data name="FinishAero7.Content" xml:space="preserve">
-    <value>Aero Glass</value>
-  </data>
   <data name="FinishClear.Content" xml:space="preserve">
     <value>Clear</value>
   </data>
-  <data name="FinishIos26.Content" xml:space="preserve">
-    <value>Liquid Glass 26</value>
+  <data name="FinishSolid.Content" xml:space="preserve">
+    <value>Solid</value>
   </data>
-  <data name="FinishIos27.Content" xml:space="preserve">
-    <value>Frosted 27</value>
+  <data name="FinishWindowsBlur.Content" xml:space="preserve">
+    <value>Windows Blur</value>
+  </data>
+  <data name="FinishMica.Content" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="FinishMicaAlt.Content" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="FinishLiquidGlass.Content" xml:space="preserve">
+    <value>Liquid Glass</value>
   </data>
   <data name="LayoutClickIconsSwitch.Header" xml:space="preserve">
     <value>Click-through gaps between icons</value>
@@ -1301,15 +1274,6 @@
     <value>Off</value>
   </data>
   <data name="LayoutFittsSwitch.OnContent" xml:space="preserve">
-    <value>On</value>
-  </data>
-  <data name="LayoutTrayOverflowSwitch.Header" xml:space="preserve">
-    <value>Style system tray overflow</value>
-  </data>
-  <data name="LayoutTrayOverflowSwitch.OffContent" xml:space="preserve">
-    <value>Off</value>
-  </data>
-  <data name="LayoutTrayOverflowSwitch.OnContent" xml:space="preserve">
     <value>On</value>
   </data>
   <data name="MainConflictOpenAppBtn.Content" xml:space="preserve">
@@ -1436,12 +1400,108 @@
     <value>Auto (Recommended)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>Minimal / Battery</value>
+    <value>T0 - Minimal / Battery</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>Standard Composition</value>
+    <value>T1 - Standard Composition</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>High Quality Shader</value>
+    <value>T2 - High Quality Shader</value>
+  </data>
+  <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
+    <value>Shader material demo (live dynamic wallpaper uses HostBackdrop T1)</value>
+  </data>
+  <data name="PreviewEdgeLeft.Content" xml:space="preserve">
+    <value>Left</value>
+  </data>
+  <data name="PreviewEdgeTop.Content" xml:space="preserve">
+    <value>Top</value>
+  </data>
+  <data name="PreviewEdgeRight.Content" xml:space="preserve">
+    <value>Right</value>
+  </data>
+  <data name="PreviewEdgeBottom.Content" xml:space="preserve">
+    <value>Bottom</value>
+  </data>
+  <data name="Preview_BadgeHardware" xml:space="preserve">
+    <value>Hardware GPU</value>
+  </data>
+  <data name="Preview_BadgeFallback" xml:space="preserve">
+    <value>XAML fallback</value>
+  </data>
+  <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
+    <value>Liquid Glass frost</value>
+  </data>
+  <data name="AppearanceLiquidFrostCrystal.Text" xml:space="preserve">
+    <value>Crystal</value>
+  </data>
+  <data name="AppearanceLiquidFrostFrosted.Text" xml:space="preserve">
+    <value>Frosted</value>
+  </data>
+  <data name="AppearanceLiquidFrostCustomBadge.Text" xml:space="preserve">
+    <value>Custom</value>
+  </data>
+  <data name="LinuxPaletteLabel.Text" xml:space="preserve">
+    <value>Color palette</value>
+  </data>
+  <data name="AppearanceCompactTitle.Text" xml:space="preserve">
+    <value>Compact Dock</value>
+  </data>
+  <data name="AppearanceCompactAuto.Content" xml:space="preserve">
+    <value>Auto</value>
+  </data>
+  <data name="AppearanceCompactOn.Content" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="AppearanceCompactOff.Content" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
+    <value>Island / group spacing</value>
+  </data>
+  <data name="Compact_StateOn" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="Compact_StateOff" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="Appearance_CompactStatusFormat" xml:space="preserve">
+    <value>Currently {0} (theme default: {1})</value>
+  </data>
+  <data name="AppearanceSizeNote.Text" xml:space="preserve">
+    <value>Adjusts the inner taskbar bar layout inside the native Windows taskbar strip.</value>
+  </data>
+  <data name="MatItemWindowsBlur.Content" xml:space="preserve">
+    <value>Windows Blur</value>
+  </data>
+  <data name="MatItemMica.Content" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="MatItemMicaAlt.Content" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="MatItemLiquidGlass.Content" xml:space="preserve">
+    <value>Liquid Glass</value>
+  </data>
+  <data name="AppearanceT2OnlyHint.Text" xml:space="preserve">
+    <value>Active render tier is not T2. Refraction, edge width, dispersion, and smooth-min apply when T2 shader tier is active.</value>
+  </data>
+  <data name="AppearanceT2Badge.Text" xml:space="preserve">
+    <value>T2</value>
+  </data>
+  <data name="AppearanceRenderEngineHeader.Text" xml:space="preserve">
+    <value>Render engine</value>
+  </data>
+  <data name="AppearanceActiveEngineLabel.Text" xml:space="preserve">
+    <value>Live active render tier</value>
+  </data>
+  <data name="Appearance_EngineOfflineHint" xml:space="preserve">
+    <value>Start roundlyd to inspect live desktop tier telemetry.</value>
+  </data>
+  <data name="Appearance_EngineLiveWallpaperHint" xml:space="preserve">
+    <value>Live wallpaper detected: desktop uses HostBackdrop T1.</value>
+  </data>
+  <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
+    <value>Last frame GPU time: {0:F2} ms</value>
   </data>
 </root>

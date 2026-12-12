@@ -2,6 +2,7 @@ using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Navigation;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 using Roundly.Settings.Services;
@@ -11,7 +12,8 @@ namespace Roundly.Settings.Pages;
 public sealed partial class AppPage : Page, IDisposable
 {
     private DispatcherQueueTimer? _pollTimer;
-    private bool _suppressAutoStartToggle;
+    private bool _suppressUiEvents = true;
+    private bool _eventsAttached;
     private bool _disposed;
 
     public AppPage()
@@ -21,29 +23,69 @@ public sealed partial class AppPage : Page, IDisposable
         Unloaded += AppPage_Unloaded;
     }
 
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        if (!_disposed && _pollTimer != null && !_pollTimer.IsRunning)
+        {
+            _pollTimer.Start();
+            _ = AppStateService.Current.RefreshStatusAsync();
+        }
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        _pollTimer?.Stop();
+    }
+
     private void AppPage_Loaded(object sender, RoutedEventArgs e)
     {
-        AppStateService.Current.StatusChanged += OnStatusChanged;
+        if (!_eventsAttached)
+        {
+            AppStateService.Current.StatusChanged += OnStatusChanged;
+            _eventsAttached = true;
+        }
 
-        _suppressAutoStartToggle = true;
+        _suppressUiEvents = true;
         AutoStartSwitch.IsOn = StartupRegistrationService.IsAutoStartEnabled();
-        _suppressAutoStartToggle = false;
+        _suppressUiEvents = false;
 
         RenderStatus();
         RenderAboutInfo();
 
         _ = RefreshAllAsync();
 
-        _pollTimer = DispatcherQueue.CreateTimer();
-        _pollTimer.Interval = TimeSpan.FromSeconds(2);
-        _pollTimer.Tick += async (_, _) => await AppStateService.Current.RefreshStatusAsync();
-        _pollTimer.Start();
+        if (_pollTimer == null)
+        {
+            _pollTimer = DispatcherQueue.CreateTimer();
+            _pollTimer.Interval = TimeSpan.FromSeconds(2);
+            _pollTimer.Tick += PollTimer_Tick;
+        }
+        if (!_pollTimer.IsRunning)
+        {
+            _pollTimer.Start();
+        }
     }
 
     private void AppPage_Unloaded(object sender, RoutedEventArgs e)
     {
-        AppStateService.Current.StatusChanged -= OnStatusChanged;
-        Dispose();
+        _pollTimer?.Stop();
+        if (_eventsAttached)
+        {
+            AppStateService.Current.StatusChanged -= OnStatusChanged;
+            _eventsAttached = false;
+        }
+    }
+
+    private async void PollTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        if (_disposed || !IsLoaded)
+        {
+            sender.Stop();
+            return;
+        }
+        await AppStateService.Current.RefreshStatusAsync();
     }
 
     private async Task RefreshAllAsync()
@@ -52,10 +94,10 @@ public sealed partial class AppPage : Page, IDisposable
         await AppStateService.Current.RefreshStatusAsync();
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_disposed) return;
-            _suppressAutoStartToggle = true;
+            if (_disposed || !IsLoaded) return;
+            _suppressUiEvents = true;
             AutoStartSwitch.IsOn = autoStartEnabled;
-            _suppressAutoStartToggle = false;
+            _suppressUiEvents = false;
             RenderStatus();
             RenderAboutInfo();
         });
@@ -63,7 +105,11 @@ public sealed partial class AppPage : Page, IDisposable
 
     private void OnStatusChanged()
     {
-        DispatcherQueue.TryEnqueue(RenderStatus);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_disposed || !IsLoaded) return;
+            RenderStatus();
+        });
     }
 
     private void RenderStatus()
@@ -138,7 +184,8 @@ public sealed partial class AppPage : Page, IDisposable
 
     private void RenderAboutInfo()
     {
-        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.0.0.0";
+        Version? v = Assembly.GetExecutingAssembly().GetName().Version;
+        string version = v != null ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}" : "1.0.0.1";
         AppVersionText.Text = $"Roundly {version}";
         PackagingModeText.Text = StartupRegistrationService.IsPackagedApp()
             ? StringsService.Get("System_PackagingMsix")
@@ -185,15 +232,15 @@ public sealed partial class AppPage : Page, IDisposable
 
     private async void AutoStartSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_suppressAutoStartToggle) return;
+        if (_suppressUiEvents || !IsLoaded) return;
         bool desired = AutoStartSwitch.IsOn;
         var (ok, msg) = await StartupRegistrationService.SetAutoStartEnabledAsync(desired);
         if (!ok)
         {
             bool actual = await StartupRegistrationService.IsAutoStartEnabledAsync();
-            _suppressAutoStartToggle = true;
+            _suppressUiEvents = true;
             AutoStartSwitch.IsOn = actual;
-            _suppressAutoStartToggle = false;
+            _suppressUiEvents = false;
         }
         ShowFeedback(ok ? InfoBarSeverity.Success : InfoBarSeverity.Error, StringsService.Get("System_AutostartTitle"), msg);
     }
@@ -260,7 +307,13 @@ public sealed partial class AppPage : Page, IDisposable
         if (_pollTimer != null)
         {
             _pollTimer.Stop();
+            _pollTimer.Tick -= PollTimer_Tick;
             _pollTimer = null;
+        }
+        if (_eventsAttached)
+        {
+            AppStateService.Current.StatusChanged -= OnStatusChanged;
+            _eventsAttached = false;
         }
     }
 }

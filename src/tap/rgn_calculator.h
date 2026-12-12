@@ -27,7 +27,8 @@ enum class TaskbarElementKind : uint32_t {
     TrayIcon = 6,
     InputIndicator = 7,
     Clock = 8,
-    ShowDesktop = 9
+    ShowDesktop = 9,
+    TrayChevron = 10
 };
 
 struct Box {
@@ -62,6 +63,7 @@ struct LayoutCalcInput {
     float cursorX = -1.0f;
     float cursorY = -1.0f;
     bool autoHideActive = false;
+    bool compactDockActive = false;
     float shadowExpandPx = 4.0f;
     LayoutGeometryParams layout{};
     std::vector<MeasuredElement> elements;

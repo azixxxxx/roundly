@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -88,12 +89,14 @@ internal static partial class Program
             Check(ru.ContainsKey(key), $"Missing key in ru-RU: {key}");
             Check(!string.IsNullOrWhiteSpace(en[key]), $"Empty value in en-US: {key}");
             Check(!en[key].Contains('\u2014'), $"Forbidden m-dash in en-US[{key}]");
+            Check(!en[key].Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Forbidden Aero text in en-US[{key}]");
         }
         foreach (string key in ru.Keys)
         {
             Check(en.ContainsKey(key), $"Extra key in ru-RU missing from en-US: {key}");
             Check(!string.IsNullOrWhiteSpace(ru[key]), $"Empty value in ru-RU: {key}");
             Check(!ru[key].Contains('\u2014'), $"Forbidden m-dash in ru-RU[{key}]");
+            Check(!ru[key].Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Forbidden Aero text in ru-RU[{key}]");
         }
 
         string rcPath = Path.Combine(repoRoot, "src", "daemon", "roundlyd.rc");
@@ -102,6 +105,7 @@ internal static partial class Program
         Check(rcText.Contains("LANG_ENGLISH", StringComparison.Ordinal), "roundlyd.rc missing LANG_ENGLISH");
         Check(rcText.Contains("LANG_RUSSIAN", StringComparison.Ordinal), "roundlyd.rc missing LANG_RUSSIAN");
         Check(!rcText.Contains('\u2014'), "Forbidden m-dash in roundlyd.rc");
+        Check(!rcText.Contains("Aero", StringComparison.OrdinalIgnoreCase), "Forbidden Aero string in roundlyd.rc");
     }
 
     private static void TestStringsServiceCultureSwitching()
@@ -189,7 +193,24 @@ internal static partial class Program
         {
             Check(!xaml.Contains("T3", StringComparison.Ordinal), $"{name} must not expose T3");
             Check(!xaml.Contains("Live Exact", StringComparison.OrdinalIgnoreCase), $"{name} must not expose Live Exact");
+            string xamlNoComments = Regex.Replace(xaml, @"<!--[\s\S]*?-->", string.Empty);
+            Check(!xamlNoComments.Contains("Aero", StringComparison.OrdinalIgnoreCase), $"{name} must not expose Aero");
         }
+
+        Match materialKindCombo = Regex.Match(appearanceXaml, @"<ComboBox\s+x:Name=""MaterialKindCombo""[\s\S]*?</ComboBox>");
+        Check(materialKindCombo.Success, "MaterialKindCombo block not found in AppearancePage.xaml");
+        Check(!materialKindCombo.Value.Contains("Tag=\"8\"", StringComparison.Ordinal), "MaterialKindCombo must not contain Tag=\"8\" (Aero7)");
+
+        Match ruleMaterialCombo = Regex.Match(behaviorXaml, @"<ComboBox\s+x:Name=""RuleMaterialCombo""[\s\S]*?</ComboBox>");
+        Check(ruleMaterialCombo.Success, "RuleMaterialCombo block not found in BehaviorPage.xaml");
+        Check(!ruleMaterialCombo.Value.Contains("Tag=\"8\"", StringComparison.Ordinal), "RuleMaterialCombo must not contain Tag=\"8\" (Aero7)");
+
+        string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
+        Check(appearanceCs.Contains("Unloaded += AppearancePage_Unloaded", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs must attach Unloaded handler for preview lifecycle");
+        Check(appearanceCs.Contains("TeardownPreview()", StringComparison.Ordinal) &&
+              appearanceCs.Contains("_previewInitAttempted = false;", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs must call TeardownPreview() and reset _previewInitAttempted for clean re-navigation");
 
         Match materialTierCombo = Regex.Match(appearanceXaml, @"<ComboBox\s+x:Name=""RenderTierCombo""[\s\S]*?</ComboBox>");
         Check(materialTierCombo.Success, "RenderTierCombo block not found in AppearancePage.xaml");
@@ -222,49 +243,80 @@ internal static partial class Program
         };
         current.SetState(DynamicStateId.StartOpen, in customStart);
 
-        RoundlyConfigSnapshot target = PresetCatalog.MakePresetConfig(3);
+        RoundlyConfigSnapshot target = PresetCatalog.MakePresetConfig(2); // ChromeOS Pill
         RoundlyConfigSnapshot next = AppStateService.ApplyStylePreservingBehavior(in current, in target);
 
         Check(next.Enabled == 0, "ApplyStylePreservingBehavior must preserve user Enabled flag");
-        Check(next.ActivePresetIndex == 3, "ApplyStylePreservingBehavior must switch ActivePresetIndex");
-        Check(next.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "ApplyStylePreservingBehavior must switch BaseLayout");
+        Check(next.ActivePresetIndex == PresetCodec.EncodeSchema3(2u, 0u), "ApplyStylePreservingBehavior must switch ActivePresetIndex to Schema 3 ChromeOS Pill");
+        Check(next.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "ApplyStylePreservingBehavior must switch BaseLayout to ChromebookPill");
         Check(next.GetState(DynamicStateId.StartOpen).Enabled == 1 &&
               next.GetState(DynamicStateId.StartOpen).Material.Material == (uint)MaterialKind.Acrylic,
               "ApplyStylePreservingBehavior must preserve customized StartOpen rule");
-        Check(next.GetState(DynamicStateId.MaximizedWindow).Enabled == 1 &&
+        Check(next.GetState(DynamicStateId.MaximizedWindow).Enabled == 0 &&
               next.GetState(DynamicStateId.MaximizedWindow).Material.Material == target.BaseMaterial.Material,
-              "ApplyStylePreservingBehavior must refresh untouched default MaximizedWindow rule");
+              "ApplyStylePreservingBehavior must refresh untouched MaximizedWindow rule while keeping Enabled=0");
+
+        // User explicitly enabling MaximizedWindow on untouched material must keep Enabled=1 across theme switch
+        RoundlyConfigSnapshot maxEnabledCur = PresetCatalog.MakePresetConfig(0);
+        StateRuleOverride maxOn = maxEnabledCur.GetState(DynamicStateId.MaximizedWindow);
+        maxOn.Enabled = 1;
+        maxEnabledCur.SetState(DynamicStateId.MaximizedWindow, in maxOn);
+        RoundlyConfigSnapshot maxEnabledNext = AppStateService.ApplyStylePreservingBehavior(in maxEnabledCur, in target);
+        Check(maxEnabledNext.GetState(DynamicStateId.MaximizedWindow).Enabled == 1,
+            "ApplyStylePreservingBehavior must preserve explicit user Enabled=1 on MaximizedWindow");
     }
 
-    private static void TestAbiAndPresetsWithoutT3()
+    private static unsafe void TestAbiAndPresetsWithoutT3()
     {
-        Console.WriteLine("[TEST] M5 15/15 ABI structs, 8 presets without T3, localized PresetCatalog...");
+        Console.WriteLine("[TEST] M5 15/15 ABI structs, 6 permanent presets without T3/Aero, localized PresetCatalog...");
 
         StructVerificationReport abi = NativeStructs.VerifyStructSizes(throwOnMismatch: false);
         Check(abi.Items.Count == 15, $"Expected 15 ABI structs, got {abi.Items.Count}");
         Check(abi.AllPassed, $"ABI verification failed:\n{abi.FormatSummary()}");
+        Check(sizeof(GlassMaterialParams) == 76, $"Expected GlassMaterialParams == 76 B, got {sizeof(GlassMaterialParams)}");
+        Check(sizeof(LayoutGeometryParams) == 144, $"Expected LayoutGeometryParams == 144 B, got {sizeof(LayoutGeometryParams)}");
+        Check(sizeof(RoundlyConfigSnapshot) == 1804, $"Expected RoundlyConfigSnapshot == 1804 B, got {sizeof(RoundlyConfigSnapshot)}");
+        Check(sizeof(RoundlyLayoutFrame) == 2084, $"Expected RoundlyLayoutFrame == 2084 B, got {sizeof(RoundlyLayoutFrame)}");
+        Check(sizeof(RoundlyStatusSnapshot) == 144, $"Expected RoundlyStatusSnapshot == 144 B, got {sizeof(RoundlyStatusSnapshot)}");
 
-        Check(PresetCatalog.Presets.Count == 8, $"Expected 8 presets, got {PresetCatalog.Presets.Count}");
-        for (uint i = 0; i < 8; i++)
+        Check(PresetCatalog.Presets.Count == 6, $"Expected 6 permanent presets, got {PresetCatalog.Presets.Count}");
+        uint[] expectedIds = [0u, 2u, 3u, 4u, 5u, 6u];
+        for (int idx = 0; idx < expectedIds.Length; idx++)
         {
-            RoundlyConfigSnapshot cfg = PresetCatalog.MakePresetConfig(i);
-            Check(cfg.BaseMaterial.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Preset {i} uses hidden T3_LiveExact");
+            PresetDescriptor desc = PresetCatalog.Presets[idx];
+            Check(desc.Index == expectedIds[idx], $"Preset card {idx} expected permanent ID {expectedIds[idx]}, got {desc.Index}");
+            Check(!desc.Name.Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Preset {desc.Index} Name contains Aero");
+            Check(!desc.MaterialBadge.Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Preset {desc.Index} MaterialBadge contains Aero");
+
+            RoundlyConfigSnapshot cfg = PresetCatalog.MakePresetConfig(desc.Index);
+            Check(PresetCodec.GetSchema(cfg.ActivePresetIndex) == PresetCodec.PresetSchemaV3, $"Preset {desc.Index} not encoded as Schema 3");
+            Check(PresetCodec.GetTheme(cfg.ActivePresetIndex) == desc.Index, $"Preset {desc.Index} decoded theme mismatch");
+            Check(cfg.BaseLayout.StyleTrayOverflow == 0u, $"Preset {desc.Index} StyleTrayOverflow must be 0");
+            Check(cfg.BaseMaterial.Material != (uint)MaterialKind.Aero7, $"Preset {desc.Index} uses deprecated Aero7");
+            Check((cfg.BaseMaterial.AeroReflections & 1u) == 0u, $"Preset {desc.Index} sets deprecated bit 0");
+            Check(cfg.BaseMaterial.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Preset {desc.Index} uses hidden T3_LiveExact");
+            Check(cfg.GetState(DynamicStateId.MaximizedWindow).Enabled == 0u, $"Preset {desc.Index} MaximizedWindow default must be disabled");
             for (int s = 0; s < RoundlyProtocol.DynamicStateCount; s++)
             {
                 var st = cfg.GetState((DynamicStateId)s);
-                Check(st.Material.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Preset {i} state {s} uses hidden T3_LiveExact");
+                Check(st.Layout.StyleTrayOverflow == 0u, $"Preset {desc.Index} state {s} StyleTrayOverflow must be 0");
+                Check(st.Material.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Preset {desc.Index} state {s} uses hidden T3_LiveExact");
             }
         }
+        Check(PresetCatalog.GetPresetDescriptor(1u) is null, "Reserved ID 1 must not appear in PresetCatalog");
 
         try
         {
             StringsService.CultureOverride = "en-US";
-            Check(PresetCatalog.Presets[6].Name == "Clear Minimal", "Preset 6 en-US Name mismatch");
+            PresetDescriptor? clearDesc = PresetCatalog.GetPresetDescriptor(5u);
+            Check(clearDesc is not null && clearDesc.Name == "Clear Minimal", "Preset 5 en-US Name mismatch");
             Check(PresetCatalog.Presets[0].LayoutBadge == "Islands", "Preset 0 en-US LayoutBadge mismatch");
+            Check(PresetCatalog.GetPresetDescriptor(2u)?.LayoutBadge == "Capsule", "Preset 2 en-US LayoutBadge must be Capsule");
             Check(PresetCatalog.GetRenderTierDisplayName(RenderTier.T3_LiveExact) == "Auto", "T3 display fallback in en-US mismatch");
 
             StringsService.CultureOverride = "ru-RU";
-            Check(PresetCatalog.Presets[6].Name == "Прозрачная (Clear Minimal)", "Preset 6 ru-RU Name mismatch");
+            clearDesc = PresetCatalog.GetPresetDescriptor(5u);
+            Check(clearDesc is not null && clearDesc.Name == "Прозрачная (Clear Minimal)", "Preset 5 ru-RU Name mismatch");
             Check(PresetCatalog.Presets[0].LayoutBadge == "Островки", "Preset 0 ru-RU LayoutBadge mismatch");
             Check(PresetCatalog.GetRenderTierDisplayName(RenderTier.T3_LiveExact) == "Авто (Auto)", "T3 display fallback in ru-RU mismatch");
         }
@@ -390,7 +442,7 @@ internal static partial class Program
     private static void TestConfigSerializationRoundTrip()
     {
         Console.WriteLine("[TEST] M5 RoundlyConfigDto source-generated JSON round-trip...");
-        RoundlyConfigSnapshot original = PresetCatalog.MakePresetConfig(2);
+        RoundlyConfigSnapshot original = PresetCatalog.MakePresetConfig(6); // Fluent Acrylic
         original.Revision = 99;
         RoundlyConfigDto dto = RoundlyConfigDto.FromNative(in original);
         string json = JsonSerializer.Serialize(dto, TestJsonContext.Default.RoundlyConfigDto);
@@ -400,10 +452,209 @@ internal static partial class Program
         {
             RoundlyConfigSnapshot roundTripped = decoded.ToNative();
             Check(roundTripped.Revision == 99, "Revision mismatch after JSON round-trip");
-            Check(roundTripped.ActivePresetIndex == 2, "ActivePresetIndex mismatch");
-            Check(roundTripped.BaseMaterial.Material == (uint)MaterialKind.Aero7, "Material mismatch");
-            Check(roundTripped.BaseLayout.Mode == (uint)LayoutMode.Docked, "Layout mode mismatch");
-            Check(roundTripped.GetState(DynamicStateId.MaximizedWindow).Enabled == 1, "MaximizedWindow override lost");
+            Check(roundTripped.ActivePresetIndex == PresetCodec.EncodeSchema3(6u, 0u), "ActivePresetIndex mismatch");
+            Check(roundTripped.BaseMaterial.Material == (uint)MaterialKind.Acrylic, "Material mismatch");
+            Check(roundTripped.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "Layout mode mismatch");
+            Check(roundTripped.GetState(DynamicStateId.MaximizedWindow).Enabled == 0, "MaximizedWindow default should be disabled");
+        }
+    }
+
+    private static unsafe void TestPhase3CodecMigrationCacheAndPreview(string repoRoot)
+    {
+        Console.WriteLine("[TEST] Phase 3 C# PresetCodec parity, migration, LocalConfigCache & RenderPreviewBridge...");
+
+        // 1. PresetCodec Schema 3 & CompactDockPref parity
+        Check(PresetCodec.OrderedThemeIds.SequenceEqual(new uint[] { 0u, 2u, 3u, 4u, 5u, 6u }), "OrderedThemeIds mismatch");
+        Check(!PresetCodec.IsValidThemeId(1u) && !PresetCodec.IsValidThemeId(7u), "Invalid theme IDs accepted");
+        Check(PresetCodec.EncodeSchema3(0u, 100u) == 0x03006400u, "Liquid Glass 100% code mismatch");
+        Check(PresetCodec.ResolveCompactDockEnabled(0x03000000u), "Liquid Glass compact default must be true");
+        Check(!PresetCodec.ResolveCompactDockEnabled(0x03000002u), "ChromeOS Pill compact default must be false");
+        Check(!PresetCodec.ResolveCompactDockEnabled(0x03000005u), "Clear Minimal compact default must be false");
+        Check(!PresetCodec.ResolveCompactDockEnabled(PresetCodec.WithCompactPref(0x03000000u, CompactDockPref.ExplicitOff)), "ExplicitOff failed");
+        Check(PresetCodec.ResolveCompactDockEnabled(PresetCodec.WithCompactPref(0x03000002u, CompactDockPref.ExplicitOn)), "ExplicitOn failed");
+        Check(!PresetCodec.ResolveCompactDockEnabled(0x03030002u), "Reserved compact pref 11 must fall back to theme default");
+
+        // 2. Migration across legacy 0..7 + Schema 1/2 + idempotency + future schema > 3
+        uint[] legacyExpected = [0u, 0u, 6u, 2u, 3u, 4u, 5u, 6u];
+        for (uint leg = 0; leg <= 7; leg++)
+        {
+            RoundlyConfigSnapshot cfg = PresetCatalog.MakePresetConfig(0);
+            cfg.ActivePresetIndex = leg;
+            if (leg == 1u)
+            {
+                cfg.BaseMaterial = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.LiquidGlassIos27,
+                    PreferredTier = (uint)RenderTier.Auto,
+                    Refraction = 14.0f,
+                    EdgeWidth = 14.0f,
+                    Dispersion = 1.0f,
+                    Blur = 4.0f,
+                    Saturation = 1.25f,
+                    SmoothK = 4.0f,
+                    TintR = 0.90f,
+                    TintG = 0.93f,
+                    TintB = 0.98f,
+                    TintOpacity = 0.24f,
+                    RimDarkening = 0.28f,
+                    SpecularIntensity = 0.85f,
+                    SpecularSharpness = 32.0f,
+                    Fresnel = 0.85f,
+                    LightDirX = -0.6f,
+                    LightDirY = -0.8f
+                };
+            }
+            else if (leg == 2u)
+            {
+                cfg.BaseMaterial = PresetCatalog.MakeMaterialAcrylic();
+                cfg.BaseMaterial.Material = (uint)MaterialKind.Aero7;
+                cfg.BaseMaterial.AeroReflections = 1u;
+            }
+            StateRuleOverride rule = cfg.GetState(DynamicStateId.StartOpen);
+            rule.Material.Material = (uint)MaterialKind.Aero7;
+            rule.Material.AeroReflections = 0x5u;
+            rule.Layout.StyleTrayOverflow = 1u;
+            cfg.SetState(DynamicStateId.StartOpen, in rule);
+
+            Check(PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Legacy {leg} should migrate");
+            Check(PresetCodec.GetSchema(cfg.ActivePresetIndex) == PresetCodec.PresetSchemaV3, $"Legacy {leg} schema != 3");
+            Check(PresetCodec.GetTheme(cfg.ActivePresetIndex) == legacyExpected[leg], $"Legacy {leg} theme mismatch");
+            if (leg == 1u)
+            {
+                Check(PresetCodec.GetVariant(cfg.ActivePresetIndex) == 100u, "Legacy 1 variant must be 100");
+            }
+            Check(cfg.GetState(DynamicStateId.StartOpen).Layout.StyleTrayOverflow == 0u, "Migration must clear StyleTrayOverflow");
+            Check(cfg.GetState(DynamicStateId.StartOpen).Material.Material == (uint)MaterialKind.Acrylic, "Migration must convert Aero7 rule to Acrylic");
+            Check(cfg.GetState(DynamicStateId.StartOpen).Material.AeroReflections == 0x4u, "Migration must clear bit 0 only");
+            Check(!PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Legacy {leg} 2nd pass not idempotent");
+        }
+
+        // Exact Schema 1/2 checks + custom color preserved + unknown future schema untouched
+        RoundlyConfigSnapshot s2Clear = PresetCatalog.MakePresetConfig(5u);
+        s2Clear.ActivePresetIndex = 0x02000005u;
+        Check(PresetCatalog.MigrateConfigSnapshot(ref s2Clear), "Schema 2 clear should migrate");
+        Check(s2Clear.ActivePresetIndex == 0x03000005u, "0x02000005 must map cleanly to 0x03000005");
+        Check(!PresetCatalog.MigrateConfigSnapshot(ref s2Clear), "Schema 2 clear 2nd pass not idempotent");
+
+        RoundlyConfigSnapshot s1Aero = PresetCatalog.MakePresetConfig(6u);
+        s1Aero.ActivePresetIndex = 0x01000001u;
+        s1Aero.BaseMaterial.TintR = 0.25f;
+        Check(PresetCatalog.MigrateConfigSnapshot(ref s1Aero), "Schema 1 Aero custom tint should migrate");
+        Check(PresetCodec.GetTheme(s1Aero.ActivePresetIndex) == 6u && PresetCodec.GetVariant(s1Aero.ActivePresetIndex) == PresetCodec.VariantCustom,
+            "Custom Schema 1 Aero must preserve custom variant");
+        Check(Math.Abs(s1Aero.BaseMaterial.TintR - 0.25f) < 1e-5f, "Custom TintR lost during migration");
+
+        RoundlyConfigSnapshot futureCfg = PresetCatalog.MakePresetConfig(2u);
+        futureCfg.ActivePresetIndex = 0x04020302u;
+        futureCfg.BaseLayout.StyleTrayOverflow = 1u;
+        Check(!PresetCatalog.MigrateConfigSnapshot(ref futureCfg), "Future schema > 3 must remain untouched");
+        Check(futureCfg.ActivePresetIndex == 0x04020302u && futureCfg.BaseLayout.StyleTrayOverflow == 1u,
+            "Future schema > 3 fields were modified");
+
+        // 3. LocalConfigCache precedence, .bak-pre-schema3 backup & future-schema guard
+        string cacheRoot = Path.Combine(Path.GetTempPath(), $"roundly_cs_cache_test_{Environment.ProcessId}");
+        if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, recursive: true);
+        Directory.CreateDirectory(cacheRoot);
+        try
+        {
+            string mainPath = Path.Combine(cacheRoot, "config.json");
+            string cachePath = Path.Combine(cacheRoot, "settings_ui_cache.json");
+
+            RoundlyConfigSnapshot cacheLegacy = PresetCatalog.MakePresetConfig(5u);
+            cacheLegacy.ActivePresetIndex = 0x02000005u;
+            string preSchemaJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in cacheLegacy), TestJsonContext.Default.RoundlyConfigDto);
+            File.WriteAllText(cachePath, preSchemaJson);
+
+            RoundlyConfigSnapshot mainCfg = PresetCatalog.MakePresetConfig(3u);
+            mainCfg.Revision = 55;
+            File.WriteAllText(mainPath, JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in mainCfg), TestJsonContext.Default.RoundlyConfigDto));
+
+            RoundlyConfigSnapshot? loadedMain = LocalConfigCache.TryLoad(mainPath, cachePath);
+            Check(loadedMain.HasValue && loadedMain.Value.Revision == 55 &&
+                  loadedMain.Value.ActivePresetIndex == 0x03000003u, "Main config must take precedence over cache");
+
+            RoundlyConfigSnapshot migratedSave = PresetCatalog.MakePresetConfig(5u);
+            LocalConfigCache.TrySave(in migratedSave, cachePath, mainConfigPath: null);
+            string backupPath = cachePath + LocalConfigCache.PreSchema3BackupSuffix;
+            Check(File.Exists(backupPath), "LocalConfigCache.TrySave must create .bak-pre-schema3 backup before overwriting pre-Schema 3 cache");
+            Check(File.ReadAllText(backupPath) == preSchemaJson, ".bak-pre-schema3 did not preserve original content");
+
+            string futPath = Path.Combine(cacheRoot, "future_cache.json");
+            RoundlyConfigSnapshot futDisk = PresetCatalog.MakePresetConfig(2u);
+            futDisk.ActivePresetIndex = 0x05000002u;
+            string futJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in futDisk), TestJsonContext.Default.RoundlyConfigDto);
+            File.WriteAllText(futPath, futJson);
+            LocalConfigCache.TrySave(in migratedSave, futPath, mainConfigPath: null);
+            Check(File.ReadAllText(futPath) == futJson, "LocalConfigCache.TrySave must never overwrite future schema > 3 disk file");
+        }
+        finally
+        {
+            if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, recursive: true);
+        }
+
+        // 4. RenderPreviewBridge lifecycle & native export verification
+        using (var bridge = new RenderPreviewBridge())
+        {
+            Check(!bridge.IsBound, "Fresh RenderPreviewBridge must be unbound");
+            Check(!bridge.SetEdge(3u), "Unbound RenderPreviewBridge.SetEdge must return false safely");
+            Check(!bridge.RenderFrame(out _), "Unbound RenderPreviewBridge.RenderFrame must return false safely");
+            bridge.Dispose();
+            bridge.Dispose(); // idempotent Dispose
+        }
+
+        string archFolder = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64-release" : "x64-release";
+        string expectedNativeDll = Path.Combine(repoRoot, "build", archFolder, "bin", "roundly_render_core.dll");
+        if (File.Exists(expectedNativeDll) || File.Exists(Path.Combine(AppContext.BaseDirectory, "roundly_render_core.dll")))
+        {
+            Check(RenderPreviewBridge.EnsureNativeLibraryLoaded(out string diag), $"EnsureNativeLibraryLoaded failed: {diag}");
+            string dllToInspect = File.Exists(expectedNativeDll) ? expectedNativeDll : Path.Combine(AppContext.BaseDirectory, "roundly_render_core.dll");
+            Check(NativeLibrary.TryLoad(dllToInspect, out nint mod), $"NativeLibrary.TryLoad failed for {dllToInspect}");
+            if (mod != nint.Zero)
+            {
+                try
+                {
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetEdge", out nint setEdgePtr) && setEdgePtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_SetEdge export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_Create", out nint createPtr) && createPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_Create export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetScale", out nint setScalePtr) && setScalePtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_SetScale export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_UpdateConfig", out nint updPtr) && updPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_UpdateConfig export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_RenderFrame", out nint rndPtr) && rndPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_RenderFrame export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_Destroy", out nint destroyPtr) && destroyPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_Destroy export");
+
+                    var fnCreate = (delegate* unmanaged[Stdcall]<uint, uint, nint>)createPtr;
+                    var fnSetScale = (delegate* unmanaged[Stdcall]<nint, float, float, int>)setScalePtr;
+                    var fnSetEdge = (delegate* unmanaged[Stdcall]<nint, uint, int>)setEdgePtr;
+                    var fnUpdateCfg = (delegate* unmanaged[Stdcall]<nint, RoundlyConfigSnapshot*, int>)updPtr;
+                    var fnRenderFrame = (delegate* unmanaged[Stdcall]<nint, float*, int>)rndPtr;
+                    var fnDestroy = (delegate* unmanaged[Stdcall]<nint, void>)destroyPtr;
+
+                    RoundlyConfigSnapshot prevCfg = PresetCatalog.MakePresetConfig(0);
+                    for (int cycle = 0; cycle < 5; cycle++)
+                    {
+                        nint h = fnCreate(320u, 88u);
+                        Check(h != nint.Zero, $"RoundlyPreview_Create returned null at cycle {cycle}");
+                        if (h != nint.Zero)
+                        {
+                            Check(fnSetScale(h, 0.8f, 0.8f) >= 0, $"SetScale failed at cycle {cycle}");
+                            Check(fnSetEdge(h, (uint)(cycle % 4)) >= 0, $"SetEdge failed at cycle {cycle}");
+                            Check(fnSetEdge(h, 4u) < 0, $"SetEdge(4) should reject invalid edge at cycle {cycle}");
+                            Check(fnUpdateCfg(h, &prevCfg) >= 0, $"UpdateConfig failed at cycle {cycle}");
+                            float gpuMs = 0f;
+                            Check(fnRenderFrame(h, &gpuMs) >= 0, $"RenderFrame failed at cycle {cycle}");
+                            fnDestroy(h);
+                        }
+                    }
+                }
+                finally
+                {
+                    NativeLibrary.Free(mod);
+                }
+            }
         }
     }
 
@@ -418,6 +669,7 @@ internal static partial class Program
         TestAbiAndPresetsWithoutT3();
         TestDiagnosticsExportDefaultAndOptInAndPrivacy(repoRoot);
         TestConfigSerializationRoundTrip();
+        TestPhase3CodecMigrationCacheAndPreview(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

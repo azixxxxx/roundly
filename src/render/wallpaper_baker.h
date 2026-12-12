@@ -65,6 +65,7 @@ struct BakedWallpaper {
     std::wstring wallpaperPath;
     bool isTiled = false;
     bool isSyntheticFallback = false;
+    bool isSolidFallback = false;
     bool isPreCroppedStrip = false;
     RECT stripRectInMonitor{};
     UvRect stripUvInTexture{ 0.0f, 0.0f, 1.0f, 1.0f };

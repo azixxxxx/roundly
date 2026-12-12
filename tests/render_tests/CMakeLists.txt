@@ -1,10 +1,19 @@
 add_executable(roundly_render_tests
     render_tests.cpp
 )
+
+add_dependencies(roundly_render_tests roundly_render)
+
 target_link_libraries(roundly_render_tests PRIVATE
     roundly_render_core
     roundly_render_lib
     roundly_shared
+    d3dcompiler
+)
+
+target_compile_definitions(roundly_render_tests PRIVATE
+    ROUNDLY_SOURCE_DIR=L"${CMAKE_SOURCE_DIR}"
+    ROUNDLY_RENDER_EXE_PATH=L"$<TARGET_FILE:roundly_render>"
 )
 
 add_custom_command(TARGET roundly_render_tests POST_BUILD

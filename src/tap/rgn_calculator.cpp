@@ -64,6 +64,7 @@ bool is_system_tray_kind(TaskbarElementKind kind) noexcept {
         case TaskbarElementKind::InputIndicator:
         case TaskbarElementKind::NotificationArea:
         case TaskbarElementKind::Clock:
+        case TaskbarElementKind::TrayChevron:
             return true;
         default:
             return false;
@@ -165,7 +166,9 @@ void compute_unified_cross_bounds(
     centers.reserve(input.elements.size());
     for (const auto& el : input.elements) {
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
-        const AxisSpan sp = to_axis(visual_box_of(el), vertical);
+        // Anchor unified band center on the outer slot box rather than inner Border#chrome so
+        // mid-transition Width/Height changes on BackgroundElement cannot pull band X/Y off-center.
+        const AxisSpan sp = to_axis(el.x, el.y, el.w, el.h, vertical);
         centers.push_back((sp.crossStart + sp.crossEnd) * 0.5f);
     }
 
@@ -204,7 +207,7 @@ void resolve_shape_rounding(
     }
     if (forceCapsule) {
         outRadius = halfMin;
-        outExp = std::clamp(style.squircleExp > 0.0f ? style.squircleExp : 2.0f, 2.0f, 16.0f);
+        outExp = 2.0f;
         return;
     }
 
@@ -220,7 +223,7 @@ void resolve_shape_rounding(
             break;
         case ElementShapeKind::Capsule:
             outRadius = halfMin;
-            outExp = std::clamp(style.squircleExp > 0.0f ? style.squircleExp : 2.0f, 2.0f, 16.0f);
+            outExp = 2.0f;
             break;
         case ElementShapeKind::Squircle:
             outRadius = std::clamp(style.cornerRadius * dpiScale, 0.0f, halfMin);
@@ -234,27 +237,78 @@ void resolve_shape_rounding(
     }
 }
 
-// Protected outer bounds guarantee every native chrome fits inside the island with >= d (or sysInset) clearance.
+// Protected outer bounds guarantee every native chrome slot and text/icon chord fits inside the island/pill.
 std::pair<float, float> protected_main_span(
     const MeasuredElement& el,
+    const LayoutGeometryParams& layout,
     const ChromeFitPlan& plan,
     bool vertical) noexcept {
     const AxisSpan vb = to_axis(visual_box_of(el), vertical);
+    const auto mode = static_cast<LayoutMode>(layout.mode);
+    const float halfBand = static_cast<float>(plan.bandPx) * 0.5f;
+
     if (!is_system_tray_kind(el.kind)) {
         const float center = std::round((vb.mainStart + vb.mainEnd) * 0.5f);
-        const float halfB = static_cast<float>(plan.bandPx) * 0.5f;
-        return { center - halfB, center + halfB };
+        float lo = std::min(vb.mainStart, center - halfBand);
+        float hi = std::max(vb.mainEnd, center + halfBand);
+        if (mode == LayoutMode::ChromebookPill && el.content.valid()) {
+            const AxisSpan cSpan = to_axis(el.content, vertical);
+            const float rChord = std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, halfBand);
+            const float straightHalfCross = std::max(0.0f, halfBand - rChord);
+            const float halfContentCross = (cSpan.crossEnd - cSpan.crossStart) * 0.5f;
+            const float dy = std::clamp(halfContentCross - straightHalfCross, 0.0f, rChord);
+            float chordPad = 0.0f;
+            if (dy > 0.0f && rChord > 0.0f) {
+                chordPad = rChord - std::sqrt(std::max(0.0f, rChord * rChord - dy * dy));
+            }
+            const float margin = std::ceil(chordPad + 2.0f * plan.scale);
+            lo = std::min(lo, cSpan.mainStart - margin);
+            hi = std::max(hi, cSpan.mainEnd + margin);
+        }
+        return { lo, hi };
     }
 
     const AxisSpan slot = to_axis(outer_box_of(el), vertical);
-    const float slotLen = slot.mainEnd - slot.mainStart;
-    if (slotLen >= static_cast<float>(plan.trayMainInsetPx * 2 + 8)) {
-        const float chLo = slot.mainStart + static_cast<float>(plan.trayMainInsetPx);
-        const float chHi = slot.mainEnd - static_cast<float>(plan.trayMainInsetPx);
-        const float sysPad = static_cast<float>(plan.sysInsetPx);
-        return { chLo - sysPad, chHi + sysPad };
+    float lo = std::min(slot.mainStart, vb.mainStart);
+    float hi = std::max(slot.mainEnd, vb.mainEnd);
+
+    const bool isPillFullStadium =
+        (mode == LayoutMode::ChromebookPill) &&
+        (static_cast<float>(plan.islandRadiusPx) >= halfBand - 0.5f);
+    const bool isRoundedTrayEnd =
+        isPillFullStadium ||
+        (mode == LayoutMode::IndividualElements) ||
+        (static_cast<ElementShapeKind>(style_for_kind(layout, el.kind).shape) == ElementShapeKind::Capsule);
+
+    if (el.kind == TaskbarElementKind::TrayChevron) {
+        const float slotCenter = std::round((slot.mainStart + slot.mainEnd) * 0.5f);
+        if (isRoundedTrayEnd) {
+            lo = std::min(lo, slotCenter - halfBand);
+            hi = std::max(hi, slotCenter + halfBand);
+        } else {
+            const float capClear = std::ceil(4.0f * plan.scale);
+            lo = std::min(lo, slot.mainStart - capClear);
+            hi = std::max(hi, slot.mainEnd + capClear);
+        }
     }
-    return { vb.mainStart, vb.mainEnd };
+
+    if (el.content.valid()) {
+        const AxisSpan cSpan = to_axis(el.content, vertical);
+        const float rChord = isRoundedTrayEnd
+            ? halfBand
+            : std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, halfBand);
+        const float straightHalfCross = std::max(0.0f, halfBand - rChord);
+        const float halfContentCross = (cSpan.crossEnd - cSpan.crossStart) * 0.5f;
+        const float dy = std::clamp(halfContentCross - straightHalfCross, 0.0f, rChord);
+        float chordPad = 0.0f;
+        if (dy > 0.0f && rChord > 0.0f) {
+            chordPad = rChord - std::sqrt(std::max(0.0f, rChord * rChord - dy * dy));
+        }
+        const float margin = std::ceil(chordPad + 2.0f * plan.scale);
+        lo = std::min(lo, cSpan.mainStart - margin);
+        hi = std::max(hi, cSpan.mainEnd + margin);
+    }
+    return { lo, hi };
 }
 
 struct IslandBox {
@@ -276,6 +330,18 @@ std::vector<IslandBox> build_islands(
     float crossEnd = crossSize;
     compute_unified_cross_bounds(input, plan, vertical, mainSize, crossSize, crossStart, crossEnd);
 
+    const float rawGapDips =
+        (std::isfinite(input.layout.islandGap) && input.layout.islandGap >= 0.0f)
+            ? input.layout.islandGap
+            : kMinIslandGapDips;
+    const float requestedGapPx = rawGapDips * plan.scale;
+    const float minGap = kMinIslandGapDips * plan.scale;
+    const bool isLinuxIslands =
+        (!vertical) &&
+        (static_cast<LayoutMode>(input.layout.mode) == LayoutMode::Islands) &&
+        (input.layout.capsuleCornerRadius <= 8.5f) &&
+        (input.layout.squircleExp >= 4.2f);
+
     struct GroupAcc {
         float minMain = std::numeric_limits<float>::max();
         float maxMain = std::numeric_limits<float>::lowest();
@@ -287,8 +353,11 @@ std::vector<IslandBox> build_islands(
 
     for (const auto& el : input.elements) {
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
-        const auto [pLo, pHi] = protected_main_span(el, plan, vertical);
-        const uint32_t gid = RgnCalculator::element_group_id(el.kind);
+        const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
+        uint32_t gid = RgnCalculator::element_group_id(el.kind);
+        if (isLinuxIslands && el.kind == TaskbarElementKind::Clock) {
+            gid = 4u; // Split Clock into candidate separate island horizontally in Linux Islands
+        }
         auto& g = groups[gid];
         g.minMain = std::min(g.minMain, pLo);
         g.maxMain = std::max(g.maxMain, pHi);
@@ -303,13 +372,6 @@ std::vector<IslandBox> build_islands(
         if (!acc.hasAny) continue;
         float s = std::clamp(acc.minMain, 0.0f, std::max(0.0f, mainSize - 1.0f));
         float e = std::clamp(acc.maxMain, s + 1.0f, mainSize);
-
-        // Apply optional style padding only to System island when it does not intrude into neighbors later
-        if (gid == 3) {
-            const float pad = std::max(0.0f, (input.layout.trayArea.padding - 2.0f) * plan.scale);
-            s = std::clamp(s - pad, 0.0f, std::max(0.0f, mainSize - 1.0f));
-            e = std::clamp(e + pad, s + 1.0f, mainSize);
-        }
 
         IslandBox box{};
         box.groupId = gid;
@@ -341,8 +403,29 @@ std::vector<IslandBox> build_islands(
         return a.groupId < b.groupId;
     });
 
-    // Protected boxes are never trimmed; merge adjacent islands whose separation < kMinIslandGapDips * scale.
-    const float minGap = kMinIslandGapDips * plan.scale;
+    // Apply optional tray padding only when it does not intrude into requested islandGap
+    const float desiredGap = std::max(minGap, requestedGapPx);
+    const float trayPad = std::max(0.0f, (input.layout.trayArea.padding - 2.0f) * plan.scale);
+    if (trayPad > 0.01f) {
+        for (size_t i = 0; i < islands.size(); ++i) {
+            if (islands[i].groupId != 3u) continue;
+            float leftRoom = islands[i].mainStart;
+            if (i > 0) {
+                leftRoom = std::max(0.0f, islands[i].mainStart - islands[i - 1].mainEnd - desiredGap);
+            }
+            float rightRoom = std::max(0.0f, mainSize - islands[i].mainEnd);
+            if (i + 1 < islands.size()) {
+                rightRoom = std::max(0.0f, islands[i + 1].mainStart - islands[i].mainEnd - desiredGap);
+            }
+            const float padL = std::min(trayPad, leftRoom);
+            const float padR = std::min(trayPad, rightRoom);
+            islands[i].mainStart = std::max(0.0f, islands[i].mainStart - padL);
+            islands[i].mainEnd = std::min(mainSize, islands[i].mainEnd + padR);
+        }
+    }
+
+    // Protected boxes are never trimmed; merge adjacent islands when separation is too tight.
+    // For horizontal Linux Islands Clock split (gid 4), require enough space (~85% of requested islandGap).
     if (islands.size() >= 2) {
         std::vector<IslandBox> merged;
         merged.reserve(islands.size());
@@ -350,9 +433,16 @@ std::vector<IslandBox> build_islands(
         for (size_t i = 1; i < islands.size(); ++i) {
             IslandBox& prev = merged.back();
             const IslandBox& cur = islands[i];
-            if ((cur.mainStart - prev.mainEnd) < minGap) {
+            const bool isClockPair = (prev.groupId == 3u && cur.groupId == 4u) || (prev.groupId == 4u && cur.groupId == 3u);
+            const float pairThreshold = isClockPair
+                ? std::max(minGap, requestedGapPx * 0.85f)
+                : minGap;
+            if ((cur.mainStart - prev.mainEnd) < pairThreshold) {
                 prev.mainEnd = std::max(prev.mainEnd, cur.mainEnd);
                 prev.flags |= (cur.flags & (kShapeFlagHovered | kShapeFlagActive));
+                if (isClockPair) {
+                    prev.groupId = 3u;
+                }
             } else {
                 merged.push_back(cur);
             }
@@ -375,7 +465,7 @@ std::vector<RoundlyShapeRect> build_element_shapes(
     const float crossCenter = (crossStart + crossEnd) * 0.5f;
 
     std::vector<RoundlyShapeRect> shapes;
-    shapes.reserve(std::min<size_t>(input.elements.size(), kMaxShapes));
+    shapes.reserve(input.elements.size() + 1);
 
     bool hasTray = false;
     AxisSpan trayUnion{};
@@ -383,11 +473,10 @@ std::vector<RoundlyShapeRect> build_element_shapes(
     bool trayActive = false;
 
     for (const auto& el : input.elements) {
-        if (shapes.size() >= kMaxShapes) break;
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
 
         if (is_system_tray_kind(el.kind)) {
-            const auto [pLo, pHi] = protected_main_span(el, plan, vertical);
+            const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
             if (!hasTray) {
                 trayUnion.mainStart = pLo;
                 trayUnion.mainEnd = pHi;
@@ -407,8 +496,12 @@ std::vector<RoundlyShapeRect> build_element_shapes(
         const AxisSpan vbSpan = to_axis(vb, vertical);
         const float centerMain = std::round((vbSpan.mainStart + vbSpan.mainEnd) * 0.5f);
 
-        float len = static_cast<float>(plan.bandPx);
         const float diam = static_cast<float>(plan.bandPx);
+        const float vbMain = vbSpan.mainEnd - vbSpan.mainStart;
+        const bool isWideCapsule = !el.isText &&
+            (vbMain > diam * 1.35f) &&
+            (el.kind == TaskbarElementKind::Widgets || kindShape != ElementShapeKind::Circle);
+        const float len = (el.isText || isWideCapsule) ? std::max(diam, vbMain) : diam;
         AxisSpan sp{};
         sp.mainStart = std::clamp(centerMain - len * 0.5f, 0.0f, std::max(0.0f, mainSize - len));
         sp.mainEnd = std::min(mainSize, sp.mainStart + len);
@@ -417,7 +510,12 @@ std::vector<RoundlyShapeRect> build_element_shapes(
 
         RoundlyShapeRect r{};
         from_axis(sp, vertical, r.x, r.y, r.w, r.h);
-        if (kindShape == ElementShapeKind::Circle) {
+        if (isWideCapsule) {
+            r.cornerRadius = diam * 0.5f;
+            r.squircleExp = 2.0f;
+        } else if (kindShape == ElementShapeKind::Circle) {
+            r.w = diam;
+            r.h = diam;
             r.cornerRadius = diam * 0.5f;
             r.squircleExp = 2.0f;
         } else {
@@ -430,7 +528,7 @@ std::vector<RoundlyShapeRect> build_element_shapes(
         shapes.push_back(r);
     }
 
-    if (hasTray && shapes.size() < kMaxShapes) {
+    if (hasTray) {
         AxisSpan sysSpan{};
         sysSpan.mainStart = std::clamp(trayUnion.mainStart, 0.0f, std::max(0.0f, mainSize - 1.0f));
         sysSpan.mainEnd = std::clamp(trayUnion.mainEnd, sysSpan.mainStart + 1.0f, mainSize);
@@ -464,22 +562,79 @@ std::vector<RoundlyShapeRect> build_element_shapes(
                 const float newAEnd = mid - halfG;
                 const float newBStart = mid + halfG;
                 if (newAEnd > sa.mainStart + 8.0f && newBStart < sb.mainEnd - 8.0f) {
-                    sa.mainEnd = newAEnd;
-                    sb.mainStart = newBStart;
-                    from_axis(sa, vertical, shapes[i].x, shapes[i].y, shapes[i].w, shapes[i].h);
-                    from_axis(sb, vertical, shapes[i + 1].x, shapes[i + 1].y, shapes[i + 1].w, shapes[i + 1].h);
-                    shapes[i].cornerRadius = std::min(shapes[i].cornerRadius, std::min(shapes[i].w, shapes[i].h) * 0.5f);
-                    shapes[i + 1].cornerRadius = std::min(shapes[i + 1].cornerRadius, std::min(shapes[i + 1].w, shapes[i + 1].h) * 0.5f);
+                    const auto adjust_shape_span = [&](RoundlyShapeRect& s, float nStart, float nEnd) {
+                        const bool isCir = (std::fabs(s.w - s.h) <= 1.0f) && (s.cornerRadius >= std::min(s.w, s.h) * 0.48f);
+                        AxisSpan ax = to_axis(s.x, s.y, s.w, s.h, vertical);
+                        ax.mainStart = nStart;
+                        ax.mainEnd = nEnd;
+                        if (isCir) {
+                            const float newDiam = std::max(8.0f, nEnd - nStart);
+                            const float cc = (ax.crossStart + ax.crossEnd) * 0.5f;
+                            ax.crossStart = std::round(cc - newDiam * 0.5f);
+                            ax.crossEnd = ax.crossStart + newDiam;
+                            ax.mainEnd = ax.mainStart + newDiam;
+                        }
+                        from_axis(ax, vertical, s.x, s.y, s.w, s.h);
+                        s.cornerRadius = isCir
+                            ? (std::min(s.w, s.h) * 0.5f)
+                            : std::min(s.cornerRadius, std::min(s.w, s.h) * 0.5f);
+                    };
+                    adjust_shape_span(shapes[i], sa.mainStart, newAEnd);
+                    adjust_shape_span(shapes[i + 1], newBStart, sb.mainEnd);
                 }
             }
         }
     }
 
+    // Enforce kMaxShapes (64) cap by merging adjacent AppButtons first (never dropping Tray or last buttons)
+    while (shapes.size() > kMaxShapes) {
+        size_t mergeIdx = shapes.size();
+        float bestGap = std::numeric_limits<float>::max();
+        auto find_pair = [&](bool appsOnly, bool excludeTray) {
+            mergeIdx = shapes.size();
+            bestGap = std::numeric_limits<float>::max();
+            for (size_t i = 0; i + 1 < shapes.size(); ++i) {
+                if (appsOnly && (shapes[i].groupId != 2u || shapes[i + 1].groupId != 2u)) continue;
+                if (excludeTray && (shapes[i].groupId == 3u || shapes[i + 1].groupId == 3u)) continue;
+                const AxisSpan sa = to_axis(shapes[i].x, shapes[i].y, shapes[i].w, shapes[i].h, vertical);
+                const AxisSpan sb = to_axis(shapes[i + 1].x, shapes[i + 1].y, shapes[i + 1].w, shapes[i + 1].h, vertical);
+                const float g = sb.mainStart - sa.mainEnd;
+                if (g < bestGap) {
+                    bestGap = g;
+                    mergeIdx = i;
+                }
+            }
+        };
+        find_pair(true, true);
+        if (mergeIdx >= shapes.size()) find_pair(false, true);
+        if (mergeIdx >= shapes.size()) find_pair(false, false);
+        if (mergeIdx >= shapes.size()) break;
+
+        RoundlyShapeRect& dst = shapes[mergeIdx];
+        const RoundlyShapeRect& src = shapes[mergeIdx + 1];
+        const float x0 = std::min(dst.x, src.x);
+        const float y0 = std::min(dst.y, src.y);
+        const float x1 = std::max(dst.x + dst.w, src.x + src.w);
+        const float y1 = std::max(dst.y + dst.h, src.y + src.h);
+        dst.x = x0;
+        dst.y = y0;
+        dst.w = x1 - x0;
+        dst.h = y1 - y0;
+        dst.cornerRadius = std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, std::min(dst.w, dst.h) * 0.5f);
+        dst.squircleExp = std::clamp(input.layout.squircleExp, 2.0f, 16.0f);
+        dst.flags = (dst.flags | src.flags | kShapeFlagIsland);
+        shapes.erase(shapes.begin() + static_cast<ptrdiff_t>(mergeIdx + 1));
+    }
+
     return shapes;
 }
 
-void mark_tight_neighbor_bleed_flags(RoundlyLayoutFrame& frame, bool vertical, float dpiScale) noexcept {
-    if (frame.shapeCount < 2) {
+void mark_tight_neighbor_bleed_flags(
+    RoundlyLayoutFrame& frame,
+    bool vertical,
+    float dpiScale,
+    bool enforcePerShapeNoBleed = true) noexcept {
+    if (!enforcePerShapeNoBleed || frame.shapeCount < 2) {
         return;
     }
 
@@ -575,7 +730,8 @@ uint32_t RgnCalculator::element_group_id(TaskbarElementKind kind) noexcept {
         case TaskbarElementKind::TrayIcon:
         case TaskbarElementKind::InputIndicator:
         case TaskbarElementKind::NotificationArea:
-        case TaskbarElementKind::Clock:            return 3;
+        case TaskbarElementKind::Clock:
+        case TaskbarElementKind::TrayChevron:      return 3;
         case TaskbarElementKind::ShowDesktop:      return 4;
         default:                                   return 2;
     }
@@ -640,7 +796,7 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         bool hasAny = false;
         for (const auto& el : input.elements) {
             if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
-            const auto [pLo, pHi] = protected_main_span(el, plan, vertical);
+            const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
             minMain = std::min(minMain, pLo);
             maxMain = std::max(maxMain, pHi);
             hasAny = true;
@@ -660,8 +816,17 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
 
         RoundlyShapeRect s{};
         from_axis(pill, vertical, s.x, s.y, s.w, s.h);
-        s.cornerRadius = static_cast<float>(plan.pillRadiusPx);
-        s.squircleExp = std::clamp(input.layout.squircleExp, 2.0f, 16.0f);
+        const float halfThick = std::min(s.w, s.h) * 0.5f;
+        const float requestedR = (std::isfinite(input.layout.capsuleCornerRadius) && input.layout.capsuleCornerRadius > 0.0f)
+            ? (input.layout.capsuleCornerRadius * plan.scale)
+            : 0.0f;
+        if (requestedR < halfThick - 0.5f) {
+            s.cornerRadius = std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, halfThick);
+            s.squircleExp = std::clamp(input.layout.squircleExp, 2.0f, 16.0f);
+        } else {
+            s.cornerRadius = halfThick;
+            s.squircleExp = 2.0f;
+        }
         s.groupId = 0;
         s.flags = kShapeFlagIsland;
         append_shape(s);
@@ -695,7 +860,7 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
                 }
             }
         }
-        mark_tight_neighbor_bleed_flags(frame, vertical, plan.scale);
+        mark_tight_neighbor_bleed_flags(frame, vertical, plan.scale, input.layout.clickThroughBetweenIcons != 0);
         return frame;
     }
 
@@ -718,7 +883,7 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         }
     }
 
-    mark_tight_neighbor_bleed_flags(frame, vertical, plan.scale);
+    mark_tight_neighbor_bleed_flags(frame, vertical, plan.scale, input.layout.clickThroughBetweenIcons != 0);
     return frame;
 }
 
@@ -730,7 +895,7 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
     }
 
     const auto mode = static_cast<LayoutMode>(input.layout.mode);
-    if (mode == LayoutMode::Docked) {
+    if (mode == LayoutMode::Docked && !input.compactDockActive) {
         return result;
     }
 
@@ -746,7 +911,24 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
     const float dpiScale = static_cast<float>(frame.dpi > 0 ? frame.dpi : 96u) / 96.0f;
 
     std::vector<RoundlyShapeRect> targetShapes;
-    if (clickThroughIcons) {
+    if (mode == LayoutMode::Docked) {
+        const ChromeFitPlan plan = compute_plan_for_input(input, vertical, mainSize, crossSize);
+        if (clickThroughIcons) {
+            targetShapes = build_element_shapes(input, plan, vertical, mainSize, crossSize);
+        } else {
+            auto islands = build_islands(input, plan, vertical, mainSize, crossSize);
+            for (const auto& isl : islands) {
+                RoundlyShapeRect s{};
+                AxisSpan sp{ isl.mainStart, isl.mainEnd, isl.crossStart, isl.crossEnd };
+                from_axis(sp, vertical, s.x, s.y, s.w, s.h);
+                s.cornerRadius = 0.0f;
+                s.squircleExp = 2.0f;
+                s.groupId = isl.groupId;
+                s.flags = isl.flags;
+                targetShapes.push_back(s);
+            }
+        }
+    } else if (clickThroughIcons) {
         if (mode == LayoutMode::IndividualElements && frame.shapeCount > 0) {
             for (uint32_t i = 0; i < frame.shapeCount; ++i) {
                 targetShapes.push_back(frame.shapes[i]);
@@ -921,6 +1103,24 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
     if (result.rgnRects.empty()) {
         DeleteObject(combined);
         return result;
+    }
+
+    // Union RTL-safe post-solver ShowDesktop sliver ONLY when visible at its active position
+    for (const auto& el : input.elements) {
+        if (el.kind != TaskbarElementKind::ShowDesktop || !el.visible || el.w <= 0.5f || el.h <= 0.5f) {
+            continue;
+        }
+        RECT sdRc{};
+        sdRc.left = std::clamp(static_cast<int>(std::floor(el.x)), 0, winW);
+        sdRc.top = std::clamp(static_cast<int>(std::floor(el.y)), 0, winH);
+        sdRc.right = std::clamp(static_cast<int>(std::ceil(el.x + el.w)), 0, winW);
+        sdRc.bottom = std::clamp(static_cast<int>(std::ceil(el.y + el.h)), 0, winH);
+        if (sdRc.right > sdRc.left && sdRc.bottom > sdRc.top) {
+            if (HRGN sdPiece = make_rectangular_guard_region(sdRc, input.edge, fitts, winW, winH)) {
+                CombineRgn(combined, combined, sdPiece, RGN_OR);
+                DeleteObject(sdPiece);
+            }
+        }
     }
 
     result.useCustomRgn = true;

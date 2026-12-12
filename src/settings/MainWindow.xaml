@@ -9,7 +9,7 @@
         <MicaBackdrop Kind="BaseAlt" />
     </Window.SystemBackdrop>
 
-    <Grid Background="{ThemeResource RoundlyWindowTintBrush}">
+    <Grid x:Name="RootGrid" Background="{ThemeResource RoundlyWindowTintBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="48" />
             <RowDefinition Height="*" />
@@ -131,7 +131,7 @@
                     </InfoBar.ActionButton>
                 </InfoBar>
 
-                <Frame x:Name="ContentFrame" Grid.Row="1" Padding="0" />
+                <Frame x:Name="ContentFrame" CacheSize="3" Grid.Row="1" Padding="0" />
             </Grid>
         </NavigationView>
     </Grid>

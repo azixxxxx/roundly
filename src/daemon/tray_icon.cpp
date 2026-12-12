@@ -1,11 +1,14 @@
 #include "tray_icon.h"
 #include "resource.h"
+#include "roundly_preset_codec.h"
 
 #include <shellapi.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 #include <vector>
 
 namespace roundly::daemon {
@@ -14,27 +17,27 @@ namespace {
 
 constexpr UINT kTrayIconUid = 0x524E4459u; // "RNDY"
 
-constexpr std::array<UINT, 8> kPresetResourceIds = {
-    IDS_PRESET_0,
-    IDS_PRESET_1,
-    IDS_PRESET_2,
-    IDS_PRESET_3,
-    IDS_PRESET_4,
-    IDS_PRESET_5,
-    IDS_PRESET_6,
-    IDS_PRESET_7
+struct TrayPresetEntry {
+    uint32_t themeId;
+    UINT resourceId;
+    const wchar_t* fallback;
 };
 
-constexpr std::array<const wchar_t*, 8> kPresetFallbacks = {
-    L"iOS 26 Liquid Glass",
-    L"iOS 27 Liquid Glass",
-    L"Windows 7 Aero Glass",
-    L"ChromeOS Pill",
-    L"Linux Islands",
-    L"Linux Floating Circles",
-    L"Clear Minimal",
-    L"Fluent Acrylic"
-};
+constexpr std::array<TrayPresetEntry, roundly::kThemeCount> kTrayPresets{{
+    { 0u, IDS_PRESET_0, L"Liquid Glass" },
+    { 2u, IDS_PRESET_2, L"ChromeOS Pill" },
+    { 3u, IDS_PRESET_3, L"Linux Islands" },
+    { 4u, IDS_PRESET_4, L"Linux Floating Circles" },
+    { 5u, IDS_PRESET_5, L"Clear Minimal" },
+    { 6u, IDS_PRESET_6, L"Fluent Acrylic" }
+}};
+
+static_assert(kTrayPresets[0].themeId == roundly::kOrderedThemeIds[0], "Tray preset 0 mismatch");
+static_assert(kTrayPresets[1].themeId == roundly::kOrderedThemeIds[1], "Tray preset 1 mismatch");
+static_assert(kTrayPresets[2].themeId == roundly::kOrderedThemeIds[2], "Tray preset 2 mismatch");
+static_assert(kTrayPresets[3].themeId == roundly::kOrderedThemeIds[3], "Tray preset 3 mismatch");
+static_assert(kTrayPresets[4].themeId == roundly::kOrderedThemeIds[4], "Tray preset 4 mismatch");
+static_assert(kTrayPresets[5].themeId == roundly::kOrderedThemeIds[5], "Tray preset 5 mismatch");
 
 bool try_read_string_resource(HMODULE hMod, UINT stringId, LANGID langId, std::wstring& out) {
     if (!hMod) {
@@ -98,9 +101,79 @@ std::wstring find_settings_executable(const std::wstring& exeDir) {
     return {};
 }
 
+bool is_settings_process_window(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t path[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(path));
+    bool match = false;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
+        std::wstring full(path, len);
+        const auto pos = full.find_last_of(L"\\/");
+        std::wstring base = (pos == std::wstring::npos) ? full : full.substr(pos + 1);
+        for (wchar_t& ch : base) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+        match = (base == L"roundly.settings.exe");
+    }
+    CloseHandle(hProc);
+    return match;
+}
+
+bool try_activate_existing_settings_window() {
+    if (HWND msgHwnd = FindWindowExW(HWND_MESSAGE, nullptr, L"RoundlySettingsSingleInstanceMsgWnd", nullptr)) {
+        if (IsWindow(msgHwnd)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(msgHwnd, &pid);
+            if (pid != 0) {
+                AllowSetForegroundWindow(pid);
+            }
+            const UINT activateMsg = RegisterWindowMessageW(L"Roundly.Settings.Activate.v1");
+            if (activateMsg != 0 && PostMessageW(msgHwnd, activateMsg, 0, 0) != FALSE) {
+                return true;
+            }
+        }
+    }
+
+    static constexpr const wchar_t* kSettingsTitles[] = {
+        L"Roundly Settings",
+        L"\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 Roundly"
+    };
+    for (const wchar_t* title : kSettingsTitles) {
+        HWND existing = FindWindowW(L"WinUIDesktopWin32WindowClass", title);
+        if (!existing || !is_settings_process_window(existing)) {
+            HWND byTitle = FindWindowW(nullptr, title);
+            existing = (byTitle && is_settings_process_window(byTitle)) ? byTitle : nullptr;
+        }
+        if (existing) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            if (pid != 0) {
+                AllowSetForegroundWindow(pid);
+            }
+            if (IsIconic(existing)) {
+                ShowWindow(existing, SW_RESTORE);
+            } else {
+                ShowWindow(existing, SW_SHOW);
+            }
+            SetForegroundWindow(existing);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool launch_settings_app(const std::wstring& exeDir) {
+    if (try_activate_existing_settings_window()) {
+        return true;
+    }
+
     std::wstring settingsPath = find_settings_executable(exeDir);
     if (settingsPath.empty()) {
         return false;
@@ -111,7 +184,7 @@ bool launch_settings_app(const std::wstring& exeDir) {
 
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOASYNC;
+    sei.fMask = SEE_MASK_DEFAULT;
     sei.lpVerb = L"open";
     sei.lpFile = settingsPath.c_str();
     sei.lpDirectory = workDir.c_str();
@@ -278,9 +351,13 @@ bool TrayIcon::handle_window_message(UINT msg, WPARAM /*wParam*/, LPARAM lParam)
             show_context_menu();
             return true;
         }
-        if (ev == WM_LBUTTONDBLCLK || ev == NIN_SELECT) {
-            if (callbacks_.onOpenSettings) {
-                callbacks_.onOpenSettings();
+        if (ev == WM_LBUTTONDBLCLK || ev == NIN_SELECT || ev == NIN_KEYSELECT) {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (lastOpenSettingsTickMs_ == 0 || (nowMs - lastOpenSettingsTickMs_) >= 500ULL) {
+                lastOpenSettingsTickMs_ = nowMs;
+                if (callbacks_.onOpenSettings) {
+                    callbacks_.onOpenSettings();
+                }
             }
             return true;
         }
@@ -299,15 +376,16 @@ void TrayIcon::show_context_menu() {
     AppendMenuW(hMenu, MF_STRING, kCmdOpenSettings, openText.c_str());
     SetMenuDefaultItem(hMenu, kCmdOpenSettings, FALSE);
 
+    const uint32_t activeThemeId = roundly::preset_theme(state_.activePresetIndex);
     HMENU hPresets = CreatePopupMenu();
     if (hPresets) {
-        for (size_t i = 0; i < kPresetResourceIds.size(); ++i) {
+        for (const auto& entry : kTrayPresets) {
             UINT flags = MF_STRING;
-            if (state_.activePresetIndex == static_cast<uint32_t>(i)) {
+            if (activeThemeId == entry.themeId) {
                 flags |= MF_CHECKED;
             }
-            const std::wstring presetLabel = load_daemon_string(kPresetResourceIds[i], kPresetFallbacks[i]);
-            AppendMenuW(hPresets, flags, static_cast<UINT>(kCmdPresetBase + i), presetLabel.c_str());
+            const std::wstring presetLabel = load_daemon_string(entry.resourceId, entry.fallback);
+            AppendMenuW(hPresets, flags, static_cast<UINT>(kCmdPresetBase + entry.themeId), presetLabel.c_str());
         }
         const std::wstring presetsMenuText = load_daemon_string(IDS_MENU_QUICK_PRESETS, L"Quick Presets");
         AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hPresets), presetsMenuText.c_str());
@@ -353,11 +431,17 @@ void TrayIcon::show_context_menu() {
 void TrayIcon::dispatch_command(UINT cmdId) {
     if (cmdId == kCmdOpenSettings) {
         if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
-    } else if (cmdId >= kCmdPresetBase && cmdId < kCmdPresetBase + kPresetResourceIds.size()) {
-        if (callbacks_.onSelectPreset) {
-            callbacks_.onSelectPreset(static_cast<uint32_t>(cmdId - kCmdPresetBase));
+        return;
+    }
+    for (const auto& entry : kTrayPresets) {
+        if (cmdId == kCmdPresetBase + entry.themeId) {
+            if (callbacks_.onSelectPreset) {
+                callbacks_.onSelectPreset(roundly::encode_preset_schema3(entry.themeId));
+            }
+            return;
         }
-    } else if (cmdId == kCmdToggleEnable) {
+    }
+    if (cmdId == kCmdToggleEnable) {
         if (callbacks_.onToggleEnabled) callbacks_.onToggleEnabled();
     } else if (cmdId == kCmdResetTaskbar) {
         if (callbacks_.onResetTaskbar) callbacks_.onResetTaskbar();

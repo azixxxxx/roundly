@@ -114,7 +114,7 @@ if ($Arch -eq 'arm64') {
     $cmakeExtraArgs = '-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 '
 }
 
-$cmdLine = "`"$vcvarsall`" $vcvarsArch && `"$cmake`" -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON $cmakeExtraArgs-DCMAKE_MAKE_PROGRAM=`"$ninja`" && `"$cmake`" --build `"$buildDir`" --parallel"
+$cmdLine = "`"$vcvarsall`" $vcvarsArch && `"$cmake`" -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON $cmakeExtraArgs-DCMAKE_MAKE_PROGRAM=`"$ninja`" && `"$cmake`" --build `"$buildDir`" -j 1"
 Write-Host "=== Building C++ targets ($Arch via $vcvarsArch) ==="
 cmd.exe /c $cmdLine
 if ($LASTEXITCODE -ne 0) {

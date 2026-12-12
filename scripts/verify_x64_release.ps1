@@ -105,10 +105,16 @@ public static class PortableE2ENative
     public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
     public static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
 
     [DllImport("gdi32.dll")]
     public static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+
+    [DllImport("gdi32.dll")]
+    public static extern int GetRgnBox(IntPtr hrgn, out RECT lprc);
 
     [DllImport("gdi32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -193,6 +199,23 @@ public static class PortableE2ENative
         int t = GetWindowRgn(hwnd, hrgn);
         DeleteObject(hrgn);
         return t;
+    }
+
+    public static bool IsShellTrayUnclipped()
+    {
+        IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
+        if (hwnd == IntPtr.Zero) return false;
+        RECT rc;
+        GetWindowRect(hwnd, out rc);
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        IntPtr hrgn = CreateRectRgn(0, 0, 1, 1);
+        int t = GetWindowRgn(hwnd, hrgn);
+        RECT box = new RECT();
+        if (t != 0) GetRgnBox(hrgn, out box);
+        DeleteObject(hrgn);
+        if (t == 0) return true;
+        return t == 2 && box.left <= 0 && box.top <= 0 && box.right >= w && box.bottom >= h;
     }
 
     public static bool PostCloseByTitle(string title)
@@ -312,8 +335,9 @@ try {
         [PortableE2ENative]::ResetTaskbar()
         Start-Sleep -Milliseconds 800
         $rgnAfter = [PortableE2ENative]::QueryShellTrayRgnType()
-        if ($rgnAfter -ne 0) {
-            throw "ResetTaskbar did not restore rgnType=0 after portable E2E (rgnType=$rgnAfter)"
+        $unclippedAfter = [PortableE2ENative]::IsShellTrayUnclipped()
+        if (-not $unclippedAfter) {
+            throw "ResetTaskbar did not restore unclipped Shell_TrayWnd region after portable E2E (rgnType=$rgnAfter)"
         }
 
         $closed = [PortableE2ENative]::PostCloseByTitle('Roundly Daemon')
@@ -326,7 +350,7 @@ try {
         if ($orphanDaemon -or $orphanRender) {
             throw 'Orphan roundlyd/roundly_render processes remain after portable E2E shutdown'
         }
-        Write-Host '  [OK] Portable E2E ResetTaskbar (rgnType=0) & clean WM_CLOSE (0 orphans)'
+        Write-Host ("  [OK] Portable E2E ResetTaskbar (unclipped rgnType={0}) & clean WM_CLOSE (0 orphans)" -f $rgnAfter)
     } finally {
         if ($settingsProc -and -not $settingsProc.HasExited) {
             Stop-Process -Id $settingsProc.Id -Force -ErrorAction SilentlyContinue

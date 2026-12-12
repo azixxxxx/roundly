@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Navigation;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 using Roundly.Settings.Services;
@@ -15,6 +16,11 @@ namespace Roundly.Settings.Pages;
 
 public sealed class DynamicStateItemViewModel : INotifyPropertyChanged
 {
+    private static readonly SolidColorBrush s_onPillBrush = new(Color.FromArgb(255, 2, 132, 199));
+    private static readonly SolidColorBrush s_offPillBrush = new(Color.FromArgb(255, 43, 53, 72));
+    private static readonly SolidColorBrush s_onTextBrush = new(Color.FromArgb(255, 255, 255, 255));
+    private static readonly SolidColorBrush s_offTextBrush = new(Color.FromArgb(255, 226, 234, 246));
+
     private bool _enabled;
     private string _summary = StringsService.Get("Rules_InheritsBase");
 
@@ -59,14 +65,8 @@ public sealed class DynamicStateItemViewModel : INotifyPropertyChanged
     }
 
     public string StatusText => StringsService.Get(_enabled ? "Rules_StatusOn" : "Rules_StatusBase");
-
-    public Brush StatusPillBrush => new SolidColorBrush(_enabled
-        ? Color.FromArgb(255, 2, 132, 199)
-        : Color.FromArgb(255, 43, 53, 72));
-
-    public Brush StatusTextBrush => new SolidColorBrush(_enabled
-        ? Color.FromArgb(255, 255, 255, 255)
-        : Color.FromArgb(255, 226, 234, 246));
+    public Brush StatusPillBrush => _enabled ? s_onPillBrush : s_offPillBrush;
+    public Brush StatusTextBrush => _enabled ? s_onTextBrush : s_offTextBrush;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -80,6 +80,7 @@ public sealed partial class BehaviorPage : Page
 
     private DynamicStateId _selectedState = DynamicStateId.MaximizedWindow;
     private bool _suppressUiEvents = true;
+    private bool _eventsAttached;
 
     public BehaviorPage()
     {
@@ -96,7 +97,11 @@ public sealed partial class BehaviorPage : Page
     private void BehaviorPage_Loaded(object sender, RoutedEventArgs e)
     {
         _suppressUiEvents = true;
-        AppStateService.Current.ConfigChanged += OnConfigChanged;
+        if (!_eventsAttached)
+        {
+            AppStateService.Current.ConfigChanged += OnConfigChanged;
+            _eventsAttached = true;
+        }
         RefreshQuickCards();
         RefreshListSummaries();
         StatesListView.SelectedIndex = (int)_selectedState;
@@ -105,7 +110,22 @@ public sealed partial class BehaviorPage : Page
 
     private void BehaviorPage_Unloaded(object sender, RoutedEventArgs e)
     {
-        AppStateService.Current.ConfigChanged -= OnConfigChanged;
+        if (_eventsAttached)
+        {
+            AppStateService.Current.ConfigChanged -= OnConfigChanged;
+            _eventsAttached = false;
+        }
+    }
+
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        if (IsLoaded)
+        {
+            RefreshQuickCards();
+            RefreshListSummaries();
+            LoadSelectedStateEditor();
+        }
     }
 
     private void OnConfigChanged()
@@ -116,6 +136,53 @@ public sealed partial class BehaviorPage : Page
             RefreshListSummaries();
             LoadSelectedStateEditor();
         });
+    }
+
+    private static bool IsRuleUninitialized(in StateRuleOverride r)
+        => r.Enabled == 0 &&
+           r.Material.Saturation <= 0.01f &&
+           r.Material.TintOpacity <= 0.001f &&
+           r.Layout.CustomThicknessPx <= 0.01f;
+
+    private static uint NormalizeUiMaterialValue(uint materialVal)
+    {
+        if (materialVal == (uint)MaterialKind.LiquidGlassIos27)
+        {
+            return (uint)MaterialKind.LiquidGlassIos26;
+        }
+        if (materialVal == (uint)MaterialKind.Aero7)
+        {
+            return (uint)MaterialKind.Acrylic;
+        }
+        return materialVal;
+    }
+
+    private static void SelectComboByTag(ComboBox combo, uint targetTag)
+    {
+        string targetStr = targetTag.ToString(CultureInfo.InvariantCulture);
+        for (int i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is ComboBoxItem item &&
+                string.Equals(item.Tag?.ToString(), targetStr, StringComparison.Ordinal))
+            {
+                combo.SelectedIndex = i;
+                return;
+            }
+        }
+        if (combo.Items.Count > 0)
+        {
+            combo.SelectedIndex = 0;
+        }
+    }
+
+    private static uint GetSelectedComboTag(ComboBox combo, uint fallback = 0u)
+    {
+        if (combo.SelectedItem is ComboBoxItem item &&
+            uint.TryParse(item.Tag?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint tag))
+        {
+            return tag;
+        }
+        return fallback;
     }
 
     private void RefreshQuickCards()
@@ -141,11 +208,11 @@ public sealed partial class BehaviorPage : Page
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         for (int i = 0; i < StateItems.Count; i++)
         {
-            var st = cfg.GetState((DynamicStateId)i);
-            var item = StateItems[i];
+            StateRuleOverride st = cfg.GetState((DynamicStateId)i);
+            DynamicStateItemViewModel item = StateItems[i];
             item.Enabled = st.Enabled != 0;
             item.Summary = st.Enabled != 0
-                ? $"{PresetCatalog.GetMaterialDisplayName((MaterialKind)st.Material.Material)} • {PresetCatalog.GetLayoutModeDisplayName((LayoutMode)st.Layout.Mode)}"
+                ? $"{PresetCatalog.GetMaterialDisplayName((MaterialKind)st.Material.Material)} | {PresetCatalog.GetLayoutModeDisplayName((LayoutMode)st.Layout.Mode)}"
                 : StringsService.Get("Rules_UsesBaseSettings");
         }
     }
@@ -166,26 +233,29 @@ public sealed partial class BehaviorPage : Page
             RuleMaterialCard.Opacity = enabled ? 1.0 : 0.55;
             RuleLayoutCard.Opacity = enabled ? 1.0 : 0.55;
 
-            var mat = rule.Enabled != 0 || rule.Material.Saturation > 0f ? rule.Material : cfg.BaseMaterial;
-            var lay = rule.Enabled != 0 || rule.Layout.CustomThicknessPx > 0f ? rule.Layout : cfg.BaseLayout;
+            bool uninit = IsRuleUninitialized(in rule);
+            GlassMaterialParams mat = !uninit ? rule.Material : cfg.BaseMaterial;
+            LayoutGeometryParams lay = !uninit ? rule.Layout : cfg.BaseLayout;
 
-            RuleMaterialCombo.SelectedIndex = Math.Clamp((int)mat.Material, 0, RuleMaterialCombo.Items.Count - 1);
-            int uiTierIndex = (mat.PreferredTier == (uint)RenderTier.T3_LiveExact || mat.PreferredTier >= (uint)RuleTierCombo.Items.Count)
-                ? (int)RenderTier.Auto
-                : (int)mat.PreferredTier;
-            RuleTierCombo.SelectedIndex = uiTierIndex;
-            RuleRefractionSlider.Value = mat.Refraction;
-            RuleBlurSlider.Value = mat.Blur;
-            RuleTintOpacitySlider.Value = mat.TintOpacity;
-            RuleSpecularSlider.Value = mat.SpecularIntensity;
-            RuleRimSlider.Value = mat.RimDarkening;
-            RuleAeroSwitch.IsOn = mat.AeroReflections != 0;
+            SelectComboByTag(RuleMaterialCombo, NormalizeUiMaterialValue(mat.Material));
+            uint uiTier = (mat.PreferredTier >= (uint)RenderTier.T3_LiveExact)
+                ? (uint)RenderTier.Auto
+                : mat.PreferredTier;
+            SelectComboByTag(RuleTierCombo, uiTier);
 
-            RuleLayoutModeCombo.SelectedIndex = Math.Clamp((int)lay.Mode, 0, RuleLayoutModeCombo.Items.Count - 1);
-            RuleSizeModeCombo.SelectedIndex = Math.Clamp((int)lay.SizeMode, 0, RuleSizeModeCombo.Items.Count - 1);
-            RuleOuterMarginSlider.Value = lay.OuterMarginEdge;
-            RuleIslandGapSlider.Value = lay.IslandGap;
+            RuleRefractionSlider.Value = Math.Clamp(mat.Refraction, 0f, 40f);
+            RuleBlurSlider.Value = Math.Clamp(mat.Blur, 0f, 32f);
+            RuleTintOpacitySlider.Value = Math.Clamp(mat.TintOpacity, 0f, 1f);
+            RuleSpecularSlider.Value = Math.Clamp(mat.SpecularIntensity, 0f, 1f);
+            RuleRimSlider.Value = Math.Clamp(mat.RimDarkening, 0f, 1f);
+
+            SelectComboByTag(RuleLayoutModeCombo, lay.Mode);
+            SelectComboByTag(RuleSizeModeCombo, lay.SizeMode);
+            RuleOuterMarginSlider.Value = Math.Clamp(lay.OuterMarginEdge, 0f, 24f);
+            RuleOuterMarginEndsSlider.Value = Math.Clamp(lay.OuterMarginEnds, 0f, 64f);
+            RuleIslandGapSlider.Value = Math.Clamp(lay.IslandGap, 0f, 32f);
             RuleClickThroughSwitch.IsOn = lay.ClickThroughBetweenIslands != 0;
+            RuleClickThroughIconsSwitch.IsOn = lay.ClickThroughBetweenIcons != 0;
             RuleFittsSwitch.IsOn = lay.FittsEdgeExtend != 0;
 
             RuleRefractionText.Text = $"{mat.Refraction:F1}";
@@ -194,6 +264,7 @@ public sealed partial class BehaviorPage : Page
             RuleSpecularText.Text = $"{mat.SpecularIntensity:F2}";
             RuleRimText.Text = $"{mat.RimDarkening:P0}";
             RuleOuterMarginText.Text = $"{lay.OuterMarginEdge:F0} px";
+            RuleOuterMarginEndsText.Text = $"{lay.OuterMarginEnds:F0} px";
             RuleIslandGapText.Text = $"{lay.IslandGap:F0} px";
         }
         finally
@@ -212,23 +283,21 @@ public sealed partial class BehaviorPage : Page
         AppStateService.Current.UpdateConfig(cfg =>
         {
             StateRuleOverride existing = cfg.GetState(stateId);
-            bool uninitialized = existing.Material.Saturation <= 0.01f && existing.Layout.CustomThicknessPx <= 0.01f;
-            if (on && uninitialized)
+            if (on && IsRuleUninitialized(in existing))
             {
                 existing = MakeDefaultScenarioRule(stateId, in cfg);
             }
             else
             {
-                existing.Enabled = on ? 1u : 0u;
-                if (existing.Layout.CustomThicknessPx <= 0.01f)
+                if (IsRuleUninitialized(in existing))
                 {
                     existing.Layout = cfg.BaseLayout;
-                }
-                if (existing.Material.Saturation <= 0.01f)
-                {
                     existing.Material = cfg.BaseMaterial;
                 }
+                existing.Enabled = on ? 1u : 0u;
             }
+            existing.Layout.StyleTrayOverflow = 0u;
+            existing.Material.AeroReflections &= ~1u;
             cfg.SetState(stateId, in existing);
             return cfg;
         }, debouncePush: false);
@@ -236,36 +305,40 @@ public sealed partial class BehaviorPage : Page
 
     private static StateRuleOverride MakeDefaultScenarioRule(DynamicStateId stateId, in RoundlyConfigSnapshot cfg)
     {
+        LayoutGeometryParams docked = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked);
+        docked.ClickThroughBetweenIslands = cfg.BaseLayout.ClickThroughBetweenIslands;
+        docked.ClickThroughBetweenIcons = cfg.BaseLayout.ClickThroughBetweenIcons;
+        docked.FittsEdgeExtend = cfg.BaseLayout.FittsEdgeExtend;
+        docked.StyleTrayOverflow = 0u;
+
+        LayoutGeometryParams baseLay = cfg.BaseLayout;
+        baseLay.StyleTrayOverflow = 0u;
+
         return stateId switch
         {
             DynamicStateId.MaximizedWindow => new StateRuleOverride
             {
                 Enabled = 1,
                 Material = cfg.BaseMaterial,
-                Layout = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked)
+                Layout = docked
             },
             DynamicStateId.BatterySaver => new StateRuleOverride
             {
                 Enabled = 1,
-                Material = new GlassMaterialParams
-                {
-                    Material = (uint)MaterialKind.Clear,
-                    PreferredTier = (uint)RenderTier.T0_Static,
-                    Saturation = 1.0f
-                },
-                Layout = cfg.BaseLayout
+                Material = PresetCatalog.MakeMaterialClear((uint)RenderTier.T0_Static),
+                Layout = baseLay
             },
             DynamicStateId.FullscreenApp => new StateRuleOverride
             {
                 Enabled = 1,
-                Material = PresetCatalog.MakeMaterialClear(),
-                Layout = cfg.BaseLayout
+                Material = PresetCatalog.MakeMaterialClear((uint)RenderTier.T0_Static),
+                Layout = baseLay
             },
             _ => new StateRuleOverride
             {
                 Enabled = 1,
                 Material = cfg.BaseMaterial,
-                Layout = cfg.BaseLayout
+                Layout = baseLay
             }
         };
     }
@@ -279,28 +352,40 @@ public sealed partial class BehaviorPage : Page
 
         DynamicStateId target = _selectedState;
         bool isEnabled = RuleEnabledSwitch.IsOn;
+        uint matKind = GetSelectedComboTag(RuleMaterialCombo, (uint)MaterialKind.Acrylic);
+        uint tier = GetSelectedComboTag(RuleTierCombo, (uint)RenderTier.Auto);
+        if (tier >= (uint)RenderTier.T3_LiveExact)
+        {
+            tier = (uint)RenderTier.Auto;
+        }
+        uint layMode = GetSelectedComboTag(RuleLayoutModeCombo, (uint)LayoutMode.Docked);
+        uint sizeMode = GetSelectedComboTag(RuleSizeModeCombo, (uint)TaskbarSizeMode.Standard);
 
         AppStateService.Current.UpdateConfig(cfg =>
         {
-            var existing = cfg.GetState(target);
-            var mat = existing.Material.Saturation > 0f || existing.Enabled != 0 ? existing.Material : cfg.BaseMaterial;
-            var lay = existing.Layout.CustomThicknessPx > 0f || existing.Enabled != 0 ? existing.Layout : cfg.BaseLayout;
+            StateRuleOverride existing = cfg.GetState(target);
+            bool uninit = IsRuleUninitialized(in existing);
+            GlassMaterialParams mat = !uninit ? existing.Material : cfg.BaseMaterial;
+            LayoutGeometryParams lay = !uninit ? existing.Layout : cfg.BaseLayout;
 
-            mat.Material = (uint)Math.Max(0, RuleMaterialCombo.SelectedIndex);
-            mat.PreferredTier = (uint)Math.Max(0, RuleTierCombo.SelectedIndex);
+            mat.Material = matKind;
+            mat.PreferredTier = tier;
             mat.Refraction = (float)RuleRefractionSlider.Value;
             mat.Blur = (float)RuleBlurSlider.Value;
             mat.TintOpacity = (float)RuleTintOpacitySlider.Value;
             mat.SpecularIntensity = (float)RuleSpecularSlider.Value;
             mat.RimDarkening = (float)RuleRimSlider.Value;
-            mat.AeroReflections = RuleAeroSwitch.IsOn ? 1u : 0u;
+            mat.AeroReflections &= ~1u;
 
-            lay.Mode = (uint)Math.Max(0, RuleLayoutModeCombo.SelectedIndex);
-            lay.SizeMode = (uint)Math.Max(0, RuleSizeModeCombo.SelectedIndex);
+            lay.Mode = layMode;
+            lay.SizeMode = sizeMode;
             lay.OuterMarginEdge = (float)RuleOuterMarginSlider.Value;
+            lay.OuterMarginEnds = (float)RuleOuterMarginEndsSlider.Value;
             lay.IslandGap = (float)RuleIslandGapSlider.Value;
             lay.ClickThroughBetweenIslands = RuleClickThroughSwitch.IsOn ? 1u : 0u;
+            lay.ClickThroughBetweenIcons = RuleClickThroughIconsSwitch.IsOn ? 1u : 0u;
             lay.FittsEdgeExtend = RuleFittsSwitch.IsOn ? 1u : 0u;
+            lay.StyleTrayOverflow = 0u;
 
             var updated = new StateRuleOverride
             {
@@ -355,11 +440,15 @@ public sealed partial class BehaviorPage : Page
         DynamicStateId target = _selectedState;
         AppStateService.Current.UpdateConfig(cfg =>
         {
+            LayoutGeometryParams lay = cfg.BaseLayout;
+            lay.StyleTrayOverflow = 0u;
+            GlassMaterialParams mat = cfg.BaseMaterial;
+            mat.AeroReflections &= ~1u;
             var copied = new StateRuleOverride
             {
                 Enabled = 1u,
-                Material = cfg.BaseMaterial,
-                Layout = cfg.BaseLayout
+                Material = mat,
+                Layout = lay
             };
             cfg.SetState(target, in copied);
             return cfg;
@@ -371,11 +460,15 @@ public sealed partial class BehaviorPage : Page
         DynamicStateId target = _selectedState;
         AppStateService.Current.UpdateConfig(cfg =>
         {
+            LayoutGeometryParams lay = cfg.BaseLayout;
+            lay.StyleTrayOverflow = 0u;
+            GlassMaterialParams mat = cfg.BaseMaterial;
+            mat.AeroReflections &= ~1u;
             var cleared = new StateRuleOverride
             {
                 Enabled = 0u,
-                Material = cfg.BaseMaterial,
-                Layout = cfg.BaseLayout
+                Material = mat,
+                Layout = lay
             };
             cfg.SetState(target, in cleared);
             return cfg;

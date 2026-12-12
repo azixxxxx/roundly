@@ -27,8 +27,13 @@ public sealed class AppStateService : IDisposable
 
     private AppStateService()
     {
-        _config = LocalConfigCache.TryLoad() ?? PresetCatalog.MakePresetConfig(0);
-        _config.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+        RoundlyConfigSnapshot loaded = LocalConfigCache.TryLoad() ?? PresetCatalog.MakePresetConfig(0);
+        if (PresetCodec.GetSchema(loaded.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+        {
+            PresetCatalog.MigrateConfigSnapshot(ref loaded);
+        }
+        loaded.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+        _config = loaded;
     }
 
     public RoundlyConfigSnapshot GetConfig()
@@ -96,6 +101,10 @@ public sealed class AppStateService : IDisposable
         if (cfgRes.Success)
         {
             var remoteConfig = cfgRes.Value;
+            if (PresetCodec.GetSchema(remoteConfig.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+            {
+                PresetCatalog.MigrateConfigSnapshot(ref remoteConfig);
+            }
             lock (_sync)
             {
                 _config = remoteConfig;
@@ -173,11 +182,16 @@ public sealed class AppStateService : IDisposable
         ConfigChanged?.Invoke();
 
         var ipcRes = await Ipc.ApplyPresetAsync(presetIndex);
+        string presetName = PresetCatalog.GetPresetDescriptorOrDefault(PresetCodec.GetTheme(presetIndex)).Name;
         if (ipcRes.Success)
         {
             if (ipcRes.Value.HasValue)
             {
                 var remoteCfg = ipcRes.Value.Value;
+                if (PresetCodec.GetSchema(remoteCfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+                {
+                    PresetCatalog.MigrateConfigSnapshot(ref remoteCfg);
+                }
                 lock (_sync)
                 {
                     _config = remoteCfg;
@@ -186,14 +200,14 @@ public sealed class AppStateService : IDisposable
                 ConfigChanged?.Invoke();
             }
             UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
-            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name);
+            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", presetName);
             return new IpcResult(true, false, LastActionFeedback);
         }
 
         UpdateConnectionState(false, ipcRes.IsOffline ? StringsService.Get("AppState_Offline") : ipcRes.Message);
         LocalConfigCache.TrySave(in localPreset, syncMainConfig: true);
         LastActionFeedback = ipcRes.IsOffline
-            ? StringsService.Format("AppState_PresetSavedLocalFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name)
+            ? StringsService.Format("AppState_PresetSavedLocalFormat", presetName)
             : ipcRes.Message;
         return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
     }
@@ -211,18 +225,19 @@ public sealed class AppStateService : IDisposable
         LocalConfigCache.TrySave(in updated, syncMainConfig: !IsDaemonOnline);
         ConfigChanged?.Invoke();
 
+        string presetName = PresetCatalog.GetPresetDescriptorOrDefault(PresetCodec.GetTheme(presetIndex)).Name;
         var ipcRes = await Ipc.SetConfigAsync(updated);
         if (ipcRes.Success)
         {
             UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
-            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name);
+            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", presetName);
             return new IpcResult(true, false, LastActionFeedback);
         }
 
         UpdateConnectionState(false, ipcRes.IsOffline ? StringsService.Get("AppState_Offline") : ipcRes.Message);
         LocalConfigCache.TrySave(in updated, syncMainConfig: true);
         LastActionFeedback = ipcRes.IsOffline
-            ? StringsService.Format("AppState_PresetSavedLocalFormat", PresetCatalog.Presets[(int)(presetIndex % 8)].Name)
+            ? StringsService.Format("AppState_PresetSavedLocalFormat", presetName)
             : ipcRes.Message;
         return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
     }
@@ -231,26 +246,157 @@ public sealed class AppStateService : IDisposable
         in RoundlyConfigSnapshot current,
         in RoundlyConfigSnapshot targetPreset)
     {
+        uint clickIslands = current.BaseLayout.ClickThroughBetweenIslands;
+        uint clickIcons = current.BaseLayout.ClickThroughBetweenIcons;
+        uint fittsExtend = current.BaseLayout.FittsEdgeExtend;
+
+        uint prevTheme = PresetCodec.GetTheme(current.ActivePresetIndex);
+        RoundlyConfigSnapshot prevDefault = PresetCatalog.MakePresetConfig(current.ActivePresetIndex);
+        RoundlyConfigSnapshot prevThemeDefault = PresetCatalog.MakePresetConfig(prevTheme);
+
+        bool userOverrodeTier = current.BaseMaterial.PreferredTier != prevThemeDefault.BaseMaterial.PreferredTier;
+        bool isClearTarget = targetPreset.BaseMaterial.Material == (uint)MaterialKind.Clear;
+        uint effectiveTier = (userOverrodeTier && !isClearTarget)
+            ? current.BaseMaterial.PreferredTier
+            : targetPreset.BaseMaterial.PreferredTier;
+
         RoundlyConfigSnapshot updated = current;
         updated.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
         updated.Revision = current.Revision + 1;
-        updated.ActivePresetIndex = targetPreset.ActivePresetIndex;
+        updated.ActivePresetIndex = PresetCodec.NormalizeToSchema3(targetPreset.ActivePresetIndex);
         updated.BaseMaterial = targetPreset.BaseMaterial;
+        updated.BaseMaterial.PreferredTier = effectiveTier;
+        updated.BaseMaterial.AeroReflections &= ~1u;
         updated.BaseLayout = targetPreset.BaseLayout;
+        updated.BaseLayout.SizeMode = current.BaseLayout.SizeMode;
+        updated.BaseLayout.CustomThicknessPx = current.BaseLayout.CustomThicknessPx;
+        updated.BaseLayout.ClickThroughBetweenIslands = clickIslands;
+        updated.BaseLayout.ClickThroughBetweenIcons = clickIcons;
+        updated.BaseLayout.FittsEdgeExtend = fittsExtend;
+        updated.BaseLayout.StyleTrayOverflow = 0u;
 
-        RoundlyConfigSnapshot prevDefault = PresetCatalog.MakePresetConfig(current.ActivePresetIndex);
+        StateRuleOverride[] currentBaseStates = PresetCatalog.MakeDefaultStates(in current.BaseMaterial, in current.BaseLayout);
         for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
         {
             var id = (DynamicStateId)i;
             StateRuleOverride curRule = current.GetState(id);
-            StateRuleOverride prevRule = prevDefault.GetState(id);
-            StateRuleOverride nextRule = targetPreset.GetState(id);
-            if (AreStateRulesEqual(in curRule, in prevRule))
+            StateRuleOverride prevDefRule = prevDefault.GetState(id);
+            StateRuleOverride prevThemeDefRule = prevThemeDefault.GetState(id);
+            StateRuleOverride curBaseRule = currentBaseStates[i];
+
+            bool matchesExactDefault =
+                IsUntouchedStateRule(in curRule, in prevDefRule, ignoreEnabled: false) ||
+                IsUntouchedStateRule(in curRule, in prevThemeDefRule, ignoreEnabled: false) ||
+                IsUntouchedStateRule(in curRule, in curBaseRule, ignoreEnabled: false);
+
+            bool untouchedExceptEnabled = false;
+            if (!matchesExactDefault && (id == DynamicStateId.MaximizedWindow || id == DynamicStateId.BatterySaver))
             {
+                untouchedExceptEnabled =
+                    IsUntouchedStateRule(in curRule, in prevDefRule, ignoreEnabled: true) ||
+                    IsUntouchedStateRule(in curRule, in prevThemeDefRule, ignoreEnabled: true) ||
+                    IsUntouchedStateRule(in curRule, in curBaseRule, ignoreEnabled: true);
+            }
+
+            if (matchesExactDefault || untouchedExceptEnabled)
+            {
+                StateRuleOverride nextRule = targetPreset.GetState(id);
+                if (untouchedExceptEnabled)
+                {
+                    nextRule.Enabled = curRule.Enabled;
+                }
+                if (id == DynamicStateId.MaximizedWindow && userOverrodeTier && !isClearTarget)
+                {
+                    nextRule.Material.PreferredTier = effectiveTier;
+                }
+                if (id == DynamicStateId.BatterySaver)
+                {
+                    nextRule.Layout.SizeMode = updated.BaseLayout.SizeMode;
+                    nextRule.Layout.CustomThicknessPx = updated.BaseLayout.CustomThicknessPx;
+                }
+                nextRule.Layout.ClickThroughBetweenIslands = clickIslands;
+                nextRule.Layout.ClickThroughBetweenIcons = clickIcons;
+                nextRule.Layout.FittsEdgeExtend = fittsExtend;
+                nextRule.Layout.StyleTrayOverflow = 0u;
+                nextRule.Material.AeroReflections &= ~1u;
                 updated.SetState(id, in nextRule);
+            }
+            else
+            {
+                curRule.Layout.StyleTrayOverflow = 0u;
+                curRule.Material.AeroReflections &= ~1u;
+                updated.SetState(id, in curRule);
             }
         }
         return updated;
+    }
+
+    public static void SyncUntouchedStateRules(
+        ref RoundlyConfigSnapshot cfg,
+        in GlassMaterialParams oldBaseMat,
+        in LayoutGeometryParams oldBaseLay)
+    {
+        StateRuleOverride[] oldDefaults = PresetCatalog.MakeDefaultStates(in oldBaseMat, in oldBaseLay);
+        StateRuleOverride[] newDefaults = PresetCatalog.MakeDefaultStates(in cfg.BaseMaterial, in cfg.BaseLayout);
+
+        StateRuleOverride curMax = cfg.GetState(DynamicStateId.MaximizedWindow);
+        StateRuleOverride oldDefMax = oldDefaults[(int)DynamicStateId.MaximizedWindow];
+        if (IsUntouchedStateRule(in curMax, in oldDefMax, ignoreEnabled: true))
+        {
+            StateRuleOverride nextMax = newDefaults[(int)DynamicStateId.MaximizedWindow];
+            nextMax.Enabled = curMax.Enabled;
+            nextMax.Layout.SizeMode = curMax.Layout.SizeMode;
+            nextMax.Layout.CustomThicknessPx = curMax.Layout.CustomThicknessPx;
+            nextMax.Layout.ClickThroughBetweenIslands = cfg.BaseLayout.ClickThroughBetweenIslands;
+            nextMax.Layout.ClickThroughBetweenIcons = cfg.BaseLayout.ClickThroughBetweenIcons;
+            nextMax.Layout.FittsEdgeExtend = cfg.BaseLayout.FittsEdgeExtend;
+            nextMax.Layout.StyleTrayOverflow = 0u;
+            nextMax.Material.AeroReflections &= ~1u;
+            cfg.SetState(DynamicStateId.MaximizedWindow, in nextMax);
+        }
+
+        StateRuleOverride curBat = cfg.GetState(DynamicStateId.BatterySaver);
+        StateRuleOverride oldDefBat = oldDefaults[(int)DynamicStateId.BatterySaver];
+        if (IsUntouchedStateRule(in curBat, in oldDefBat, ignoreEnabled: true))
+        {
+            StateRuleOverride nextBat = newDefaults[(int)DynamicStateId.BatterySaver];
+            nextBat.Enabled = curBat.Enabled;
+            nextBat.Material = curBat.Material;
+            nextBat.Material.AeroReflections &= ~1u;
+            nextBat.Layout.StyleTrayOverflow = 0u;
+            cfg.SetState(DynamicStateId.BatterySaver, in nextBat);
+        }
+    }
+
+    private static bool IsUntouchedStateRule(
+        in StateRuleOverride cur,
+        in StateRuleOverride defRule,
+        bool ignoreEnabled)
+    {
+        StateRuleOverride a = cur;
+        StateRuleOverride b = defRule;
+        if (ignoreEnabled)
+        {
+            a.Enabled = 0;
+            b.Enabled = 0;
+        }
+        a.Material.PreferredTier = 0;
+        b.Material.PreferredTier = 0;
+        a.Material.AeroReflections &= ~1u;
+        b.Material.AeroReflections &= ~1u;
+        a.Layout.SizeMode = 0;
+        b.Layout.SizeMode = 0;
+        a.Layout.CustomThicknessPx = 0;
+        b.Layout.CustomThicknessPx = 0;
+        a.Layout.ClickThroughBetweenIslands = 0;
+        b.Layout.ClickThroughBetweenIslands = 0;
+        a.Layout.ClickThroughBetweenIcons = 0;
+        b.Layout.ClickThroughBetweenIcons = 0;
+        a.Layout.FittsEdgeExtend = 0;
+        b.Layout.FittsEdgeExtend = 0;
+        a.Layout.StyleTrayOverflow = 0;
+        b.Layout.StyleTrayOverflow = 0;
+        return AreStateRulesEqual(in a, in b);
     }
 
     internal static bool AreStateRulesEqual(in StateRuleOverride a, in StateRuleOverride b)

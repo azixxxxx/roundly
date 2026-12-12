@@ -3,7 +3,8 @@
     x:Class="Roundly.Settings.Pages.BehaviorPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:pages="using:Roundly.Settings.Pages">
+    xmlns:pages="using:Roundly.Settings.Pages"
+    NavigationCacheMode="Required">
 
     <ScrollViewer Padding="28,20,28,28" VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="16" MaxWidth="1040" HorizontalAlignment="Stretch">
@@ -159,12 +160,10 @@
                                             <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
                                             <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
                                             <ComboBoxItem x:Uid="MatItemAcrylic" Content="Acrylic" Tag="2" />
-                                            <ComboBoxItem Content="Windows Blur" Tag="3" />
-                                            <ComboBoxItem Content="Mica" Tag="4" />
-                                            <ComboBoxItem Content="Mica Alt" Tag="5" />
-                                            <ComboBoxItem Content="iOS 26 Liquid Glass" Tag="6" />
-                                            <ComboBoxItem Content="iOS 27 Liquid Glass" Tag="7" />
-                                            <ComboBoxItem Content="Windows 7 Aero Glass" Tag="8" />
+                                            <ComboBoxItem x:Uid="MatItemWindowsBlur" Content="Windows Blur" Tag="3" />
+                                            <ComboBoxItem x:Uid="MatItemMica" Content="Mica" Tag="4" />
+                                            <ComboBoxItem x:Uid="MatItemMicaAlt" Content="Mica Alt" Tag="5" />
+                                            <ComboBoxItem x:Uid="MatItemLiquidGlass" Content="Liquid Glass" Tag="6" />
                                         </ComboBox>
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Spacing="5">
@@ -224,7 +223,6 @@
                                         </Grid>
                                         <Slider x:Name="RuleRimSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
-                                    <ToggleSwitch x:Name="RuleAeroSwitch" x:Uid="RulesAeroSwitch" Grid.Row="2" Grid.Column="1" Header="Aero reflections" Toggled="RuleToggle_Toggled" />
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -256,19 +254,30 @@
                                     </StackPanel>
                                 </Grid>
 
-                                <Grid ColumnSpacing="18">
+                                <Grid ColumnSpacing="18" RowSpacing="8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <StackPanel Grid.Row="0" Grid.Column="0">
                                         <Grid>
                                             <TextBlock x:Uid="LayoutOuterMarginEdgeLabel" Text="Screen Edge Margin" />
                                             <TextBlock x:Name="RuleOuterMarginText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                         </Grid>
                                         <Slider x:Name="RuleOuterMarginSlider" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
-                                    <StackPanel Grid.Column="1">
+                                    <StackPanel Grid.Row="0" Grid.Column="1">
+                                        <Grid>
+                                            <TextBlock x:Uid="LayoutOuterMarginEndsLabel" Text="Side Margin" />
+                                            <TextBlock x:Name="RuleOuterMarginEndsText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="RuleOuterMarginEndsSlider" Minimum="0" Maximum="64" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="1" Grid.Column="0">
                                         <Grid>
                                             <TextBlock x:Uid="LayoutIslandGapLabel" Text="Island Gap" />
                                             <TextBlock x:Name="RuleIslandGapText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -279,6 +288,7 @@
 
                                 <StackPanel Orientation="Horizontal" Spacing="20">
                                     <ToggleSwitch x:Name="RuleClickThroughSwitch" x:Uid="RulesClickIslandsSwitch" Header="Click-through gaps" Toggled="RuleToggle_Toggled" />
+                                    <ToggleSwitch x:Name="RuleClickThroughIconsSwitch" x:Uid="LayoutClickIconsSwitch" Header="Click-through between icons" Toggled="RuleToggle_Toggled" />
                                     <ToggleSwitch x:Name="RuleFittsSwitch" x:Uid="RulesFittsSwitch" Header="Fitts edge click" Toggled="RuleToggle_Toggled" />
                                 </StackPanel>
 

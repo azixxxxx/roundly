@@ -17,8 +17,8 @@ enum class MaterialKind : uint32_t {
     MicaEmulated = 4,
     MicaAltEmulated = 5,
     LiquidGlassIos26 = 6,
-    LiquidGlassIos27 = 7,
-    Aero7 = 8
+    LiquidGlassIos27 = 7,       // ABI v1 Liquid Glass frosted variant (shares continuous optical path with LiquidGlassIos26)
+    Aero7 = 8                   // Reserved/deprecated (ABI v1); migrated to Acrylic
 };
 
 enum class LayoutMode : uint32_t {
@@ -120,7 +120,7 @@ struct GlassMaterialParams {
     float fresnel;
     float lightDirX;
     float lightDirY;
-    uint32_t aeroReflections;
+    uint32_t aeroReflections;   // Legacy ABI v1 field (bit 0 = deprecated Aero reflections; NEVER pack new optical models here)
 };
 static_assert(sizeof(GlassMaterialParams) == 76, "GlassMaterialParams size mismatch");
 
@@ -146,7 +146,7 @@ struct LayoutGeometryParams {
     uint32_t clickThroughBetweenIslands;
     uint32_t clickThroughBetweenIcons;
     uint32_t fittsEdgeExtend;
-    uint32_t styleTrayOverflow;
+    uint32_t styleTrayOverflow; // Legacy ABI v1 field; keep 0 for native Win11 flyout transparency
     ElementStyleParams startButton;
     ElementStyleParams appButtons;
     ElementStyleParams trayArea;

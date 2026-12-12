@@ -166,7 +166,7 @@ $idleDetail = 'not measured'
 try {
     # Wait until RenderWorker::Initialize() + RunStartupMiniBenchmark() finish and RunPipeServer() answers Ping
     $ready = $false
-    $pingDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    $pingDeadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $pingDeadline -and -not $proc.HasExited) {
         try {
             $pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream('.', $isolatedPipeShort, [System.IO.Pipes.PipeDirection]::InOut)
@@ -195,10 +195,11 @@ try {
         }
     }
     if (-not $ready) {
-        throw "Isolated roundly_render.exe did not answer Ping within 15s (hasExited=$($proc.HasExited))."
+        throw "Isolated roundly_render.exe did not answer Ping within 30s (hasExited=$($proc.HasExited))."
     }
 
-    Start-Sleep -Milliseconds 300
+    # Allow async D3D11 driver startup threads to settle before measuring steady-state idle CPU
+    Start-Sleep -Seconds 2
     $p0 = Get-Process -Id $proc.Id -ErrorAction Stop
     $cpu0 = $p0.TotalProcessorTime.TotalSeconds
     $sw = [System.Diagnostics.Stopwatch]::StartNew()

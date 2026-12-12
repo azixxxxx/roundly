@@ -472,46 +472,76 @@ bool parse_layout(const JsonValue& v, LayoutGeometryParams& l) {
     return true;
 }
 
-} // namespace
-
-std::wstring default_config_path() {
-    return default_roundly_data_dir() + L"\\config.json";
-}
-
-std::string serialize_config_to_json(const RoundlyConfigSnapshot& cfg) {
-    std::ostringstream os;
-    os << "{\n";
-    os << "  \"protocolVersion\": " << format_u32(cfg.protocolVersion) << ",\n";
-    os << "  \"revision\": " << format_u32(cfg.revision) << ",\n";
-    os << "  \"enabled\": " << format_u32(cfg.enabled) << ",\n";
-    os << "  \"activePresetIndex\": " << format_u32(cfg.activePresetIndex) << ",\n";
-
-    os << "  \"baseMaterial\": ";
-    write_material_json(os, cfg.baseMaterial, 2);
-    os << ",\n";
-
-    os << "  \"baseLayout\": ";
-    write_layout_json(os, cfg.baseLayout, 2);
-    os << ",\n";
-
-    os << "  \"states\": [\n";
-    for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
-        os << "    {\n";
-        os << "      \"enabled\": " << format_u32(cfg.states[i].enabled) << ",\n";
-        os << "      \"material\": ";
-        write_material_json(os, cfg.states[i].material, 6);
-        os << ",\n";
-        os << "      \"layout\": ";
-        write_layout_json(os, cfg.states[i].layout, 6);
-        os << "\n";
-        os << "    }" << (i + 1 < static_cast<size_t>(DynamicStateId::Count) ? ",\n" : "\n");
+bool write_file_atomic(
+    const std::wstring& targetPath,
+    const std::string& content,
+    bool replaceExisting,
+    bool* outAlreadyExists = nullptr) {
+    if (outAlreadyExists) {
+        *outAlreadyExists = false;
     }
-    os << "  ]\n";
-    os << "}\n";
-    return os.str();
+    if (targetPath.empty()) return false;
+
+    auto sep = targetPath.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) {
+        if (!ensure_directory_exists(targetPath.substr(0, sep))) {
+            return false;
+        }
+    }
+
+    static std::atomic<uint64_t> tmpSeq{ 1 };
+    wchar_t tmpSuffix[64]{};
+    swprintf_s(tmpSuffix, L".tmp.%lu.%llu", GetCurrentProcessId(), tmpSeq.fetch_add(1, std::memory_order_relaxed));
+    std::wstring tmpPath = targetPath + tmpSuffix;
+
+    HANDLE h = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    DWORD totalWritten = 0;
+    BOOL ok = TRUE;
+    while (totalWritten < content.size()) {
+        DWORD wr = 0;
+        if (!WriteFile(h, content.data() + totalWritten, static_cast<DWORD>(content.size() - totalWritten), &wr, nullptr) || wr == 0) {
+            ok = FALSE;
+            break;
+        }
+        totalWritten += wr;
+    }
+    if (ok) {
+        ok = FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    const DWORD moveFlags = MOVEFILE_WRITE_THROUGH | (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0u);
+    if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(), moveFlags)) {
+        const DWORD err = GetLastError();
+        DeleteFileW(tmpPath.c_str());
+        if (!replaceExisting && (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)) {
+            if (outAlreadyExists) {
+                *outAlreadyExists = true;
+            }
+            return true;
+        }
+        return false;
+    }
+    return true;
 }
 
-bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnapshot& outCfg) {
+bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfigSnapshot& outCfg) {
     outCfg = make_preset_config(0);
 
     JsonValue root;
@@ -571,6 +601,55 @@ bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnap
     return true;
 }
 
+} // namespace
+
+std::wstring default_config_path() {
+    return default_roundly_data_dir() + L"\\config.json";
+}
+
+std::string serialize_config_to_json(const RoundlyConfigSnapshot& cfg) {
+    std::ostringstream os;
+    os << "{\n";
+    os << "  \"protocolVersion\": " << format_u32(cfg.protocolVersion) << ",\n";
+    os << "  \"revision\": " << format_u32(cfg.revision) << ",\n";
+    os << "  \"enabled\": " << format_u32(cfg.enabled) << ",\n";
+    os << "  \"activePresetIndex\": " << format_u32(cfg.activePresetIndex) << ",\n";
+
+    os << "  \"baseMaterial\": ";
+    write_material_json(os, cfg.baseMaterial, 2);
+    os << ",\n";
+
+    os << "  \"baseLayout\": ";
+    write_layout_json(os, cfg.baseLayout, 2);
+    os << ",\n";
+
+    os << "  \"states\": [\n";
+    for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+        os << "    {\n";
+        os << "      \"enabled\": " << format_u32(cfg.states[i].enabled) << ",\n";
+        os << "      \"material\": ";
+        write_material_json(os, cfg.states[i].material, 6);
+        os << ",\n";
+        os << "      \"layout\": ";
+        write_layout_json(os, cfg.states[i].layout, 6);
+        os << "\n";
+        os << "    }" << (i + 1 < static_cast<size_t>(DynamicStateId::Count) ? ",\n" : "\n");
+    }
+    os << "  ]\n";
+    os << "}\n";
+    return os.str();
+}
+
+bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnapshot& outCfg) {
+    if (!deserialize_raw_config_from_json(jsonText, outCfg)) {
+        return false;
+    }
+    if (preset_schema(outCfg.activePresetIndex) <= kPresetSchemaV3) {
+        migrate_config_snapshot(outCfg);
+    }
+    return true;
+}
+
 ConfigStore::ConfigStore(std::wstring configPath) : configPath_(std::move(configPath)) {}
 
 bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
@@ -606,63 +685,34 @@ bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
     CloseHandle(h);
     raw.resize(totalRead);
 
-    return deserialize_config_from_json(raw, outCfg);
+    if (!deserialize_raw_config_from_json(raw, outCfg)) {
+        return false;
+    }
+
+    const uint32_t preSchema = preset_schema(outCfg.activePresetIndex);
+    if (preSchema > kPresetSchemaV3) {
+        return true;
+    }
+
+    if (migrate_config_snapshot(outCfg)) {
+        bool backupReady = true;
+        if (preSchema < kPresetSchemaV3) {
+            const std::wstring backupPath = configPath_ + L".bak-pre-schema3";
+            if (GetFileAttributesW(backupPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                backupReady = write_file_atomic(backupPath, raw, false);
+            }
+        }
+        if (backupReady) {
+            save(outCfg);
+        }
+    }
+    return true;
 }
 
 bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
     if (configPath_.empty()) return false;
-
-    auto sep = configPath_.find_last_of(L"\\/");
-    if (sep != std::wstring::npos) {
-        if (!ensure_directory_exists(configPath_.substr(0, sep))) {
-            return false;
-        }
-    }
-
     std::string content = serialize_config_to_json(cfg);
-
-    static std::atomic<uint64_t> tmpSeq{ 1 };
-    wchar_t tmpSuffix[64]{};
-    swprintf_s(tmpSuffix, L".tmp.%lu.%llu", GetCurrentProcessId(), tmpSeq.fetch_add(1, std::memory_order_relaxed));
-    std::wstring tmpPath = configPath_ + tmpSuffix;
-
-    HANDLE h = CreateFileW(
-        tmpPath.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    DWORD totalWritten = 0;
-    BOOL ok = TRUE;
-    while (totalWritten < content.size()) {
-        DWORD wr = 0;
-        if (!WriteFile(h, content.data() + totalWritten, static_cast<DWORD>(content.size() - totalWritten), &wr, nullptr) || wr == 0) {
-            ok = FALSE;
-            break;
-        }
-        totalWritten += wr;
-    }
-    if (ok) {
-        ok = FlushFileBuffers(h);
-    }
-    CloseHandle(h);
-
-    if (!ok) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-
-    if (!MoveFileExW(tmpPath.c_str(), configPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    return true;
+    return write_file_atomic(configPath_, content, true);
 }
 
 } // namespace roundly::daemon

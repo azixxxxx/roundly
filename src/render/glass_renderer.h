@@ -63,6 +63,7 @@ struct AutoTierInput {
     RenderTier forcedTier = RenderTier::Auto;
     bool isSoftwareAdapter = false;
     bool liveWallpaperDetected = false;
+    bool hasStaticWallpaperImage = true;
     bool batterySaverActive = false;
     double startupBenchAvgMs = 0.0;
     uint32_t activeMonitorCount = 1;
@@ -127,6 +128,7 @@ public:
     void SetCursor(float x, float y);
     void SetShapes(const RoundlyShapeRect* shapes, uint32_t count);
     void SetLayoutFrame(const RoundlyLayoutFrame& frame);
+    void SetPreviewEdge(TaskbarEdge edge);
     void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
 
     // Backdrop management
@@ -137,7 +139,8 @@ public:
         ID3D11ShaderResourceView* srv,
         const UvRect& uvRect,
         COLORREF bgColor,
-        bool isTiled);
+        bool isTiled,
+        ID3D11ShaderResourceView* blurredSrv = nullptr);
     void SetCrossfadeBackdrop(
         ID3D11ShaderResourceView* prevSrv,
         const UvRect& prevUv,
@@ -184,12 +187,13 @@ public:
     // Evaluates active RenderTier policy (WARP / >2.0 ms / live wallpaper / Battery Saver -> T1_CompositionLive).
     static RenderTier EvaluateAutoTierPolicy(const AutoTierInput& in) noexcept;
 
-    // Builds preview shapes matching a RoundlyConfigSnapshot layout mode.
+    // Builds preview shapes matching a RoundlyConfigSnapshot layout mode across all 4 taskbar edges.
     static void BuildPreviewShapes(
         const RoundlyConfigSnapshot& cfg,
         uint32_t widthPx,
         uint32_t heightPx,
-        std::vector<RoundlyShapeRect>& outShapes);
+        std::vector<RoundlyShapeRect>& outShapes,
+        TaskbarEdge edge = TaskbarEdge::Bottom);
 
 private:
     static constexpr uint32_t kQuerySlots = 4;
@@ -247,6 +251,7 @@ private:
     std::vector<GlassShapeGpu> m_shapesGpu;
     bool m_shapesDirty = true;
     bool m_hasPreviewConfig = false;
+    TaskbarEdge m_previewEdge = TaskbarEdge::Bottom;
     RoundlyConfigSnapshot m_previewConfig = make_preset_config(0);
 
     float m_cursorX = 0.0f;

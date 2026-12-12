@@ -1,4 +1,5 @@
 #include "state_engine.h"
+#include "roundly_live_wallpaper.h"
 
 #include <dwmapi.h>
 #include <powrprof.h>
@@ -146,46 +147,6 @@ bool query_initial_battery_saver() noexcept {
     return false;
 }
 
-struct LiveWallpaperScanCtx {
-    bool found = false;
-};
-
-BOOL CALLBACK enum_worker_children(HWND child, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<LiveWallpaperScanCtx*>(lParam);
-    if (!IsWindowVisible(child)) return TRUE;
-
-    std::wstring cls = get_window_class(child);
-    if (cls == L"SHELLDLL_DefView" || cls == L"SysListView32" || cls == L"FolderView") {
-        return TRUE;
-    }
-    if (cls == L"WPEVideoWallpaper") {
-        ctx->found = true;
-        return FALSE;
-    }
-
-    DWORD pid = 0;
-    GetWindowThreadProcessId(child, &pid);
-    std::wstring proc = get_process_basename(pid);
-    if (proc.find(L"wallpaper") != std::wstring::npos ||
-        proc.find(L"lively") != std::wstring::npos ||
-        proc.find(L"webwallpaper") != std::wstring::npos ||
-        proc.find(L"mpv") != std::wstring::npos) {
-        ctx->found = true;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-BOOL CALLBACK enum_top_for_live_wallpaper(HWND hwnd, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<LiveWallpaperScanCtx*>(lParam);
-    std::wstring cls = get_window_class(hwnd);
-    if (cls == L"WorkerW" || cls == L"Progman") {
-        EnumChildWindows(hwnd, enum_worker_children, lParam);
-        if (ctx->found) return FALSE;
-    }
-    return TRUE;
-}
-
 } // namespace
 
 DynamicStateId resolve_dynamic_state(const StateSignals& signals) noexcept {
@@ -232,9 +193,7 @@ TaskbarEdge query_taskbar_edge() noexcept {
 }
 
 bool detect_live_wallpaper() noexcept {
-    LiveWallpaperScanCtx ctx{};
-    EnumWindows(enum_top_for_live_wallpaper, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.found;
+    return roundly::detect_live_wallpaper_host();
 }
 
 namespace {

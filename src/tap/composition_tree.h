@@ -58,6 +58,8 @@ struct VisualUpdateParams {
     std::vector<SquircleRect> clipRects;
     bool animationsEnabled = true;
     bool hoverEligible = false;
+    bool isDocked = false;
+    float blurDips = 0.0f;
 };
 
 // Reusable Windows.UI.Composition visual hierarchy for one taskbar or overflow host element (fixes D4).
@@ -138,6 +140,16 @@ private:
     float m_lastBodySpecular = -1.0f;
     float m_lastBodyLightX = -99.0f;
     float m_lastBodyLightY = -99.0f;
+    bool m_lastUseExternalSurface = false;
+    MaterialKind m_lastMaterialKind = MaterialKind::Clear;
+    bool m_lastIsDocked = false;
+    bool m_lastClipEnabled = false;
+    float m_lastDpiScale = -1.0f;
+    float m_lastFresnel = -1.0f;
+    float m_lastTintOpacity = -1.0f;
+    float m_lastRimDarkening = -1.0f;
+    float m_lastBlurDips = -1.0f;
+    winrt::Windows::UI::Color m_lastTintColor{ 0, 0, 0, 0 };
 
     winrt::Windows::UI::Composition::SpriteVisual m_highlightSprite{ nullptr };
     winrt::Windows::UI::Composition::CompositionRadialGradientBrush m_highlightBrush{ nullptr };

@@ -20,6 +20,7 @@
 
 #include "roundly_types.h"
 #include "roundly_presets.h"
+#include "roundly_preset_codec.h"
 #include "roundly_ipc.h"
 #include "roundly_log.h"
 #include "glass_renderer.h"
@@ -1081,6 +1082,9 @@ private:
                 HandleDeviceLostIfNeeded(existing->renderer, hrResize);
             }
             if (sizeChanged || edgeChanged) {
+                existing->crossfading = false;
+                existing->prevWallpaper = {};
+                existing->renderer.ClearCrossfade();
                 existing->renderer.LoadDesktopWallpaperStripForRect(existing->monitorRect, existing->edge, kDefaultBlurMarginPx);
                 existing->lastSignature = existing->renderer.CurrentWallpaper().signature;
                 char resizeMsg[160]{};
@@ -1197,11 +1201,23 @@ private:
         SYSTEM_POWER_STATUS sps{};
         const bool batterySaver = (GetSystemPowerStatus(&sps) && sps.SystemStatusFlag != 0) || m_batterySaverActive;
 
+        bool hasStaticWallpaper = false;
+        for (const auto& [k, pipePtr] : m_pipelines) {
+            (void)k;
+            if (!pipePtr) continue;
+            const auto& wp = pipePtr->renderer.CurrentWallpaper();
+            if (!wp.wallpaperPath.empty() && !wp.isSyntheticFallback && !wp.isSolidFallback) {
+                hasStaticWallpaper = true;
+                break;
+            }
+        }
+
         roundly::render::AutoTierInput policy{};
         policy.preferredTier = static_cast<roundly::RenderTier>(m_config.baseMaterial.preferredTier);
         policy.forcedTier = m_opt.forcedTier;
         policy.isSoftwareAdapter = m_isSoftwareAdapter;
         policy.liveWallpaperDetected = m_liveWallpaperDetected;
+        policy.hasStaticWallpaperImage = hasStaticWallpaper;
         policy.batterySaverActive = batterySaver;
         policy.startupBenchAvgMs = m_startupBenchAvgMs;
         policy.activeMonitorCount = static_cast<uint32_t>(std::max<size_t>(1, m_pipelines.size()));
@@ -1297,7 +1313,15 @@ private:
             if (FAILED(hr)) continue;
 
             pipe.lastSignature = pipe.renderer.CurrentWallpaper().signature;
-            if (oldWp.srv && m_config.enabled != 0) {
+            m_activeTier = ResolveActiveTier();
+            if (m_activeTier == roundly::RenderTier::T0_Static ||
+                m_activeTier == roundly::RenderTier::T1_CompositionLive ||
+                m_config.enabled == 0) {
+                pipe.renderer.ClearCrossfade();
+                pipe.prevWallpaper = {};
+                pipe.crossfading = false;
+                RefreshBackdropAndRender(pipe);
+            } else if (oldWp.srv) {
                 pipe.prevWallpaper = std::move(oldWp);
                 pipe.crossfading = true;
                 pipe.crossfadeStartMs = now;
@@ -1326,7 +1350,9 @@ private:
                 0.0f,
                 1.0f);
 
-            if (rawT >= 1.0f || m_config.enabled == 0) {
+            if (rawT >= 1.0f || m_config.enabled == 0 ||
+                m_activeTier == roundly::RenderTier::T0_Static ||
+                m_activeTier == roundly::RenderTier::T1_CompositionLive) {
                 pipe.renderer.ClearCrossfade();
                 pipe.prevWallpaper = {};
                 pipe.crossfading = false;
@@ -1386,7 +1412,11 @@ private:
                 if (wp.srv) {
                     auto stripUv = roundly::render::WallpaperBaker::ComputeStripUvRect(
                         wp, pipe.edge, pipe.renderer.Width(), pipe.renderer.Height());
-                    pipe.renderer.SetCustomBackdrop(wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled);
+                    pipe.renderer.SetCustomBackdrop(
+                        wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled, wp.blurredSrv.get());
+                } else {
+                    HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.ClearTransparent(true));
+                    return;
                 }
             }
         } else {
@@ -1395,7 +1425,11 @@ private:
             if (wp.srv) {
                 auto stripUv = roundly::render::WallpaperBaker::ComputeStripUvRect(
                     wp, pipe.edge, pipe.renderer.Width(), pipe.renderer.Height());
-                pipe.renderer.SetCustomBackdrop(wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled);
+                pipe.renderer.SetCustomBackdrop(
+                    wp.srv.get(), stripUv, wp.backgroundColor, wp.isTiled, wp.blurredSrv.get());
+            } else {
+                HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.ClearTransparent(true));
+                return;
             }
         }
 
@@ -1440,6 +1474,7 @@ private:
                         break;
                     }
                     std::memcpy(&m_config, payload.data(), sizeof(m_config));
+                    roundly::migrate_config_snapshot(m_config);
                     RefreshAllPipelines();
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
                     break;
@@ -1452,6 +1487,21 @@ private:
                     }
                     uint32_t presetIdx = 0;
                     std::memcpy(&presetIdx, payload.data(), sizeof(presetIdx));
+                    const uint32_t schema = roundly::preset_schema(presetIdx);
+                    bool validPreset = false;
+                    if (schema == 0u) {
+                        validPreset = roundly::is_valid_theme_id(presetIdx);
+                    } else {
+                        const roundly::DecodedPresetCode decoded = roundly::decode_preset_code(presetIdx);
+                        const uint32_t rawLow = presetIdx & roundly::kPresetThemeIdMask;
+                        validPreset = decoded.validThemeId &&
+                                      !decoded.isFutureSchema &&
+                                      (rawLow != roundly::kReservedRemovedAeroThemeId);
+                    }
+                    if (!validPreset) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        break;
+                    }
                     m_config = roundly::make_preset_config(presetIdx);
                     RefreshAllPipelines();
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);

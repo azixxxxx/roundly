@@ -468,7 +468,7 @@ RoundlySelectorProfile SelectorEngine::make_builtin_default_profile() noexcept {
     add_builtin_rule(profile, TaskbarNodeRole::BackgroundControl, kSelectorRuleFlagTypeOrName, "Taskbar.TaskbarBackground", "BackgroundControl", "", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::BackgroundFill, 0, "Rectangle", "BackgroundFill", "", "Taskbar.TaskbarBackground", "");
     add_builtin_rule(profile, TaskbarNodeRole::BackgroundStroke, 0, "Rectangle", "BackgroundStroke", "", "Taskbar.TaskbarBackground", "");
-    add_builtin_rule(profile, TaskbarNodeRole::ScreenEdgeStroke, 0, "Rectangle", "ScreenEdgeStroke", "", "", "");
+    add_builtin_rule(profile, TaskbarNodeRole::ScreenEdgeStroke, 0, "Rectangle", "ScreenEdgeStroke", "", "Taskbar.TaskbarFrame", "");
     add_builtin_rule(profile, TaskbarNodeRole::Gripper, kSelectorRuleFlagTypeOrName, "Taskbar.Gripper", "GripperControl", "", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::ItemsRepeater, 0, "ItemsRepeater", "TaskbarFrameRepeater", "", "", "");
     add_builtin_rule(profile, TaskbarNodeRole::StartButton, 0, "", "", "StartButton", "", "");
@@ -513,6 +513,16 @@ TaskbarNodeRole SelectorEngine::classify_node_with_profile(
         const RoundlySelectorRule& rule = profile.rules[i];
         if (matches_selector_rule(node, tree, rule)) {
             return static_cast<TaskbarNodeRole>(rule.role);
+        }
+    }
+    // UAC / attention flash uses an unnamed Border directly under Taskbar.TaskListButton > Grid#IconPanel.
+    if (node.name.empty() && SelectorEngine::type_matches(node.type, L"Border")) {
+        if (const XamlNodeInfo* p = tree.find(node.parentHandle)) {
+            if (p->name == L"IconPanel" &&
+                SelectorEngine::type_matches(p->type, L"Grid") &&
+                has_ancestor_matching(node, tree, L"Taskbar.TaskListButton", L"")) {
+                return TaskbarNodeRole::AppButtonBackground;
+            }
         }
     }
     return TaskbarNodeRole::Unknown;

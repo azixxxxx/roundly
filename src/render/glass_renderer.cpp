@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstring>
 #include <cwctype>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace roundly::render {
 
@@ -39,6 +42,27 @@ bool file_exists(const std::wstring& path) {
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+bool query_file_stamp(const std::wstring& path, uint64_t& outWriteTime, uint64_t& outSize) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+    return true;
+}
+
+struct CachedShaderProgram {
+    std::vector<uint8_t> vsBytecode;
+    std::vector<uint8_t> psBytecode;
+    bool fromFile = false;
+    std::wstring shaderSource;
+    uint64_t fileLastWrite = 0;
+    uint64_t fileSize = 0;
+};
+
 std::wstring find_shader_file() {
     const std::wstring modDir = get_current_module_dir();
     const std::wstring exeDir = get_module_dir(nullptr);
@@ -70,19 +94,19 @@ bool contains_case_insensitive(const std::wstring& haystack, const std::wstring&
     return h.find(n) != std::wstring::npos;
 }
 
-float resolve_element_radius(const ElementStyleParams& elem, float w, float h) {
+float resolve_element_radius(const ElementStyleParams& elem, float w, float h, float uiScale = 1.0f) {
     const float maxR = std::min(w, h) * 0.5f;
     switch (static_cast<ElementShapeKind>(elem.shape)) {
         case ElementShapeKind::Circle:
             return maxR;
         case ElementShapeKind::Square:
-            return std::min(elem.cornerRadius, 3.0f);
+            return 0.0f;
         case ElementShapeKind::Capsule:
             return maxR;
         case ElementShapeKind::Squircle:
         case ElementShapeKind::Default:
         default:
-            return std::clamp(elem.cornerRadius, 0.0f, maxR);
+            return std::clamp(elem.cornerRadius * uiScale, 0.0f, maxR);
     }
 }
 
@@ -271,60 +295,112 @@ HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
 }
 
 HRESULT GlassRenderer::CompileShaders(bool forceEmbeddedShader) {
-    winrt::com_ptr<ID3DBlob> vsBlob;
-    winrt::com_ptr<ID3DBlob> psBlob;
-    winrt::com_ptr<ID3DBlob> errBlob;
+    static std::mutex s_cacheMutex;
+    static std::unordered_map<std::wstring, std::shared_ptr<const CachedShaderProgram>> s_shaderCache;
 
-    const UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    HRESULT hrVs = E_FAIL;
-    HRESULT hrPs = E_FAIL;
+    const std::wstring shaderPath = forceEmbeddedShader ? std::wstring() : find_shader_file();
+    const std::wstring cacheKey = shaderPath.empty() ? std::wstring(L"<embedded>") : shaderPath;
+    uint64_t diskWrite = 0;
+    uint64_t diskSize = 0;
+    const bool haveDiskStamp = !shaderPath.empty() && query_file_stamp(shaderPath, diskWrite, diskSize);
 
-    m_shaderFromFile = false;
-    m_shaderSource.clear();
+    std::shared_ptr<const CachedShaderProgram> program;
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        auto it = s_shaderCache.find(cacheKey);
+        if (it != s_shaderCache.end() && it->second) {
+            const CachedShaderProgram& cached = *it->second;
+            const bool stampMatches =
+                !cached.fromFile ||
+                (haveDiskStamp && cached.fileLastWrite == diskWrite && cached.fileSize == diskSize);
+            if (stampMatches && !cached.vsBytecode.empty() && !cached.psBytecode.empty()) {
+                program = it->second;
+            }
+        }
 
-    if (!forceEmbeddedShader) {
-        const std::wstring shaderPath = find_shader_file();
-        if (!shaderPath.empty()) {
-            hrVs = D3DCompileFromFile(
-                shaderPath.c_str(), nullptr, nullptr, "VSMain", "vs_5_0",
-                compileFlags, 0, vsBlob.put(), errBlob.put());
-            hrPs = D3DCompileFromFile(
-                shaderPath.c_str(), nullptr, nullptr, "PSMain", "ps_5_0",
-                compileFlags, 0, psBlob.put(), errBlob.put());
-            if (SUCCEEDED(hrVs) && SUCCEEDED(hrPs)) {
-                m_shaderFromFile = true;
-                m_shaderSource = shaderPath;
+        if (!program) {
+            winrt::com_ptr<ID3DBlob> vsBlob;
+            winrt::com_ptr<ID3DBlob> psBlob;
+            winrt::com_ptr<ID3DBlob> errBlob;
+
+            const UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+            HRESULT hrVs = E_FAIL;
+            HRESULT hrPs = E_FAIL;
+            bool fromFile = false;
+            std::wstring shaderSource;
+
+            if (!shaderPath.empty()) {
+                hrVs = D3DCompileFromFile(
+                    shaderPath.c_str(), nullptr, nullptr, "VSMain", "vs_5_0",
+                    compileFlags, 0, vsBlob.put(), errBlob.put());
+                hrPs = D3DCompileFromFile(
+                    shaderPath.c_str(), nullptr, nullptr, "PSMain", "ps_5_0",
+                    compileFlags, 0, psBlob.put(), errBlob.put());
+                if (SUCCEEDED(hrVs) && SUCCEEDED(hrPs) && vsBlob && psBlob) {
+                    fromFile = true;
+                    shaderSource = shaderPath;
+                }
+            }
+
+            if (!fromFile) {
+                if (cacheKey != L"<embedded>") {
+                    auto embIt = s_shaderCache.find(L"<embedded>");
+                    if (embIt != s_shaderCache.end() && embIt->second &&
+                        !embIt->second->vsBytecode.empty() && !embIt->second->psBytecode.empty()) {
+                        program = embIt->second;
+                    }
+                }
+
+                if (!program) {
+                    vsBlob = nullptr;
+                    psBlob = nullptr;
+                    errBlob = nullptr;
+
+                    const char* src = kEmbeddedRoundlyGlassHlsl;
+                    const size_t srcLen = std::strlen(src);
+                    hrVs = D3DCompile(
+                        src, srcLen, "roundly_glass_embedded.hlsl", nullptr, nullptr,
+                        "VSMain", "vs_5_0", compileFlags, 0, vsBlob.put(), errBlob.put());
+                    if (FAILED(hrVs) || !vsBlob) {
+                        return FAILED(hrVs) ? hrVs : E_FAIL;
+                    }
+
+                    hrPs = D3DCompile(
+                        src, srcLen, "roundly_glass_embedded.hlsl", nullptr, nullptr,
+                        "PSMain", "ps_5_0", compileFlags, 0, psBlob.put(), errBlob.put());
+                    if (FAILED(hrPs) || !psBlob) {
+                        return FAILED(hrPs) ? hrPs : E_FAIL;
+                    }
+
+                    shaderSource = L"<embedded>";
+                }
+            }
+
+            if (!program) {
+                auto entry = std::make_shared<CachedShaderProgram>();
+                const auto* vsPtr = static_cast<const uint8_t*>(vsBlob->GetBufferPointer());
+                const auto* psPtr = static_cast<const uint8_t*>(psBlob->GetBufferPointer());
+                entry->vsBytecode.assign(vsPtr, vsPtr + vsBlob->GetBufferSize());
+                entry->psBytecode.assign(psPtr, psPtr + psBlob->GetBufferSize());
+                entry->fromFile = fromFile;
+                entry->shaderSource = std::move(shaderSource);
+                entry->fileLastWrite = fromFile ? diskWrite : 0;
+                entry->fileSize = fromFile ? diskSize : 0;
+                s_shaderCache[fromFile ? cacheKey : std::wstring(L"<embedded>")] = entry;
+                program = std::move(entry);
             }
         }
     }
 
-    if (FAILED(hrVs) || FAILED(hrPs)) {
-        vsBlob = nullptr;
-        psBlob = nullptr;
-        errBlob = nullptr;
-
-        const char* src = kEmbeddedRoundlyGlassHlsl;
-        const size_t srcLen = std::strlen(src);
-        hrVs = D3DCompile(
-            src, srcLen, "roundly_glass_embedded.hlsl", nullptr, nullptr,
-            "VSMain", "vs_5_0", compileFlags, 0, vsBlob.put(), errBlob.put());
-        if (FAILED(hrVs)) return hrVs;
-
-        hrPs = D3DCompile(
-            src, srcLen, "roundly_glass_embedded.hlsl", nullptr, nullptr,
-            "PSMain", "ps_5_0", compileFlags, 0, psBlob.put(), errBlob.put());
-        if (FAILED(hrPs)) return hrPs;
-
-        m_shaderFromFile = false;
-        m_shaderSource = L"<embedded>";
-    }
+    m_shaderFromFile = program->fromFile;
+    m_shaderSource = program->shaderSource;
 
     HRESULT hr = m_device->CreateVertexShader(
-        vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, m_vs.put());
+        program->vsBytecode.data(), program->vsBytecode.size(), nullptr, m_vs.put());
     if (FAILED(hr)) return hr;
 
     hr = m_device->CreatePixelShader(
-        psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, m_ps.put());
+        program->psBytecode.data(), program->psBytecode.size(), nullptr, m_ps.put());
     return hr;
 }
 
@@ -360,6 +436,10 @@ HRESULT GlassRenderer::CreatePipelineResources() {
     sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxAnisotropy = 1;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MinLOD = 0.0f;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
     hr = m_device->CreateSamplerState(&sd, m_sampler.put());
     if (FAILED(hr)) return hr;
 
@@ -661,6 +741,7 @@ RenderTier GlassRenderer::EvaluateAutoTierPolicy(const AutoTierInput& in) noexce
     }
     if (in.isSoftwareAdapter ||
         in.liveWallpaperDetected ||
+        !in.hasStaticWallpaperImage ||
         in.batterySaverActive ||
         in.startupBenchAvgMs > in.maxBudgetPerMonitorMs) {
         return RenderTier::T1_CompositionLive;
@@ -797,6 +878,7 @@ void GlassRenderer::Shutdown() {
     m_width = 0;
     m_height = 0;
     m_frameCounter = 0;
+    m_previewEdge = TaskbarEdge::Bottom;
     m_lastGpuMs = 0.0f;
     m_hasValidGpuMs = false;
     m_deviceLost = false;
@@ -836,7 +918,7 @@ HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
     }
     if (SUCCEEDED(hr) && m_hasPreviewConfig) {
         std::vector<RoundlyShapeRect> shapes;
-        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes);
+        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge);
         SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
     }
     return hr;
@@ -890,12 +972,22 @@ void GlassRenderer::SetLayoutFrame(const RoundlyLayoutFrame& frame) {
     SetShapes(frame.shapes, frame.shapeCount);
 }
 
+void GlassRenderer::SetPreviewEdge(TaskbarEdge edge) {
+    const uint32_t raw = static_cast<uint32_t>(edge);
+    m_previewEdge = (raw <= static_cast<uint32_t>(TaskbarEdge::Bottom)) ? edge : TaskbarEdge::Bottom;
+    if (m_hasPreviewConfig && m_width > 0 && m_height > 0) {
+        std::vector<RoundlyShapeRect> shapes;
+        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge);
+        SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
+    }
+}
+
 void GlassRenderer::SetConfigForPreview(const RoundlyConfigSnapshot& cfg) {
     m_previewConfig = cfg;
     m_hasPreviewConfig = true;
     m_material = cfg.baseMaterial;
     std::vector<RoundlyShapeRect> shapes;
-    BuildPreviewShapes(cfg, m_width, m_height, shapes);
+    BuildPreviewShapes(cfg, m_width, m_height, shapes, m_previewEdge);
     SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
 }
 
@@ -903,7 +995,8 @@ void GlassRenderer::BuildPreviewShapes(
     const RoundlyConfigSnapshot& cfg,
     uint32_t widthPx,
     uint32_t heightPx,
-    std::vector<RoundlyShapeRect>& outShapes) {
+    std::vector<RoundlyShapeRect>& outShapes,
+    TaskbarEdge edge) {
     outShapes.clear();
     if (widthPx == 0 || heightPx == 0) return;
 
@@ -911,135 +1004,230 @@ void GlassRenderer::BuildPreviewShapes(
     const float H = static_cast<float>(heightPx);
     const LayoutGeometryParams& lay = cfg.baseLayout;
     const LayoutMode mode = static_cast<LayoutMode>(lay.mode);
+    const bool vertical = (edge == TaskbarEdge::Left || edge == TaskbarEdge::Right);
+    const float mainLen = vertical ? H : W;
+    const float crossLen = vertical ? W : H;
 
-    const float uiScale = std::max(1.0f, H / 210.0f);
-    const float barH = std::clamp(H * 0.28f, 44.0f, 124.0f);
-    const float bottomInset = std::max(10.0f, H * 0.085f);
-    const float barY = std::max(8.0f, H - barH - bottomInset);
-    const float endMargin = std::clamp(lay.outerMarginEnds * uiScale, 8.0f * uiScale, W * 0.16f);
+    float sizeFactor = 1.0f;
+    switch (static_cast<TaskbarSizeMode>(lay.sizeMode)) {
+        case TaskbarSizeMode::Compact:  sizeFactor = 0.84f; break;
+        case TaskbarSizeMode::Spacious: sizeFactor = 1.16f; break;
+        case TaskbarSizeMode::Custom:   sizeFactor = std::clamp(lay.customThicknessPx / 48.0f, 0.72f, 1.38f); break;
+        case TaskbarSizeMode::Standard:
+        default:                        sizeFactor = 1.0f; break;
+    }
+
+    const float baseThick = vertical
+        ? std::clamp(std::min(W, H) * 0.165f, 28.0f, 52.0f)
+        : std::clamp(H * 0.25f, 40.0f, 112.0f);
+    const float barThick = std::clamp(baseThick * sizeFactor, vertical ? 26.0f : 30.0f, std::min(crossLen * 0.45f, 132.0f));
+    const float uiScale = vertical
+        ? std::clamp(barThick / 48.0f, 0.72f, 1.35f)
+        : std::max(0.85f, barThick / 48.0f);
+
+    const float edgeInset = (mode == LayoutMode::Docked)
+        ? 0.0f
+        : std::clamp(std::max(lay.outerMarginEdge, 3.0f) * uiScale * 1.4f, 6.0f, crossLen * 0.12f);
+
+    float crossStart = 0.0f;
+    switch (edge) {
+        case TaskbarEdge::Left:
+            crossStart = edgeInset;
+            break;
+        case TaskbarEdge::Top:
+            crossStart = edgeInset;
+            break;
+        case TaskbarEdge::Right:
+            crossStart = std::max(0.0f, W - barThick - edgeInset);
+            break;
+        case TaskbarEdge::Bottom:
+        default:
+            crossStart = std::max(0.0f, H - barThick - edgeInset);
+            break;
+    }
+
+    auto make_rect = [&](
+        float mainStart,
+        float mainSize,
+        float cornerR,
+        float expVal,
+        uint32_t groupId,
+        uint32_t flags) -> RoundlyShapeRect {
+        RoundlyShapeRect r{};
+        if (vertical) {
+            r.x = crossStart;
+            r.y = mainStart;
+            r.w = barThick;
+            r.h = mainSize;
+        } else {
+            r.x = mainStart;
+            r.y = crossStart;
+            r.w = mainSize;
+            r.h = barThick;
+        }
+        r.cornerRadius = std::clamp(cornerR, 0.0f, std::min(r.w, r.h) * 0.5f);
+        r.squircleExp = std::max(expVal, 2.0f);
+        r.groupId = groupId;
+        r.flags = flags;
+        return r;
+    };
+
+    const float endMargin = vertical
+        ? std::clamp(lay.outerMarginEnds * uiScale, 8.0f, mainLen * 0.10f)
+        : std::clamp(lay.outerMarginEnds * uiScale, 6.0f * uiScale, mainLen * 0.14f);
+    const float availMain = std::max(40.0f, mainLen - 2.0f * endMargin);
     const float baseExp = std::max(lay.squircleExp, 2.0f);
+    const float gap = vertical
+        ? std::clamp(lay.islandGap * uiScale, 4.0f * uiScale, availMain * 0.055f)
+        : std::clamp(lay.islandGap * uiScale, 4.0f * uiScale, availMain * 0.12f);
+    const bool isCompact = roundly::resolve_compact_dock_enabled(cfg.activePresetIndex);
 
     if (mode == LayoutMode::Docked) {
-        RoundlyShapeRect r{};
-        r.x = 0.0f;
-        r.y = std::max(0.0f, H - barH);
-        r.w = W;
-        r.h = barH;
-        r.cornerRadius = 0.0f;
-        r.squircleExp = 2.0f;
-        r.groupId = 1;
-        r.flags = 0;
-        outShapes.push_back(r);
+        outShapes.push_back(make_rect(0.0f, mainLen, 0.0f, 2.0f, 1u, 1u));
         return;
     }
 
     if (mode == LayoutMode::ChromebookPill) {
-        RoundlyShapeRect r{};
-        r.x = endMargin;
-        r.y = barY;
-        r.w = std::max(24.0f, W - endMargin * 2.0f);
-        r.h = barH;
-        r.cornerRadius = std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barH * 0.5f);
-        r.squircleExp = baseExp;
-        r.groupId = 1;
-        r.flags = 0;
-        outShapes.push_back(r);
+        // Honor custom capsuleCornerRadius when < halfThickness (Fluent 9 DIP rounded-rect vs ChromeOS 50% stadium cap)
+        const bool isStadiumCap = (lay.capsuleCornerRadius * uiScale) >= (barThick * 0.45f);
+        const float pillR = isStadiumCap ? (barThick * 0.5f) : std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barThick * 0.5f);
+        const float pillExp = isStadiumCap ? 2.0f : baseExp;
+
+        if (isCompact) {
+            const float targetCluster = vertical
+                ? std::min(availMain * 0.88f, std::max(barThick * 3.8f, mainLen * 0.66f) + gap)
+                : std::min(availMain, std::max(barThick * 7.2f, mainLen * 0.52f) + gap * 2.0f);
+            const float startM = (mainLen - targetCluster) * 0.5f;
+            outShapes.push_back(make_rect(startM, targetCluster, pillR, pillExp, 1u, 1u));
+        } else {
+            outShapes.push_back(make_rect(endMargin, availMain, pillR, pillExp, 1u, 1u));
+        }
         return;
     }
 
     if (mode == LayoutMode::Islands) {
-        const float gap = std::max(lay.islandGap * uiScale, 6.0f * uiScale);
-        const float availW = std::max(60.0f, W - endMargin * 2.0f);
-        const float leftW = std::clamp(availW * 0.14f, 44.0f * uiScale, 200.0f * uiScale);
-        const float rightW = std::clamp(availW * 0.18f, 64.0f * uiScale, 260.0f * uiScale);
-        const float centerMaxW = std::max(48.0f, availW - leftW - rightW - gap * 2.0f);
-        const float centerW = std::min(centerMaxW, availW * 0.50f);
-        const float centerX = (W - centerW) * 0.5f;
-        const float radius = std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barH * 0.5f);
+        const float radius = std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barThick * 0.5f);
+        const float startLen = vertical
+            ? std::clamp(barThick * 0.88f, 22.0f, availMain * 0.18f)
+            : std::clamp(barThick * 1.10f, 28.0f, availMain * 0.20f);
+        const float trayLen = vertical
+            ? std::clamp(availMain * 0.21f, barThick * 1.05f, barThick * 1.65f)
+            : std::clamp(availMain * 0.18f, barThick * 1.75f, barThick * 3.60f);
+        const float maxApps = std::max(24.0f, availMain - startLen - trayLen - 2.0f * gap);
+        const float appsLen = vertical
+            ? std::min(maxApps * 0.82f, isCompact ? (barThick * 2.25f) : (availMain * 0.44f))
+            : std::min(maxApps, isCompact ? (barThick * 4.6f) : (availMain * 0.48f));
 
-        // Island 1: Widgets / Start left
-        outShapes.push_back(RoundlyShapeRect{
-            endMargin, barY, leftW, barH, radius, baseExp, 1, 0
-        });
-        // Island 2: Center App Dock
-        outShapes.push_back(RoundlyShapeRect{
-            centerX, barY, centerW, barH, radius, baseExp, 2, 0
-        });
-        // Island 3: System Tray right
-        outShapes.push_back(RoundlyShapeRect{
-            W - endMargin - rightW, barY, rightW, barH, radius, baseExp, 3, 0
-        });
+        if (isCompact) {
+            const float totalCluster = startLen + gap + appsLen + gap + trayLen;
+            const float s0 = (mainLen - totalCluster) * 0.5f;
+            const float s1 = s0 + startLen + gap;
+            const float s2 = s1 + appsLen + gap;
+            outShapes.push_back(make_rect(s0, startLen, radius, baseExp, 1u, 1u));
+            outShapes.push_back(make_rect(s1, appsLen, radius, baseExp, 2u, 1u));
+            outShapes.push_back(make_rect(s2, trayLen, radius, baseExp, 3u, 1u));
+        } else {
+            const float s0 = endMargin;
+            const float s2 = mainLen - endMargin - trayLen;
+            const float minCenter = s0 + startLen + gap;
+            const float maxCenter = std::max(minCenter, s2 - gap - appsLen);
+            const float s1 = std::clamp((mainLen - appsLen) * 0.5f, minCenter, maxCenter);
+            outShapes.push_back(make_rect(s0, startLen, radius, baseExp, 1u, 1u));
+            outShapes.push_back(make_rect(s1, appsLen, radius, baseExp, 2u, 1u));
+            outShapes.push_back(make_rect(s2, trayLen, radius, baseExp, 3u, 1u));
+        }
         return;
     }
 
-    // IndividualElements: Start button + row of app buttons + Tray capsule + Notification badge
-    const float btnSize = std::max(16.0f, barH - 6.0f * uiScale);
-    const float btnY = barY + (barH - btnSize) * 0.5f;
-    const float gap = std::max(lay.appButtons.margin * 2.0f * uiScale, 6.0f * uiScale);
+    // IndividualElements (kShapeFlagElement = 2 disables sminBlend so circles never goo-merge)
+    const bool compactVertPreview = vertical && (heightPx < 360u);
+    const float rawBtnSize = barThick - 4.0f * uiScale;
+    const float btnSize = compactVertPreview
+        ? std::clamp(rawBtnSize, 16.0f, (availMain * 0.84f) / 6.2f)
+        : std::max(16.0f, rawBtnSize);
+    const float btnCrossOff = (barThick - btnSize) * 0.5f;
+    const float btnGap = compactVertPreview
+        ? std::clamp(lay.appButtons.margin * 2.0f * uiScale, 3.5f * uiScale, 6.0f * uiScale)
+        : std::max(lay.appButtons.margin * 2.0f * uiScale, 5.0f * uiScale);
+    const float grpGap = compactVertPreview
+        ? std::clamp(std::max(gap, btnGap), btnGap, 8.5f * uiScale)
+        : std::max(gap, btnGap);
+    const float trayLen = vertical
+        ? std::clamp(availMain * 0.21f, btnSize * 1.35f, btnSize * 1.75f)
+        : std::clamp(availMain * 0.18f, btnSize * 1.85f, btnSize * 3.60f);
 
-    // Start button (group 1)
-    outShapes.push_back(RoundlyShapeRect{
-        endMargin,
-        btnY,
+    auto make_btn_rect = [&](float mainStart, float mainSize, float cornerR, float expVal, uint32_t groupId, uint32_t flags) -> RoundlyShapeRect {
+        RoundlyShapeRect r{};
+        if (vertical) {
+            r.x = crossStart + btnCrossOff;
+            r.y = mainStart;
+            r.w = btnSize;
+            r.h = mainSize;
+        } else {
+            r.x = mainStart;
+            r.y = crossStart + btnCrossOff;
+            r.w = mainSize;
+            r.h = btnSize;
+        }
+        r.cornerRadius = std::clamp(cornerR, 0.0f, std::min(r.w, r.h) * 0.5f);
+        r.squircleExp = std::max(expVal, 2.0f);
+        r.groupId = groupId;
+        r.flags = flags;
+        return r;
+    };
+
+    const float maxAppsSpan = std::max(btnSize, availMain - btnSize - trayLen - 2.0f * grpGap);
+    const int desiredMax = vertical ? 3 : (isCompact ? 5 : 9);
+    const int nApps = std::clamp(static_cast<int>((maxAppsSpan + btnGap) / (btnSize + btnGap)), 1, desiredMax);
+    const float appsSpan = nApps * btnSize + (nApps - 1) * btnGap;
+
+    float startPos = endMargin;
+    float appsStart = endMargin + btnSize + grpGap;
+    float trayPos = mainLen - endMargin - trayLen;
+    if (isCompact) {
+        const float clusterLen = btnSize + grpGap + appsSpan + grpGap + trayLen;
+        startPos = (mainLen - clusterLen) * 0.5f;
+        appsStart = startPos + btnSize + grpGap;
+        trayPos = appsStart + appsSpan + grpGap;
+    } else {
+        const float minApps = startPos + btnSize + grpGap;
+        const float maxApps = std::max(minApps, trayPos - grpGap - appsSpan);
+        appsStart = std::clamp((mainLen - appsSpan) * 0.5f, minApps, maxApps);
+    }
+
+    // Start button (group 1, kShapeFlagElement = 2)
+    outShapes.push_back(make_btn_rect(
+        startPos,
         btnSize,
-        btnSize,
-        resolve_element_radius(lay.startButton, btnSize, btnSize),
+        resolve_element_radius(lay.startButton, btnSize, btnSize, uiScale),
         resolve_element_exp(lay.startButton, baseExp),
-        1,
-        0
-    });
+        1u,
+        2u));
 
-    // Right tray + notification (group 3 & 4)
-    const float notifSize = btnSize;
-    const float trayW = std::clamp(W * 0.14f, 64.0f * uiScale, 180.0f * uiScale);
-    const float notifX = W - endMargin - notifSize;
-    const float trayX = notifX - gap - trayW;
-
-    outShapes.push_back(RoundlyShapeRect{
-        trayX,
-        barY,
-        trayW,
-        barH,
-        resolve_element_radius(lay.trayArea, trayW, barH),
-        resolve_element_exp(lay.trayArea, baseExp),
-        3,
-        0
-    });
-
-    outShapes.push_back(RoundlyShapeRect{
-        notifX,
-        btnY,
-        notifSize,
-        notifSize,
-        resolve_element_radius(lay.notificationArea, notifSize, notifSize),
-        resolve_element_exp(lay.notificationArea, baseExp),
-        4,
-        0
-    });
-
-    // Center row of app buttons (group 2)
-    const float leftBound = endMargin + btnSize + gap * 2.0f;
-    const float rightBound = trayX - gap * 2.0f;
-    const float spanW = std::max(0.0f, rightBound - leftBound);
-    const int maxApps = std::clamp(static_cast<int>(spanW / (btnSize + gap)), 1, 10);
-    const float totalAppsW = maxApps * btnSize + (maxApps - 1) * gap;
-    const float startAppsX = leftBound + (spanW - totalAppsW) * 0.5f;
-
-    const float appR = resolve_element_radius(lay.appButtons, btnSize, btnSize);
+    // App buttons (group 2, kShapeFlagElement = 2)
+    const float appR = resolve_element_radius(lay.appButtons, btnSize, btnSize, uiScale);
     const float appExp = resolve_element_exp(lay.appButtons, baseExp);
-
-    for (int i = 0; i < maxApps && outShapes.size() < kMaxShapes; ++i) {
-        outShapes.push_back(RoundlyShapeRect{
-            startAppsX + i * (btnSize + gap),
-            btnY,
-            btnSize,
+    for (int i = 0; i < nApps && outShapes.size() + 1 < kMaxShapes; ++i) {
+        outShapes.push_back(make_btn_rect(
+            appsStart + static_cast<float>(i) * (btnSize + btnGap),
             btnSize,
             appR,
             appExp,
-            2,
-            (i == maxApps / 2) ? 1u : 0u
-        });
+            2u,
+            2u));
     }
+
+    // Unified System Tray capsule (group 3, kShapeFlagIsland | kShapeFlagElement = 3)
+    const float trayRadius = vertical
+        ? resolve_element_radius(lay.trayArea, barThick, trayLen, uiScale)
+        : resolve_element_radius(lay.trayArea, trayLen, barThick, uiScale);
+    outShapes.push_back(make_rect(
+        trayPos,
+        trayLen,
+        trayRadius,
+        resolve_element_exp(lay.trayArea, baseExp),
+        3u,
+        3u));
 }
 
 HRESULT GlassRenderer::LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge) {
@@ -1091,9 +1279,10 @@ void GlassRenderer::SetCustomBackdrop(
     ID3D11ShaderResourceView* srv,
     const UvRect& uvRect,
     COLORREF bgColor,
-    bool isTiled) {
+    bool isTiled,
+    ID3D11ShaderResourceView* blurredSrv) {
     m_activeBackdropSrv.copy_from(srv);
-    m_activeBlurredSrv = nullptr;
+    m_activeBlurredSrv.copy_from(blurredSrv);
     m_backdropUvRect = uvRect;
     m_backdropBgColor = bgColor;
     m_backdropTiled = isTiled;
@@ -1263,7 +1452,7 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->shadowParams[0] = shadowExt;
         p->shadowParams[1] = std::max(0.75f, shadowExt * 0.30f);
         p->shadowParams[2] = m_hasPreviewConfig ? 0.34f : 0.28f;
-        p->shadowParams[3] = (m_activeBlurredSrv && !m_prevBackdropSrv) ? 1.0f : 0.0f;
+        p->shadowParams[3] = m_activeBlurredSrv ? 1.0f : 0.0f;
 
         m_context->Unmap(m_constantBuffer.get(), 0);
     }

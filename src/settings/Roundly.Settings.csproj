@@ -26,6 +26,14 @@
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <_RoundlyNativeArch>x64</_RoundlyNativeArch>
+    <_RoundlyNativeArch Condition="'$(Platform)' == 'ARM64' Or '$(RuntimeIdentifier)' == 'win-arm64'">arm64</_RoundlyNativeArch>
+    <_RoundlyRenderCoreDll Condition="Exists('..\..\build\$(_RoundlyNativeArch)-release\bin\roundly_render_core.dll')">..\..\build\$(_RoundlyNativeArch)-release\bin\roundly_render_core.dll</_RoundlyRenderCoreDll>
+    <_RoundlyRenderCoreDll Condition="'$(_RoundlyRenderCoreDll)' == '' And Exists('..\..\build\$(_RoundlyNativeArch)-release\src\render\roundly_render_core.dll')">..\..\build\$(_RoundlyNativeArch)-release\src\render\roundly_render_core.dll</_RoundlyRenderCoreDll>
+    <_RoundlyRenderCoreDll Condition="'$(_RoundlyRenderCoreDll)' == '' And Exists('..\render\roundly_render_core.dll')">..\render\roundly_render_core.dll</_RoundlyRenderCoreDll>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
@@ -34,5 +42,7 @@
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
     <Content Include="Strings\**\*.resw" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\render\shaders\roundly_glass.hlsl" Link="shaders\roundly_glass.hlsl" CopyToOutputDirectory="PreserveNewest" />
+    <None Condition="'$(_RoundlyRenderCoreDll)' != ''" Include="$(_RoundlyRenderCoreDll)" Link="roundly_render_core.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

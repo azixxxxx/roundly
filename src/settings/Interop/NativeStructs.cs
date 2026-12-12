@@ -28,8 +28,8 @@ public enum MaterialKind : uint
     MicaEmulated = 4,
     MicaAltEmulated = 5,
     LiquidGlassIos26 = 6,
-    LiquidGlassIos27 = 7,
-    Aero7 = 8
+    LiquidGlassIos27 = 7,       // ABI v1 Liquid Glass frosted variant
+    Aero7 = 8                   // Reserved/deprecated (ABI v1); migrated to Acrylic
 }
 
 public enum LayoutMode : uint
@@ -129,7 +129,7 @@ public struct GlassMaterialParams
     public float Fresnel;
     public float LightDirX;
     public float LightDirY;
-    public uint AeroReflections;
+    public uint AeroReflections;   // Legacy ABI v1 field (bit 0 = deprecated Aero reflections)
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -157,7 +157,7 @@ public struct LayoutGeometryParams
     public uint ClickThroughBetweenIslands;
     public uint ClickThroughBetweenIcons;
     public uint FittsEdgeExtend;
-    public uint StyleTrayOverflow;
+    public uint StyleTrayOverflow; // Legacy ABI v1 field; keep 0 for native Win11 flyout transparency
     public ElementStyleParams StartButton;
     public ElementStyleParams AppButtons;
     public ElementStyleParams TrayArea;

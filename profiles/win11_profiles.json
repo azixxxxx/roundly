@@ -46,7 +46,8 @@
         },
         "screenEdgeStroke": {
           "type": "Windows.UI.Xaml.Shapes.Rectangle",
-          "name": "ScreenEdgeStroke"
+          "name": "ScreenEdgeStroke",
+          "ancestorType": "Taskbar.TaskbarFrame"
         },
         "itemsRepeater": {
           "type": "Microsoft.UI.Xaml.Controls.ItemsRepeater",
@@ -72,7 +73,8 @@
           "iconPanel": "IconPanel",
           "backgroundElement": "BackgroundElement",
           "runningIndicator": "RunningIndicator",
-          "iconElement": "Icon"
+          "iconElement": "Icon",
+          "uacFlashBorder": "Border"
         },
         "systemTrayFrame": {
           "type": "SystemTray.SystemTrayFrame",
@@ -162,7 +164,8 @@
         },
         "screenEdgeStroke": {
           "type": "Windows.UI.Xaml.Shapes.Rectangle",
-          "name": "ScreenEdgeStroke"
+          "name": "ScreenEdgeStroke",
+          "ancestorType": "Taskbar.TaskbarFrame"
         },
         "itemsRepeater": {
           "type": "Microsoft.UI.Xaml.Controls.ItemsRepeater",
@@ -188,7 +191,8 @@
           "iconPanel": "IconPanel",
           "backgroundElement": "BackgroundElement",
           "runningIndicator": "RunningIndicator",
-          "iconElement": "Icon"
+          "iconElement": "Icon",
+          "uacFlashBorder": "Border"
         },
         "systemTrayFrame": {
           "type": "SystemTray.SystemTrayFrame",
@@ -280,7 +284,8 @@
         },
         "screenEdgeStroke": {
           "type": "Windows.UI.Xaml.Shapes.Rectangle",
-          "name": "ScreenEdgeStroke"
+          "name": "ScreenEdgeStroke",
+          "ancestorType": "Taskbar.TaskbarFrame"
         },
         "gripperControl": {
           "type": "Taskbar.Gripper",
@@ -314,7 +319,8 @@
           "backgroundElement": "BackgroundElement",
           "runningIndicator": "RunningIndicator",
           "iconElement": "Icon",
-          "dividerElement": "MostRecentlyUsedDivider"
+          "dividerElement": "MostRecentlyUsedDivider",
+          "uacFlashBorder": "Border"
         },
         "systemTrayFrame": {
           "type": "SystemTray.SystemTrayFrame",
@@ -407,7 +413,8 @@
         },
         "screenEdgeStroke": {
           "type": "Windows.UI.Xaml.Shapes.Rectangle",
-          "name": "ScreenEdgeStroke"
+          "name": "ScreenEdgeStroke",
+          "ancestorType": "Taskbar.TaskbarFrame"
         },
         "gripperControl": {
           "type": "Taskbar.Gripper",
@@ -438,7 +445,8 @@
           "iconPanel": "IconPanel",
           "backgroundElement": "BackgroundElement",
           "runningIndicator": "RunningIndicator",
-          "iconElement": "Icon"
+          "iconElement": "Icon",
+          "uacFlashBorder": "Border"
         },
         "systemTrayFrame": {
           "type": "SystemTray.SystemTrayFrame",

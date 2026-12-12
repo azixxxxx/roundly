@@ -1,9 +1,11 @@
 #include "wallpaper_baker.h"
+#include "roundly_live_wallpaper.h"
 
 #include <wincodec.h>
 #include <algorithm>
 #include <cmath>
-#include <cwctype>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace roundly::render {
@@ -33,96 +35,6 @@ struct ScopedComInit {
     }
 };
 
-std::wstring to_lower_copy(std::wstring s) {
-    for (wchar_t& ch : s) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    }
-    return s;
-}
-
-bool is_known_live_wallpaper_window(HWND hwnd, std::wstring& outClass) {
-    if (!hwnd || !IsWindow(hwnd)) return false;
-
-    wchar_t clsBuf[256]{};
-    int clsLen = GetClassNameW(hwnd, clsBuf, static_cast<int>(std::size(clsBuf)));
-    if (clsLen <= 0) return false;
-
-    std::wstring cls(clsBuf, static_cast<size_t>(clsLen));
-    std::wstring clsLower = to_lower_copy(cls);
-
-    // Explicit known live wallpaper host classes
-    if (clsLower.find(L"wpevideowallpaper") != std::wstring::npos ||
-        clsLower.find(L"wallpaperengine") != std::wstring::npos ||
-        clsLower.find(L"lively") != std::wstring::npos ||
-        clsLower.find(L"videowallpaper") != std::wstring::npos ||
-        clsLower.find(L"rainwallpaper") != std::wstring::npos) {
-        outClass = cls;
-        return true;
-    }
-
-    // Check window title for Lively / Wallpaper Engine / mpv / WebView2 hosted inside WorkerW/Progman
-    wchar_t titleBuf[256]{};
-    int titleLen = GetWindowTextW(hwnd, titleBuf, static_cast<int>(std::size(titleBuf)));
-    if (titleLen > 0) {
-        std::wstring titleLower = to_lower_copy(std::wstring(titleBuf, static_cast<size_t>(titleLen)));
-        if (titleLower.find(L"lively") != std::wstring::npos ||
-            titleLower.find(L"wallpaper engine") != std::wstring::npos ||
-            titleLower.find(L"wpe") != std::wstring::npos) {
-            outClass = cls;
-            return true;
-        }
-    }
-
-    // Embedded browser/GPU surface hosted as visible child directly inside WorkerW/Progman
-    if (IsWindowVisible(hwnd) &&
-        (clsLower == L"chrome_widgetwin_1" ||
-         clsLower == L"chrome_renderwidgethosthwnd" ||
-         clsLower == L"sdl_app" ||
-         clsLower == L"mpv" ||
-         clsLower == L"qt5qwindowicon" ||
-         clsLower == L"qt6qwindowicon")) {
-        outClass = cls;
-        return true;
-    }
-
-    return false;
-}
-
-struct ChildScanCtx {
-    bool found = false;
-    std::wstring detectedClass;
-};
-
-BOOL CALLBACK enum_wallpaper_children_proc(HWND hwnd, LPARAM lp) {
-    auto* ctx = reinterpret_cast<ChildScanCtx*>(lp);
-    if (!ctx) return FALSE;
-
-    if (is_known_live_wallpaper_window(hwnd, ctx->detectedClass)) {
-        ctx->found = true;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-BOOL CALLBACK enum_top_workerw_proc(HWND hwnd, LPARAM lp) {
-    auto* ctx = reinterpret_cast<ChildScanCtx*>(lp);
-    if (!ctx) return FALSE;
-
-    wchar_t clsBuf[128]{};
-    int len = GetClassNameW(hwnd, clsBuf, static_cast<int>(std::size(clsBuf)));
-    if (len <= 0) return TRUE;
-
-    std::wstring cls(clsBuf, static_cast<size_t>(len));
-    if (cls == L"WorkerW" || cls == L"Progman") {
-        // Scan children of this WorkerW/Progman
-        EnumChildWindows(hwnd, enum_wallpaper_children_proc, lp);
-        if (ctx->found) {
-            return FALSE;
-        }
-    }
-    return TRUE;
-}
-
 HRESULT upload_bgra_texture(
     ID3D11Device* device,
     uint32_t w,
@@ -132,35 +44,24 @@ HRESULT upload_bgra_texture(
     winrt::com_ptr<ID3D11Texture2D>& outTex,
     winrt::com_ptr<ID3D11ShaderResourceView>& outSrv);
 
-void create_halfres_blurred_backdrop(
-    ID3D11Device* device,
-    const uint32_t* srcBgra,
-    uint32_t w,
-    uint32_t h,
-    winrt::com_ptr<ID3D11Texture2D>& outTex,
-    winrt::com_ptr<ID3D11ShaderResourceView>& outSrv,
-    uint64_t& outVramBytes) noexcept {
-    outTex = nullptr;
-    outSrv = nullptr;
-    outVramBytes = 0;
-    if (!device || !srcBgra || w < 2 || h < 2) return;
-
-    const uint32_t bw = std::max(1u, w / 2u);
-    const uint32_t bh = std::max(1u, h / 2u);
-    std::vector<uint32_t> cur(static_cast<size_t>(bw) * bh);
-    std::vector<uint32_t> tmp(static_cast<size_t>(bw) * bh);
-
-    // 2x2 box downsample
-    for (uint32_t y = 0; y < bh; ++y) {
-        const uint32_t sy0 = std::min(y * 2u, h - 1u);
-        const uint32_t sy1 = std::min(y * 2u + 1u, h - 1u);
-        for (uint32_t x = 0; x < bw; ++x) {
-            const uint32_t sx0 = std::min(x * 2u, w - 1u);
-            const uint32_t sx1 = std::min(x * 2u + 1u, w - 1u);
-            const uint32_t c00 = srcBgra[static_cast<size_t>(sy0) * w + sx0];
-            const uint32_t c10 = srcBgra[static_cast<size_t>(sy0) * w + sx1];
-            const uint32_t c01 = srcBgra[static_cast<size_t>(sy1) * w + sx0];
-            const uint32_t c11 = srcBgra[static_cast<size_t>(sy1) * w + sx1];
+void downsample_2x_box(
+    const uint32_t* src,
+    uint32_t srcW,
+    uint32_t srcH,
+    std::vector<uint32_t>& dst,
+    uint32_t dstW,
+    uint32_t dstH) {
+    dst.resize(static_cast<size_t>(dstW) * dstH);
+    for (uint32_t y = 0; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2u, srcH - 1u);
+        const uint32_t sy1 = std::min(y * 2u + 1u, srcH - 1u);
+        for (uint32_t x = 0; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2u, srcW - 1u);
+            const uint32_t sx1 = std::min(x * 2u + 1u, srcW - 1u);
+            const uint32_t c00 = src[static_cast<size_t>(sy0) * srcW + sx0];
+            const uint32_t c10 = src[static_cast<size_t>(sy0) * srcW + sx1];
+            const uint32_t c01 = src[static_cast<size_t>(sy1) * srcW + sx0];
+            const uint32_t c11 = src[static_cast<size_t>(sy1) * srcW + sx1];
             uint32_t out = 0;
             for (int ch = 0; ch < 4; ++ch) {
                 const uint32_t shift = static_cast<uint32_t>(ch * 8);
@@ -168,21 +69,28 @@ void create_halfres_blurred_backdrop(
                                      ((c01 >> shift) & 0xFFu) + ((c11 >> shift) & 0xFFu);
                 out |= ((sum + 2u) >> 2) << shift;
             }
-            cur[static_cast<size_t>(y) * bw + x] = out;
+            dst[static_cast<size_t>(y) * dstW + x] = out;
         }
     }
+}
 
-    // Two separable 7-tap Gaussian passes ([1, 6, 15, 20, 15, 6, 1] / 64)
+void blur_7tap_gaussian_passes(
+    std::vector<uint32_t>& cur,
+    std::vector<uint32_t>& tmp,
+    uint32_t bw,
+    uint32_t bh,
+    int passes) {
     static constexpr uint32_t kWeights[7] = { 1u, 6u, 15u, 20u, 15u, 6u, 1u };
-    for (int pass = 0; pass < 2; ++pass) {
-        // Horizontal
+    tmp.resize(static_cast<size_t>(bw) * bh);
+    for (int pass = 0; pass < passes; ++pass) {
         for (uint32_t y = 0; y < bh; ++y) {
             const uint32_t* row = cur.data() + static_cast<size_t>(y) * bw;
             uint32_t* dst = tmp.data() + static_cast<size_t>(y) * bw;
             for (uint32_t x = 0; x < bw; ++x) {
                 uint32_t acc[4]{};
                 for (int k = -3; k <= 3; ++k) {
-                    const uint32_t sx = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(x) + k, 0, static_cast<int>(bw) - 1));
+                    const uint32_t sx = static_cast<uint32_t>(
+                        std::clamp<int>(static_cast<int>(x) + k, 0, static_cast<int>(bw) - 1));
                     const uint32_t wt = kWeights[k + 3];
                     const uint32_t px = row[sx];
                     acc[0] += (px & 0xFFu) * wt;
@@ -196,13 +104,13 @@ void create_halfres_blurred_backdrop(
                          ((acc[0] + 32u) >> 6);
             }
         }
-        // Vertical
         for (uint32_t y = 0; y < bh; ++y) {
             uint32_t* dst = cur.data() + static_cast<size_t>(y) * bw;
             for (uint32_t x = 0; x < bw; ++x) {
                 uint32_t acc[4]{};
                 for (int k = -3; k <= 3; ++k) {
-                    const uint32_t sy = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(y) + k, 0, static_cast<int>(bh) - 1));
+                    const uint32_t sy = static_cast<uint32_t>(
+                        std::clamp<int>(static_cast<int>(y) + k, 0, static_cast<int>(bh) - 1));
                     const uint32_t wt = kWeights[k + 3];
                     const uint32_t px = tmp[static_cast<size_t>(sy) * bw + x];
                     acc[0] += (px & 0xFFu) * wt;
@@ -217,10 +125,188 @@ void create_halfres_blurred_backdrop(
             }
         }
     }
+}
 
-    if (SUCCEEDED(upload_bgra_texture(device, bw, bh, cur.data(), bw * 4u, outTex, outSrv))) {
-        outVramBytes = static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh) * 4ULL;
+void upload_blurred_mip_pyramid(
+    ID3D11Device* device,
+    const uint32_t* mip0, uint32_t bw0, uint32_t bh0,
+    const uint32_t* mip1, uint32_t bw1, uint32_t bh1,
+    const uint32_t* mip2, uint32_t bw2, uint32_t bh2,
+    winrt::com_ptr<ID3D11Texture2D>& outTex,
+    winrt::com_ptr<ID3D11ShaderResourceView>& outSrv,
+    uint64_t& outVramBytes) noexcept {
+    outTex = nullptr;
+    outSrv = nullptr;
+    outVramBytes = 0;
+    if (!device || !mip0 || !mip1 || !mip2 || bw0 < 4 || bh0 < 4) return;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = bw0;
+    td.Height = bh0;
+    td.MipLevels = 3;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init[3]{};
+    init[0].pSysMem = mip0;
+    init[0].SysMemPitch = bw0 * 4u;
+    init[1].pSysMem = mip1;
+    init[1].SysMemPitch = bw1 * 4u;
+    init[2].pSysMem = mip2;
+    init[2].SysMemPitch = bw2 * 4u;
+
+    winrt::com_ptr<ID3D11Texture2D> tex;
+    HRESULT hr = device->CreateTexture2D(&td, init, tex.put());
+    if (FAILED(hr)) return;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = td.Format;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D.MostDetailedMip = 0;
+    srvd.Texture2D.MipLevels = 3;
+
+    winrt::com_ptr<ID3D11ShaderResourceView> srv;
+    hr = device->CreateShaderResourceView(tex.get(), &srvd, srv.put());
+    if (FAILED(hr)) return;
+
+    outTex = std::move(tex);
+    outSrv = std::move(srv);
+    outVramBytes =
+        (static_cast<uint64_t>(bw0) * bh0 +
+         static_cast<uint64_t>(bw1) * bh1 +
+         static_cast<uint64_t>(bw2) * bh2) * 4ULL;
+}
+
+void build_blurred_mip_pyramid_data(
+    const uint32_t* srcBgra,
+    uint32_t w,
+    uint32_t h,
+    uint32_t& bw0, uint32_t& bh0, std::vector<uint32_t>& mip0,
+    uint32_t& bw1, uint32_t& bh1, std::vector<uint32_t>& mip1,
+    uint32_t& bw2, uint32_t& bh2, std::vector<uint32_t>& mip2) {
+    // Require mip0 dimensions >= 4x4 so D3D11 3-level mipmap dimensions divide strictly by 2 (bw0 -> bw1 -> bw2).
+    bw0 = std::max(4u, w / 2u);
+    bh0 = std::max(4u, h / 2u);
+    bw1 = std::max(1u, bw0 / 2u);
+    bh1 = std::max(1u, bh0 / 2u);
+    bw2 = std::max(1u, bw1 / 2u);
+    bh2 = std::max(1u, bh1 / 2u);
+
+    std::vector<uint32_t> tmp;
+    downsample_2x_box(srcBgra, w, h, mip0, bw0, bh0);
+    blur_7tap_gaussian_passes(mip0, tmp, bw0, bh0, 2);
+
+    downsample_2x_box(mip0.data(), bw0, bh0, mip1, bw1, bh1);
+    blur_7tap_gaussian_passes(mip1, tmp, bw1, bh1, 2);
+
+    downsample_2x_box(mip1.data(), bw1, bh1, mip2, bw2, bh2);
+    blur_7tap_gaussian_passes(mip2, tmp, bw2, bh2, 2);
+}
+
+void create_blurred_mip_pyramid(
+    ID3D11Device* device,
+    const uint32_t* srcBgra,
+    uint32_t w,
+    uint32_t h,
+    winrt::com_ptr<ID3D11Texture2D>& outTex,
+    winrt::com_ptr<ID3D11ShaderResourceView>& outSrv,
+    uint64_t& outVramBytes) noexcept {
+    outTex = nullptr;
+    outSrv = nullptr;
+    outVramBytes = 0;
+    if (!device || !srcBgra || w < 2 || h < 2) return;
+
+    uint32_t bw0 = 0, bh0 = 0, bw1 = 0, bh1 = 0, bw2 = 0, bh2 = 0;
+    std::vector<uint32_t> mip0, mip1, mip2;
+    build_blurred_mip_pyramid_data(srcBgra, w, h, bw0, bh0, mip0, bw1, bh1, mip1, bw2, bh2, mip2);
+    upload_blurred_mip_pyramid(
+        device,
+        mip0.data(), bw0, bh0,
+        mip1.data(), bw1, bh1,
+        mip2.data(), bw2, bh2,
+        outTex, outSrv, outVramBytes);
+}
+
+struct SyntheticBackdropData {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint32_t> pixels;
+    uint32_t bw0 = 0, bh0 = 0;
+    uint32_t bw1 = 0, bh1 = 0;
+    uint32_t bw2 = 0, bh2 = 0;
+    std::vector<uint32_t> mip0;
+    std::vector<uint32_t> mip1;
+    std::vector<uint32_t> mip2;
+};
+
+std::shared_ptr<const SyntheticBackdropData> get_or_build_synthetic_backdrop(uint32_t width, uint32_t height) {
+    static std::mutex s_synMutex;
+    static std::vector<std::shared_ptr<const SyntheticBackdropData>> s_synCache;
+
+    std::lock_guard<std::mutex> lock(s_synMutex);
+    for (const auto& entry : s_synCache) {
+        if (entry && entry->width == width && entry->height == height) {
+            return entry;
+        }
     }
+
+    auto data = std::make_shared<SyntheticBackdropData>();
+    data->width = width;
+    data->height = height;
+    data->pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+    const float invW = 1.0f / static_cast<float>(width);
+    const float invH = 1.0f / static_cast<float>(height);
+    for (uint32_t y = 0; y < height; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) * invH;
+        for (uint32_t x = 0; x < width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) * invW;
+            // Calm dark slate-indigo alpine twilight gradient (low-contrast neutral backdrop for preview)
+            const float skyT = std::clamp(v / 0.66f, 0.0f, 1.0f);
+            const float skySmooth = skyT * skyT * (3.0f - 2.0f * skyT);
+            const float horizonGlow = std::exp(-std::pow((v - 0.58f) / 0.24f, 2.0f)) *
+                                      (0.65f + 0.35f * std::cos((u - 0.38f) * 3.14159f));
+
+            const float skyR = 16.0f + 22.0f * skySmooth + 18.0f * horizonGlow + 5.0f * u;
+            const float skyG = 22.0f + 30.0f * skySmooth + 24.0f * horizonGlow + 6.0f * (1.0f - u * 0.4f);
+            const float skyB = 36.0f + 46.0f * skySmooth + 36.0f * horizonGlow + 8.0f * (1.0f - u * 0.3f);
+
+            const float ridge = 0.64f + 0.045f * std::sin(u * 4.4f + 0.65f) + 0.025f * std::cos(u * 9.5f - 1.1f);
+            const float ridgeSpan = std::clamp((v - (ridge - 0.035f)) / 0.07f, 0.0f, 1.0f);
+            const float mountainMask = ridgeSpan * ridgeSpan * (3.0f - 2.0f * ridgeSpan);
+
+            const float mtDepth = std::clamp((v - ridge) / 0.36f, 0.0f, 1.0f);
+            const float mtR = 22.0f - 7.0f * mtDepth + 4.0f * horizonGlow * (1.0f - mtDepth);
+            const float mtG = 31.0f - 9.0f * mtDepth + 5.0f * horizonGlow * (1.0f - mtDepth);
+            const float mtB = 49.0f - 13.0f * mtDepth + 8.0f * horizonGlow * (1.0f - mtDepth);
+
+            const float rf = skyR * (1.0f - mountainMask) + mtR * mountainMask;
+            const float gf = skyG * (1.0f - mountainMask) + mtG * mountainMask;
+            const float bf = skyB * (1.0f - mountainMask) + mtB * mountainMask;
+
+            const uint8_t r = static_cast<uint8_t>(std::clamp(rf, 0.0f, 255.0f));
+            const uint8_t g = static_cast<uint8_t>(std::clamp(gf, 0.0f, 255.0f));
+            const uint8_t b = static_cast<uint8_t>(std::clamp(bf, 0.0f, 255.0f));
+            data->pixels[static_cast<size_t>(y) * width + x] =
+                (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+        }
+    }
+
+    build_blurred_mip_pyramid_data(
+        data->pixels.data(),
+        width,
+        height,
+        data->bw0, data->bh0, data->mip0,
+        data->bw1, data->bh1, data->mip1,
+        data->bw2, data->bh2, data->mip2);
+
+    if (s_synCache.size() >= 4u) {
+        s_synCache.erase(s_synCache.begin());
+    }
+    s_synCache.push_back(data);
+    return data;
 }
 
 HRESULT upload_bgra_texture(
@@ -803,23 +889,7 @@ UvRect WallpaperBaker::ComputeStripUvRect(
 }
 
 bool WallpaperBaker::DetectLiveWallpaper(std::wstring* outDetectedClass) {
-    ChildScanCtx ctx{};
-
-    // First inspect direct and nested children of Progman
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    if (progman) {
-        EnumChildWindows(progman, enum_wallpaper_children_proc, reinterpret_cast<LPARAM>(&ctx));
-    }
-
-    // Also inspect top-level WorkerW windows (Wallpaper Engine / Lively often attach under WorkerW)
-    if (!ctx.found) {
-        EnumWindows(enum_top_workerw_proc, reinterpret_cast<LPARAM>(&ctx));
-    }
-
-    if (ctx.found && outDetectedClass) {
-        *outDetectedClass = ctx.detectedClass;
-    }
-    return ctx.found;
+    return roundly::detect_live_wallpaper_host(false, outDetectedClass);
 }
 
 HRESULT WallpaperBaker::LoadImageFileToTexture(
@@ -924,7 +994,7 @@ HRESULT WallpaperBaker::LoadStripFromImageFile(
         baked.srv);
     if (FAILED(hr)) return hr;
 
-    create_halfres_blurred_backdrop(
+    create_blurred_mip_pyramid(
         device,
         stripPixels.data(),
         plan.texWidth,
@@ -996,7 +1066,7 @@ HRESULT WallpaperBaker::LoadStripForMonitor(
             outBaked.position = pos;
             outBaked.isPreCroppedStrip = true;
             outBaked.stripUvInTexture = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
-            outBaked.vramBytes = 16ULL; // 2x2 BGRA8 solid texture
+            outBaked.vramBytes = static_cast<uint64_t>(outBaked.textureWidth) * outBaked.textureHeight * 4ULL;
             outBaked.signature = WallpaperSignature{ {}, 0, 0, pos, bgColor };
             outBaked.monitorKey = ComputeMonitorKey(resolvedRect);
         }
@@ -1038,43 +1108,18 @@ HRESULT WallpaperBaker::CreateSyntheticBackdrop(
     width = std::clamp(width, 64u, 4096u);
     height = std::clamp(height, 64u, 4096u);
 
-    std::vector<uint32_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height));
-    const float invW = 1.0f / static_cast<float>(width);
-    const float invH = 1.0f / static_cast<float>(height);
-    for (uint32_t y = 0; y < height; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) * invH;
-        for (uint32_t x = 0; x < width; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) * invW;
-            // Smooth vibrant aurora + bokeh orbs (no grid/checkerboard) for optical refraction preview
-            const float dOrb1 = std::hypot((u - 0.18f) * 1.45f, (v - 0.36f));
-            const float dOrb2 = std::hypot((u - 0.52f) * 1.35f, (v - 0.62f));
-            const float dOrb3 = std::hypot((u - 0.84f) * 1.45f, (v - 0.38f));
-            const float orb1 = std::exp(-dOrb1 * dOrb1 * 14.0f);
-            const float orb2 = std::exp(-dOrb2 * dOrb2 * 11.0f);
-            const float orb3 = std::exp(-dOrb3 * dOrb3 * 13.0f);
-            const float ribbon = 0.5f + 0.5f * std::sin(u * 5.2f + v * 2.4f);
-
-            const float rf = 24.0f + 95.0f * u * v + 45.0f * ribbon + 125.0f * orb1 + 55.0f * orb2 + 165.0f * orb3;
-            const float gf = 42.0f + 90.0f * (1.0f - v) + 65.0f * orb1 + 145.0f * orb2 + 78.0f * orb3;
-            const float bf = 92.0f + 125.0f * (1.0f - u * 0.5f) + 140.0f * orb1 + 95.0f * orb2 + 135.0f * orb3;
-
-            const uint8_t r = static_cast<uint8_t>(std::clamp(rf, 0.0f, 255.0f));
-            const uint8_t g = static_cast<uint8_t>(std::clamp(gf, 0.0f, 255.0f));
-            const uint8_t b = static_cast<uint8_t>(std::clamp(bf, 0.0f, 255.0f));
-            pixels[static_cast<size_t>(y) * width + x] =
-                (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
-        }
-    }
+    const std::shared_ptr<const SyntheticBackdropData> data = get_or_build_synthetic_backdrop(width, height);
+    if (!data || data->pixels.empty()) return E_OUTOFMEMORY;
 
     BakedWallpaper wp{};
-    HRESULT hr = upload_bgra_texture(device, width, height, pixels.data(), width * 4u, wp.texture, wp.srv);
+    HRESULT hr = upload_bgra_texture(device, width, height, data->pixels.data(), width * 4u, wp.texture, wp.srv);
     if (FAILED(hr)) return hr;
 
-    create_halfres_blurred_backdrop(
+    upload_blurred_mip_pyramid(
         device,
-        pixels.data(),
-        width,
-        height,
+        data->mip0.data(), data->bw0, data->bh0,
+        data->mip1.data(), data->bw1, data->bh1,
+        data->mip2.data(), data->bw2, data->bh2,
         wp.blurredTexture,
         wp.blurredSrv,
         wp.blurredVramBytes);
@@ -1087,7 +1132,7 @@ HRESULT WallpaperBaker::CreateSyntheticBackdrop(
     wp.monitorU1 = 1.0f;
     wp.monitorV1 = 1.0f;
     wp.position = DWPOS_STRETCH;
-    wp.backgroundColor = RGB(24, 34, 52);
+    wp.backgroundColor = RGB(20, 29, 46);
     wp.isTiled = false;
     wp.isSyntheticFallback = true;
 
@@ -1108,13 +1153,23 @@ HRESULT WallpaperBaker::CreateSolidBackdrop(
     const uint8_t b = GetBValue(color);
     const uint32_t bgra = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
 
-    uint32_t pixels[4] = { bgra, bgra, bgra, bgra };
+    std::vector<uint32_t> pixels(64, bgra); // 8x8 allows full 3-level mip pyramid (4x4 -> 2x2 -> 1x1)
     BakedWallpaper wp{};
-    HRESULT hr = upload_bgra_texture(device, 2, 2, pixels, 8, wp.texture, wp.srv);
+    HRESULT hr = upload_bgra_texture(device, 8, 8, pixels.data(), 32, wp.texture, wp.srv);
     if (FAILED(hr)) return hr;
 
-    wp.textureWidth = 2;
-    wp.textureHeight = 2;
+    create_blurred_mip_pyramid(
+        device,
+        pixels.data(),
+        8,
+        8,
+        wp.blurredTexture,
+        wp.blurredSrv,
+        wp.blurredVramBytes);
+
+    wp.textureWidth = 8;
+    wp.textureHeight = 8;
+    wp.vramBytes = 256ULL;
     wp.monitorRect = RECT{ 0, 0, static_cast<LONG>(std::max(1u, monW)), static_cast<LONG>(std::max(1u, monH)) };
     wp.monitorU0 = 0.0f;
     wp.monitorV0 = 0.0f;
@@ -1124,6 +1179,7 @@ HRESULT WallpaperBaker::CreateSolidBackdrop(
     wp.backgroundColor = color;
     wp.isTiled = false;
     wp.isSyntheticFallback = false;
+    wp.isSolidFallback = true;
 
     outBaked = std::move(wp);
     return S_OK;

@@ -148,6 +148,23 @@ public static class LiveSoakNative
         return rgnType;
     }
 
+    public static bool IsWindowUnclipped(string className)
+    {
+        IntPtr hwnd = FindWindowW(className, null);
+        if (hwnd == IntPtr.Zero) return false;
+        RECT rc;
+        GetWindowRect(hwnd, out rc);
+        int w = rc.Right - rc.Left;
+        int h = rc.Bottom - rc.Top;
+        IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+        int rgnType = GetWindowRgn(hwnd, rgn);
+        RECT box = new RECT();
+        if (rgnType != 0) GetRgnBox(rgn, out box);
+        DeleteObject(rgn);
+        if (rgnType == 0) return true;
+        return rgnType == 2 && box.Left <= 0 && box.Top <= 0 && box.Right >= w && box.Bottom >= h;
+    }
+
     public static int QueryWindowRgnRectCount(string className)
     {
         IntPtr hwnd = FindWindowW(className, null);
@@ -596,18 +613,20 @@ try {
         throw "Explorer PID changed unexpectedly ($baselineExplorerPid -> $($attachedStatus.ExplorerPid))"
     }
 
-    # Preset sweep (0..7) with visual captures of representative styles
-    $screenshotPresets = @{
-        0 = '01_preset0_ios26_islands.png'
-        2 = '02_preset2_aero7_docked.png'
-        3 = '03_preset3_chromeos_pill.png'
-        5 = '04_preset5_floating_circles.png'
-        6 = '05_preset6_clear_minimal.png'
-    }
+    # Preset sweep across all permanent Schema 3 theme IDs {0, 2, 3, 4, 5, 6} + Liquid 0% & 100%
+    $soakSweep = @(
+        @{ Code = [uint32]0x03000000; Label = '0x03000000 (Liquid 0%)';   File = '01_preset0_liquid_0.png' },
+        @{ Code = [uint32]0x03006400; Label = '0x03006400 (Liquid 100%)'; File = '01a_preset0_liquid_100.png' },
+        @{ Code = [uint32]0x03000002; Label = '0x03000002 (ChromeOS Pill)'; File = '02_preset2_chromeos_pill.png' },
+        @{ Code = [uint32]0x03000003; Label = '0x03000003 (Floating Glass)'; File = '03_preset3_floating_glass.png' },
+        @{ Code = [uint32]0x03000004; Label = '0x03000004 (Floating Circles)'; File = '04_preset4_floating_circles.png' },
+        @{ Code = [uint32]0x03000005; Label = '0x03000005 (Clear Minimal)'; File = '05_preset5_clear_minimal.png' },
+        @{ Code = [uint32]0x03000006; Label = '0x03000006 (Fluent Acrylic)'; File = '05a_preset6_fluent_acrylic.png' }
+    )
 
     $edge = $attachedStatus.TaskbarEdge
     if ($DumpOnly) {
-        [LiveSoakNative]::ApplyPreset([uint32]0)
+        [LiveSoakNative]::ApplyPreset([uint32]0x03000000)
         [LiveSoakNative]::DisableMaximizedOverride()
         $dumpDeadline = [DateTime]::UtcNow.AddSeconds(6)
         while ([DateTime]::UtcNow -lt $dumpDeadline) {
@@ -620,19 +639,19 @@ try {
         $dst = Join-Path $ScreenshotDir '01_dump_islands.png'
         [LiveSoakNative]::CaptureTaskbarStrip($dst, $edge, 140)
     } else {
-    for ($p = 0; $p -le 7; $p++) {
-        [LiveSoakNative]::ApplyPreset([uint32]$p)
+    foreach ($entry in $soakSweep) {
+        [LiveSoakNative]::ApplyPreset([uint32]$entry.Code)
         Start-Sleep -Milliseconds 700
         $st = [LiveSoakNative]::GetStatus()
         $winSummary = [LiveSoakNative]::GetWindowSummary('Shell_TrayWnd')
         Write-Host ("  Preset {0}: State={1} Tap={2} SafeMode={3} Tier={4} GPU={5:F3}ms Rev={6} | {7}" -f `
-            $p, $st.ActiveState, $st.TapAttached, $st.SafeModeActive, $st.ActiveRenderTier, $st.LastRenderGpuMs, $st.AppliedRevision, $winSummary)
+            $entry.Label, $st.ActiveState, $st.TapAttached, $st.SafeModeActive, $st.ActiveRenderTier, $st.LastRenderGpuMs, $st.AppliedRevision, $winSummary)
 
         if ($st.TapAttached -eq 0 -or $st.SafeModeActive -ne 0) {
-            throw "Preset $p failed health check (TapAttached=$($st.TapAttached), SafeMode=$($st.SafeModeActive))"
+            throw "Preset $($entry.Label) failed health check (TapAttached=$($st.TapAttached), SafeMode=$($st.SafeModeActive))"
         }
-        if ($screenshotPresets.ContainsKey($p)) {
-            $pngPath = Join-Path $ScreenshotDir $screenshotPresets[$p]
+        if (-not [string]::IsNullOrEmpty($entry.File)) {
+            $pngPath = Join-Path $ScreenshotDir $entry.File
             [LiveSoakNative]::CaptureTaskbarStrip($pngPath, $edge, 160)
         }
     }
@@ -640,9 +659,9 @@ try {
     # Floating layout checks (bypassing MaximizedWindow -> Docked override so Islands, Pill, Circles render live)
     Write-Host "Testing floating non-docked layouts (MaximizedWindow override temporarily cleared)..."
     $floatingChecks = @(
-        @{ Preset = 0; File = '01b_islands_live.png'; Label = 'Islands (iOS 26)' },
-        @{ Preset = 3; File = '03b_pill_live.png'; Label = 'ChromebookPill' },
-        @{ Preset = 5; File = '04b_circles_live.png'; Label = 'IndividualElements (Circles)' }
+        @{ Preset = [uint32]0x03000000; File = '01b_islands_live.png'; Label = 'Islands (Liquid Glass)' },
+        @{ Preset = [uint32]0x03000002; File = '02b_pill_live.png';    Label = 'ChromebookPill' },
+        @{ Preset = [uint32]0x03000004; File = '04b_circles_live.png'; Label = 'IndividualElements (Circles)' }
     )
     foreach ($fc in $floatingChecks) {
         [LiveSoakNative]::ApplyPreset([uint32]$fc.Preset)
@@ -666,7 +685,7 @@ try {
         if ($fst.ActiveRenderTier -eq 3 -and $fst.LastRenderGpuMs -ge 2.0) {
             throw ("Invariant L2 failed for '{0}': GPU time {1:F3}ms >= 2.0ms" -f $fc.Label, $fst.LastRenderGpuMs)
         }
-        if ($fc.Preset -eq 0) {
+        if (($fc.Preset -band 0xFF) -eq 0) {
             $hx = -1; $hy = -1
             [LiveSoakNative]::ValidateIslandsGapAndHover($shotPath, [ref]$hx, [ref]$hy)
             if ($hx -gt 0 -and $hy -gt 0) {
@@ -690,11 +709,20 @@ try {
 
     # Rapid-switch stress burst (16 preset transitions at ~100ms cadence)
     Write-Host "Running 16-switch rapid preset burst..."
+    $burstCodes = @(
+        [uint32]0x03000000,
+        [uint32]0x03006400,
+        [uint32]0x03000002,
+        [uint32]0x03000003,
+        [uint32]0x03000004,
+        [uint32]0x03000005,
+        [uint32]0x03000006
+    )
     for ($burst = 0; $burst -lt 16; $burst++) {
-        [LiveSoakNative]::ApplyPreset([uint32]($burst % 8))
+        [LiveSoakNative]::ApplyPreset($burstCodes[$burst % $burstCodes.Count])
         Start-Sleep -Milliseconds 100
     }
-    [LiveSoakNative]::ApplyPreset([uint32]0)
+    [LiveSoakNative]::ApplyPreset([uint32]0x03000000)
     [LiveSoakNative]::DisableMaximizedOverride()
     Start-Sleep -Milliseconds 600
     $postBurst = [LiveSoakNative]::GetStatus()
@@ -775,11 +803,12 @@ try {
     [LiveSoakNative]::ResetTaskbar()
     Start-Sleep -Milliseconds 1000
     $postResetRgn = [LiveSoakNative]::QueryWindowRgnType('Shell_TrayWnd')
+    $postResetUnclipped = [LiveSoakNative]::IsWindowUnclipped('Shell_TrayWnd')
     $postResetSummary = [LiveSoakNative]::GetWindowSummary('Shell_TrayWnd')
     Write-Host ("Post-ResetTaskbar Shell_TrayWnd: {0}" -f $postResetSummary)
     $postResetPng = Join-Path $ScreenshotDir '07_post_reset.png'
     [LiveSoakNative]::CaptureTaskbarStrip($postResetPng, $edge, 160)
-    if ($postResetRgn -ne 0) {
+    if (-not $postResetUnclipped) {
         throw "ResetTaskbar did not restore stock unclipped Shell_TrayWnd region (rgnType=$postResetRgn)"
     }
 

@@ -76,13 +76,11 @@ ROUNDLY_RENDER_API RoundlyPreviewHandle __stdcall RoundlyPreview_Create(uint32_t
     }
 
     auto inst = std::make_unique<PreviewInstance>();
+    // InitializeComposition already loads the synthetic twilight backdrop and sets Preset 0.
     HRESULT hr = inst->renderer.InitializeComposition(widthPx, heightPx);
     if (FAILED(hr)) {
         return nullptr;
     }
-
-    // Always use the vivid multi-color synthetic backdrop for Settings preview so glass refraction stays legible.
-    inst->renderer.LoadSyntheticBackdrop();
 
     return inst.release();
 }
@@ -179,6 +177,17 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetScale(RoundlyPreviewHandl
     inst->scaleX = scaleX;
     inst->scaleY = scaleY;
     return apply_swapchain_scale(inst);
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetEdge(RoundlyPreviewHandle h, uint32_t edge) {
+    auto* inst = to_instance(h);
+    if (!inst || edge > static_cast<uint32_t>(roundly::TaskbarEdge::Bottom)) {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    inst->renderer.SetPreviewEdge(static_cast<roundly::TaskbarEdge>(edge));
+    return S_OK;
 }
 
 ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderFrame(RoundlyPreviewHandle h, float* outGpuMs) {

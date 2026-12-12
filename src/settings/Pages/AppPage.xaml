@@ -2,7 +2,8 @@
 <Page
     x:Class="Roundly.Settings.Pages.AppPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    NavigationCacheMode="Required">
 
     <ScrollViewer Padding="28,20,28,28" VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="16" MaxWidth="1040" HorizontalAlignment="Stretch">
@@ -115,7 +116,7 @@
                     <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
                         <TextBlock x:Name="AppVersionText" FontSize="15" FontWeight="SemiBold" />
                         <TextBlock x:Name="PackagingModeText" Style="{StaticResource CaptionMutedStyle}" />
-                        <TextBlock x:Uid="AppAboutLicense" Text="Open-source software under the MIT license." Style="{StaticResource CaptionMutedStyle}" />
+                        <TextBlock x:Uid="AppAboutLicense" Text="Free and open-source software under GNU GPL v3.0." Style="{StaticResource CaptionMutedStyle}" />
                     </StackPanel>
                 </Grid>
             </Border>

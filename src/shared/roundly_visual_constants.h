@@ -23,6 +23,15 @@ inline constexpr float kTextChromePadDips        = 1.0f;
 inline constexpr float kTextChromeMinInsetDips   = 2.0f;
 inline constexpr float kRimInnerExtentDips       = 1.25f;
 
+// Shared T1/T2 optical rim & hover specular caps (do NOT duplicate kPipIconClearanceDips here).
+inline constexpr float kT1HoverMaxOpacity        = 0.08f;
+inline constexpr float kT1RimMaxAlphaLiquid      = 0.44f;
+inline constexpr float kT1RimMaxAlphaCircles     = 0.32f;
+inline constexpr float kT1RimMaxAlphaChromeOs    = 0.16f;
+inline constexpr float kT1RimMaxAlphaIslands     = 0.10f;
+inline constexpr float kT1RimMaxAlphaFluent      = 0.13f;
+inline constexpr float kT1RimMaxAlphaSolid       = 0.08f;
+
 inline constexpr uint32_t kShapeFlagNoBleed  = 1u << 5;
 
 } // namespace roundly

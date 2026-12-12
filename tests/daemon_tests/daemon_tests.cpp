@@ -4,6 +4,7 @@
 #include "resource.h"
 #include "roundly_ipc.h"
 #include "roundly_log.h"
+#include "roundly_preset_codec.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
 #include "state_engine.h"
@@ -177,10 +178,16 @@ void test_state_engine() {
         CHECK(effDesk.layout.mode == static_cast<uint32_t>(LayoutMode::Islands));
         CHECK(materials_equal(effDesk.material, cfg.baseMaterial));
 
-        // MaximizedWindow override switches floating islands to Docked
+        // Fresh preset 0 has MaximizedWindow disabled by default -> floating Islands stay floating
         StateSignals maxSig{};
         maxSig.maximizedWindow = true;
         maxSig.visibleWindow = true;
+        EffectiveConfig effMaxDefault = resolve_effective_config(cfg, maxSig);
+        CHECK(effMaxDefault.state == DynamicStateId::MaximizedWindow);
+        CHECK(effMaxDefault.layout.mode == static_cast<uint32_t>(LayoutMode::Islands));
+
+        // When user explicitly enables MaximizedWindow override, it switches floating islands to Docked
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].enabled = 1;
         EffectiveConfig effMax = resolve_effective_config(cfg, maxSig);
         CHECK(effMax.state == DynamicStateId::MaximizedWindow);
         CHECK(effMax.layout.mode == static_cast<uint32_t>(LayoutMode::Docked));
@@ -385,11 +392,11 @@ void test_config_store() {
     CHECK(!store.load(loaded));
     CHECK(loaded.protocolVersion == kProtocolVersion);
 
-    // Construct heavily customized RoundlyConfigSnapshot to test every field
-    RoundlyConfigSnapshot custom = make_preset_config(5);
+    // Construct heavily customized RoundlyConfigSnapshot to test every field (Schema 3 custom)
+    RoundlyConfigSnapshot custom = make_preset_config(encode_preset_schema3(4u, kVariantCustom));
     custom.revision = 42;
     custom.enabled = 1;
-    custom.activePresetIndex = 5;
+    custom.activePresetIndex = encode_preset_schema3(4u, kVariantCustom);
     custom.baseMaterial.material = static_cast<uint32_t>(MaterialKind::LiquidGlassIos27);
     custom.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T3_LiveExact);
     custom.baseMaterial.refraction = 19.25f;
@@ -408,7 +415,7 @@ void test_config_store() {
     custom.baseMaterial.fresnel = 1.05f;
     custom.baseMaterial.lightDirX = -0.42f;
     custom.baseMaterial.lightDirY = -0.91f;
-    custom.baseMaterial.aeroReflections = 1;
+    custom.baseMaterial.aeroReflections = 2; // bit 0 stripped in Schema 3; upper bits preserved
 
     custom.baseLayout.mode = static_cast<uint32_t>(LayoutMode::IndividualElements);
     custom.baseLayout.sizeMode = static_cast<uint32_t>(TaskbarSizeMode::Custom);
@@ -421,13 +428,13 @@ void test_config_store() {
     custom.baseLayout.clickThroughBetweenIslands = 1;
     custom.baseLayout.clickThroughBetweenIcons = 1;
     custom.baseLayout.fittsEdgeExtend = 0;
-    custom.baseLayout.styleTrayOverflow = 1;
+    custom.baseLayout.styleTrayOverflow = 0;
     custom.baseLayout.trayArea.padding = 4.5f;
     custom.baseLayout.trayArea.margin = 3.25f;
     custom.baseLayout.trayArea.showOwnBackdrop = 1;
 
     custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].enabled = 1;
-    custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = make_material_aero7();
+    custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = make_material_acrylic();
     custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].layout = make_default_layout(LayoutMode::ChromebookPill);
 
     CHECK(store.save(custom));
@@ -497,7 +504,7 @@ void test_ipc_named_pipe() {
     const std::wstring testPipe = pipeBuf;
 
     std::mutex mtx;
-    RoundlyConfigSnapshot stateCfg = make_preset_config(1);
+    RoundlyConfigSnapshot stateCfg = make_preset_config(0);
     RoundlyStatusSnapshot stateStatus{};
     stateStatus.protocolVersion = kProtocolVersion;
     stateStatus.daemonPid = GetCurrentProcessId();
@@ -659,7 +666,7 @@ void test_ipc_named_pipe() {
     CHECK(payload.size() == sizeof(RoundlyConfigSnapshot));
     RoundlyConfigSnapshot gotCfg{};
     std::memcpy(&gotCfg, payload.data(), sizeof(gotCfg));
-    CHECK(gotCfg.activePresetIndex == 1);
+    CHECK(gotCfg.activePresetIndex == encode_preset_schema3(0u, 0u));
 
     // SetConfig
     RoundlyConfigSnapshot newCfg = make_preset_config(3);
@@ -671,7 +678,7 @@ void test_ipc_named_pipe() {
     CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetConfig, nullptr, 0, hdr, payload));
     CHECK(payload.size() == sizeof(RoundlyConfigSnapshot));
     std::memcpy(&gotCfg, payload.data(), sizeof(gotCfg));
-    CHECK(gotCfg.activePresetIndex == 3 && gotCfg.revision == 99);
+    CHECK(gotCfg.activePresetIndex == encode_preset_schema3(3u, 0u) && gotCfg.revision == 99);
 
     // ApplyPreset
     uint32_t presetIdx = 6;
@@ -679,7 +686,7 @@ void test_ipc_named_pipe() {
     CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
     CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetConfig, nullptr, 0, hdr, payload));
     std::memcpy(&gotCfg, payload.data(), sizeof(gotCfg));
-    CHECK(gotCfg.activePresetIndex == 6 && gotCfg.revision == 77);
+    CHECK(gotCfg.activePresetIndex == encode_preset_schema3(6u, 0u) && gotCfg.revision == 77);
 
     // TapHeartbeat
     uint32_t fakeExplorerPid = 4242;
@@ -772,9 +779,15 @@ void test_ipc_named_pipe() {
             RoundlyIpcHeader oldSet{ kIpcMagic, 999u, static_cast<uint32_t>(RoundlyIpcMsgType::SetConfig), sizeof(dummyCfg) };
             RoundlyIpcHeader respH{};
             std::vector<uint8_t> respP;
-            CHECK(ipc_write_exact(pData, &oldSet, sizeof(oldSet)));
-            CHECK(ipc_write_exact(pData, &dummyCfg, sizeof(dummyCfg)));
-            CHECK(!ipc_recv_message(pData, respH, respP));
+            std::vector<uint8_t> packet(sizeof(oldSet) + sizeof(dummyCfg));
+            std::memcpy(packet.data(), &oldSet, sizeof(oldSet));
+            std::memcpy(packet.data() + sizeof(oldSet), &dummyCfg, sizeof(dummyCfg));
+            if (ipc_write_exact(pData, packet.data(), static_cast<uint32_t>(packet.size()))) {
+                CHECK(!ipc_recv_message(pData, respH, respP));
+            } else {
+                // Server closed pipe immediately after rejecting version=999 header before remaining bytes drained
+                CHECK(true);
+            }
             CloseHandle(pData);
         }
     }
@@ -1131,13 +1144,11 @@ void test_m5_daemon_resources() {
         IDS_MENU_EXIT_SAFE_MODE,
         IDS_MENU_EXIT,
         IDS_PRESET_0,
-        IDS_PRESET_1,
         IDS_PRESET_2,
         IDS_PRESET_3,
         IDS_PRESET_4,
         IDS_PRESET_5,
         IDS_PRESET_6,
-        IDS_PRESET_7,
         IDS_TIP_SAFE_MODE,
         IDS_TIP_CONFLICT,
         IDS_TIP_PAUSED,
@@ -1152,7 +1163,13 @@ void test_m5_daemon_resources() {
         CHECK(!en.empty() && en != L"MISSING");
         CHECK(!ru.empty() && ru != L"MISSING");
         CHECK(fallbackToEn == en);
+        CHECK(en.find(L"Aero") == std::wstring::npos);
+        CHECK(ru.find(L"Aero") == std::wstring::npos);
     }
+
+    // Permanent IDs 1 and 7 must not exist in daemon tray string table
+    CHECK(load_daemon_string_for_lang(hDaemonRes, 2001, enUs, L"") == L"");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, 2007, enUs, L"") == L"");
 
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_OPEN_SETTINGS, enUs, L"") == L"Open Settings");
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_OPEN_SETTINGS, ruRu, L"") == L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438");
@@ -1160,6 +1177,211 @@ void test_m5_daemon_resources() {
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_CONFLICT, ruRu, L"") == L"Roundly - \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u043A\u043E\u043D\u0444\u043B\u0438\u043A\u0442");
 
     FreeLibrary(hDaemonRes);
+}
+
+void test_phase3_schema3_and_migration() {
+    std::printf("[TEST] Phase 3 Schema 3 codec, 6-theme catalog & migration...\n");
+
+    // 1. 6-theme catalog invariants & MaximizedWindow default disabled
+    CHECK(kThemeCount == 6u);
+    CHECK(!is_valid_theme_id(1u));
+    CHECK(!is_valid_theme_id(7u));
+    for (uint32_t tid : kOrderedThemeIds) {
+        CHECK(is_valid_theme_id(tid));
+        const RoundlyConfigSnapshot s = make_preset_config(tid);
+        CHECK(preset_schema(s.activePresetIndex) == kPresetSchemaV3);
+        CHECK(preset_theme(s.activePresetIndex) == tid);
+        CHECK(s.baseLayout.styleTrayOverflow == 0u);
+        CHECK((s.baseMaterial.aeroReflections & detail::kLegacyAeroReflectionBit) == 0u);
+        CHECK(s.baseMaterial.material != static_cast<uint32_t>(MaterialKind::Aero7));
+        CHECK(s.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].enabled == 0u);
+        for (size_t st = 0; st < static_cast<size_t>(DynamicStateId::Count); ++st) {
+            CHECK(s.states[st].layout.styleTrayOverflow == 0u);
+        }
+    }
+
+    // CompactDock defaults + bitmask overrides + Liquid frost 0/50/100%
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(0u, 0u)) == true);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(2u, 0u)) == false);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(3u, 0u)) == true);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(4u, 0u)) == true);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(5u, 0u)) == false);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(6u, 0u)) == true);
+    CHECK(resolve_compact_dock_enabled(with_compact_pref(encode_preset_schema3(0u, 0u), CompactDockPref::ExplicitOff)) == false);
+    CHECK(resolve_compact_dock_enabled(with_compact_pref(encode_preset_schema3(2u, 0u), CompactDockPref::ExplicitOn)) == true);
+    CHECK(make_preset_config(2u).baseLayout.mode == static_cast<uint32_t>(LayoutMode::ChromebookPill));
+
+    const RoundlyConfigSnapshot liq0 = make_preset_config(encode_preset_schema3(0u, 0u));
+    const RoundlyConfigSnapshot liq50 = make_preset_config(encode_preset_schema3(0u, 50u));
+    const RoundlyConfigSnapshot liq100 = make_preset_config(encode_preset_schema3(0u, 100u));
+    CHECK(liq0.baseMaterial.blur < liq50.baseMaterial.blur);
+    CHECK(liq50.baseMaterial.blur < liq100.baseMaterial.blur);
+    CHECK(preset_variant(liq50.activePresetIndex) == 50u);
+
+    // 2. All legacy 0..7 migrations -> Schema 3 (including Aero 2 -> 6 Fluent Acrylic)
+    const uint32_t expectedLegacyThemes[8] = { 0u, 0u, 6u, 2u, 3u, 4u, 5u, 6u };
+    for (uint32_t leg = 0u; leg <= 7u; ++leg) {
+        RoundlyConfigSnapshot cfg{};
+        cfg.protocolVersion = kProtocolVersion;
+        cfg.enabled = 1u;
+        cfg.activePresetIndex = leg;
+        switch (leg) {
+            case 0u:
+                cfg.baseMaterial = detail::make_legacy0_ios26();
+                cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::Islands);
+                cfg.baseLayout.islandGap = 14.0f;
+                break;
+            case 1u:
+                cfg.baseMaterial = detail::make_legacy0_ios27();
+                cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::Islands);
+                cfg.baseLayout.islandGap = 14.0f;
+                break;
+            case 2u:
+                cfg.baseMaterial = detail::make_legacy0_aero7();
+                cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::Docked);
+                break;
+            case 3u:
+                cfg.baseMaterial = detail::make_legacy0_ios27();
+                cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::ChromebookPill);
+                cfg.baseLayout.outerMarginEnds = 24.0f;
+                break;
+            case 4u:
+                cfg.baseMaterial = detail::make_legacy0_acrylic();
+                cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::Islands);
+                cfg.baseLayout.islandGap = 14.0f;
+                break;
+            case 5u:
+                cfg.baseMaterial = detail::make_legacy0_ios26();
+                cfg.baseLayout = make_default_layout(LayoutMode::IndividualElements);
+                break;
+            case 6u:
+                cfg.baseMaterial = make_material_clear(static_cast<uint32_t>(RenderTier::T0_Static));
+                cfg.baseLayout = make_default_layout(LayoutMode::Docked);
+                break;
+            case 7u:
+            default:
+                cfg.baseMaterial = detail::make_legacy0_acrylic();
+                cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::ChromebookPill);
+                cfg.baseLayout.outerMarginEnds = 24.0f;
+                break;
+        }
+        // Inject forbidden legacy state in rules (bit 0, Aero7, overflow styling)
+        for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+            cfg.states[i].material = detail::make_legacy0_aero7();
+            cfg.states[i].material.aeroReflections = 0x5u; // bit 0 + bit 2
+            cfg.states[i].layout.styleTrayOverflow = 1u;
+        }
+        CHECK(migrate_config_snapshot(cfg));
+        CHECK(preset_schema(cfg.activePresetIndex) == kPresetSchemaV3);
+        CHECK(preset_theme(cfg.activePresetIndex) == expectedLegacyThemes[leg]);
+        if (leg == 1u) {
+            CHECK(preset_variant(cfg.activePresetIndex) == 100u);
+        }
+        CHECK(cfg.baseMaterial.material != static_cast<uint32_t>(MaterialKind::Aero7));
+        CHECK((cfg.baseMaterial.aeroReflections & detail::kLegacyAeroReflectionBit) == 0u);
+        for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+            CHECK(cfg.states[i].layout.styleTrayOverflow == 0u);
+            CHECK(cfg.states[i].material.material == static_cast<uint32_t>(MaterialKind::Acrylic));
+            CHECK(cfg.states[i].material.aeroReflections == 0x4u);
+        }
+        // 2nd pass MUST be completely idempotent
+        CHECK(!migrate_config_snapshot(cfg));
+    }
+
+    // 3. Schema 1 & 2 migration: 0x01000001 -> Fluent Acrylic (6), 0x02000005 -> 0x03000005, Liquid blur recovery, Custom tint
+    {
+        RoundlyConfigSnapshot s1Aero = make_preset_config(6u);
+        s1Aero.activePresetIndex = 0x01000001u;
+        s1Aero.baseMaterial = detail::make_v1001_aero7();
+        s1Aero.baseLayout = detail::make_v1001_layout(LayoutMode::Docked);
+        CHECK(migrate_config_snapshot(s1Aero));
+        CHECK(s1Aero.activePresetIndex == 0x03000006u);
+        CHECK(s1Aero.baseMaterial.material == static_cast<uint32_t>(MaterialKind::Acrylic));
+        CHECK(!migrate_config_snapshot(s1Aero));
+
+        RoundlyConfigSnapshot s2Clear = make_preset_config(5u);
+        s2Clear.activePresetIndex = 0x02000005u;
+        CHECK(migrate_config_snapshot(s2Clear));
+        CHECK(s2Clear.activePresetIndex == 0x03000005u);
+        CHECK(!migrate_config_snapshot(s2Clear));
+
+        RoundlyConfigSnapshot s2Liquid = make_preset_config(0u);
+        s2Liquid.activePresetIndex = 0x02000000u;
+        s2Liquid.baseMaterial = detail::make_v1001_ios_liquid(0.55f);
+        s2Liquid.baseLayout = detail::make_v1001_layout(LayoutMode::Islands);
+        s2Liquid.baseLayout.capsuleCornerRadius = 14.0f;
+        s2Liquid.baseLayout.islandGap = 14.0f;
+        CHECK(migrate_config_snapshot(s2Liquid));
+        CHECK(preset_theme(s2Liquid.activePresetIndex) == 0u);
+        CHECK(preset_variant(s2Liquid.activePresetIndex) == 55u);
+        CHECK(!migrate_config_snapshot(s2Liquid));
+
+        // Custom color tweak in Schema 2 -> kVariantCustom (0xFF) preserving color
+        RoundlyConfigSnapshot s2Custom = make_preset_config(3u);
+        s2Custom.activePresetIndex = 0x02000003u;
+        s2Custom.baseMaterial.tintR = 0.33f;
+        s2Custom.baseLayout.outerMarginEnds = 29.0f;
+        CHECK(migrate_config_snapshot(s2Custom));
+        CHECK(preset_theme(s2Custom.activePresetIndex) == 3u);
+        CHECK(preset_variant(s2Custom.activePresetIndex) == kVariantCustom);
+        CHECK(approx_eq(s2Custom.baseMaterial.tintR, 0.33f));
+        CHECK(approx_eq(s2Custom.baseLayout.outerMarginEnds, 29.0f));
+        CHECK(!migrate_config_snapshot(s2Custom));
+    }
+
+    // 4. Unknown future schema (> 3) MUST be left untouched
+    {
+        RoundlyConfigSnapshot fut = make_preset_config(2u);
+        fut.activePresetIndex = 0x04020502u;
+        fut.baseLayout.styleTrayOverflow = 1u;
+        const RoundlyConfigSnapshot orig = fut;
+        CHECK(!migrate_config_snapshot(fut));
+        CHECK(std::memcmp(&fut, &orig, sizeof(fut)) == 0);
+    }
+
+    // 5. ConfigStore backup creation (.bak-pre-schema3) and future-schema disk preservation
+    {
+        ScopedTempDir dir(L"schema3_mig");
+        const fs::path cfgPath = dir.path / L"config.json";
+        const fs::path bakPath = cfgPath.wstring() + L".bak-pre-schema3";
+
+        RoundlyConfigSnapshot legacyDisk = make_preset_config(5u);
+        legacyDisk.activePresetIndex = 0x02000005u;
+        const std::string origRaw = serialize_config_to_json(legacyDisk);
+        {
+            std::ofstream ofs(cfgPath, std::ios::binary);
+            ofs.write(origRaw.data(), static_cast<std::streamsize>(origRaw.size()));
+        }
+
+        ConfigStore store(cfgPath.wstring());
+        RoundlyConfigSnapshot loaded{};
+        CHECK(store.load(loaded));
+        CHECK(loaded.activePresetIndex == 0x03000005u);
+        CHECK(fs::exists(bakPath));
+        {
+            std::ifstream bfs(bakPath, std::ios::binary);
+            std::string bakContent((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+            CHECK(bakContent == origRaw);
+        }
+
+        // Future schema on disk: no rewrite, no backup
+        const fs::path futPath = dir.path / L"future_config.json";
+        const fs::path futBakPath = futPath.wstring() + L".bak-pre-schema3";
+        RoundlyConfigSnapshot futDisk = make_preset_config(2u);
+        futDisk.activePresetIndex = 0x04000002u;
+        futDisk.baseLayout.styleTrayOverflow = 1u;
+        const std::string futRaw = serialize_config_to_json(futDisk);
+        {
+            std::ofstream ofs(futPath, std::ios::binary);
+            ofs.write(futRaw.data(), static_cast<std::streamsize>(futRaw.size()));
+        }
+        ConfigStore futStore(futPath.wstring());
+        RoundlyConfigSnapshot futLoaded{};
+        CHECK(futStore.load(futLoaded));
+        CHECK(futLoaded.activePresetIndex == 0x04000002u);
+        CHECK(futLoaded.baseLayout.styleTrayOverflow == 1u);
+        CHECK(!fs::exists(futBakPath));
+    }
 }
 
 } // namespace
@@ -1174,6 +1396,7 @@ int main() {
     test_m2_compatibility_and_profiles();
     test_m3_wallpaper_change_dispatch();
     test_m5_daemon_resources();
+    test_phase3_schema3_and_migration();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

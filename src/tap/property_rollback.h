@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace roundly::tap {
@@ -73,12 +74,36 @@ public:
     // Rolls back every tracked property and child visual (LIFO) and clears the journal.
     RollbackStats rollback_all() noexcept;
 
+    // Separate Compact Dock operation journal: toggling Compact OFF unwinds ONLY Compact properties.
+    bool set_compact_property(
+        uint64_t rootHandle,
+        uint64_t elementHandle,
+        const std::wstring& propKey,
+        const PropertyValue& newValue) noexcept;
+    bool has_compact_property(uint64_t elementHandle, const std::wstring& propKey) const noexcept;
+    RollbackStats rollback_compact_element(uint64_t elementHandle) noexcept;
+    RollbackStats rollback_compact_root(
+        uint64_t rootHandle,
+        const std::unordered_set<uint64_t>* skipHandles = nullptr) noexcept;
+    RollbackStats rollback_compact_all() noexcept;
+    void forget_compact_element(uint64_t elementHandle) noexcept;
+    void forget_compact_root(uint64_t rootHandle) noexcept;
+    size_t tracked_compact_property_count() const noexcept;
+
     size_t tracked_property_count() const noexcept;
     size_t tracked_visual_count() const noexcept;
     bool has_property(uint64_t elementHandle, const std::wstring& propKey) const noexcept;
+    bool has_element(uint64_t elementHandle) const noexcept;
 
 private:
     struct PropEntry {
+        uint64_t elementHandle = 0;
+        std::wstring propKey;
+        PropertyValue originalValue;
+    };
+
+    struct CompactPropEntry {
+        uint64_t rootHandle = 0;
         uint64_t elementHandle = 0;
         std::wstring propKey;
         PropertyValue originalValue;
@@ -95,6 +120,8 @@ private:
     IPropertyRollbackBackend* m_backend = nullptr;
     std::vector<PropEntry> m_propLog;
     std::unordered_map<std::wstring, size_t> m_propIndex;
+    std::vector<CompactPropEntry> m_compactPropLog;
+    std::unordered_map<std::wstring, size_t> m_compactPropIndex;
     std::vector<VisualEntry> m_visualLog;
     std::unordered_map<uint64_t, size_t> m_visualIndex;
 };

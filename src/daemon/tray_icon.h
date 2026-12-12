@@ -61,7 +61,7 @@ public:
 private:
     enum CommandId : UINT {
         kCmdOpenSettings = 1001,
-        kCmdPresetBase   = 1100, // 1100..1107
+        kCmdPresetBase   = 1100, // kCmdPresetBase + themeId for themeId in {0, 2, 3, 4, 5, 6}
         kCmdToggleEnable = 1201,
         kCmdResetTaskbar = 1202,
         kCmdExitSafeMode = 1203,
@@ -77,6 +77,7 @@ private:
     HICON icon_ = nullptr;
     bool ownsIcon_ = false;
     bool added_ = false;
+    ULONGLONG lastOpenSettingsTickMs_ = 0;
     TrayCallbacks callbacks_{};
     TrayMenuState state_{};
 };

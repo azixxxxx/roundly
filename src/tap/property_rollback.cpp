@@ -120,6 +120,17 @@ void PropertyRollbackJournal::forget_element(uint64_t elementHandle) noexcept {
             newVisualLog.push_back(std::move(entry));
         }
         m_visualLog = std::move(newVisualLog);
+
+        // Compact Dock property log and rebuild index
+        std::vector<CompactPropEntry> newCompactLog;
+        newCompactLog.reserve(m_compactPropLog.size());
+        m_compactPropIndex.clear();
+        for (auto& entry : m_compactPropLog) {
+            if (entry.elementHandle == elementHandle) continue;
+            m_compactPropIndex.emplace(make_composite_key(entry.elementHandle, entry.propKey), newCompactLog.size());
+            newCompactLog.push_back(std::move(entry));
+        }
+        m_compactPropLog = std::move(newCompactLog);
     } catch (...) {
     }
 }
@@ -128,6 +139,7 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
     RollbackStats stats{};
     try {
         std::vector<PropEntry> propsToRestore;
+        std::vector<CompactPropEntry> compactToRestore;
         std::vector<VisualEntry> visualsToRestore;
         IPropertyRollbackBackend* backend = nullptr;
 
@@ -148,6 +160,19 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
             }
             m_propLog = std::move(keepProps);
 
+            std::vector<CompactPropEntry> keepCompact;
+            keepCompact.reserve(m_compactPropLog.size());
+            m_compactPropIndex.clear();
+            for (auto& entry : m_compactPropLog) {
+                if (entry.elementHandle == elementHandle) {
+                    compactToRestore.push_back(std::move(entry));
+                } else {
+                    m_compactPropIndex.emplace(make_composite_key(entry.elementHandle, entry.propKey), keepCompact.size());
+                    keepCompact.push_back(std::move(entry));
+                }
+            }
+            m_compactPropLog = std::move(keepCompact);
+
             std::vector<VisualEntry> keepVisuals;
             keepVisuals.reserve(m_visualLog.size());
             m_visualIndex.clear();
@@ -163,6 +188,22 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
         }
 
         if (!backend) return stats;
+
+        for (auto it = compactToRestore.rbegin(); it != compactToRestore.rend(); ++it) {
+            if (it->originalValue.isUnset) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) {
+                    ++stats.clearedValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            } else {
+                if (backend->set_value(it->elementHandle, it->propKey, it->originalValue)) {
+                    ++stats.restoredValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            }
+        }
 
         for (auto it = visualsToRestore.rbegin(); it != visualsToRestore.rend(); ++it) {
             if (backend->set_child_visual(it->elementHandle, it->originalVisual)) {
@@ -196,6 +237,7 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
 RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
     RollbackStats stats{};
     try {
+        std::vector<CompactPropEntry> compactProps;
         std::vector<PropEntry> props;
         std::vector<VisualEntry> visuals;
         IPropertyRollbackBackend* backend = nullptr;
@@ -203,6 +245,8 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             backend = m_backend;
+            compactProps.swap(m_compactPropLog);
+            m_compactPropIndex.clear();
             props.swap(m_propLog);
             m_propIndex.clear();
             visuals.swap(m_visualLog);
@@ -211,7 +255,24 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
 
         if (!backend) return stats;
 
-        // Restore child visuals first (LIFO)
+        // Restore Compact Dock transforms first (LIFO)
+        for (auto it = compactProps.rbegin(); it != compactProps.rend(); ++it) {
+            if (it->originalValue.isUnset) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) {
+                    ++stats.clearedValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            } else {
+                if (backend->set_value(it->elementHandle, it->propKey, it->originalValue)) {
+                    ++stats.restoredValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            }
+        }
+
+        // Restore child visuals (LIFO)
         for (auto it = visuals.rbegin(); it != visuals.rend(); ++it) {
             if (backend->set_child_visual(it->elementHandle, it->originalVisual)) {
                 ++stats.restoredVisuals;
@@ -242,6 +303,223 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
     return stats;
 }
 
+bool PropertyRollbackJournal::set_compact_property(
+    uint64_t rootHandle,
+    uint64_t elementHandle,
+    const std::wstring& propKey,
+    const PropertyValue& newValue) noexcept {
+    try {
+        if (rootHandle == 0 || elementHandle == 0 || propKey.empty()) {
+            return false;
+        }
+
+        const std::wstring key = make_composite_key(elementHandle, propKey);
+        IPropertyRollbackBackend* backend = nullptr;
+        bool needReadOrig = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            backend = m_backend;
+            if (!backend) return false;
+            needReadOrig = (m_compactPropIndex.find(key) == m_compactPropIndex.end());
+        }
+
+        if (needReadOrig) {
+            PropertyValue orig{};
+            if (!backend->read_local_value(elementHandle, propKey, orig)) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_compactPropIndex.find(key) == m_compactPropIndex.end()) {
+                m_compactPropIndex.emplace(key, m_compactPropLog.size());
+                m_compactPropLog.push_back(CompactPropEntry{ rootHandle, elementHandle, propKey, std::move(orig) });
+            }
+        }
+
+        if (newValue.isUnset) {
+            return backend->clear_value(elementHandle, propKey);
+        }
+        return backend->set_value(elementHandle, propKey, newValue);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool PropertyRollbackJournal::has_compact_property(uint64_t elementHandle, const std::wstring& propKey) const noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_compactPropIndex.find(make_composite_key(elementHandle, propKey)) != m_compactPropIndex.end();
+    } catch (...) {
+        return false;
+    }
+}
+
+RollbackStats PropertyRollbackJournal::rollback_compact_element(uint64_t elementHandle) noexcept {
+    RollbackStats stats{};
+    try {
+        if (elementHandle == 0) return stats;
+        std::vector<CompactPropEntry> toRestore;
+        IPropertyRollbackBackend* backend = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            backend = m_backend;
+            std::vector<CompactPropEntry> keep;
+            keep.reserve(m_compactPropLog.size());
+            m_compactPropIndex.clear();
+            for (auto& entry : m_compactPropLog) {
+                if (entry.elementHandle == elementHandle) {
+                    toRestore.push_back(std::move(entry));
+                } else {
+                    m_compactPropIndex.emplace(make_composite_key(entry.elementHandle, entry.propKey), keep.size());
+                    keep.push_back(std::move(entry));
+                }
+            }
+            m_compactPropLog = std::move(keep);
+        }
+
+        if (!backend) return stats;
+        for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+            if (it->originalValue.isUnset) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) {
+                    ++stats.clearedValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            } else {
+                if (backend->set_value(it->elementHandle, it->propKey, it->originalValue)) {
+                    ++stats.restoredValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            }
+        }
+    } catch (...) {
+        ++stats.failedOps;
+    }
+    return stats;
+}
+
+RollbackStats PropertyRollbackJournal::rollback_compact_root(
+    uint64_t rootHandle,
+    const std::unordered_set<uint64_t>* skipHandles) noexcept {
+    RollbackStats stats{};
+    try {
+        std::vector<CompactPropEntry> toRestore;
+        IPropertyRollbackBackend* backend = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            backend = m_backend;
+            std::vector<CompactPropEntry> keep;
+            keep.reserve(m_compactPropLog.size());
+            m_compactPropIndex.clear();
+            for (auto& entry : m_compactPropLog) {
+                if (entry.rootHandle == rootHandle) {
+                    if (skipHandles && skipHandles->count(entry.elementHandle) > 0) {
+                        // Drop journal ownership for confirmed foreign-clobbered handles without overwriting them
+                        continue;
+                    }
+                    toRestore.push_back(std::move(entry));
+                } else {
+                    m_compactPropIndex.emplace(make_composite_key(entry.elementHandle, entry.propKey), keep.size());
+                    keep.push_back(std::move(entry));
+                }
+            }
+            m_compactPropLog = std::move(keep);
+        }
+
+        if (!backend) return stats;
+        for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+            if (it->originalValue.isUnset) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) {
+                    ++stats.clearedValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            } else {
+                if (backend->set_value(it->elementHandle, it->propKey, it->originalValue)) {
+                    ++stats.restoredValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            }
+        }
+    } catch (...) {
+        ++stats.failedOps;
+    }
+    return stats;
+}
+
+RollbackStats PropertyRollbackJournal::rollback_compact_all() noexcept {
+    RollbackStats stats{};
+    try {
+        std::vector<CompactPropEntry> toRestore;
+        IPropertyRollbackBackend* backend = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            backend = m_backend;
+            toRestore.swap(m_compactPropLog);
+            m_compactPropIndex.clear();
+        }
+
+        if (!backend) return stats;
+        for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+            if (it->originalValue.isUnset) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) {
+                    ++stats.clearedValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            } else {
+                if (backend->set_value(it->elementHandle, it->propKey, it->originalValue)) {
+                    ++stats.restoredValues;
+                } else {
+                    ++stats.failedOps;
+                }
+            }
+        }
+    } catch (...) {
+        ++stats.failedOps;
+    }
+    return stats;
+}
+
+void PropertyRollbackJournal::forget_compact_element(uint64_t elementHandle) noexcept {
+    try {
+        if (elementHandle == 0) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<CompactPropEntry> keep;
+        keep.reserve(m_compactPropLog.size());
+        m_compactPropIndex.clear();
+        for (auto& entry : m_compactPropLog) {
+            if (entry.elementHandle == elementHandle) continue;
+            m_compactPropIndex.emplace(make_composite_key(entry.elementHandle, entry.propKey), keep.size());
+            keep.push_back(std::move(entry));
+        }
+        m_compactPropLog = std::move(keep);
+    } catch (...) {
+    }
+}
+
+void PropertyRollbackJournal::forget_compact_root(uint64_t rootHandle) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<CompactPropEntry> keep;
+        keep.reserve(m_compactPropLog.size());
+        m_compactPropIndex.clear();
+        for (auto& entry : m_compactPropLog) {
+            if (entry.rootHandle == rootHandle) continue;
+            m_compactPropIndex.emplace(make_composite_key(entry.elementHandle, entry.propKey), keep.size());
+            keep.push_back(std::move(entry));
+        }
+        m_compactPropLog = std::move(keep);
+    } catch (...) {
+    }
+}
+
+size_t PropertyRollbackJournal::tracked_compact_property_count() const noexcept {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_compactPropLog.size();
+}
+
 size_t PropertyRollbackJournal::tracked_property_count() const noexcept {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_propLog.size();
@@ -259,6 +537,23 @@ bool PropertyRollbackJournal::has_property(uint64_t elementHandle, const std::ws
     } catch (...) {
         return false;
     }
+}
+
+bool PropertyRollbackJournal::has_element(uint64_t elementHandle) const noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& e : m_propLog) {
+            if (e.elementHandle == elementHandle) return true;
+        }
+        for (const auto& e : m_visualLog) {
+            if (e.elementHandle == elementHandle) return true;
+        }
+        for (const auto& e : m_compactPropLog) {
+            if (e.elementHandle == elementHandle) return true;
+        }
+    } catch (...) {
+    }
+    return false;
 }
 
 // ============================================================================

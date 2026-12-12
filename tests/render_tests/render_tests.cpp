@@ -1,4 +1,6 @@
 #include "roundly_render_api.h"
+#include "roundly_ipc.h"
+#include "roundly_preset_codec.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
 #include "glass_renderer.h"
@@ -6,6 +8,7 @@
 
 #include <Unknwn.h>
 #include <Windows.h>
+#include <d3dcompiler.h>
 #include <dxgi.h>
 
 #include <algorithm>
@@ -14,6 +17,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -224,7 +229,9 @@ bool test_shader_and_all_materials() {
                 mat = roundly::make_material_ios27();
                 break;
             case roundly::MaterialKind::Aero7:
-                mat = roundly::make_material_aero7();
+                // MaterialKind::Aero7 (8) maps cleanly to Acrylic fallback in HLSL without legacy factory helper
+                mat = roundly::make_material_acrylic();
+                mat.material = mk;
                 break;
         }
 
@@ -365,10 +372,10 @@ bool test_benchmark_24_sdf_2880x96() {
 
     if (g_allowWarp && isSoftware) {
         CHECK(kName, avgMs > 0.0, "avgGpuMs must be positive in --allow-warp software mode");
-        std::printf("[PASS] %s (avgGpuMs=%.4f ms, --allow-warp software mode)\n", kName, avgMs);
+        std::printf("[PASS] %s (avgGpuMs=%.4f ms, p95=%.4f ms, --allow-warp software mode)\n", kName, avgMs, p95Ms);
     } else {
-        CHECK(kName, avgMs > 0.0 && avgMs < 2.0, "avgGpuMs exceeded 2.0 ms budget");
-        std::printf("[PASS] %s (avgGpuMs=%.4f ms < 2.0 ms)\n", kName, avgMs);
+        CHECK(kName, avgMs > 0.0 && avgMs < 2.0 && p95Ms < 2.5, "avgGpuMs < 2.0 ms or p95 < 2.5 ms budget exceeded");
+        std::printf("[PASS] %s (avgGpuMs=%.4f ms < 2.0 ms, p95=%.4f ms < 2.5 ms)\n", kName, avgMs, p95Ms);
     }
     return true;
 }
@@ -402,15 +409,28 @@ bool test_preview_lifecycle() {
     CHECK(kName, SUCCEEDED(RoundlyPreview_SetScale(h, 0.5f, 0.5f)), "RoundlyPreview_SetScale(0.5, 0.5) failed");
     CHECK(kName, RoundlyPreview_SetScale(h, 0.0f, 1.0f) == E_INVALIDARG, "RoundlyPreview_SetScale(0, 1) must reject non-positive scale");
 
-    // Cycle through all 8 built-in presets, cursor updates, and rendering
-    for (uint32_t preset = 0; preset < 8; ++preset) {
+    // Cycle through all 6 permanent themes + Liquid 100%, all 4 edges, cursor updates, and rendering
+    const uint32_t previewCodes[] = {
+        roundly::encode_preset_schema3(0u, 0u),
+        roundly::encode_preset_schema3(0u, 100u),
+        roundly::encode_preset_schema3(2u, 0u),
+        roundly::encode_preset_schema3(3u, 0u),
+        roundly::encode_preset_schema3(4u, 0u),
+        roundly::encode_preset_schema3(5u, 0u),
+        roundly::encode_preset_schema3(6u, 0u)
+    };
+    for (uint32_t i = 0; i < std::size(previewCodes); ++i) {
+        const uint32_t preset = previewCodes[i];
         roundly::RoundlyConfigSnapshot cfg = roundly::make_preset_config(preset);
         CHECK(kName, SUCCEEDED(RoundlyPreview_UpdateConfig(h, &cfg)), "UpdateConfig failed");
-        CHECK(kName, SUCCEEDED(RoundlyPreview_UpdateCursor(h, 120.0f + preset * 80.0f, 32.0f)), "UpdateCursor failed");
+        CHECK(kName, SUCCEEDED(RoundlyPreview_SetEdge(h, i % 4u)), "SetEdge failed");
+        CHECK(kName, RoundlyPreview_SetEdge(h, 4u) == E_INVALIDARG, "SetEdge(4) must reject out-of-range edge");
+        CHECK(kName, SUCCEEDED(RoundlyPreview_UpdateCursor(h, 120.0f + i * 80.0f, 32.0f)), "UpdateCursor failed");
         float gpuMs = -1.0f;
         CHECK(kName, SUCCEEDED(RoundlyPreview_RenderFrame(h, &gpuMs)), "RenderFrame failed");
         CHECK(kName, gpuMs >= 0.0f, "gpuMs must be non-negative");
     }
+    CHECK(kName, SUCCEEDED(RoundlyPreview_SetEdge(h, static_cast<uint32_t>(roundly::TaskbarEdge::Bottom))), "Restore bottom edge failed");
 
     // Resize, set inverse scale, and render two consecutive frames (2nd collects DXGI query timing)
     CHECK(kName, SUCCEEDED(RoundlyPreview_Resize(h, 1280, 72)), "Resize failed");
@@ -424,7 +444,7 @@ bool test_preview_lifecycle() {
     // Verify BuildPreviewShapes draws realistic bottom strip (does not cover full canvas height)
     {
         std::vector<roundly::RoundlyShapeRect> dockedShapes;
-        roundly::RoundlyConfigSnapshot dockedCfg = roundly::make_preset_config(2);
+        roundly::RoundlyConfigSnapshot dockedCfg = roundly::make_preset_config(static_cast<uint32_t>(roundly::ThemeId::ClearMinimal));
         roundly::render::GlassRenderer::BuildPreviewShapes(dockedCfg, 1600, 420, dockedShapes);
         CHECK(kName, dockedShapes.size() == 1 && dockedShapes[0].y > 210.0f && dockedShapes[0].h < 150.0f, "Docked preview must sit as bottom strip");
 
@@ -441,7 +461,7 @@ bool test_preview_lifecycle() {
     winui3Mock->Release();
     uwpMock->Release();
 
-    std::printf("[PASS] %s (Create/Bind[WinUI3+UWP]/UpdateConfig[8 presets]/UpdateCursor/Resize/RenderFrame/Destroy)\n", kName);
+    std::printf("[PASS] %s (Create/Bind[WinUI3+UWP]/SetEdge[0..3]/UpdateConfig[6 themes+Liquid100]/Resize/RenderFrame/Destroy)\n", kName);
     return true;
 }
 
@@ -787,6 +807,380 @@ bool test_m4_auto_tier_and_startup_benchmark() {
     return true;
 }
 
+bool write_checker_bmp24(const std::wstring& path, uint32_t w, uint32_t h, uint32_t blockSize) {
+    if (w == 0 || h == 0 || blockSize == 0) return false;
+    const uint32_t rowStride = ((w * 3u) + 3u) & ~3u;
+    const uint64_t pixelBytes = static_cast<uint64_t>(rowStride) * h;
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + static_cast<DWORD>(pixelBytes);
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h);
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+
+    std::vector<uint8_t> row(rowStride, 0);
+    DWORD written = 0;
+    bool ok = (WriteFile(f, &bfh, sizeof(bfh), &written, nullptr) && written == sizeof(bfh)) &&
+              (WriteFile(f, &bih, sizeof(bih), &written, nullptr) && written == sizeof(bih));
+    for (uint32_t y = 0; y < h && ok; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t v = (((x / blockSize) + (y / blockSize)) & 1u) ? 240u : 15u;
+            row[x * 3 + 0] = v;
+            row[x * 3 + 1] = v;
+            row[x * 3 + 2] = v;
+        }
+        ok = (WriteFile(f, row.data(), rowStride, &written, nullptr) && written == rowStride);
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+double compute_luma_stddev(const std::vector<uint32_t>& bgra, uint32_t strideW, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    double sum = 0.0;
+    double sumSq = 0.0;
+    size_t count = 0;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint32_t px = bgra[static_cast<size_t>(y) * strideW + x];
+            const double b = static_cast<double>(px & 0xFFu);
+            const double g = static_cast<double>((px >> 8) & 0xFFu);
+            const double r = static_cast<double>((px >> 16) & 0xFFu);
+            const double l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            sum += l;
+            sumSq += l * l;
+            ++count;
+        }
+    }
+    if (count == 0) return 0.0;
+    const double mean = sum / static_cast<double>(count);
+    return std::sqrt(std::max(0.0, (sumSq / static_cast<double>(count)) - mean * mean));
+}
+
+// ============================================================================
+// Test 8: Phase 3 D3DReflect, T2 blurredSrv blur pyramid, Worker IPC, 4-edge Preview & 100-cycle Stress
+// ============================================================================
+bool test_phase3_t2_and_preview_gates() {
+    using namespace roundly::render;
+    const char* kName = "Phase3T2AndPreviewGates";
+
+    // 1. D3DReflect cbuffer size == 176 B and gBlurredBackdrop binding present
+    {
+        static_assert(sizeof(GlassParamsGpu) == 176, "GPU cbuffer size must stay 176 B");
+        const std::filesystem::path hlslPath =
+            std::filesystem::path(ROUNDLY_SOURCE_DIR) / L"src" / L"render" / L"shaders" / L"roundly_glass.hlsl";
+        winrt::com_ptr<ID3DBlob> psBlob;
+        winrt::com_ptr<ID3DBlob> errBlob;
+        HRESULT hr = D3DCompileFromFile(
+            hlslPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+            "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+            psBlob.put(), errBlob.put());
+        CHECK(kName, SUCCEEDED(hr) && psBlob != nullptr, "D3DCompileFromFile failed on roundly_glass.hlsl");
+
+        winrt::com_ptr<ID3D11ShaderReflection> refl;
+        CHECK(kName, SUCCEEDED(D3DReflect(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), __uuidof(ID3D11ShaderReflection), reinterpret_cast<void**>(refl.put()))),
+            "D3DReflect failed");
+        ID3D11ShaderReflectionConstantBuffer* cb = refl->GetConstantBufferByName("GlassParams");
+        CHECK(kName, cb != nullptr, "GlassParams cbuffer missing in HLSL");
+        D3D11_SHADER_BUFFER_DESC cbDesc{};
+        CHECK(kName, SUCCEEDED(cb->GetDesc(&cbDesc)), "GetDesc failed for GlassParams");
+        CHECK(kName, cbDesc.Size == 176u, "D3DReflect GlassParams size mismatch (expected 176 B)");
+
+        D3D11_SHADER_INPUT_BIND_DESC blurBind{};
+        CHECK(kName, SUCCEEDED(refl->GetResourceBindingDescByName("gBlurredBackdrop", &blurBind)),
+            "gBlurredBackdrop resource binding missing in HLSL");
+        CHECK(kName, blurBind.Type == D3D_SIT_TEXTURE && blurBind.BindPoint == 3u,
+            "gBlurredBackdrop must bind at t3");
+    }
+
+    // 2. Verify render_worker_main.cpp actually passes wp.blurredSrv.get() in worker path
+    {
+        const std::filesystem::path workerSrc =
+            std::filesystem::path(ROUNDLY_SOURCE_DIR) / L"src" / L"render" / L"render_worker_main.cpp";
+        std::ifstream ifs(workerSrc, std::ios::binary);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        size_t hits = 0;
+        size_t pos = 0;
+        while ((pos = txt.find("wp.blurredSrv.get()", pos)) != std::string::npos) {
+            ++hits;
+            pos += 19;
+        }
+        CHECK(kName, hits >= 2u, "render_worker_main.cpp must forward wp.blurredSrv.get() in both T2 and fallback paths");
+    }
+
+    // 3. Monotonic high-freq checkerboard contrast attenuation across blur 0 / 3.5 / 7.5 / 16 with blurredSrv,
+    //    plus T1 <-> T2 round-trip with unchanged geometry & solid fallback check
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tempDir);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring checkerPath = std::wstring(tempDir) + L"roundly_p3_checker_" + std::to_wstring(GetCurrentProcessId()) + L".bmp";
+        struct UnlinkGuard {
+            std::wstring p;
+            ~UnlinkGuard() { DeleteFileW(p.c_str()); }
+        } guard{ checkerPath };
+        CHECK(kName, write_checker_bmp24(checkerPath, 512u, 144u, 8u), "write_checker_bmp24 failed");
+
+        GlassRenderer r;
+        constexpr uint32_t W = 512u;
+        constexpr uint32_t H = 96u;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(W, H, false)), "InitializeOffscreen failed");
+
+        const RECT monRc{ 0, 0, 512, 144 };
+        BakedWallpaper baked{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::LoadStripFromImageFile(
+            r.Device(), checkerPath, DWPOS_FILL, RGB(0, 0, 0), monRc, roundly::TaskbarEdge::Bottom, W, H, 48u, baked)),
+            "LoadStripFromImageFile failed on checker BMP");
+        CHECK(kName, baked.srv != nullptr && baked.blurredSrv != nullptr && baked.blurredVramBytes > 0u,
+            "Checker baked wallpaper missing blurredSrv mip pyramid");
+
+        const roundly::RoundlyShapeRect box[1] = { { 16.0f, 8.0f, 480.0f, 80.0f, 12.0f, 2.0f, 1, 0 } };
+        r.SetShapes(box, 1);
+        r.SetCursor(-1000.0f, -1000.0f);
+
+        auto measure_at_blur = [&](float blurPx, ID3D11ShaderResourceView* optBlurSrv) -> double {
+            roundly::GlassMaterialParams mat = roundly::make_material_acrylic();
+            mat.refraction = 0.0f;
+            mat.edgeWidth = 0.0f;
+            mat.dispersion = 0.0f;
+            mat.saturation = 1.0f;
+            mat.tintOpacity = 0.0f;
+            mat.rimDarkening = 0.0f;
+            mat.specularIntensity = 0.0f;
+            mat.fresnel = 0.0f;
+            mat.blur = blurPx;
+            r.SetCustomBackdrop(baked.srv.get(), baked.stripUvInTexture, baked.backgroundColor, baked.isTiled, optBlurSrv);
+            r.SetMaterial(mat);
+            if (FAILED(r.RenderFrame(nullptr, false))) return -1.0;
+            std::vector<uint32_t> px;
+            uint32_t rw = 0, rh = 0;
+            if (FAILED(r.ReadbackPixels(px, rw, rh)) || rw != W || rh != H) return -1.0;
+            return compute_luma_stddev(px, W, 64u, 24u, 448u, 72u);
+        };
+
+        const double sd0 = measure_at_blur(0.0f, baked.blurredSrv.get());
+        const double sd35 = measure_at_blur(3.5f, baked.blurredSrv.get());
+        const double sd75 = measure_at_blur(7.5f, baked.blurredSrv.get());
+        const double sd16 = measure_at_blur(16.0f, baked.blurredSrv.get());
+        const double sd75NoPyramid = measure_at_blur(7.5f, nullptr);
+
+        std::printf("[INFO] %s: blur stddev sharp=%.2f, 3.5=%.2f, 7.5=%.2f, 16=%.2f, 7.5(noBlurSrv)=%.2f\n",
+            kName, sd0, sd35, sd75, sd16, sd75NoPyramid);
+        CHECK(kName, sd0 > 60.0, "Sharp checker contrast too low at blur=0");
+        CHECK(kName, sd0 > sd35 && sd35 > sd75 && sd75 > sd16,
+            "Contrast attenuation across blur 0 / 3.5 / 7.5 / 16 with blurredSrv is not strictly monotonic");
+        CHECK(kName, sd75 < sd75NoPyramid,
+            "With wp.blurredSrv bound, blur=7.5 must attenuate high-freq checkerboard stronger than nullptr 9-tap fallback");
+
+        // T1 <-> T2 transition with unchanged geometry: ClearTransparent (T1) -> SetCustomBackdrop+Render (T2) -> T1 -> T2
+        CHECK(kName, SUCCEEDED(r.ClearTransparent(false)), "T1 ClearTransparent failed");
+        std::vector<uint32_t> t1Px;
+        uint32_t t1W = 0, t1H = 0;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(t1Px, t1W, t1H)), "T1 Readback failed");
+        CHECK(kName, (t1Px[48u * W + 256u] >> 24) == 0u, "T1 ClearTransparent must clear interior alpha to 0");
+
+        const double sdBackT2 = measure_at_blur(7.5f, baked.blurredSrv.get());
+        CHECK(kName, sdBackT2 > 0.0 && near_eq(static_cast<float>(sdBackT2), static_cast<float>(sd75), 0.1f),
+            "Switching T1 -> T2 with unchanged geometry must restore exact T2 output");
+
+        // Solid color fallback backdrop verification
+        BakedWallpaper solidWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(40, 120, 200), 1920u, 1080u, solidWp)),
+            "CreateSolidBackdrop failed");
+        CHECK(kName, solidWp.isSolidFallback && solidWp.srv != nullptr, "Solid fallback invariant violated");
+
+        // Live wallpaper vs static vs solid auto-tier policy verification
+        AutoTierInput autoStatic{};
+        autoStatic.preferredTier = roundly::RenderTier::Auto;
+        autoStatic.liveWallpaperDetected = false;
+        autoStatic.hasStaticWallpaperImage = true;
+        autoStatic.startupBenchAvgMs = 0.5;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(autoStatic) == roundly::RenderTier::T2_BakedExact,
+            "Auto tier on static fast GPU must choose T2_BakedExact");
+
+        AutoTierInput autoLive = autoStatic;
+        autoLive.liveWallpaperDetected = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(autoLive) == roundly::RenderTier::T1_CompositionLive,
+            "Live wallpaper (liveWp=1) must route Auto tier to T1_CompositionLive");
+
+        AutoTierInput autoSolid = autoStatic;
+        autoSolid.hasStaticWallpaperImage = false;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(autoSolid) == roundly::RenderTier::T1_CompositionLive,
+            "Missing static wallpaper under Auto must safely fall back to T1_CompositionLive");
+    }
+
+    // 4. Isolated roundly_render.exe --pipe T2 worker smoke check (NO live desktop/explorer touch)
+    if (GetFileAttributesW(ROUNDLY_RENDER_EXE_PATH) != INVALID_FILE_ATTRIBUTES) {
+        const std::wstring isoPipe =
+            L"\\\\.\\pipe\\RoundlyRenderP3Test_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        std::wstring cmdLine = std::wstring(L"\"") + ROUNDLY_RENDER_EXE_PATH + L"\" --pipe \"" + isoPipe + L"\" --tier t2 --monitor 0 --width 1200 --height 48";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back(L'\0');
+        CHECK(kName, CreateProcessW(ROUNDLY_RENDER_EXE_PATH, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != FALSE,
+            "Failed to launch isolated roundly_render.exe");
+
+        HANDLE hPipe = INVALID_HANDLE_VALUE;
+        std::printf("[INFO] %s: waiting for isolated roundly_render --pipe...\n", kName);
+        for (int attempt = 0; attempt < 1200; ++attempt) {
+            if (WaitNamedPipeW(isoPipe.c_str(), 25)) {
+                hPipe = CreateFileW(isoPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (hPipe != INVALID_HANDLE_VALUE) break;
+            }
+            if (WaitForSingleObject(pi.hProcess, 25) == WAIT_OBJECT_0) break;
+        }
+        const bool pipeConnected = (hPipe != INVALID_HANDLE_VALUE);
+        std::printf("[INFO] %s: pipeConnected=%d\n", kName, pipeConnected ? 1 : 0);
+        CHECK(kName, pipeConnected, "Isolated roundly_render.exe did not expose --pipe within 30s");
+        bool ipcOk = pipeConnected;
+        if (ipcOk) {
+            roundly::RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            const bool pingOk = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::Ping, nullptr, 0) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+            std::printf("[INFO] %s: pingOk=%d\n", kName, pingOk ? 1 : 0);
+            CHECK(kName, pingOk, "Isolated roundly_render Ping failed");
+
+            roundly::RoundlyConfigSnapshot cfg = roundly::make_preset_config(0u);
+            cfg.revision = 777u;
+            const bool setCfgOk = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg)) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+            std::printf("[INFO] %s: setCfgOk=%d\n", kName, setCfgOk ? 1 : 0);
+            CHECK(kName, setCfgOk, "Isolated roundly_render SetConfig failed");
+
+            roundly::RoundlyLayoutFrame frame{};
+            frame.protocolVersion = roundly::kProtocolVersion;
+            frame.edge = static_cast<uint32_t>(roundly::TaskbarEdge::Bottom);
+            frame.dpi = 96;
+            frame.widthPx = 1200;
+            frame.heightPx = 48;
+            frame.shapeCount = 3;
+            frame.shapes[0] = { 200.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1, 1 };
+            frame.shapes[1] = { 256.0f, 5.0f, 320.0f, 38.0f, 10.0f, 3.8f, 2, 1 };
+            frame.shapes[2] = { 760.0f, 5.0f, 180.0f, 38.0f, 10.0f, 3.8f, 3, 1 };
+            const bool layoutOk = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(frame)) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+            std::printf("[INFO] %s: layoutOk=%d\n", kName, layoutOk ? 1 : 0);
+            CHECK(kName, layoutOk, "Isolated roundly_render LayoutUpdate failed");
+
+            const bool statusRecvOk = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::GetStatus, nullptr, 0) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::GetStatus) &&
+                    payload.size() == sizeof(roundly::RoundlyStatusSnapshot);
+            std::printf("[INFO] %s: statusRecvOk=%d\n", kName, statusRecvOk ? 1 : 0);
+            CHECK(kName, statusRecvOk, "Isolated roundly_render GetStatus recv failed");
+            if (statusRecvOk) {
+                roundly::RoundlyStatusSnapshot st{};
+                std::memcpy(&st, payload.data(), sizeof(st));
+                ipcOk = (st.appliedRevision == 777u) &&
+                        (st.activeRenderTier == static_cast<uint32_t>(roundly::RenderTier::T2_BakedExact));
+            } else {
+                ipcOk = false;
+            }
+            CloseHandle(hPipe);
+        }
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CHECK(kName, ipcOk, "Isolated roundly_render.exe --pipe T2 worker verification failed");
+    }
+
+    // 5. BuildPreviewShapes across all 4 edges + Compact Dock (ChromeOS 50% stadium pill vs Fluent 9 DIP rounded-rect)
+    {
+        const roundly::RoundlyConfigSnapshot pillCompact = roundly::make_preset_config(
+            roundly::with_compact_pref(roundly::encode_preset_schema3(2u, 0u), roundly::CompactDockPref::ExplicitOn));
+        const roundly::RoundlyConfigSnapshot pillWide = roundly::make_preset_config(2u);
+        const roundly::RoundlyConfigSnapshot fluent = roundly::make_preset_config(6u);
+
+        const roundly::TaskbarEdge allEdges[4] = {
+            roundly::TaskbarEdge::Bottom, roundly::TaskbarEdge::Top, roundly::TaskbarEdge::Left, roundly::TaskbarEdge::Right
+        };
+        for (roundly::TaskbarEdge edge : allEdges) {
+            std::vector<roundly::RoundlyShapeRect> cShapes, wShapes, fShapes;
+            GlassRenderer::BuildPreviewShapes(pillCompact, 640, 220, cShapes, edge);
+            GlassRenderer::BuildPreviewShapes(pillWide, 640, 220, wShapes, edge);
+            GlassRenderer::BuildPreviewShapes(fluent, 640, 220, fShapes, edge);
+            CHECK(kName, cShapes.size() == 1 && wShapes.size() == 1 && fShapes.size() == 1, "Expected 1 capsule shape");
+
+            const bool vert = (edge == roundly::TaskbarEdge::Left || edge == roundly::TaskbarEdge::Right);
+            const float cMain = vert ? cShapes[0].h : cShapes[0].w;
+            const float wMain = vert ? wShapes[0].h : wShapes[0].w;
+            CHECK(kName, cMain < wMain, "Compact Dock capsule must be narrower than full-width Pill");
+
+            const float pillThick = std::min(cShapes[0].w, cShapes[0].h);
+            CHECK(kName, near_eq(cShapes[0].cornerRadius, pillThick * 0.5f, 0.25f), "ChromeOS Pill must keep 50% stadium corner radius");
+            CHECK(kName, fShapes[0].cornerRadius < pillThick * 0.45f, "Fluent Acrylic must keep 9 DIP rounded-rect corner radius");
+
+            if (edge == roundly::TaskbarEdge::Bottom) CHECK(kName, cShapes[0].y > 110.0f, "Bottom edge placement wrong");
+            if (edge == roundly::TaskbarEdge::Top)    CHECK(kName, cShapes[0].y < 40.0f, "Top edge placement wrong");
+            if (edge == roundly::TaskbarEdge::Left)   CHECK(kName, cShapes[0].x < 40.0f, "Left edge placement wrong");
+            if (edge == roundly::TaskbarEdge::Right)  CHECK(kName, cShapes[0].x > 500.0f, "Right edge placement wrong");
+        }
+
+        // Verify #33/#36 vertical preview compact fit at Settings preview size (780x212) on Left/Right edges
+        const roundly::RoundlyConfigSnapshot liquidCfg = roundly::make_preset_config(0u);
+        const roundly::RoundlyConfigSnapshot circlesCfg = roundly::make_preset_config(4u);
+        for (roundly::TaskbarEdge vertEdge : { roundly::TaskbarEdge::Left, roundly::TaskbarEdge::Right }) {
+            std::vector<roundly::RoundlyShapeRect> liqShapes, cirShapes;
+            GlassRenderer::BuildPreviewShapes(liquidCfg, 780, 212, liqShapes, vertEdge);
+            GlassRenderer::BuildPreviewShapes(circlesCfg, 780, 212, cirShapes, vertEdge);
+            CHECK(kName, liqShapes.size() == 3, "Vertical Liquid preview must emit 3 islands");
+            CHECK(kName, liqShapes[0].y >= 12.0f && (liqShapes[2].y + liqShapes[2].h) <= 200.0f,
+                  "Vertical Liquid preview islands must fit inside 212px height with margins");
+            CHECK(kName, liqShapes[1].y > (liqShapes[0].y + liqShapes[0].h) &&
+                         liqShapes[2].y > (liqShapes[1].y + liqShapes[1].h),
+                  "Vertical Liquid preview islands must keep clear gaps");
+            const float midY = 0.5f * (liqShapes[0].y + (liqShapes[2].y + liqShapes[2].h));
+            CHECK(kName, std::fabs(midY - 106.0f) <= 4.0f, "Vertical Liquid preview must be centered vertically");
+
+            // Circles compact mode uses 3 app icons on short vertical host (<360px) so total shapes stay bounded (1 Start + 3 Apps + 1 Tray)
+            CHECK(kName, cirShapes.size() == 5, "Vertical Circles compact preview must emit 5 shapes (Start + 3 Apps + Tray)");
+            CHECK(kName, cirShapes.front().y >= 12.0f && (cirShapes.back().y + cirShapes.back().h) <= 200.0f,
+                  "Vertical Circles preview must fit inside 212px height with margins");
+        }
+    }
+
+    // 6. 100-cycle preview lifecycle stress test (Create -> Bind -> SetScale -> SetEdge -> UpdateConfig -> RenderFrame -> Destroy)
+    {
+        auto* winuiMock = new MockSwapChainPanel<IMockSwapChainPanelNativeWinUI3>();
+        const roundly::RoundlyConfigSnapshot cfg0 = roundly::make_preset_config(0u);
+        const roundly::RoundlyConfigSnapshot cfg6 = roundly::make_preset_config(6u);
+        for (int cycle = 0; cycle < 100; ++cycle) {
+            RoundlyPreviewHandle h = RoundlyPreview_Create(320, 88);
+            CHECK(kName, h != nullptr, "100-cycle RoundlyPreview_Create failed");
+            CHECK(kName, SUCCEEDED(RoundlyPreview_BindSwapChainPanel(h, static_cast<IUnknown*>(winuiMock))), "100-cycle BindSwapChainPanel failed");
+            CHECK(kName, SUCCEEDED(RoundlyPreview_SetScale(h, 0.8f, 0.8f)), "100-cycle SetScale failed");
+            CHECK(kName, SUCCEEDED(RoundlyPreview_SetEdge(h, static_cast<uint32_t>(cycle % 4))), "100-cycle SetEdge failed");
+            const auto& activeCfg = (cycle & 1) ? cfg6 : cfg0;
+            CHECK(kName, SUCCEEDED(RoundlyPreview_UpdateConfig(h, &activeCfg)), "100-cycle UpdateConfig failed");
+            float gpuMs = -1.0f;
+            CHECK(kName, SUCCEEDED(RoundlyPreview_RenderFrame(h, &gpuMs)), "100-cycle RenderFrame failed");
+            RoundlyPreview_Destroy(h);
+            CHECK(kName, winuiMock->lastSwapChain == nullptr, "100-cycle Destroy must detach SwapChainPanel");
+        }
+        winuiMock->Release();
+    }
+
+    std::printf("[PASS] %s (D3DReflect 176B, worker blurredSrv, monotonic blur pyramid, T1<->T2, isolated worker IPC, 4-edge preview, 100-cycle stress)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -796,6 +1190,8 @@ int main(int argc, char** argv) {
         }
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
 
     std::printf("=== Roundly Render Tests%s ===\n", g_allowWarp ? " (--allow-warp)" : "");
     test_wallpaper_crop_modes();
@@ -805,6 +1201,7 @@ int main(int argc, char** argv) {
     test_device_lost_detection();
     test_m3_strip_crop_multimonitor_and_crossfade();
     test_m4_auto_tier_and_startup_benchmark();
+    test_phase3_t2_and_preview_gates();
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");

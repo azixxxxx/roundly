@@ -28,6 +28,49 @@ void append_squircle_figure(ID2D1GeometrySink* sink, const SquircleRect& rect) {
         return;
     }
 
+    // Exact analytical circular/stadium arcs when exponent == 2 (Circles, Capsules, ChromeOS Pill)
+    if (rect.squircleExp <= 2.01f) {
+        sink->BeginFigure(D2D1::Point2F(x + r, y), D2D1_FIGURE_BEGIN_FILLED);
+        if (w - 2.0f * r > 0.01f) {
+            sink->AddLine(D2D1::Point2F(x + w - r, y));
+        }
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(x + w, y + r),
+            D2D1::SizeF(r, r),
+            0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_ARC_SIZE_SMALL));
+        if (h - 2.0f * r > 0.01f) {
+            sink->AddLine(D2D1::Point2F(x + w, y + h - r));
+        }
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(x + w - r, y + h),
+            D2D1::SizeF(r, r),
+            0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_ARC_SIZE_SMALL));
+        if (w - 2.0f * r > 0.01f) {
+            sink->AddLine(D2D1::Point2F(x + r, y + h));
+        }
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(x, y + h - r),
+            D2D1::SizeF(r, r),
+            0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_ARC_SIZE_SMALL));
+        if (h - 2.0f * r > 0.01f) {
+            sink->AddLine(D2D1::Point2F(x, y + r));
+        }
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(x + r, y),
+            D2D1::SizeF(r, r),
+            0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        return;
+    }
+
     const double n = static_cast<double>(std::clamp(rect.squircleExp, 2.0f, 16.0f));
     const double p = 2.0 / n;
 

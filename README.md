@@ -18,22 +18,23 @@ Roundly shapes, rounds, and renders custom glass materials on the native Windows
 ### Layout Modes & Geometry
 - **4 Layout Modes:** `Docked`, `ChromebookPill`, `Islands`, and `IndividualElements`.
 - **Element Shapes:** `Default`, `Circle`, `Square`, `Squircle` (custom D2D geometry clip via `IGeometrySource2DInterop`), and `Capsule`.
+- **Compact Dock Mode:** Centers Start, Apps, and System Tray cleanly around the middle of the taskbar (`CompactDockSolver` + `CompactDockController`), keeping `TaskbarFrameRepeater` stationary while translating individual buttons and `SystemTrayFrame` symmetrically across all 4 screen edges (`96..192` DPI + RTL), with automatic drag-freeze, `16 DIP` / 2-frame hysteresis, and selective `PropertyRollbackJournal` isolation.
 - **4 Screen Edges & Thickness Control:** `Left`, `Top`, `Right`, `Bottom` positioning with `Compact`, `Standard`, `Spacious`, and `Custom` thickness presets.
-- **Usability & Hit-Testing:** `SetWindowRgn` click-through between floating islands or individual icons, paired with Fitts's Law edge extension down to the screen border and `NotificationAreaOverflow` styling.
+- **Usability & Hit-Testing:** `SetWindowRgn` click-through between floating islands or individual icons (including Docked + Compact Dock), paired with Fitts's Law edge extension down to the screen border and preserved native Win11 flyout acrylic (`styleTrayOverflow = 0`).
 
-### Materials & Built-in Presets
-Roundly implements 9 materials (`Clear`, `Solid`, `Acrylic`, `WindowsBlur`, `MicaEmulated`, `MicaAltEmulated`, `LiquidGlassIos26`, `LiquidGlassIos27`, `Aero7`) across 4 render tiers (`T0_Static`, `T1_CompositionLive`, `T2_BakedExact`, `T3_LiveExact`) and 8 built-in presets:
+### Materials & Built-in Presets (Schema 3)
+Roundly ships **6 permanent themes** (IDs `{0, 2, 3, 4, 5, 6}`, Schema 3 codec `(schema=3 << 24) | (compactPref << 16) | (variant << 8) | theme`) across active render tiers (`T0_Static`, `T1_CompositionLive`, `T2_BakedExact`; `T3_LiveExact` hidden from UI until v1.1):
 
-| # | Preset | Layout Mode | Material |
+| ID | Preset | Default Layout | Material & Look |
 |---|---|---|---|
-| 0 | **iOS 26 Liquid Glass** | `Islands` | `LiquidGlassIos26` (high refraction & dispersion) |
-| 1 | **iOS 27 Liquid Glass** | `Islands` | `LiquidGlassIos27` (crisp frosted specular glass) |
-| 2 | **Windows 7 Aero Glass** | `Docked` | `Aero7` (diagonal reflections & sky tint) |
-| 3 | **ChromeOS Pill** | `ChromebookPill` | `LiquidGlassIos27` (centered wide pill) |
-| 4 | **Linux Islands** | `Islands` | `Acrylic` (separated modular islands) |
-| 5 | **Linux Floating Circles** | `IndividualElements` | `LiquidGlassIos26` (circular Start, App & clock pills) |
-| 6 | **Clear Minimal** | `Docked` | `Clear` (pure transparent bar) |
-| 7 | **Fluent Acrylic** | `ChromebookPill` | `Acrylic` (Fluent dark acrylic tint) |
+| `0` | **Liquid Glass** | `Islands` (Compact ON) | Continuous `0%` Crystal (`#D8E9FA` / clear specular) to `100%` Satin (`#44566B` smoked-slate frost) via `LiquidGlassIos26`/`27` |
+| `2` | **ChromeOS Pill** | `ChromebookPill` (Compact OFF) | Single frosted pill (`Dark`/`Light`/`Auto`) with optional Compact Dock toggle |
+| `3` | **Linux Islands** | `Islands` (Compact ON) | Separated Start, Apps & System modular islands (`Acrylic` + 12 curated palettes incl. Catppuccin, Monokai Classic, Nord) |
+| `4` | **Linux Floating Circles** | `IndividualElements` (Compact ON) | Circular Start & App cabochon tiles + unified pill tray |
+| `5` | **Clear Minimal** | `Docked` (Compact OFF) | Ultra-light transparent bar (`T0_Static`, `Dark`/`Light`/`Auto` tint levels) |
+| `6` | **Fluent Acrylic** | `Islands` (Compact ON) | Win11 Fluent Acrylic glass islands with subtle rim highlight |
+
+> Legacy configs from `v1.0.0.0` / `v1.0.0.1` (`0..7` or Schema `1..2`, including retired Aero `1`/`2 -> 6` Fluent Acrylic) migrate idempotently to Schema `3` on startup after saving `config.json.bak-pre-schema3`. Dynamic `MaximizedWindow` override defaults to `enabled = 0`.
 
 ### Event-Driven Dynamic States Engine
 No polling loops or background timers (`SetTimer` is avoided). State changes are driven by `SetWinEventHook` and `RegisterPowerSettingNotification`, evaluated in deterministic priority order:
@@ -59,11 +60,11 @@ flowchart LR
 
 | Component | Path | Role |
 |---|---|---|
-| **Daemon** | [`src/daemon`](src/daemon) | Tray icon, WinUI IPC server, `config.json` atomic persistence, `win11_profiles.json` loader, conflict scanner, Safe Mode watchdog, event-driven state monitor |
-| **TAP Module** | [`src/tap`](src/tap) | COM `IObjectWithSite` + `IVisualTreeServiceCallback2` host inside `explorer.exe`, LIFO `PropertyRollbackJournal`, `SquircleGeometrySource`, `RgnCalculator`, `RoleHealth` reporter |
-| **Render Engine** | [`src/render`](src/render) | Out-of-process D3D11/DirectComposition surface generator (`roundly_render.exe`), HLSL shader [`roundly_glass.hlsl`](src/render/shaders/roundly_glass.hlsl), shared C ABI library `roundly_render_core.dll` |
-| **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 consumer app (.NET 10, `{x:Bind}` AOT-ready, 3 focused pages: `Appearance`, `Behavior`, `App`), pinned live SwapChain glass preview, ABI contract verifier (`--verify-structs`) |
-| **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC & config structs (`roundly_types.h`, `roundly_ipc.h`), 8 presets (`roundly_presets.h`), rotating file logger & MiniDump crash handler (`roundly_log.{h,cpp}`) |
+| **Daemon** | [`src/daemon`](src/daemon) | Tray icon, WinUI IPC server, `config.json` atomic persistence & Schema `0..2 -> 3` migration, `win11_profiles.json` loader, conflict scanner, Safe Mode watchdog, event-driven state monitor |
+| **TAP Module** | [`src/tap`](src/tap) | COM `IObjectWithSite` + `IVisualTreeServiceCallback2` host inside `explorer.exe`, LIFO `PropertyRollbackJournal` (with isolated compact records), `CompactDockSolver` / `CompactDockController`, `SquircleGeometrySource`, `RgnCalculator`, `RoleHealth` reporter |
+| **Render Engine** | [`src/render`](src/render) | Out-of-process D3D11/DirectComposition surface generator (`roundly_render.exe`), HLSL shader [`roundly_glass.hlsl`](src/render/shaders/roundly_glass.hlsl) w/ continuous 3-mip Frost blur (`blurredSrv`), shared C ABI library `roundly_render_core.dll` (4-edge `RoundlyPreview_SetEdge`) |
+| **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 consumer app (.NET 10, `{x:Bind}` AOT-ready, 3 focused pages: `Appearance`, `Behavior`, `App`), hybrid live `SwapChainPanel` + XAML icon preview, Schema `3` `PresetCodec`, ABI contract verifier (`--verify-structs`) |
+| **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC & config structs (`roundly_types.h`, `roundly_ipc.h`), 6 permanent presets + Schema 3 codec (`roundly_presets.h`, `roundly_preset_codec.h`), rotating file logger & MiniDump crash handler (`roundly_log.{h,cpp}`) |
 
 ---
 
@@ -127,14 +128,14 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_msix.ps1 -Arch x64
 powershell -ExecutionPolicy Bypass -File .\packaging\build_portable_zip.ps1 -Arch x64
 ```
 
-### Latest Verified Local Check Baseline (`x64`, Release, Win11 `26300.10075`)
-- **WinUI 3 Settings + Tests build:** `0` warnings, `0` errors.
-- **`roundly_render_tests.exe`:** `7/7` passed (`avgGpuMs=0.4914 ms < 2.0 ms`, `p95=0.6221 ms`, `bench3=0.230 ms < 2.0 ms`, T2 optical depth polarity + `RoundlyPreview_SetScale` + `--allow-warp` CI mode verified).
-- **`roundly_tap_tests.exe`:** `2840/2840` checks, `0` failed (`|tappipe=` isolated against live `explorer.exe`, Build `26300` XAML geometry/rollback/SDF invariants `G1-G10`, `R1-R5`, `S1`, `C1`, `F1-F12` across presets/DPIs/edges, T1 per-island `m_bodyVisual`).
-- **`roundly_daemon_tests.exe`:** `374/374` passed, `0` failed (`state_engine`, `watchdog`, `win11_profiles.json`, Event 1000 attribution, `en-US`/`ru-RU` `.rc` resources).
-- **`Roundly.Settings.Tests.exe`:** `3348/3348` passed, `0` failed (`475/475` `.resw` parity, zero m-dash, zero `{Binding}`, 1:1 `x:Uid`, runtime switching, non-destructive `ApplyStylePreservingBehavior`, diagnostics ZIP, 15/15 ABI).
-- **Authorized Live Desktop Soak (`scripts/live_soak.ps1 -IdleSeconds 15 -ForceDetach`):** PASSED (`explorer.exe` `PID 41252` unchanged, all 8 presets + `Islands` [`rgnRects=3`, unified `System` island & Start/Apps gap] + `ChromebookPill` [`rgnRects=1`] + `IndividualElements` [`rgnRects=2`, unified `System` capsule] + hover `(48,166)` + 16-switch burst, settled `[FITCHECK]` `viol=0 vsm=0`, Settings routes `appearance`/`behavior`/`app`/`rules`/`system` exited cleanly with code `0`, `roundlyd.exe` `0.0000%` idle CPU / `14.87 MB` WS, `roundly_render.exe` `0.0000%` idle CPU / `71.92 MB` WS, `ResetTaskbar` restored `rgnType=0`, graceful `WM_CLOSE`, `0` orphan processes, `0` Event ID `1000` crashes).
-- **End-to-End x64 Release Gate (`scripts/verify_x64_release.ps1`):** `8/8` `perf_gate.ps1` gates (`avg=0.5229 ms`, `p95=1.3723 ms`, `bench3=0.428 ms`, `stripVram=1.05 MB`, `isolatedCpu=0.0000%`, `ws=75.78 MB`), `Roundly_x64.msix` (`66766586` B, `0` PDBs, unified `en-US`+`ru-RU` `resources.pri` + compiled `.xbf`), `Roundly_x64.appxsym` (`21043455` B, `5` PDBs), `Roundly_1.0.0.0_x64_portable.zip` (`65481249` B, `250` entries, `0` PDBs, verified without global `DOTNET_ROOT`/`.dotnet` PATH including first-launch `roundlyd` auto-start), and `SHA256SUMS.txt` (`3/3`).
+### Latest Verified Local Check Baseline (`x64`, Release, Win11 `26300.10248`)
+- **Full `x64` Release Build + Offline Test Gate (`scripts/build_all.ps1 -Arch x64 -RunTests`):** `0` warnings, `0` errors.
+- **`roundly_render_tests.exe`:** PASSED (`avgGpuMs=0.4137 ms < 2.0 ms`, `p95=1.1784 ms < 2.5 ms`, `bench3=0.162 ms`, `blur stddev` monotonic `85.56 / 10.11 / 1.09 / 1.05` + `blurredSrv` vs `noBlurSrv` `5.58`, isolated `--pipe` handshake `pipeConnected=1 pingOk=1 setCfgOk=1 layoutOk=1 statusRecvOk=1`, `--allow-warp` CI mode `avgGpuMs=0.4129 ms`, `p95=1.1776 ms`, `bench3=0.170 ms`).
+- **`roundly_tap_tests.exe`:** `4168` checks, `0` failed (`CompactDockSolver`, `PropertyRollbackJournal`, 4-edge DPI `RunningIndicator` + `TrayChevron` + `ShowDesktopStack` + `ScaleTransform` circle chord clamping, foreign XAML isolation, `--pipe` isolation).
+- **`roundly_daemon_tests.exe`:** `754` passed, `0` failed (Schema 3 `0x03xxxxxx` codec/migration, zero Aero catalog, `state_engine`, `watchdog`, `win11_profiles.json`, `en-US`/`ru-RU` `.rc` resources).
+- **`Roundly.Settings.Tests.exe`:** `4744` passed, `0` failed (`495/495` `.resw` parity across `en-US` and `ru-RU`, `--verify-structs` `15/15`, Schema 3 `PresetCodec` & `CompactDock` behavior, `RenderPreviewBridge`, `100`-cycle preview stress test).
+- **Performance & Packaging Gates (`scripts/perf_gate.ps1 -SkipBuild -IdleSeconds 16`, `build_msix.ps1`, `build_portable_zip.ps1`):** `8/8` perf gates (`avg=0.4283 ms`, `p95=1.1899 ms`, `bench3=0.745 ms`, `stripVram=0 MB`, `ABI=15/15`, `singleCore=0.0976%`, `total=0.0122% < 0.1%`, `ws=104.36 MB < 120 MB` over `16.01 s`), `Roundly_x64.msix` (`66999089` B, `0` PDBs, `Roundly.Settings.pri` `92368` B + `.xbf`), `Roundly_x64.appxsym` (`22362041` B, `5` PDBs), `Roundly_1.0.0.0_x64_portable.zip` (`65690724` B, `250` entries, `0` PDBs), and `SHA256SUMS.txt` (`3/3`).
+- **Authorized Live Desktop Soak (`scripts/live_soak.ps1 -IdleSeconds 15`):** PASSED (`explorer.exe` `PID 25288` unchanged, 7-preset + 3-floating sweeps + 16-switch burst `Rev=1624, SafeMode=0`, `[FITCHECK]` `m=1`, `m=2`, `m=3` `viol=0 vsm=0`, all 5 Settings routes exited `0`, `roundlyd` idle `singleCore=0.0000%` / `15.49 MB` WS, `roundly_render` idle `0.1041%` / `104.88 MB` WS, `ResetTaskbar` unclipped `rgnType=2`, graceful `WM_CLOSE`, `0` orphans, `0` Event ID `1000` crashes).
 
 > Note: v1.0 ships `x64` first (`ARM64` build & hardware test are deferred post-v1.0). Elevated `WACK` (`scripts/run_wack_x64.ps1` from an Administrator prompt), Partner Center Store `Identity`/`Publisher`, and `WindowsAppRuntime 2.7.2.0` clean-VM check remain as final pre-tag external steps; see [`docs/RELEASE_PLAN.md`](docs/RELEASE_PLAN.md) and [`packaging/STORE_NOTES.md`](packaging/STORE_NOTES.md).
 

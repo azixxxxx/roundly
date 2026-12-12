@@ -3,6 +3,7 @@
 #include "profile_loader.h"
 #include "roundly_ipc.h"
 #include "roundly_log.h"
+#include "roundly_preset_codec.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
 #include "state_engine.h"
@@ -22,6 +23,7 @@
 #include <shellapi.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -215,6 +217,156 @@ int run_self_check() {
     std::fflush(stdout);
 
     return allOk ? 0 : 1;
+}
+
+bool write_backup_atomic_no_replace(const std::wstring& backupPath, const std::string& content) {
+    if (backupPath.empty()) return false;
+    auto sep = backupPath.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) {
+        if (!ensure_directory_exists(backupPath.substr(0, sep))) {
+            return false;
+        }
+    }
+
+    static std::atomic<uint64_t> tmpSeq{ 1 };
+    wchar_t tmpSuffix[64]{};
+    swprintf_s(tmpSuffix, L".tmp.%lu.%llu", GetCurrentProcessId(), tmpSeq.fetch_add(1, std::memory_order_relaxed));
+    std::wstring tmpPath = backupPath + tmpSuffix;
+
+    HANDLE h = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    DWORD totalWritten = 0;
+    BOOL ok = TRUE;
+    while (totalWritten < content.size()) {
+        DWORD wr = 0;
+        if (!WriteFile(h, content.data() + totalWritten, static_cast<DWORD>(content.size() - totalWritten), &wr, nullptr) || wr == 0) {
+            ok = FALSE;
+            break;
+        }
+        totalWritten += wr;
+    }
+    if (ok) {
+        ok = FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    if (!MoveFileExW(tmpPath.c_str(), backupPath.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        DeleteFileW(tmpPath.c_str());
+        return err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS;
+    }
+    return true;
+}
+
+void backup_pre_schema3_if_missing(const std::wstring& configPath, const RoundlyConfigSnapshot& preMigrationCfg) {
+    if (configPath.empty()) return;
+    const std::wstring backupPath = configPath + L".bak-pre-schema3";
+    if (GetFileAttributesW(backupPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    write_backup_atomic_no_replace(backupPath, serialize_config_to_json(preMigrationCfg));
+}
+
+bool try_normalize_apply_preset_code(uint32_t rawCode, uint32_t& outSchema3Code) noexcept {
+    const DecodedPresetCode d = decode_preset_code(rawCode);
+    if (d.isFutureSchema || !d.validThemeId) {
+        return false;
+    }
+    if ((d.schema == kPresetSchemaV1 || d.schema == kPresetSchemaV2) &&
+        (rawCode & kPresetThemeIdMask) == kReservedRemovedAeroThemeId) {
+        return false;
+    }
+    outSchema3Code = encode_preset_schema3(d.themeId, d.variant, d.compactPref);
+    return true;
+}
+
+bool is_untouched_state_rule(const StateRuleOverride& cur, const StateRuleOverride& defRule) noexcept {
+    if (cur.enabled != defRule.enabled) {
+        return false;
+    }
+    GlassMaterialParams curMat = cur.material;
+    GlassMaterialParams defMat = defRule.material;
+    curMat.preferredTier = 0u;
+    defMat.preferredTier = 0u;
+    detail::sanitize_material_invariants(curMat);
+    detail::sanitize_material_invariants(defMat);
+    if (!detail::material_optical_approx_eq(curMat, defMat, true, true, true)) {
+        return false;
+    }
+
+    LayoutGeometryParams curLay = cur.layout;
+    LayoutGeometryParams defLay = defRule.layout;
+    curLay.clickThroughBetweenIslands = 0u;
+    defLay.clickThroughBetweenIslands = 0u;
+    curLay.clickThroughBetweenIcons = 0u;
+    defLay.clickThroughBetweenIcons = 0u;
+    curLay.fittsEdgeExtend = 0u;
+    defLay.fittsEdgeExtend = 0u;
+    curLay.styleTrayOverflow = 0u;
+    defLay.styleTrayOverflow = 0u;
+    return detail::layout_approx_eq_flags(curLay, defLay, true);
+}
+
+RoundlyConfigSnapshot build_preset_preserving_behavior(
+    const RoundlyConfigSnapshot& current,
+    const RoundlyConfigSnapshot& targetPreset) noexcept {
+    const uint32_t clickIslands = current.baseLayout.clickThroughBetweenIslands;
+    const uint32_t clickIcons = current.baseLayout.clickThroughBetweenIcons;
+    const uint32_t fittsExtend = current.baseLayout.fittsEdgeExtend;
+
+    RoundlyConfigSnapshot curNormalized = current;
+    if (preset_schema(curNormalized.activePresetIndex) <= kPresetSchemaV3) {
+        migrate_config_snapshot(curNormalized);
+    }
+    const uint32_t prevTheme = preset_theme(curNormalized.activePresetIndex);
+    const RoundlyConfigSnapshot prevByCode = make_preset_config(curNormalized.activePresetIndex);
+    const RoundlyConfigSnapshot prevByTheme = make_preset_config(prevTheme);
+    const auto curBaseStates = make_default_states(curNormalized.baseMaterial, curNormalized.baseLayout);
+
+    RoundlyConfigSnapshot updated = targetPreset;
+    updated.protocolVersion = kProtocolVersion;
+    updated.revision = current.revision + 1u;
+    updated.enabled = 1u;
+
+    detail::sanitize_material_invariants(updated.baseMaterial);
+    updated.baseLayout.clickThroughBetweenIslands = clickIslands;
+    updated.baseLayout.clickThroughBetweenIcons = clickIcons;
+    updated.baseLayout.fittsEdgeExtend = fittsExtend;
+    updated.baseLayout.styleTrayOverflow = 0u;
+
+    for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+        const StateRuleOverride& curRule = current.states[i];
+        const bool untouched =
+            is_untouched_state_rule(curRule, prevByCode.states[i]) ||
+            is_untouched_state_rule(curRule, prevByTheme.states[i]) ||
+            is_untouched_state_rule(curRule, curBaseStates[i]);
+        if (untouched) {
+            updated.states[i] = targetPreset.states[i];
+            updated.states[i].layout.clickThroughBetweenIslands = clickIslands;
+            updated.states[i].layout.clickThroughBetweenIcons = clickIcons;
+            updated.states[i].layout.fittsEdgeExtend = fittsExtend;
+        } else {
+            updated.states[i] = curRule;
+        }
+        detail::sanitize_material_invariants(updated.states[i].material);
+        updated.states[i].layout.styleTrayOverflow = 0u;
+    }
+    return updated;
 }
 
 class RoundlyDaemonApp {
@@ -443,9 +595,17 @@ private:
         h.onSetConfig = [this](const RoundlyConfigSnapshot& nextCfg) {
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                config_ = nextCfg;
-                config_.protocolVersion = kProtocolVersion;
-                if (config_.revision == 0) config_.revision = 1;
+                RoundlyConfigSnapshot normalized = nextCfg;
+                normalized.protocolVersion = kProtocolVersion;
+                if (normalized.revision == 0) normalized.revision = 1;
+                const uint32_t preSchema = preset_schema(normalized.activePresetIndex);
+                if (preSchema <= kPresetSchemaV3) {
+                    const RoundlyConfigSnapshot preMigration = normalized;
+                    if (migrate_config_snapshot(normalized) && preSchema < kPresetSchemaV3) {
+                        backup_pre_schema3_if_missing(configStore_.path(), preMigration);
+                    }
+                }
+                config_ = normalized;
                 configStore_.save(config_);
                 status_.appliedRevision = config_.revision;
             }
@@ -486,8 +646,7 @@ private:
             return true;
         };
         h.onApplyPreset = [this](uint32_t presetIdx) {
-            apply_preset(presetIdx);
-            return true;
+            return apply_preset(presetIdx);
         };
         h.onLayoutUpdate = [this](const RoundlyLayoutFrame& frame) {
             DispatchItem item{};
@@ -607,10 +766,12 @@ private:
                     dispatchQueue_.pop_front();
                 }
 
+                const uint64_t epochAtDequeue = resetEpoch_.load(std::memory_order_acquire);
                 RoundlyIpcHeader respHdr{};
                 std::vector<uint8_t> respPayload;
                 switch (item.kind) {
                     case DispatchKind::PushConfig: {
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
                         RoundlyConfigSnapshot tapCfg = item.config;
                         if (tapCfg.baseMaterial.preferredTier == static_cast<uint32_t>(RenderTier::Auto)) {
@@ -630,21 +791,60 @@ private:
                                 }
                             }
                         }
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &tapCfg, sizeof(tapCfg), respHdr, respPayload, 500);
                         break;
                     }
                     case DispatchKind::PushSelectorProfile:
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetSelectorProfile, &item.selectorProfile, sizeof(item.selectorProfile), respHdr, respPayload, 500);
                         break;
                     case DispatchKind::ForwardLayout:
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::LayoutUpdate, &item.layout, sizeof(item.layout), respHdr, respPayload, 500);
                         break;
                     case DispatchKind::ForwardSurface:
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &item.surface, sizeof(item.surface), respHdr, respPayload, 500);
                         break;
-                    case DispatchKind::NotifyWallpaperChanged:
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500);
+                    case DispatchKind::NotifyWallpaperChanged: {
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            renderAutoTier_ = RenderTier::Auto;
+                        }
+                        const bool acked =
+                            ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500) &&
+                            respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                        if (acked) {
+                            std::unique_lock<std::mutex> waitLock(dispatchMutex_);
+                            dispatchCv_.wait_for(waitLock, std::chrono::milliseconds(340), [this, epochAtDequeue]() {
+                                return dispatchStop_.load(std::memory_order_acquire) ||
+                                       resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue;
+                            });
+                            waitLock.unlock();
+                            if (!dispatchStop_.load(std::memory_order_acquire) &&
+                                resetEpoch_.load(std::memory_order_acquire) == epochAtDequeue) {
+                                RoundlyIpcHeader stHdr{};
+                                std::vector<uint8_t> stPayload;
+                                if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::GetStatus, nullptr, 0, stHdr, stPayload, 1500) &&
+                                    stHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::GetStatus) &&
+                                    stPayload.size() == sizeof(RoundlyStatusSnapshot)) {
+                                    RoundlyStatusSnapshot renderSt{};
+                                    std::memcpy(&renderSt, stPayload.data(), sizeof(renderSt));
+                                    std::lock_guard<std::mutex> lock(stateMutex_);
+                                    renderAutoTier_ = static_cast<RenderTier>(renderSt.activeRenderTier);
+                                    status_.activeRenderTier = renderSt.activeRenderTier;
+                                    status_.lastRenderGpuMs = renderSt.lastRenderGpuMs;
+                                }
+                            }
+                        }
+                        if (!dispatchStop_.load(std::memory_order_acquire) &&
+                            resetEpoch_.load(std::memory_order_acquire) == epochAtDequeue) {
+                            enqueue_effective_config_push();
+                        }
                         break;
+                    }
                     case DispatchKind::RequestAndForwardSurface: {
                         if (item.targetPid == 0) break;
                         RoundlySurfaceRequestPayload req{};
@@ -653,7 +853,7 @@ private:
                         req.widthPx = item.widthPx;
                         req.heightPx = item.heightPx;
                         bool gotSurface = false;
-                        for (int attempt = 0; attempt < 20 && !dispatchStop_.load(std::memory_order_acquire); ++attempt) {
+                        for (int attempt = 0; attempt < 20 && !dispatchStop_.load(std::memory_order_acquire) && resetEpoch_.load(std::memory_order_acquire) == epochAtDequeue; ++attempt) {
                             if (ipc_client_request(
                                     kRenderPipeName,
                                     RoundlyIpcMsgType::TransferSurfaceHandle,
@@ -680,6 +880,7 @@ private:
                             if (transfer.monitorIndex == 0 && item.monitorKey != 0) {
                                 transfer.monitorIndex = item.monitorKey;
                             }
+                            if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                             RoundlyIpcHeader tapHdr{};
                             std::vector<uint8_t> tapPayload;
                             ipc_client_request(
@@ -778,14 +979,23 @@ private:
         return s;
     }
 
-    void apply_preset(uint32_t presetIdx) {
+    bool apply_preset(uint32_t presetIdx) {
+        uint32_t normalizedCode = 0;
+        if (!try_normalize_apply_preset_code(presetIdx, normalizedCode)) {
+            return false;
+        }
+
         bool needAttach = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            uint32_t nextRev = config_.revision + 1;
-            config_ = make_preset_config(presetIdx);
-            config_.revision = nextRev;
-            config_.enabled = 1u;
+            const RoundlyConfigSnapshot current = config_;
+            const RoundlyConfigSnapshot targetPreset = make_preset_config(normalizedCode);
+
+            if (preset_schema(current.activePresetIndex) < kPresetSchemaV3) {
+                backup_pre_schema3_if_missing(configStore_.path(), current);
+            }
+
+            config_ = build_preset_preserving_behavior(current, targetPreset);
             configStore_.save(config_);
             status_.appliedRevision = config_.revision;
             needAttach = (status_.tapAttached == 0 && status_.safeModeActive == 0 && status_.conflictDetected == 0);
@@ -797,6 +1007,7 @@ private:
                 PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
             }
         }
+        return true;
     }
 
     void toggle_enabled() {
@@ -826,10 +1037,19 @@ private:
             config_.revision += 1;
             configStore_.save(config_);
             status_.appliedRevision = config_.revision;
+            resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
+        RoundlyIpcHeader tapRespHdr{};
+        std::vector<uint8_t> tapRespPayload;
+        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, tapRespHdr, tapRespPayload, 500);
         DispatchItem item{};
         item.kind = DispatchKind::ResetAll;
-        enqueue_dispatch(item);
+        {
+            std::lock_guard<std::mutex> lock(dispatchMutex_);
+            dispatchQueue_.clear();
+            dispatchQueue_.push_front(item);
+        }
+        dispatchCv_.notify_all();
         if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
     }
 
@@ -1116,6 +1336,7 @@ private:
                     }
                     Sleep(50);
                 }
+                Sleep(250);
             }
         }
 
@@ -1258,6 +1479,7 @@ private:
     std::condition_variable dispatchCv_;
     std::deque<DispatchItem> dispatchQueue_;
     std::atomic<bool> dispatchStop_{ false };
+    std::atomic<uint64_t> resetEpoch_{ 0 };
     std::thread dispatchWorker_;
 };
 

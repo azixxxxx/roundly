@@ -36,6 +36,10 @@ internal static partial class RoundlyRenderNative
 
     [LibraryImport(DllName)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    internal static partial int RoundlyPreview_SetEdge(nint handle, uint edge);
+
+    [LibraryImport(DllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
     internal static partial int RoundlyPreview_RenderFrame(nint handle, out float outGpuMs);
 
     [LibraryImport(DllName)]
@@ -127,12 +131,16 @@ public sealed class RenderPreviewBridge : IDisposable
         string baseDir = AppContext.BaseDirectory;
         yield return Path.Combine(baseDir, RoundlyRenderNative.DllName);
 
-        // Dev-mode search upwards for build\x64-release\bin\roundly_render_core.dll
+        string archPreset = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+            ? "arm64-release"
+            : "x64-release";
+
+        // Dev-mode search upwards for build\<arch>-release\bin\roundly_render_core.dll
         DirectoryInfo? dir = new DirectoryInfo(baseDir);
         for (int depth = 0; depth < 6 && dir != null; depth++)
         {
-            yield return Path.Combine(dir.FullName, "build", "x64-release", "bin", RoundlyRenderNative.DllName);
-            yield return Path.Combine(dir.FullName, "build", "x64-release", "src", "render", RoundlyRenderNative.DllName);
+            yield return Path.Combine(dir.FullName, "build", archPreset, "bin", RoundlyRenderNative.DllName);
+            yield return Path.Combine(dir.FullName, "build", archPreset, "src", "render", RoundlyRenderNative.DllName);
             dir = dir.Parent;
         }
     }
@@ -263,6 +271,27 @@ public sealed class RenderPreviewBridge : IDisposable
         try
         {
             return RoundlyRenderNative.RoundlyPreview_SetScale(_previewHandle, scaleX, scaleY) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool SetEdge(uint edge)
+    {
+        if (!IsBound)
+        {
+            return false;
+        }
+
+        try
+        {
+            return RoundlyRenderNative.RoundlyPreview_SetEdge(_previewHandle, edge) >= 0;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
         }
         catch
         {

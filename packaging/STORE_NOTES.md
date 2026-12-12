@@ -37,7 +37,7 @@ Safety & User Recovery:
 
 Testing Notes for Reviewers:
 - Launch Roundly -> Settings opens the WinUI 3 configuration UI.
-- Toggle styles (e.g., "iOS 26 Liquid Glass", "ChromeOS Pill", or "Clear Minimal") on the Appearance page to observe non-destructive live taskbar updates.
+- Toggle styles (e.g., "Liquid Glass", "ChromeOS Pill", or "Clear Minimal") on the Appearance page to observe non-destructive live taskbar updates.
 - Open the system tray icon -> "Reset Appearance" (or close Roundly from the tray menu / App page) to verify immediate restoration of the stock Windows 11 taskbar.
 ```
 
@@ -50,7 +50,7 @@ Testing Notes for Reviewers:
 - **Website & Support URL:** `https://github.com/azixxxxx/roundly` / `https://github.com/azixxxxx/roundly/issues`
 - **Store Box Art (`300x300` PNG):** `assets/StoreAppIcon300x300.png` (плюс MSIX тайлы `assets/StoreLogo.png`, `assets/Square44x44Logo*.png`, `assets/SmallTile.png`, `assets/Square150x150Logo.png`, `assets/Wide310x150Logo.png`, `assets/SplashScreen.png`)
 - **Suggested Screenshots (16:9 / desktop capture):**
-  1. `Roundly.Settings` (страница «Внешний вид» с живым `SwapChainPanel`-предпросмотром) + панель задач `Islands` (`iOS 26 Liquid Glass`)
+  1. `Roundly.Settings` (страница «Оформление» с живым `SwapChainPanel`-предпросмотром) + панель задач `Islands` (`Liquid Glass`)
   2. Панель задач `ChromebookPill` (`ChromeOS Pill`)
   3. Панель задач `IndividualElements` (`Linux Floating Circles`)
   4. Страница «Поведение» с авто-правилами состояний
@@ -60,14 +60,14 @@ Testing Notes for Reviewers:
 - **Short description:**
   `Liquid Glass, floating islands, pill shapes, and dynamic per-state styles for the Windows 11 taskbar.`
 - **Description:**
-  `Roundly transforms the Windows 11 taskbar with real-time frosted glass, Liquid Glass, Acrylic, Mica, and Windows 7 Aero effects while keeping native taskbar behavior untouched.
+  `Roundly transforms the Windows 11 taskbar with real-time Liquid Glass, frosted glass, Acrylic, and Mica effects while keeping native taskbar behavior untouched.
 
-Choose from Docked bar, centered ChromeOS Pill, modular Floating Islands (Start, Apps, System), or individual circular tiles with squircle geometry clips and Fitts's Law edge click areas. Event-driven rules adapt the taskbar automatically when a window is maximized, Start or Search opens, Battery Saver turns on, or fullscreen apps run with 0% idle background polling.
+Choose from Docked bar, Pill capsule (ChromeOS Pill), modular Floating Islands (Start, Apps, System), or individual circular tiles with squircle geometry clips, optional Compact Dock centering, and Fitts's Law edge click areas. Event-driven rules adapt the taskbar automatically when a window is maximized, Start or Search opens, Battery Saver turns on, or fullscreen apps run with 0% idle background polling.
 
 Designed to stay out of your way: heavy Direct3D 11 and DirectComposition work runs out-of-process, WinUI 3 settings unload when closed, and stopping Roundly instantly restores the stock Windows 11 taskbar. Free and open-source under GNU GPL v3.0.`
 - **Search terms:** `taskbar`, `liquid glass`, `translucent`, `windows 11`, `customization`, `islands`, `blur`
 - **Features (bullets):**
-  - `9 materials (Clear, Solid, Acrylic, Mica, Liquid Glass iOS 26/27, Aero 7) rendered via Direct3D 11 & DirectComposition`
+  - `6 curated themes and full custom materials (Clear, Solid, Acrylic, Blur, Mica, Liquid Glass) rendered via Direct3D 11 & DirectComposition`
   - `4 layout modes: Docked, Centered Pill, Modular Islands, and Individual Circles`
   - `Zero-polling event-driven rules (Fullscreen, Battery Saver, Start, Search, Maximized, Visible Window)`
   - `True squircle clipping and automatic click-through gaps between floating islands`
@@ -80,7 +80,7 @@ Designed to stay out of your way: heavy Direct3D 11 and DirectComposition work r
 - **Краткое описание:**
   `Эффекты Liquid Glass, матовое стекло, плавающие островки и динамические правила для панели задач Windows 11.`
 - **Полное описание:**
-  `Roundly преображает панель задач Windows 11: добавляет эффекты Liquid Glass, матового стекла, Acrylic, Mica и Windows 7 Aero без удаления и перестройки нативных элементов системы.
+  `Roundly преображает панель задач Windows 11: добавляет эффекты Liquid Glass, матового стекла, Acrylic и Mica без удаления и перестройки нативных элементов системы.
 
 Доступны четыре геометрии: классическая полоса, центрированная капсула ChromeOS Pill, модульные островки (Пуск, приложения, система) и отдельные круглые элементы со сквиркл-скруглением и сохранением удобства нажатия у края экрана. Событийный движок без таймерного опроса автоматически переключает вид при разворачивании окон, открытии Пуска или Поиска, в режиме экономии заряда и в полноэкранных приложениях.
 

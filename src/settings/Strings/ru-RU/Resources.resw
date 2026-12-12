@@ -142,7 +142,7 @@
     <value>Затемнение кромки (Rim Darkening)</value>
   </data>
   <data name="MaterialSpecularSection.Text" xml:space="preserve">
-    <value>Блики, Френель и отражения Aero</value>
+    <value>Блики и эффект Френеля</value>
   </data>
   <data name="MaterialSpecularIntensityLabel.Text" xml:space="preserve">
     <value>Интенсивность бликов</value>
@@ -152,15 +152,6 @@
   </data>
   <data name="MaterialFresnelLabel.Text" xml:space="preserve">
     <value>Эффект Френеля (Fresnel)</value>
-  </data>
-  <data name="MaterialAeroSwitch.Header" xml:space="preserve">
-    <value>Диагональные отражения Windows 7 Aero</value>
-  </data>
-  <data name="MaterialAeroSwitch.OnContent" xml:space="preserve">
-    <value>Включены</value>
-  </data>
-  <data name="MaterialAeroSwitch.OffContent" xml:space="preserve">
-    <value>Выключены</value>
   </data>
   <data name="MaterialLightDirXLabel.Text" xml:space="preserve">
     <value>Направление света X</value>
@@ -254,15 +245,6 @@
     <value>Вкл</value>
   </data>
   <data name="LayoutFittsEdgeSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutStyleOverflowSwitch.Header" xml:space="preserve">
-    <value>Стилизовать всплывающее окно переполнения трея</value>
-  </data>
-  <data name="LayoutStyleOverflowSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutStyleOverflowSwitch.OffContent" xml:space="preserve">
     <value>Выкл</value>
   </data>
   <data name="LayoutElementsSection.Text" xml:space="preserve">
@@ -469,15 +451,6 @@
   </data>
   <data name="RulesRimDarkeningLabel.Text" xml:space="preserve">
     <value>Затемнение кромки</value>
-  </data>
-  <data name="RulesAeroSwitch.Header" xml:space="preserve">
-    <value>Отражения Windows 7 Aero</value>
-  </data>
-  <data name="RulesAeroSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="RulesAeroSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
   </data>
   <data name="RulesLayoutSection.Text" xml:space="preserve">
     <value>Переопределение макета</value>
@@ -698,28 +671,22 @@
     <value>Сохранено локально</value>
   </data>
   <data name="Presets_Desc_0" xml:space="preserve">
-    <value>Глубокое жидкое стекло и отдельные плавающие островки</value>
-  </data>
-  <data name="Presets_Desc_1" xml:space="preserve">
-    <value>Мягкое матовое стекло с чёткой подсветкой граней</value>
-  </data>
-  <data name="Presets_Desc_2" xml:space="preserve">
-    <value>Классическое стекло Aero с лёгкими бликами у края экрана</value>
+    <value>Настраиваемое жидкое стекло: от кристального до матового</value>
   </data>
   <data name="Presets_Desc_3" xml:space="preserve">
     <value>Единая плавная капсула с матовым стеклянным эффектом</value>
   </data>
   <data name="Presets_Desc_4" xml:space="preserve">
-    <value>Раздельные акриловые островки с увеличенными отступами</value>
+    <value>Раздельные матовые островки с выбором из 12 Linux-палитр</value>
   </data>
   <data name="Presets_Desc_5" xml:space="preserve">
-    <value>Отдельные круглые кнопки приложений и аккуратная панель трея</value>
+    <value>Кристальные стеклянные круги для иконок и компактный трей</value>
   </data>
   <data name="Presets_Desc_6" xml:space="preserve">
     <value>Полностью прозрачная панель с минимальной нагрузкой на батарею</value>
   </data>
   <data name="Presets_Desc_7" xml:space="preserve">
-    <value>Тёмный полупрозрачный акрил в компактной плавающей капсуле</value>
+    <value>Современный акрил Windows 11 в компактной скруглённой капсуле</value>
   </data>
   <data name="Presets_Name_6" xml:space="preserve">
     <value>Прозрачная (Clear Minimal)</value>
@@ -1133,13 +1100,13 @@
     <value>Выбран</value>
   </data>
   <data name="AppearanceAdvGlassHeader.Text" xml:space="preserve">
-    <value>Тонкая настройка оптики стекла</value>
+    <value>Тонкая настройка оптики</value>
   </data>
   <data name="AppearanceAdvLayoutHeader.Text" xml:space="preserve">
-    <value>Отступы и элементы по отдельности</value>
+    <value>Расширенная геометрия и элементы</value>
   </data>
   <data name="AppearanceAllStylesHeader.Text" xml:space="preserve">
-    <value>Все стили (8)</value>
+    <value>Все стили (6)</value>
   </data>
   <data name="AppearanceCustomColorBtn.Content" xml:space="preserve">
     <value>Свой цвет...</value>
@@ -1252,17 +1219,23 @@
   <data name="FinishAcrylic.Content" xml:space="preserve">
     <value>Акрил</value>
   </data>
-  <data name="FinishAero7.Content" xml:space="preserve">
-    <value>Стекло Aero</value>
-  </data>
   <data name="FinishClear.Content" xml:space="preserve">
     <value>Прозрачное</value>
   </data>
-  <data name="FinishIos26.Content" xml:space="preserve">
-    <value>Жидкое стекло 26</value>
+  <data name="FinishSolid.Content" xml:space="preserve">
+    <value>Сплошной</value>
   </data>
-  <data name="FinishIos27.Content" xml:space="preserve">
-    <value>Матовое 27</value>
+  <data name="FinishWindowsBlur.Content" xml:space="preserve">
+    <value>Размытие Windows</value>
+  </data>
+  <data name="FinishMica.Content" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="FinishMicaAlt.Content" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="FinishLiquidGlass.Content" xml:space="preserve">
+    <value>Жидкое стекло</value>
   </data>
   <data name="LayoutClickIconsSwitch.Header" xml:space="preserve">
     <value>Сквозной клик между иконками</value>
@@ -1301,15 +1274,6 @@
     <value>Выкл</value>
   </data>
   <data name="LayoutFittsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutTrayOverflowSwitch.Header" xml:space="preserve">
-    <value>Оформлять скрытые значки трея</value>
-  </data>
-  <data name="LayoutTrayOverflowSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutTrayOverflowSwitch.OnContent" xml:space="preserve">
     <value>Вкл</value>
   </data>
   <data name="MainConflictOpenAppBtn.Content" xml:space="preserve">
@@ -1436,12 +1400,108 @@
     <value>Авто (рекомендуется)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>Минимальный (для батареи)</value>
+    <value>T0 - Минимальный (для батареи)</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>Стандартный системный</value>
+    <value>T1 - Стандартная композиция</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>Максимальное качество</value>
+    <value>T2 - Шейдер максимального качества</value>
+  </data>
+  <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
+    <value>Демо шейдерного материала (на живых обоях используется HostBackdrop T1)</value>
+  </data>
+  <data name="PreviewEdgeLeft.Content" xml:space="preserve">
+    <value>Слева</value>
+  </data>
+  <data name="PreviewEdgeTop.Content" xml:space="preserve">
+    <value>Сверху</value>
+  </data>
+  <data name="PreviewEdgeRight.Content" xml:space="preserve">
+    <value>Справа</value>
+  </data>
+  <data name="PreviewEdgeBottom.Content" xml:space="preserve">
+    <value>Снизу</value>
+  </data>
+  <data name="Preview_BadgeHardware" xml:space="preserve">
+    <value>Аппаратный GPU</value>
+  </data>
+  <data name="Preview_BadgeFallback" xml:space="preserve">
+    <value>XAML-предпросмотр</value>
+  </data>
+  <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
+    <value>Матовость Liquid Glass</value>
+  </data>
+  <data name="AppearanceLiquidFrostCrystal.Text" xml:space="preserve">
+    <value>Кристальное</value>
+  </data>
+  <data name="AppearanceLiquidFrostFrosted.Text" xml:space="preserve">
+    <value>Матовое</value>
+  </data>
+  <data name="AppearanceLiquidFrostCustomBadge.Text" xml:space="preserve">
+    <value>Свои параметры</value>
+  </data>
+  <data name="LinuxPaletteLabel.Text" xml:space="preserve">
+    <value>Цветовая палитра</value>
+  </data>
+  <data name="AppearanceCompactTitle.Text" xml:space="preserve">
+    <value>Компактный док (Compact Dock)</value>
+  </data>
+  <data name="AppearanceCompactAuto.Content" xml:space="preserve">
+    <value>Авто</value>
+  </data>
+  <data name="AppearanceCompactOn.Content" xml:space="preserve">
+    <value>Вкл</value>
+  </data>
+  <data name="AppearanceCompactOff.Content" xml:space="preserve">
+    <value>Выкл</value>
+  </data>
+  <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
+    <value>Зазор между группами / островками</value>
+  </data>
+  <data name="Compact_StateOn" xml:space="preserve">
+    <value>Вкл</value>
+  </data>
+  <data name="Compact_StateOff" xml:space="preserve">
+    <value>Выкл</value>
+  </data>
+  <data name="Appearance_CompactStatusFormat" xml:space="preserve">
+    <value>Сейчас: {0} (по умолчанию для темы: {1})</value>
+  </data>
+  <data name="AppearanceSizeNote.Text" xml:space="preserve">
+    <value>Настраивает внутреннюю высоту панели внутри штатной полосы задач Windows.</value>
+  </data>
+  <data name="MatItemWindowsBlur.Content" xml:space="preserve">
+    <value>Размытие Windows</value>
+  </data>
+  <data name="MatItemMica.Content" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="MatItemMicaAlt.Content" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="MatItemLiquidGlass.Content" xml:space="preserve">
+    <value>Жидкое стекло</value>
+  </data>
+  <data name="AppearanceT2OnlyHint.Text" xml:space="preserve">
+    <value>Активный уровень рендера сейчас не T2. Рефракция, ширина кромки, дисперсия и сглаживание действуют при активном шейдерном уровне T2.</value>
+  </data>
+  <data name="AppearanceT2Badge.Text" xml:space="preserve">
+    <value>T2</value>
+  </data>
+  <data name="AppearanceRenderEngineHeader.Text" xml:space="preserve">
+    <value>Движок рендеринга</value>
+  </data>
+  <data name="AppearanceActiveEngineLabel.Text" xml:space="preserve">
+    <value>Активный уровень рендера</value>
+  </data>
+  <data name="Appearance_EngineOfflineHint" xml:space="preserve">
+    <value>Запустите roundlyd для просмотра телеметрии активного уровня.</value>
+  </data>
+  <data name="Appearance_EngineLiveWallpaperHint" xml:space="preserve">
+    <value>Обнаружены живые обои: на рабочем столе используется HostBackdrop T1.</value>
+  </data>
+  <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
+    <value>Время кадра GPU: {0:F2} мс</value>
   </data>
 </root>

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Roundly.Settings.Interop;
+using Roundly.Settings.Models;
 
 namespace Roundly.Settings.Services;
 
@@ -243,10 +244,14 @@ internal sealed partial class RoundlyJsonContext : JsonSerializerContext
 
 public static class LocalConfigCache
 {
+    public const string PreSchema3BackupSuffix = ".bak-pre-schema3";
+
     public static string CacheFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roundly",
         "settings_ui_cache.json");
+
+    public static string PreSchema3BackupFilePath => CacheFilePath + PreSchema3BackupSuffix;
 
     public static string MainDaemonConfigPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -254,12 +259,15 @@ public static class LocalConfigCache
         "config.json");
 
     public static RoundlyConfigSnapshot? TryLoad()
+        => TryLoad(MainDaemonConfigPath, CacheFilePath);
+
+    public static RoundlyConfigSnapshot? TryLoad(string mainConfigPath, string cachePath)
     {
-        foreach (string path in new[] { MainDaemonConfigPath, CacheFilePath })
+        foreach (string path in new[] { mainConfigPath, cachePath })
         {
             try
             {
-                if (!File.Exists(path))
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 {
                     continue;
                 }
@@ -267,7 +275,12 @@ public static class LocalConfigCache
                 var dto = JsonSerializer.Deserialize(json, RoundlyJsonContext.Default.RoundlyConfigDto);
                 if (dto != null)
                 {
-                    return dto.ToNative();
+                    RoundlyConfigSnapshot cfg = dto.ToNative();
+                    if (PresetCodec.GetSchema(cfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+                    {
+                        PresetCatalog.MigrateConfigSnapshot(ref cfg);
+                    }
+                    return cfg;
                 }
             }
             catch
@@ -279,21 +292,107 @@ public static class LocalConfigCache
     }
 
     public static void TrySave(in RoundlyConfigSnapshot cfg, bool syncMainConfig = false)
+        => TrySave(in cfg, CacheFilePath, syncMainConfig ? MainDaemonConfigPath : null);
+
+    public static void TrySave(in RoundlyConfigSnapshot cfg, string cachePath, string? mainConfigPath = null)
     {
         try
         {
+            uint targetSchema = PresetCodec.GetSchema(cfg.ActivePresetIndex);
+            if (targetSchema > PresetCodec.PresetSchemaV3)
+            {
+                return;
+            }
+
             var dto = RoundlyConfigDto.FromNative(in cfg);
             string json = JsonSerializer.Serialize(dto, RoundlyJsonContext.Default.RoundlyConfigDto);
-            WriteAtomic(CacheFilePath, json);
-            if (syncMainConfig)
+
+            if (!string.IsNullOrWhiteSpace(cachePath))
             {
-                WriteAtomic(MainDaemonConfigPath, json);
+                bool hasDiskSchema = TryReadDiskSchema(cachePath, out uint diskSchema);
+                if (hasDiskSchema && diskSchema > PresetCodec.PresetSchemaV3)
+                {
+                    return;
+                }
+
+                if (File.Exists(cachePath) &&
+                    hasDiskSchema &&
+                    diskSchema < PresetCodec.PresetSchemaV3 &&
+                    targetSchema >= PresetCodec.PresetSchemaV3)
+                {
+                    string backupPath = cachePath + PreSchema3BackupSuffix;
+                    if (!File.Exists(backupPath))
+                    {
+                        byte[] originalBytes = File.ReadAllBytes(cachePath);
+                        WriteAtomicBytes(backupPath, originalBytes);
+                    }
+                }
+
+                WriteAtomic(cachePath, json);
+            }
+
+            if (!string.IsNullOrWhiteSpace(mainConfigPath))
+            {
+                if (TryReadDiskSchema(mainConfigPath, out uint mainDiskSchema) &&
+                    mainDiskSchema > PresetCodec.PresetSchemaV3)
+                {
+                    return;
+                }
+
+                WriteAtomic(mainConfigPath, json);
             }
         }
         catch
         {
             // Ignore local cache write failures
         }
+    }
+
+    private static bool TryReadDiskSchema(string filePath, out uint schema)
+    {
+        schema = 0;
+        try
+        {
+            if (!File.Exists(filePath))
+            {
+                return false;
+            }
+
+            string raw = File.ReadAllText(filePath);
+            using JsonDocument doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (TryGetUInt32Property(doc.RootElement, "activePresetIndex", out uint presetCode) ||
+                TryGetUInt32Property(doc.RootElement, "ActivePresetIndex", out presetCode))
+            {
+                schema = PresetCodec.GetSchema(presetCode);
+                return true;
+            }
+
+            // Valid JSON config object without activePresetIndex corresponds to legacy schema 0.
+            schema = PresetCodec.PresetSchemaLegacy;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGetUInt32Property(JsonElement obj, string name, out uint value)
+    {
+        value = 0;
+        if (obj.TryGetProperty(name, out JsonElement prop))
+        {
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetUInt32(out value))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void WriteAtomic(string targetPath, string content)
@@ -305,6 +404,18 @@ public static class LocalConfigCache
         }
         string tmpPath = $"{targetPath}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
         File.WriteAllText(tmpPath, content);
+        File.Move(tmpPath, targetPath, overwrite: true);
+    }
+
+    private static void WriteAtomicBytes(string targetPath, byte[] bytes)
+    {
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        string tmpPath = $"{targetPath}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
+        File.WriteAllBytes(tmpPath, bytes);
         File.Move(tmpPath, targetPath, overwrite: true);
     }
 }
