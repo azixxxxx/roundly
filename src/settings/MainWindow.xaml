@@ -15,11 +15,10 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Custom Fluent 2 AppWindowTitleBar -->
+        <!-- Custom Fluent 2 48 DIP AppWindowTitleBar -->
         <Grid
             x:Name="AppTitleBar"
             Grid.Row="0"
-            Padding="16,0,148,0"
             Background="Transparent">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
@@ -27,66 +26,108 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
+            <!-- Drag handle spans Brand + Flexible Spacer so interactive controls on the right stay clickable -->
+            <Border
+                x:Name="TitleDragRegion"
+                Grid.Column="0"
+                Grid.ColumnSpan="2"
+                Background="Transparent" />
+
             <StackPanel
                 Grid.Column="0"
+                Padding="16,0,12,0"
                 Orientation="Horizontal"
                 Spacing="10"
-                VerticalAlignment="Center">
+                VerticalAlignment="Center"
+                IsHitTestVisible="False">
                 <Border
-                    Width="22"
-                    Height="22"
+                    Width="24"
+                    Height="24"
                     CornerRadius="6"
-                    Background="{ThemeResource AccentFillColorDefaultBrush}">
-                    <FontIcon
-                        Glyph="&#xE7F4;"
-                        FontSize="12"
-                        Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center" />
+                    Background="#18FFFFFF"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <Grid>
+                        <Image
+                            x:Name="TitleBarLogoImage"
+                            Width="22"
+                            Height="22"
+                            Stretch="Uniform"
+                            Visibility="Collapsed" />
+                        <FontIcon
+                            x:Name="TitleBarLogoFallback"
+                            Glyph="&#xE7F4;"
+                            FontSize="12"
+                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+                    </Grid>
                 </Border>
                 <TextBlock
                     Text="Roundly"
                     FontSize="14"
                     FontWeight="SemiBold"
                     VerticalAlignment="Center" />
-                <TextBlock
-                    x:Uid="MainHeaderSubtitle"
-                    Text="Taskbar Settings"
-                    FontSize="12"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                    VerticalAlignment="Center" />
             </StackPanel>
 
-            <Border
+            <StackPanel
+                x:Name="TitleBarActionsPanel"
                 Grid.Column="2"
-                VerticalAlignment="Center"
-                Padding="10,4"
-                CornerRadius="12"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1">
+                Orientation="Horizontal"
+                Spacing="14"
+                Padding="12,0,148,0"
+                VerticalAlignment="Center">
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Ellipse
                         x:Name="ConnectionDot"
                         Width="8"
                         Height="8"
-                        Fill="#E0A800" />
+                        Fill="#E0A800"
+                        VerticalAlignment="Center" />
                     <TextBlock
                         x:Name="ConnectionStatusLabel"
                         x:Uid="ShellStatusConnecting"
                         Text="Connecting..."
                         FontSize="12"
-                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        VerticalAlignment="Center" />
                 </StackPanel>
-            </Border>
+
+                <Rectangle
+                    Width="1"
+                    Height="16"
+                    Fill="{ThemeResource RoundlySubtleDividerBrush}"
+                    VerticalAlignment="Center" />
+
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <TextBlock
+                        x:Uid="AppearanceEnableLabel"
+                        Text="Taskbar effects"
+                        FontSize="12"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                        VerticalAlignment="Center" />
+                    <ToggleSwitch
+                        x:Name="GlobalEffectsSwitch"
+                        OnContent=""
+                        OffContent=""
+                        MinWidth="44"
+                        Margin="0,0,-8,0"
+                        VerticalAlignment="Center"
+                        Toggled="GlobalEffectsSwitch_Toggled" />
+                </StackPanel>
+            </StackPanel>
         </Grid>
 
-        <!-- NavigationView Shell -->
+        <!-- Slim 56 DIP Icon Navigation Rail -->
         <NavigationView
             x:Name="NavView"
             Grid.Row="1"
-            PaneDisplayMode="Left"
-            OpenPaneLength="220"
+            PaneDisplayMode="LeftCompact"
+            CompactPaneLength="56"
+            OpenPaneLength="200"
+            IsPaneToggleButtonVisible="False"
+            IsPaneOpen="False"
             IsBackButtonVisible="Collapsed"
             IsSettingsVisible="False"
             SelectionChanged="NavView_SelectionChanged">
@@ -102,12 +143,15 @@
                         <FontIcon Glyph="&#xE81E;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+            </NavigationView.MenuItems>
+
+            <NavigationView.FooterMenuItems>
                 <NavigationViewItem x:Name="AppNavItem" x:Uid="NavApp" Content="App" Tag="app">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE713;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-            </NavigationView.MenuItems>
+            </NavigationView.FooterMenuItems>
 
             <Grid>
                 <Grid.RowDefinitions>
@@ -127,7 +171,11 @@
                     Visibility="Collapsed"
                     CloseButtonClick="GlobalConflictInfoBar_CloseButtonClick">
                     <InfoBar.ActionButton>
-                        <Button x:Uid="MainConflictOpenAppBtn" Content="Open App settings" Click="GlobalConflictOpenApp_Click" />
+                        <Button
+                            x:Name="GlobalConflictOpenAppBtn"
+                            x:Uid="MainConflictOpenAppBtn"
+                            Content="Open App settings"
+                            Click="GlobalConflictOpenApp_Click" />
                     </InfoBar.ActionButton>
                 </InfoBar>
 

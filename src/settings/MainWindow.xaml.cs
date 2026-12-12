@@ -4,11 +4,13 @@ using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.Win32;
 using Roundly.Settings.Interop;
+using Roundly.Settings.Models;
 using Roundly.Settings.Pages;
 using Roundly.Settings.Services;
 using Windows.Graphics;
@@ -115,11 +117,13 @@ public sealed partial class MainWindow : Window
     private bool _isClosing;
     private bool _closeFlushDone;
     private bool _conflictBannerDismissed;
+    private bool _suppressHeaderEvents = true;
 
     public MainWindow()
     {
         InitializeComponent();
         ConfigureWindowAndTitleBar();
+        LoadBrandAndRailMetadata();
         RegisterSingleInstanceMessageWindow();
 
         AppStateService.Current.ConfigChanged += OnAppConfigChanged;
@@ -127,6 +131,7 @@ public sealed partial class MainWindow : Window
         AppStateService.Current.StatusChanged += OnAppStatusChanged;
         Closed += MainWindow_Closed;
         RootGrid.Loaded += RootGrid_Loaded;
+        AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarRightInset();
 
         _uncloakSafetyTimer = DispatcherQueue.CreateTimer();
         _uncloakSafetyTimer.Interval = TimeSpan.FromMilliseconds(250);
@@ -136,6 +141,34 @@ public sealed partial class MainWindow : Window
 
         SyncHeaderState();
         SelectInitialPage(Program.InitialPageTag);
+    }
+
+    private void LoadBrandAndRailMetadata()
+    {
+        ImageSource? logo = RoundlyBrandAssets.TryLoadLogoBitmap();
+        if (logo is not null)
+        {
+            TitleBarLogoImage.Source = logo;
+            TitleBarLogoImage.Visibility = Visibility.Visible;
+            TitleBarLogoFallback.Visibility = Visibility.Collapsed;
+        }
+
+        string appLabel = StringsService.Get("NavAppearance.Content");
+        string behLabel = StringsService.Get("NavBehavior.Content");
+        string sysLabel = StringsService.Get("NavApp.Content");
+
+        ToolTipService.SetToolTip(AppearanceNavItem, appLabel);
+        AutomationProperties.SetName(AppearanceNavItem, appLabel);
+
+        ToolTipService.SetToolTip(BehaviorNavItem, behLabel);
+        AutomationProperties.SetName(BehaviorNavItem, behLabel);
+
+        ToolTipService.SetToolTip(AppNavItem, sysLabel);
+        AutomationProperties.SetName(AppNavItem, sysLabel);
+
+        string toggleName = StringsService.Get("AppearanceEnableLabel.Text");
+        AutomationProperties.SetName(GlobalEffectsSwitch, toggleName);
+        ToolTipService.SetToolTip(GlobalEffectsSwitch, toggleName);
     }
 
     private static bool DetectSystemUsesLightTheme()
@@ -173,18 +206,31 @@ public sealed partial class MainWindow : Window
         Title = StringsService.Get("MainWindow_Title");
         appWindow.Title = StringsService.Get("MainWindow_Title");
 
+        string? iconPath = RoundlyBrandAssets.TryResolveIconPath();
+        if (!string.IsNullOrEmpty(iconPath))
+        {
+            try
+            {
+                appWindow.SetIcon(iconPath);
+            }
+            catch
+            {
+                // Fallback to PE ApplicationIcon if runtime SetIcon fails
+            }
+        }
+
         uint dpi = GetDpiForWindow(_hwnd);
         double scale = dpi > 0 ? dpi / 96.0 : 1.0;
         DisplayArea displayArea = DisplayArea.GetFromWindowId(windowId, DisplayAreaFallback.Primary);
         RectInt32 workArea = displayArea.WorkArea;
-        int targetW = Math.Min((int)Math.Round(1140.0 * scale), (int)Math.Round(workArea.Width * 0.90));
+        int targetW = Math.Min((int)Math.Round(1160.0 * scale), (int)Math.Round(workArea.Width * 0.90));
         int targetH = Math.Min((int)Math.Round(780.0 * scale), (int)Math.Round(workArea.Height * 0.90));
         int targetX = workArea.X + Math.Max(0, (workArea.Width - targetW) / 2);
         int targetY = workArea.Y + Math.Max(0, (workArea.Height - targetH) / 2);
         appWindow.MoveAndResize(new RectInt32(targetX, targetY, Math.Max(640, targetW), Math.Max(480, targetH)));
 
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
+        SetTitleBar(TitleDragRegion);
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
@@ -198,7 +244,20 @@ public sealed partial class MainWindow : Window
 
     private void RootGrid_Loaded(object sender, RoutedEventArgs e)
     {
+        UpdateTitleBarRightInset();
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UncloakAndShowOnce);
+    }
+
+    private void UpdateTitleBarRightInset()
+    {
+        if (_appWindow is null || !AppWindowTitleBar.IsCustomizationSupported())
+        {
+            return;
+        }
+        double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+        double insetDip = scale > 0.01 ? _appWindow.TitleBar.RightInset / scale : 140.0;
+        double rightPad = Math.Max(144.0, Math.Ceiling(insetDip) + 12.0);
+        TitleBarActionsPanel.Padding = new Thickness(12, 0, rightPad, 0);
     }
 
     private void UncloakAndShowOnce()
@@ -279,24 +338,31 @@ public sealed partial class MainWindow : Window
         _ = SetForegroundWindow(_hwnd);
     }
 
+    private static NavigationViewItem? FindNavItemByTag(IList<object> items, string canonicalTag)
+    {
+        foreach (object itemObj in items)
+        {
+            if (itemObj is NavigationViewItem navItem &&
+                string.Equals(navItem.Tag as string, canonicalTag, StringComparison.OrdinalIgnoreCase))
+            {
+                return navItem;
+            }
+        }
+        return null;
+    }
+
     private void SelectInitialPage(string initialTag)
     {
         string canonical = Program.ResolvePageRoute(initialTag);
-        NavigationViewItem? selectedItem = null;
-        foreach (object? itemObj in NavView.MenuItems)
-        {
-            if (itemObj is NavigationViewItem navItem &&
-                string.Equals(navItem.Tag as string, canonical, StringComparison.OrdinalIgnoreCase))
-            {
-                selectedItem = navItem;
-                break;
-            }
-        }
+        NavigationViewItem? selectedItem =
+            FindNavItemByTag(NavView.MenuItems, canonical) ??
+            FindNavItemByTag(NavView.FooterMenuItems, canonical);
 
         NavigationViewItem targetItem = selectedItem ?? (NavigationViewItem)NavView.MenuItems[0];
         NavView.SelectedItem = targetItem;
         string activeTag = targetItem.Tag as string ?? "appearance";
         ContentFrame.Navigate(ResolvePageType(activeTag), null, new SuppressNavigationTransitionInfo());
+        SyncConflictBanner();
     }
 
     private static Type ResolvePageType(string tag) => Program.ResolvePageRoute(tag) switch
@@ -325,7 +391,7 @@ public sealed partial class MainWindow : Window
 
     private void OnAppStatusChanged()
     {
-        DispatcherQueue.TryEnqueue(SyncConflictBanner);
+        DispatcherQueue.TryEnqueue(SyncHeaderState);
     }
 
     private void SyncHeaderState()
@@ -333,6 +399,16 @@ public sealed partial class MainWindow : Window
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
         bool online = AppStateService.Current.IsDaemonOnline;
+
+        _suppressHeaderEvents = true;
+        try
+        {
+            GlobalEffectsSwitch.IsOn = cfg.Enabled != 0;
+        }
+        finally
+        {
+            _suppressHeaderEvents = false;
+        }
 
         if (!online)
         {
@@ -382,8 +458,24 @@ public sealed partial class MainWindow : Window
             ? StringsService.Get("MainWindow_ConflictUnknown")
             : conflictName;
         GlobalConflictInfoBar.Message = StringsService.Format("MainWindow_ConflictMessageFormat", displayConflict);
+        bool onAppPage = ContentFrame.CurrentSourcePageType == typeof(AppPage);
+        GlobalConflictOpenAppBtn.Visibility = onAppPage ? Visibility.Collapsed : Visibility.Visible;
         GlobalConflictInfoBar.Visibility = Visibility.Visible;
         GlobalConflictInfoBar.IsOpen = true;
+    }
+
+    private void GlobalEffectsSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressHeaderEvents)
+        {
+            return;
+        }
+        bool on = GlobalEffectsSwitch.IsOn;
+        AppStateService.Current.UpdateConfig(cfg =>
+        {
+            cfg.Enabled = on ? 1u : 0u;
+            return cfg;
+        }, debouncePush: false);
     }
 
     private void GlobalConflictInfoBar_CloseButtonClick(InfoBar sender, object args)
@@ -399,6 +491,7 @@ public sealed partial class MainWindow : Window
         {
             ContentFrame.Navigate(typeof(AppPage), null, new SuppressNavigationTransitionInfo());
         }
+        SyncConflictBanner();
     }
 
     private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -413,6 +506,7 @@ public sealed partial class MainWindow : Window
         {
             ContentFrame.Navigate(targetType, null, new SuppressNavigationTransitionInfo());
         }
+        SyncConflictBanner();
     }
 
     private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)

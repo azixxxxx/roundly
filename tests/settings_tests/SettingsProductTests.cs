@@ -658,6 +658,87 @@ internal static partial class Program
         }
     }
 
+    private static void TestV1002UiHelpersAndPriorityParity(string repoRoot)
+    {
+        Console.WriteLine("[TEST] v1.0.0.2 UI helpers (LightDirectionPadMath, CornerRadiusSentinel, priority order, zero duplicate controls)...");
+
+        // 1. LightDirectionPadMath corners [-1, 1]^2 & round-trip
+        var (uTopLeft, vTopLeft) = LightDirectionPadMath.ToNormalized(-1.0f, -1.0f);
+        Check(Math.Abs(uTopLeft) < 1e-6 && Math.Abs(vTopLeft) < 1e-6, "(-1,-1) must map to (0,0)");
+        var (dxTopLeft, dyTopLeft) = LightDirectionPadMath.FromNormalized(uTopLeft, vTopLeft, snapToStep: false);
+        Check(Math.Abs(dxTopLeft - (-1.0f)) < 1e-4f && Math.Abs(dyTopLeft - (-1.0f)) < 1e-4f, "Corner (-1,-1) round-trip mismatch");
+
+        var (uBotRight, vBotRight) = LightDirectionPadMath.ToNormalized(1.0f, 1.0f);
+        Check(Math.Abs(uBotRight - 1.0) < 1e-6 && Math.Abs(vBotRight - 1.0) < 1e-6, "(1,1) must map to (1,1)");
+        var (dxBotRight, dyBotRight) = LightDirectionPadMath.FromNormalized(uBotRight, vBotRight, snapToStep: false);
+        Check(Math.Abs(dxBotRight - 1.0f) < 1e-4f && Math.Abs(dyBotRight - 1.0f) < 1e-4f, "Corner (1,1) round-trip mismatch");
+
+        var (uDef, vDef) = LightDirectionPadMath.ToNormalized(-0.52f, -0.85f);
+        var (dxDef, dyDef) = LightDirectionPadMath.FromNormalized(uDef, vDef, snapToStep: false);
+        Check(Math.Abs(dxDef - (-0.52f)) < 0.015f && Math.Abs(dyDef - (-0.85f)) < 0.015f, "Default light (-0.52,-0.85) round-trip mismatch");
+        Check(Math.Abs(LightDirectionPadMath.QuantizeStep(0.53f) - 0.55f) < 1e-4f, "Light step quantization mismatch");
+        Check(LightDirectionPadMath.ClampCoord(float.NaN) == 0.0f && LightDirectionPadMath.ClampCoord(5.0f) == 1.0f, "Light clamp failed");
+
+        // 2. CornerRadiusSentinel preservation
+        Check(CornerRadiusSentinel.IsAutoFullRadius(999.0f), "999.0f must be treated as Auto sentinel");
+        Check(!CornerRadiusSentinel.IsAutoFullRadius(24.0f), "24.0f must not be Auto sentinel");
+        Check(Math.Abs(CornerRadiusSentinel.ToSliderValue(999.0f, 28.0f) - 28.0f) < 1e-4f, "Sentinel slider projection mismatch");
+        Check(Math.Abs(CornerRadiusSentinel.ToSliderValue(10.0f, 28.0f) - 10.0f) < 1e-4f, "Numeric radius slider projection mismatch");
+
+        // 3. Priority order parity with state_engine.cpp
+        DynamicStateId[] expectedOrder =
+        [
+            DynamicStateId.FullscreenApp,
+            DynamicStateId.BatterySaver,
+            DynamicStateId.StartOpen,
+            DynamicStateId.SearchOpen,
+            DynamicStateId.MaximizedWindow,
+            DynamicStateId.VisibleWindow,
+            DynamicStateId.Desktop
+        ];
+        Check(DynamicStatePriorityOrder.OrderedStates.SequenceEqual(expectedOrder), "DynamicStatePriorityOrder mismatch with daemon state_engine.cpp");
+        Check(DynamicStatePriorityOrder.OrderedStates.Length == RoundlyProtocol.DynamicStateCount, "OrderedStates count mismatch");
+
+        // 4. Variant B XAML hygiene (zero duplicate editors / banners)
+        string settingsDir = Path.Combine(repoRoot, "src", "settings");
+        string mainXaml = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml"), Encoding.UTF8);
+        string appAppearanceXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml"), Encoding.UTF8);
+        string behaviorXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "BehaviorPage.xaml"), Encoding.UTF8);
+        string appXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppPage.xaml"), Encoding.UTF8);
+
+        Check(mainXaml.Contains("x:Name=\"GlobalEffectsSwitch\"", StringComparison.Ordinal), "MainWindow missing GlobalEffectsSwitch");
+        Check(appAppearanceXaml.Contains("x:Name=\"LightDirectionPadCanvas\"", StringComparison.Ordinal), "AppearancePage missing LightDirectionPadCanvas");
+        Check(appAppearanceXaml.Contains("x:Name=\"TintColorPicker\"", StringComparison.Ordinal), "AppearancePage missing ColorPicker");
+        Check(!appAppearanceXaml.Contains("CompactGapSlider", StringComparison.Ordinal), "AppearancePage still contains duplicate CompactGapSlider");
+        Check(!appAppearanceXaml.Contains("EnableEffectsSwitch", StringComparison.Ordinal), "AppearancePage still contains duplicate EnableEffectsSwitch");
+        Check(behaviorXaml.Contains("x:Name=\"InlineRuleEditorPanel\"", StringComparison.Ordinal), "BehaviorPage missing InlineRuleEditorPanel");
+        Check(!appXaml.Contains("x:Name=\"ConflictInfoBar\"", StringComparison.Ordinal), "AppPage still contains duplicate ConflictInfoBar");
+        Check(appXaml.Contains("x:Name=\"AboutLogoImage\"", StringComparison.Ordinal), "AppPage missing AboutLogoImage");
+
+        // 5. Application & taskbar icon asset wiring
+        string icoPath = Path.Combine(repoRoot, "assets", "roundly.ico");
+        Check(File.Exists(icoPath), $"Missing application icon asset: {icoPath}");
+        if (File.Exists(icoPath))
+        {
+            byte[] icoBytes = File.ReadAllBytes(icoPath);
+            Check(icoBytes.Length >= 22, $"Application icon too small: {icoBytes.Length} bytes");
+            Check(icoBytes.Length >= 6 && icoBytes[0] == 0x00 && icoBytes[1] == 0x00 && icoBytes[2] == 0x01 && icoBytes[3] == 0x00,
+                "assets/roundly.ico must have valid ICO signature (00 00 01 00)");
+            ushort frameCount = icoBytes.Length >= 6 ? BitConverter.ToUInt16(icoBytes, 4) : (ushort)0;
+            Check(frameCount >= 4, $"assets/roundly.ico must contain >= 4 resolutions, got {frameCount}");
+        }
+
+        string csprojText = File.ReadAllText(Path.Combine(settingsDir, "Roundly.Settings.csproj"), Encoding.UTF8);
+        Check(csprojText.Contains("<ApplicationIcon>..\\..\\assets\\roundly.ico</ApplicationIcon>", StringComparison.Ordinal),
+            "Roundly.Settings.csproj missing <ApplicationIcon>..\\..\\assets\\roundly.ico</ApplicationIcon>");
+        Check(csprojText.Contains("Link=\"Assets\\Roundly.ico\"", StringComparison.Ordinal),
+            "Roundly.Settings.csproj missing Content Link=\"Assets\\Roundly.ico\"");
+
+        string? resolvedIcon = RoundlyBrandAssets.TryResolveIconPath();
+        Check(!string.IsNullOrEmpty(resolvedIcon) && File.Exists(resolvedIcon),
+            "RoundlyBrandAssets.TryResolveIconPath() must resolve an existing .ico path");
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -667,6 +748,7 @@ internal static partial class Program
         TestZeroCyrillicInSourceAndNoT3InUi(repoRoot);
         TestApplyStylePreservingBehavior();
         TestAbiAndPresetsWithoutT3();
+        TestV1002UiHelpersAndPriorityParity(repoRoot);
         TestDiagnosticsExportDefaultAndOptInAndPrivacy(repoRoot);
         TestConfigSerializationRoundTrip();
         TestPhase3CodecMigrationCacheAndPreview(repoRoot);

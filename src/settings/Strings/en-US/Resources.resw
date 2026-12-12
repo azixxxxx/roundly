@@ -1169,7 +1169,7 @@
     <value>App</value>
   </data>
   <data name="AppRestoreButton.Content" xml:space="preserve">
-    <value>Reset taskbar</value>
+    <value>Restore default taskbar</value>
   </data>
   <data name="AppRestoreDesc.Text" xml:space="preserve">
     <value>Immediately return the taskbar to its standard appearance.</value>
@@ -1458,6 +1458,78 @@
   </data>
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
     <value>Island / group spacing</value>
+  </data>
+  <data name="AppearanceChangeThemeLabel.Text" xml:space="preserve">
+    <value>Change theme</value>
+  </data>
+  <data name="AppearancePreviewPill.Text" xml:space="preserve">
+    <value>Preview</value>
+  </data>
+  <data name="AppearancePreviewInfoBody.Text" xml:space="preserve">
+    <value>Shows a sample of the active finish. On your desktop the result depends on wallpaper and active render tier.</value>
+  </data>
+  <data name="AppearancePreviewInfoTooltip" xml:space="preserve">
+    <value>Preview info &amp; metrics</value>
+  </data>
+  <data name="AppearanceCustomColorText.Text" xml:space="preserve">
+    <value>Custom...</value>
+  </data>
+  <data name="AppearanceOpticsGroupRefraction.Text" xml:space="preserve">
+    <value>Refraction</value>
+  </data>
+  <data name="AppearanceOpticsGroupSurface.Text" xml:space="preserve">
+    <value>Surface</value>
+  </data>
+  <data name="AppearanceLightDirectionTitle.Text" xml:space="preserve">
+    <value>Light direction</value>
+  </data>
+  <data name="Appearance_CanvasDesktopTierFormat" xml:space="preserve">
+    <value>Desktop uses {0}</value>
+  </data>
+  <data name="Appearance_HeroCompactOn" xml:space="preserve">
+    <value>Compact Dock</value>
+  </data>
+  <data name="Appearance_HeroCompactOff" xml:space="preserve">
+    <value>Full Width</value>
+  </data>
+  <data name="Appearance_RadiusAuto" xml:space="preserve">
+    <value>Auto</value>
+  </data>
+  <data name="MatItemClearText.Text" xml:space="preserve">
+    <value>Clear</value>
+  </data>
+  <data name="MatItemSolidText.Text" xml:space="preserve">
+    <value>Solid</value>
+  </data>
+  <data name="MatItemAcrylicText.Text" xml:space="preserve">
+    <value>Acrylic</value>
+  </data>
+  <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
+    <value>Windows Blur</value>
+  </data>
+  <data name="MatItemMicaText.Text" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="MatItemMicaAltText.Text" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="MatItemLiquidGlassText.Text" xml:space="preserve">
+    <value>Liquid Glass</value>
+  </data>
+  <data name="BehaviorPrioritySubtitle.Text" xml:space="preserve">
+    <value>States are checked from top to bottom. When a rule is off, the base appearance is used.</value>
+  </data>
+  <data name="BehaviorRuleOpticsHeader.Text" xml:space="preserve">
+    <value>Material options</value>
+  </data>
+  <data name="BehaviorRuleGeometryHeader.Text" xml:space="preserve">
+    <value>Geometry &amp; clicks</value>
+  </data>
+  <data name="Behavior_NowBadge" xml:space="preserve">
+    <value>Now</value>
+  </data>
+  <data name="Behavior_ExpandRuleTooltip" xml:space="preserve">
+    <value>Configure rule</value>
   </data>
   <data name="Compact_StateOn" xml:space="preserve">
     <value>On</value>

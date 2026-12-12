@@ -5,8 +5,14 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     NavigationCacheMode="Required">
 
-    <ScrollViewer Padding="28,20,28,28" VerticalScrollBarVisibility="Auto">
-        <StackPanel Spacing="16" MaxWidth="1040" HorizontalAlignment="Stretch">
+    <ScrollViewer Padding="24,18,24,24" VerticalScrollBarVisibility="Auto">
+        <StackPanel
+            x:Name="AppRootPanel"
+            Spacing="14"
+            MaxWidth="1040"
+            HorizontalAlignment="Stretch"
+            SizeChanged="AppRootPanel_SizeChanged">
+
             <StackPanel Spacing="4">
                 <TextBlock x:Uid="AppPageTitle" Text="App" Style="{StaticResource PageTitleStyle}" />
                 <TextBlock
@@ -15,7 +21,7 @@
                     Style="{StaticResource CaptionMutedStyle}" />
             </StackPanel>
 
-            <!-- Conditional Alerts (only visible when needed) -->
+            <!-- Conditional Alerts (Conflict alert lives globally in MainWindow) -->
             <InfoBar
                 x:Name="SafeModeInfoBar"
                 x:Uid="SystemSafeModeBanner"
@@ -31,19 +37,12 @@
             </InfoBar>
 
             <InfoBar
-                x:Name="ConflictInfoBar"
-                x:Uid="SystemConflictBanner"
-                IsOpen="False"
-                Visibility="Collapsed"
-                IsClosable="False"
-                Severity="Warning"
-                Title="Conflicting customization tool detected" />
-
-            <InfoBar
                 x:Name="ActionInfoBar"
                 IsOpen="False"
+                Visibility="Collapsed"
                 IsClosable="True"
-                Severity="Informational" />
+                Severity="Informational"
+                CloseButtonClick="ActionInfoBar_CloseButtonClick" />
 
             <!-- Startup Card -->
             <Border Style="{StaticResource SettingsCardBorderStyle}">
@@ -64,6 +63,7 @@
                         OnContent=""
                         OffContent=""
                         MinWidth="44"
+                        Margin="0,0,-8,0"
                         VerticalAlignment="Center"
                         Toggled="AutoStartSwitch_Toggled" />
                 </Grid>
@@ -86,13 +86,13 @@
                         x:Name="ResetTaskbarButton"
                         x:Uid="AppRestoreButton"
                         Grid.Column="2"
-                        Content="Reset taskbar"
+                        Content="Restore default taskbar"
                         VerticalAlignment="Center"
                         Click="ResetTaskbarButton_Click" />
                 </Grid>
             </Border>
 
-            <!-- About Card -->
+            <!-- About Card with Brand Logo -->
             <Border Style="{StaticResource SettingsCardBorderStyle}">
                 <Grid ColumnSpacing="16">
                     <Grid.ColumnDefinitions>
@@ -101,19 +101,30 @@
                     </Grid.ColumnDefinitions>
                     <Border
                         Grid.Column="0"
-                        Width="36"
-                        Height="36"
-                        CornerRadius="8"
-                        Background="{ThemeResource AccentFillColorDefaultBrush}"
+                        Width="44"
+                        Height="44"
+                        CornerRadius="10"
+                        Background="#18FFFFFF"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
                         VerticalAlignment="Center">
-                        <FontIcon
-                            Glyph="&#xE7F4;"
-                            FontSize="16"
-                            Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center" />
+                        <Grid>
+                            <Image
+                                x:Name="AboutLogoImage"
+                                Width="42"
+                                Height="42"
+                                Stretch="Uniform"
+                                Visibility="Collapsed" />
+                            <FontIcon
+                                x:Name="AboutLogoFallback"
+                                Glyph="&#xE7F4;"
+                                FontSize="18"
+                                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+                        </Grid>
                     </Border>
-                    <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                         <TextBlock x:Name="AppVersionText" FontSize="15" FontWeight="SemiBold" />
                         <TextBlock x:Name="PackagingModeText" Style="{StaticResource CaptionMutedStyle}" />
                         <TextBlock x:Uid="AppAboutLicense" Text="Free and open-source software under GNU GPL v3.0." Style="{StaticResource CaptionMutedStyle}" />
@@ -123,6 +134,7 @@
 
             <!-- Collapsed Power User Expander: Diagnostics & Troubleshooting -->
             <Expander
+                x:Name="AppDiagnosticsExpander"
                 HorizontalAlignment="Stretch"
                 HorizontalContentAlignment="Stretch"
                 IsExpanded="False">
@@ -131,18 +143,19 @@
                 </Expander.Header>
 
                 <StackPanel Spacing="14" Padding="0,6,0,0">
-                    <Grid ColumnSpacing="12" RowSpacing="12">
+                    <Grid x:Name="DiagnosticsKpiGrid" ColumnSpacing="10" RowSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition x:Name="DiagKpiCol2" Width="*" />
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
-                        <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource SubtleCardBorderStyle}">
+                        <Border x:Name="DiagCardService" Grid.Row="0" Grid.Column="0" Style="{StaticResource SubtleCardBorderStyle}">
                             <StackPanel Spacing="3">
                                 <TextBlock x:Uid="SystemServiceCardTitle" Text="Background Service" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="DaemonStatusValue" FontSize="15" FontWeight="SemiBold" />
@@ -150,7 +163,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Row="0" Grid.Column="1" Style="{StaticResource SubtleCardBorderStyle}">
+                        <Border x:Name="DiagCardTap" Grid.Row="0" Grid.Column="1" Style="{StaticResource SubtleCardBorderStyle}">
                             <StackPanel Spacing="3">
                                 <TextBlock x:Uid="SystemTapCardTitle" Text="Taskbar Hook" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="TapStatusValue" FontSize="15" FontWeight="SemiBold" />
@@ -158,7 +171,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Row="0" Grid.Column="2" Style="{StaticResource SubtleCardBorderStyle}">
+                        <Border x:Name="DiagCardGpu" Grid.Row="0" Grid.Column="2" Style="{StaticResource SubtleCardBorderStyle}">
                             <StackPanel Spacing="3">
                                 <TextBlock x:Uid="SystemGpuCardTitle" Text="Frame Timing" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="GpuMsValue" FontSize="15" FontWeight="SemiBold" />
@@ -166,7 +179,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource SubtleCardBorderStyle}">
+                        <Border x:Name="DiagCardState" Grid.Row="1" Grid.Column="0" Style="{StaticResource SubtleCardBorderStyle}">
                             <StackPanel Spacing="3">
                                 <TextBlock x:Uid="SystemStateCardTitle" Text="Window State" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="ActiveStateValue" FontSize="15" FontWeight="SemiBold" />
@@ -174,7 +187,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource SubtleCardBorderStyle}">
+                        <Border x:Name="DiagCardConflict" Grid.Row="1" Grid.Column="1" Style="{StaticResource SubtleCardBorderStyle}">
                             <StackPanel Spacing="3">
                                 <TextBlock x:Uid="SystemConflictCardTitle" Text="Compatibility" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="ConflictStatusValue" FontSize="15" FontWeight="SemiBold" />
@@ -182,7 +195,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource SubtleCardBorderStyle}">
+                        <Border x:Name="DiagCardOs" Grid.Row="1" Grid.Column="2" Style="{StaticResource SubtleCardBorderStyle}">
                             <StackPanel Spacing="3">
                                 <TextBlock x:Uid="SystemOsCardTitle" Text="Windows Build" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="OsBuildValue" FontSize="15" FontWeight="SemiBold" />
@@ -191,7 +204,7 @@
                         </Border>
                     </Grid>
 
-                    <StackPanel Orientation="Horizontal" Spacing="10">
+                    <StackPanel x:Name="DiagnosticsActionsPanel" Orientation="Horizontal" Spacing="10">
                         <Button x:Name="RefreshStatusButton" x:Uid="SystemRefreshBtn" Content="Refresh" Click="RefreshStatusButton_Click" />
                         <Button x:Name="VerifyAbiButton" x:Uid="SystemVerifyAbiBtn" Content="Check compatibility" Click="VerifyAbiButton_Click" />
                         <Button x:Name="ExportDiagnosticsButton" x:Uid="SystemExportDiagBtn" Style="{ThemeResource AccentButtonStyle}" Content="Export diagnostics (.zip)" Click="ExportDiagnosticsButton_Click" />
@@ -205,6 +218,7 @@
 
                     <TextBlock
                         x:Name="AbiCheckSummaryText"
+                        Visibility="Collapsed"
                         FontFamily="Consolas"
                         FontSize="12"
                         IsTextSelectionEnabled="True"

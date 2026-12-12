@@ -2,6 +2,7 @@ using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
@@ -12,6 +13,7 @@ namespace Roundly.Settings.Pages;
 public sealed partial class AppPage : Page, IDisposable
 {
     private DispatcherQueueTimer? _pollTimer;
+    private bool _isNarrowDiagnostics;
     private bool _suppressUiEvents = true;
     private bool _eventsAttached;
     private bool _disposed;
@@ -19,8 +21,20 @@ public sealed partial class AppPage : Page, IDisposable
     public AppPage()
     {
         InitializeComponent();
+        LoadBrandLogo();
         Loaded += AppPage_Loaded;
         Unloaded += AppPage_Unloaded;
+    }
+
+    private void LoadBrandLogo()
+    {
+        ImageSource? logo = RoundlyBrandAssets.TryLoadLogoBitmap();
+        if (logo is not null)
+        {
+            AboutLogoImage.Source = logo;
+            AboutLogoImage.Visibility = Visibility.Visible;
+            AboutLogoFallback.Visibility = Visibility.Collapsed;
+        }
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -51,6 +65,7 @@ public sealed partial class AppPage : Page, IDisposable
         AutoStartSwitch.IsOn = StartupRegistrationService.IsAutoStartEnabled();
         _suppressUiEvents = false;
 
+        ApplyResponsiveDiagnosticsLayout(AppRootPanel.ActualWidth);
         RenderStatus();
         RenderAboutInfo();
 
@@ -75,6 +90,42 @@ public sealed partial class AppPage : Page, IDisposable
         {
             AppStateService.Current.StatusChanged -= OnStatusChanged;
             _eventsAttached = false;
+        }
+    }
+
+    private void AppRootPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveDiagnosticsLayout(e.NewSize.Width);
+    }
+
+    private void ApplyResponsiveDiagnosticsLayout(double width)
+    {
+        if (width < 32) return;
+        bool narrow = width < 720.0;
+        if (narrow == _isNarrowDiagnostics) return;
+        _isNarrowDiagnostics = narrow;
+
+        if (narrow)
+        {
+            DiagKpiCol2.Width = new GridLength(0, GridUnitType.Pixel);
+            Grid.SetRow(DiagCardService, 0); Grid.SetColumn(DiagCardService, 0);
+            Grid.SetRow(DiagCardTap, 0);     Grid.SetColumn(DiagCardTap, 1);
+            Grid.SetRow(DiagCardGpu, 1);     Grid.SetColumn(DiagCardGpu, 0);
+            Grid.SetRow(DiagCardState, 1);   Grid.SetColumn(DiagCardState, 1);
+            Grid.SetRow(DiagCardConflict, 2); Grid.SetColumn(DiagCardConflict, 0);
+            Grid.SetRow(DiagCardOs, 2);      Grid.SetColumn(DiagCardOs, 1);
+            DiagnosticsActionsPanel.Orientation = Orientation.Vertical;
+        }
+        else
+        {
+            DiagKpiCol2.Width = new GridLength(1, GridUnitType.Star);
+            Grid.SetRow(DiagCardService, 0); Grid.SetColumn(DiagCardService, 0);
+            Grid.SetRow(DiagCardTap, 0);     Grid.SetColumn(DiagCardTap, 1);
+            Grid.SetRow(DiagCardGpu, 0);     Grid.SetColumn(DiagCardGpu, 2);
+            Grid.SetRow(DiagCardState, 1);   Grid.SetColumn(DiagCardState, 0);
+            Grid.SetRow(DiagCardConflict, 1); Grid.SetColumn(DiagCardConflict, 1);
+            Grid.SetRow(DiagCardOs, 1);      Grid.SetColumn(DiagCardOs, 2);
+            DiagnosticsActionsPanel.Orientation = Orientation.Horizontal;
         }
     }
 
@@ -133,8 +184,6 @@ public sealed partial class AppPage : Page, IDisposable
             PackagingDetailCaption.Text = StartupRegistrationService.IsPackagedApp()
                 ? StringsService.Get("System_PackagingMsix")
                 : StringsService.Get("System_PackagingUnpackaged");
-            ConflictInfoBar.IsOpen = false;
-            ConflictInfoBar.Visibility = Visibility.Collapsed;
             SafeModeInfoBar.IsOpen = false;
             SafeModeInfoBar.Visibility = Visibility.Collapsed;
             return;
@@ -159,13 +208,6 @@ public sealed partial class AppPage : Page, IDisposable
         ConflictStatusValue.Text = hasConflict
             ? (string.IsNullOrWhiteSpace(conflictName) ? StringsService.Get("System_ConflictDetectedFallback") : conflictName)
             : StringsService.Get("System_ConflictNone");
-        ConflictInfoBar.Message = hasConflict
-            ? StringsService.Format(
-                "System_ConflictBannerMessageFormat",
-                string.IsNullOrWhiteSpace(conflictName) ? StringsService.Get("System_ConflictUnknownModifier") : conflictName)
-            : string.Empty;
-        ConflictInfoBar.IsOpen = hasConflict;
-        ConflictInfoBar.Visibility = hasConflict ? Visibility.Visible : Visibility.Collapsed;
 
         LiveWallpaperCaption.Text = st.LiveWallpaperDetected != 0
             ? StringsService.Get("System_LiveWallpaperDetected")
@@ -185,7 +227,7 @@ public sealed partial class AppPage : Page, IDisposable
     private void RenderAboutInfo()
     {
         Version? v = Assembly.GetExecutingAssembly().GetName().Version;
-        string version = v != null ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}" : "1.0.0.1";
+        string version = v != null ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}" : "1.0.0.2";
         AppVersionText.Text = $"Roundly {version}";
         PackagingModeText.Text = StartupRegistrationService.IsPackagedApp()
             ? StringsService.Get("System_PackagingMsix")
@@ -197,7 +239,13 @@ public sealed partial class AppPage : Page, IDisposable
         ActionInfoBar.Severity = severity;
         ActionInfoBar.Title = title;
         ActionInfoBar.Message = message;
+        ActionInfoBar.Visibility = Visibility.Visible;
         ActionInfoBar.IsOpen = true;
+    }
+
+    private void ActionInfoBar_CloseButtonClick(InfoBar sender, object args)
+    {
+        ActionInfoBar.Visibility = Visibility.Collapsed;
     }
 
     private async void RefreshStatusButton_Click(object sender, RoutedEventArgs e)
@@ -292,6 +340,7 @@ public sealed partial class AppPage : Page, IDisposable
     {
         StructVerificationReport report = NativeStructs.VerifyStructSizes(throwOnMismatch: false);
         AbiCheckSummaryText.Text = report.FormatSummary().TrimEnd();
+        AbiCheckSummaryText.Visibility = Visibility.Visible;
         ShowFeedback(
             report.AllPassed ? InfoBarSeverity.Success : InfoBarSeverity.Error,
             report.AllPassed

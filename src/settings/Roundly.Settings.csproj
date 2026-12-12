@@ -7,6 +7,7 @@
     <RootNamespace>Roundly.Settings</RootNamespace>
     <AssemblyName>Roundly.Settings</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\assets\roundly.ico</ApplicationIcon>
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
@@ -42,6 +43,8 @@
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
     <Content Include="Strings\**\*.resw" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\assets\StoreAppIcon300x300.png" Link="Assets\RoundlyLogo.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\assets\roundly.ico" Link="Assets\Roundly.ico" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\render\shaders\roundly_glass.hlsl" Link="shaders\roundly_glass.hlsl" CopyToOutputDirectory="PreserveNewest" />
     <None Condition="'$(_RoundlyRenderCoreDll)' != ''" Include="$(_RoundlyRenderCoreDll)" Link="roundly_render_core.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

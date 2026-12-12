@@ -1169,7 +1169,7 @@
     <value>Приложение</value>
   </data>
   <data name="AppRestoreButton.Content" xml:space="preserve">
-    <value>Сбросить</value>
+    <value>Вернуть стандартную панель</value>
   </data>
   <data name="AppRestoreDesc.Text" xml:space="preserve">
     <value>Мгновенно убрать все эффекты Roundly и восстановить панель.</value>
@@ -1430,7 +1430,7 @@
     <value>XAML-предпросмотр</value>
   </data>
   <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
-    <value>Матовость Liquid Glass</value>
+    <value>Матовость</value>
   </data>
   <data name="AppearanceLiquidFrostCrystal.Text" xml:space="preserve">
     <value>Кристальное</value>
@@ -1445,7 +1445,7 @@
     <value>Цветовая палитра</value>
   </data>
   <data name="AppearanceCompactTitle.Text" xml:space="preserve">
-    <value>Компактный док (Compact Dock)</value>
+    <value>Компактный док</value>
   </data>
   <data name="AppearanceCompactAuto.Content" xml:space="preserve">
     <value>Авто</value>
@@ -1457,7 +1457,79 @@
     <value>Выкл</value>
   </data>
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
-    <value>Зазор между группами / островками</value>
+    <value>Зазор между группами</value>
+  </data>
+  <data name="AppearanceChangeThemeLabel.Text" xml:space="preserve">
+    <value>Сменить тему</value>
+  </data>
+  <data name="AppearancePreviewPill.Text" xml:space="preserve">
+    <value>Предпросмотр</value>
+  </data>
+  <data name="AppearancePreviewInfoBody.Text" xml:space="preserve">
+    <value>Здесь показан пример оформления. На рабочем столе результат зависит от обоев и активного режима отрисовки.</value>
+  </data>
+  <data name="AppearancePreviewInfoTooltip" xml:space="preserve">
+    <value>О предпросмотре</value>
+  </data>
+  <data name="AppearanceCustomColorText.Text" xml:space="preserve">
+    <value>Свой цвет</value>
+  </data>
+  <data name="AppearanceOpticsGroupRefraction.Text" xml:space="preserve">
+    <value>Преломление</value>
+  </data>
+  <data name="AppearanceOpticsGroupSurface.Text" xml:space="preserve">
+    <value>Поверхность</value>
+  </data>
+  <data name="AppearanceLightDirectionTitle.Text" xml:space="preserve">
+    <value>Направление света</value>
+  </data>
+  <data name="Appearance_CanvasDesktopTierFormat" xml:space="preserve">
+    <value>На рабочем столе используется {0}</value>
+  </data>
+  <data name="Appearance_HeroCompactOn" xml:space="preserve">
+    <value>Компактный док</value>
+  </data>
+  <data name="Appearance_HeroCompactOff" xml:space="preserve">
+    <value>Во всю ширину</value>
+  </data>
+  <data name="Appearance_RadiusAuto" xml:space="preserve">
+    <value>Авто</value>
+  </data>
+  <data name="MatItemClearText.Text" xml:space="preserve">
+    <value>Прозрачное</value>
+  </data>
+  <data name="MatItemSolidText.Text" xml:space="preserve">
+    <value>Сплошной</value>
+  </data>
+  <data name="MatItemAcrylicText.Text" xml:space="preserve">
+    <value>Акрил</value>
+  </data>
+  <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
+    <value>Размытие Windows</value>
+  </data>
+  <data name="MatItemMicaText.Text" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="MatItemMicaAltText.Text" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="MatItemLiquidGlassText.Text" xml:space="preserve">
+    <value>Жидкое стекло</value>
+  </data>
+  <data name="BehaviorPrioritySubtitle.Text" xml:space="preserve">
+    <value>Состояния проверяются сверху вниз. Если правило выключено, используется базовое оформление.</value>
+  </data>
+  <data name="BehaviorRuleOpticsHeader.Text" xml:space="preserve">
+    <value>Параметры материала</value>
+  </data>
+  <data name="BehaviorRuleGeometryHeader.Text" xml:space="preserve">
+    <value>Геометрия и клики</value>
+  </data>
+  <data name="Behavior_NowBadge" xml:space="preserve">
+    <value>Сейчас</value>
+  </data>
+  <data name="Behavior_ExpandRuleTooltip" xml:space="preserve">
+    <value>Настроить правило</value>
   </data>
   <data name="Compact_StateOn" xml:space="preserve">
     <value>Вкл</value>
