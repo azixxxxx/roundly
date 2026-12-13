@@ -212,6 +212,40 @@ void test_state_engine() {
         CHECK(effGlobalOff.enabled == false);
         CHECK(materials_equal(effGlobalOff.material, cfg.baseMaterial));
     }
+
+    // EventDrivenStateMonitor sleep resume (WM_POWERBROADCAST PBT_APMRESUME*) notifications
+    {
+        HWND testHwnd = CreateWindowExW(
+            0, L"STATIC", L"RoundlyStateResumeTest", 0,
+            0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        CHECK(testHwnd != nullptr);
+        if (testHwnd) {
+            int stateCbCount = 0;
+            int wpCbCount = 0;
+            EventDrivenStateMonitor monitor;
+            const bool started = monitor.start(
+                testHwnd,
+                [&](const StateSignals&, DynamicStateId) { ++stateCbCount; },
+                nullptr,
+                [&]() { ++wpCbCount; });
+            CHECK(started);
+
+            const int baseStateCb = stateCbCount;
+            const int baseWpCb = wpCbCount;
+            CHECK(!monitor.handle_window_message(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0));
+            CHECK(stateCbCount > baseStateCb);
+            CHECK(wpCbCount > baseWpCb);
+
+            const int afterAutoState = stateCbCount;
+            const int afterAutoWp = wpCbCount;
+            CHECK(!monitor.handle_window_message(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0));
+            CHECK(stateCbCount > afterAutoState);
+            CHECK(wpCbCount > afterAutoWp);
+
+            monitor.stop();
+            DestroyWindow(testHwnd);
+        }
+    }
 }
 
 // ============================================================================

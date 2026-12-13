@@ -68,6 +68,9 @@ public:
     // Collects handles from immediate parent upward (nearest first).
     std::vector<uint64_t> ancestor_handles(uint64_t handle, bool skipWrappers = false) const;
 
+    // Collects all indexed descendant handles under rootHandle (cycle-guarded, excludes rootHandle).
+    std::vector<uint64_t> descendant_handles(uint64_t rootHandle) const;
+
     const std::unordered_map<uint64_t, XamlNodeInfo>& nodes() const noexcept { return m_nodes; }
 
 private:

@@ -322,6 +322,30 @@ std::vector<uint64_t> XamlTreeIndex::ancestor_handles(uint64_t handle, bool skip
     return out;
 }
 
+std::vector<uint64_t> XamlTreeIndex::descendant_handles(uint64_t rootHandle) const {
+    std::vector<uint64_t> out;
+    if (rootHandle == 0 || m_nodes.empty()) return out;
+
+    for (const auto& [h, node] : m_nodes) {
+        if (h == 0 || h == rootHandle) continue;
+        std::unordered_set<uint64_t> visited;
+        uint64_t cur = node.parentHandle;
+        size_t steps = 0;
+        while (cur != 0 && steps < kMaxTreeDepth) {
+            if (cur == rootHandle) {
+                out.push_back(h);
+                break;
+            }
+            if (!visited.insert(cur).second) break;
+            const XamlNodeInfo* anc = find(cur);
+            if (!anc || anc->parentHandle == cur) break;
+            cur = anc->parentHandle;
+            ++steps;
+        }
+    }
+    return out;
+}
+
 bool SelectorEngine::is_transparent_wrapper(std::wstring_view type) {
     std::wstring_view shortName = short_type_name(type);
     return shortName == L"RootScrollViewer" || shortName == L"ScrollContentPresenter";

@@ -2520,6 +2520,62 @@ void test_tap_geometry_and_isolation() {
         CHECK(std::any_cast<double>(iso.props[901].payload) == 1.0);
         CHECK(std::any_cast<double>(iso.props[902].payload) == 1.0);
         CHECK(std::any_cast<double>(iso.props[903].payload) == 1.0);
+
+        // Verify out-of-order XAML descendant discovery & role reclassification
+        {
+            XamlTreeIndex ooTree;
+            ooTree.upsert({ 423043560, 418419768, L"Windows.UI.Xaml.Controls.Border",    L"BackgroundElement", L"", L"", true });
+            ooTree.upsert({ 423043561, 418419768, L"Windows.UI.Xaml.Controls.Border",    L"",                  L"", L"", true });
+            ooTree.upsert({ 423043562, 418419768, L"Windows.UI.Xaml.Shapes.Rectangle", L"RunningIndicator",  L"", L"", true });
+            ooTree.upsert({ 418419768, 420699992, L"Windows.UI.Xaml.Controls.Grid",      L"IconPanel",         L"", L"", true });
+
+            // Before ancestor TaskListButton arrives, roles requiring TaskListButton ancestor stay Unknown
+            CHECK(SelectorEngine::classify_node(*ooTree.find(423043560), ooTree) == TaskbarNodeRole::Unknown);
+            CHECK(SelectorEngine::classify_node(*ooTree.find(423043561), ooTree) == TaskbarNodeRole::Unknown);
+            CHECK(SelectorEngine::classify_node(*ooTree.find(423043562), ooTree) == TaskbarNodeRole::Unknown);
+
+            // Parent button arrives out-of-order
+            ooTree.upsert({ 420699992, 287403784, L"Taskbar.TaskListButton", L"TaskListButton", L"Appid: TestApp", L"TestApp", true });
+            const std::vector<uint64_t> desc = ooTree.descendant_handles(420699992);
+            CHECK(desc.size() == 4);
+            CHECK(std::find(desc.begin(), desc.end(), 420699992) == desc.end());
+            CHECK(std::find(desc.begin(), desc.end(), 423043560) != desc.end());
+            CHECK(std::find(desc.begin(), desc.end(), 423043561) != desc.end());
+            CHECK(std::find(desc.begin(), desc.end(), 423043562) != desc.end());
+
+            CHECK(SelectorEngine::classify_node(*ooTree.find(423043560), ooTree) == TaskbarNodeRole::AppButtonBackground);
+            CHECK(SelectorEngine::classify_node(*ooTree.find(423043561), ooTree) == TaskbarNodeRole::AppButtonBackground);
+            CHECK(SelectorEngine::classify_node(*ooTree.find(423043562), ooTree) == TaskbarNodeRole::RunningIndicator);
+
+            // Cycle safety in descendant_handles
+            ooTree.upsert({ 910, 911, L"Windows.UI.Xaml.Controls.Grid", L"", L"", L"", true });
+            ooTree.upsert({ 911, 910, L"Windows.UI.Xaml.Controls.Grid", L"", L"", L"", true });
+            const std::vector<uint64_t> cycDesc = ooTree.descendant_handles(910);
+            CHECK(cycDesc.size() == 1 && cycDesc[0] == 911);
+        }
+
+        // Verify PropertyRollbackJournal tracks & cleanly rolls back bit-63 tagged synthetic handles
+        {
+            IsolationBackend synBackend;
+            const uint64_t synthH1 = (1ULL << 63) | 0x12345678ULL;
+            const uint64_t synthH2 = (1ULL << 63) | 0x12345690ULL;
+            synBackend.props[synthH1] = PropertyValue::from(2.0); // original BorderThickness
+
+            PropertyRollbackJournal sj(&synBackend);
+            CHECK(sj.set_property(synthH1, L"Border.BorderThickness", PropertyValue::from(0.0)));
+            CHECK(sj.has_element(synthH1));
+            CHECK(sj.has_property(synthH1, L"Border.BorderThickness"));
+            CHECK(std::any_cast<double>(synBackend.props[synthH1].payload) == 0.0);
+
+            CHECK(sj.set_property(synthH2, L"FrameworkElement.Width", PropertyValue::from(38.0)));
+            sj.forget_element(synthH2);
+            CHECK(!sj.has_element(synthH2));
+            CHECK(std::any_cast<double>(synBackend.props[synthH2].payload) == 38.0);
+
+            CHECK(sj.rollback_all().failedOps == 0);
+            CHECK(!sj.has_element(synthH1));
+            CHECK(std::any_cast<double>(synBackend.props[synthH1].payload) == 2.0);
+        }
     }
 }
 

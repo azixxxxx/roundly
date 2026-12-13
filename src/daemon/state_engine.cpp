@@ -371,17 +371,25 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
         return true;
     }
 
-    if (msg == WM_POWERBROADCAST && wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
-        auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
-        if (IsEqualGUID(pbs->PowerSetting, GUID_POWER_SAVING_STATUS) && pbs->DataLength >= sizeof(DWORD)) {
-            DWORD val = 0;
-            std::memcpy(&val, pbs->Data, sizeof(DWORD));
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                batterySaver_ = (val != 0);
+    if (msg == WM_POWERBROADCAST) {
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+            auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+            if (IsEqualGUID(pbs->PowerSetting, GUID_POWER_SAVING_STATUS) && pbs->DataLength >= sizeof(DWORD)) {
+                DWORD val = 0;
+                std::memcpy(&val, pbs->Data, sizeof(DWORD));
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    batterySaver_ = (val != 0);
+                }
+                evaluate_and_notify(false, false);
+                return true;
             }
-            evaluate_and_notify(false, false);
-            return true;
+        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            evaluate_and_notify(true, true);
+            if (onWallpaperChanged_) {
+                onWallpaperChanged_();
+            }
+            return false;
         }
     }
 
