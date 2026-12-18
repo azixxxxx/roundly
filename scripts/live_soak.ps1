@@ -2,7 +2,8 @@ param(
     [int]$IdleSeconds = 15,
     [string]$ScreenshotDir = '',
     [switch]$ForceDetach,
-    [switch]$DumpOnly
+    [switch]$DumpOnly,
+    [switch]$UseRunningDaemon
 )
 
 $ErrorActionPreference = 'Stop'
@@ -572,10 +573,10 @@ public static class LiveSoakNative
             tintR = 0x20 / 255.0f; tintG = 0x20 / 255.0f; tintB = 0x20 / 255.0f; tintOpacity = 0.80f;
             specIntensity = 0.08f; specSharpness = 16.0f; fresnel = 0.16f;
         }
-        else if (materialId == 9u) // MicaAlt
+        else if (materialId == 9u) // MicaAlt (must match roundly_presets.h #121212)
         {
             kind = 5u; saturation = 1.00f;
-            tintR = 0x0A / 255.0f; tintG = 0x0A / 255.0f; tintB = 0x0A / 255.0f; tintOpacity = 0.55f;
+            tintR = 0x12 / 255.0f; tintG = 0x12 / 255.0f; tintB = 0x12 / 255.0f; tintOpacity = 0.55f;
             specIntensity = 0.09f; specSharpness = 16.0f; fresnel = 0.18f;
         }
         else if (materialId == 7u) // WindowsBlur
@@ -734,6 +735,27 @@ public static class LiveSoakNative
             throw new InvalidOperationException("ResetTaskbar failed: " + Encoding.UTF8.GetString(payload));
         }
     }
+
+    public static void SetConfigRaw(byte[] cfg)
+    {
+        uint respType;
+        byte[] payload = SendIpc(3u, cfg, out respType);
+        if (respType == 101u)
+        {
+            throw new InvalidOperationException("SetConfig failed: " + Encoding.UTF8.GetString(payload));
+        }
+    }
+
+    public static bool ConfigsEqualIgnoringRevision(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != 1804 || b.Length != 1804) return false;
+        for (int i = 0; i < 1804; i++)
+        {
+            if (i >= 4 && i < 8) continue; // revision counter
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
 }
 '@
 
@@ -742,8 +764,11 @@ Add-Type -ReferencedAssemblies @('System.Drawing', 'System.Windows.Forms') -Type
 
 # Abort cleanly if another roundlyd / roundly_render instance is already active
 $existingDaemon = Get-Process -Name 'roundlyd' -ErrorAction SilentlyContinue
-if ($existingDaemon) {
-    throw "Existing roundlyd process is already running (PID=$($existingDaemon.Id -join ',')). Stop it before live_soak."
+if ($existingDaemon -and -not $UseRunningDaemon) {
+    throw "Existing roundlyd process is already running (PID=$($existingDaemon.Id -join ',')). Stop it before live_soak or pass -UseRunningDaemon."
+}
+if ($UseRunningDaemon -and -not $existingDaemon) {
+    throw "UseRunningDaemon requested but no running roundlyd process was found."
 }
 
 $soakStartTime = Get-Date
@@ -771,20 +796,26 @@ $originalConfigBytes = if ($hadOriginalConfig) { [System.IO.File]::ReadAllBytes(
 
 $daemonProc = $null
 $settingsProc = $null
+$baselineIpcConfig = $null
+$ipcRestoreOk = $true
 
 try {
-    if ($ForceDetach -and [LiveSoakNative]::DetachStaleTap()) {
+    if ($ForceDetach -and -not $UseRunningDaemon -and [LiveSoakNative]::DetachStaleTap()) {
         Write-Host 'Detached prior passive RoundlyTAP instance before fresh injection.'
     }
-    Write-Host "Starting live daemon: $daemonExe"
-    $daemonProc = Start-Process -FilePath $daemonExe -WorkingDirectory $binDir -PassThru
-    Start-Sleep -Milliseconds 300
+    if ($UseRunningDaemon) {
+        Write-Host 'Using existing running daemon (no spawn, no shutdown).'
+    } else {
+        Write-Host "Starting live daemon: $daemonExe"
+        $daemonProc = Start-Process -FilePath $daemonExe -WorkingDirectory $binDir -PassThru
+        Start-Sleep -Milliseconds 300
+    }
 
     # Wait up to 12s for TAP attachment
     $attachedStatus = $null
     $deadline = [DateTime]::UtcNow.AddSeconds(12)
     while ([DateTime]::UtcNow -lt $deadline) {
-        if ($daemonProc.HasExited) {
+        if ($daemonProc -and $daemonProc.HasExited) {
             throw "roundlyd exited prematurely during attach (exit=$($daemonProc.ExitCode))"
         }
         try {
@@ -818,6 +849,8 @@ try {
     if ($attachedStatus.ExplorerPid -ne $baselineExplorerPid) {
         throw "Explorer PID changed unexpectedly ($baselineExplorerPid -> $($attachedStatus.ExplorerPid))"
     }
+    $baselineIpcConfig = [LiveSoakNative]::GetConfig()
+    [System.IO.File]::WriteAllBytes((Join-Path $ScreenshotDir 'original_ipc_config.bin'), $baselineIpcConfig)
 
     # Schema v4 Material-First orthogonal sweep via SetConfig (Material x Shape + Adaptive)
     $materialSweep = @(
@@ -855,6 +888,14 @@ try {
 
         if ($st.TapAttached -eq 0 -or $st.SafeModeActive -ne 0) {
             throw "Material $($entry.Label) failed health check (TapAttached=$($st.TapAttached), SafeMode=$($st.SafeModeActive))"
+        }
+        if ($entry.Mat -eq [uint32]9) {
+            # MicaAlt serialized round-trip must match canonical roundly_presets.h #121212.
+            $cfgMicaAlt = [LiveSoakNative]::GetConfig()
+            $tintByte = [int][math]::Round(([BitConverter]::ToSingle($cfgMicaAlt, 48)) * 255.0)
+            if ($tintByte -ne 0x12) {
+                throw ("MicaAlt serialized tint mismatch: got 0x{0:X2}, expected 0x12" -f $tintByte)
+            }
         }
         if (-not [string]::IsNullOrEmpty($entry.File)) {
             $pngPath = Join-Path $ScreenshotDir $entry.File
@@ -1060,44 +1101,75 @@ try {
         throw "ResetTaskbar did not restore stock unclipped Shell_TrayWnd region (rgnType=$postResetRgn)"
     }
 
-    # Graceful daemon shutdown via WM_CLOSE
-    Write-Host "Sending graceful WM_CLOSE to Roundly Daemon..."
-    $posted = [LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
-    if (-not $posted -or -not $daemonProc.WaitForExit(6000)) {
-        throw "roundlyd.exe did not respond to graceful WM_CLOSE within 6s"
+    if ($UseRunningDaemon) {
+        Write-Host "UseRunningDaemon: skipping daemon WM_CLOSE shutdown (restoring config via IPC in finally)."
+    } else {
+        # Graceful daemon shutdown via WM_CLOSE
+        Write-Host "Sending graceful WM_CLOSE to Roundly Daemon..."
+        $posted = [LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
+        if (-not $posted -or -not $daemonProc.WaitForExit(6000)) {
+            throw "roundlyd.exe did not respond to graceful WM_CLOSE within 6s"
+        }
+        Start-Sleep -Milliseconds 800
+        $orphanRender = Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue
+        if ($orphanRender) {
+            throw "Orphan roundly_render.exe still running after roundlyd shutdown (PID=$($orphanRender.Id -join ','))"
+        }
+        Write-Host "Daemon & render worker exited gracefully with 0 orphan processes."
+        $daemonProc = $null
     }
-    Start-Sleep -Milliseconds 800
-    $orphanRender = Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue
-    if ($orphanRender) {
-        throw "Orphan roundly_render.exe still running after roundlyd shutdown (PID=$($orphanRender.Id -join ','))"
-    }
-    Write-Host "Daemon & render worker exited gracefully with 0 orphan processes."
-    $daemonProc = $null
 }
 finally {
     if ($settingsProc -and -not $settingsProc.HasExited) {
         Stop-Process -Id $settingsProc.Id -Force -ErrorAction SilentlyContinue
     }
-    if ($daemonProc -and -not $daemonProc.HasExited) {
-        [void][LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
-        if (-not $daemonProc.WaitForExit(3000)) {
-            Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+    if (-not $UseRunningDaemon) {
+        if ($daemonProc -and -not $daemonProc.HasExited) {
+            [void][LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
+            if (-not $daemonProc.WaitForExit(3000)) {
+                Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+
+    if (-not $UseRunningDaemon) {
+        if ($hadOriginalConfig -and $null -ne $originalConfigBytes) {
+            $cfgDir = Split-Path -Parent $userConfigPath
+            if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
+            [System.IO.File]::WriteAllBytes($userConfigPath, $originalConfigBytes)
+        } elseif (-not $hadOriginalConfig -and (Test-Path -LiteralPath $userConfigPath)) {
+            Remove-Item -LiteralPath $userConfigPath -Force -ErrorAction SilentlyContinue
         }
     }
-    Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-    if ($hadOriginalConfig -and $null -ne $originalConfigBytes) {
-        $cfgDir = Split-Path -Parent $userConfigPath
-        if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
-        [System.IO.File]::WriteAllBytes($userConfigPath, $originalConfigBytes)
-    } elseif (-not $hadOriginalConfig -and (Test-Path -LiteralPath $userConfigPath)) {
-        Remove-Item -LiteralPath $userConfigPath -Force -ErrorAction SilentlyContinue
+    if ($UseRunningDaemon -and $null -ne $baselineIpcConfig) {
+        try {
+            $restoreCfg = [byte[]]$baselineIpcConfig.Clone()
+            $restoreRev = [BitConverter]::ToUInt32($restoreCfg, 4)
+            $revBytes = [BitConverter]::GetBytes([uint32]($restoreRev + 1u))
+            [Array]::Copy($revBytes, 0, $restoreCfg, 4, 4)
+            [LiveSoakNative]::SetConfigRaw($restoreCfg)
+            Start-Sleep -Milliseconds 600
+            $afterRestoreCfg = [LiveSoakNative]::GetConfig()
+            $ipcRestoreOk = [LiveSoakNative]::ConfigsEqualIgnoringRevision($baselineIpcConfig, $afterRestoreCfg)
+            if (-not $ipcRestoreOk) {
+                Write-Warning 'GetConfig after restore differs from baseline beyond revision bytes.'
+            }
+        } catch {
+            $ipcRestoreOk = $false
+            Write-Warning ("Failed to restore config via IPC: " + $_.Exception.Message)
+        }
     }
 
     $daemonLogSrc = Join-Path $env:LOCALAPPDATA 'Roundly\logs\roundlyd.log'
     if (Test-Path $daemonLogSrc) {
         Copy-Item -LiteralPath $daemonLogSrc -Destination (Join-Path $ScreenshotDir 'roundlyd.log') -Force -ErrorAction SilentlyContinue
     }
+}
+
+if ($UseRunningDaemon -and -not $ipcRestoreOk) {
+    throw 'Config restore verification failed after running-daemon soak.'
 }
 
 # Verify [FITCHECK] settled invariants from this soak run's roundlyd.log lines

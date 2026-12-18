@@ -28,16 +28,19 @@
 #include "roundly_visual_constants.h"
 #include "squircle_sdf.h"
 
+#include "anim_sync.h"
 #include "compact_dock_controller.h"
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
 #include "fitcheck_settle.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
+#include "roundly_transition_trace.h"
 #include "selector_engine.h"
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -3321,6 +3324,555 @@ void test_fitcheck_settle_window() {
     CHECK(dec.readyForFitcheck && !dec.needRefresh);
 }
 
+// =============================================================================
+// v1.2 stream A (anim-sync): trace, geometry store, reveal/removal,
+// compensation, first-frame check, HRGN guard, FITCHECK extension
+// =============================================================================
+void test_anim_sync_contracts() {
+    std::printf("--- test_anim_sync_contracts (trace privacy, instance identity, reveal/removal, compensation, HRGN guard) ---\n");
+
+    // 1. Transition trace contract: fixed-size ring, privacy, local flags, IDs
+    {
+        static_assert(sizeof(roundly::TransitionTraceEvent) == 32, "trace event size");
+        roundly::transition_trace().clear();
+        CHECK(roundly::transition_trace().size() == 0);
+        CHECK(roundly::transition_trace().dropped() == 0);
+
+        const uint64_t id1 = roundly::next_transition_id();
+        const uint64_t id2 = roundly::next_transition_id();
+        CHECK(id2 == id1 + 1ull);
+
+        for (int i = 0; i < static_cast<int>(roundly::kTransitionTraceCapacity) + 44; ++i) {
+            roundly::transition_trace().record(
+                roundly::TransitionStage::SolverTarget,
+                1000u + static_cast<uint32_t>(i % 7),
+                static_cast<uint32_t>(i),
+                id1,
+                100000ull + static_cast<uint64_t>(i),
+                static_cast<float>(i),
+                roundly::kTraceFlagLocal);
+        }
+        CHECK(roundly::transition_trace().size() == roundly::kTransitionTraceCapacity);
+        CHECK(roundly::transition_trace().dropped() == 44ull);
+
+        std::array<roundly::TransitionTraceEvent, roundly::kTransitionTraceCapacity> snap{};
+        const size_t n = roundly::transition_trace().snapshot(snap.data(), snap.size());
+        CHECK(n == roundly::kTransitionTraceCapacity);
+        CHECK(snap[0].value == 44.0f); // oldest surviving event after overwrite
+        CHECK(snap[n - 1].value == 299.0f);
+        CHECK(snap[0].qpc < snap[n - 1].qpc);
+
+        const std::string formatted = roundly::transition_trace().format_all();
+        CHECK(formatted.find("stage=solver") != std::string::npos);
+        CHECK(formatted.find("mon=") != std::string::npos);
+        CHECK(formatted.find("tid=") != std::string::npos);
+        CHECK(formatted.find("qpc=") != std::string::npos);
+        // Privacy: no HWND/pointer hex, no window/app text, no wide strings.
+        CHECK(formatted.find("0x") == std::string::npos);
+        CHECK(formatted.find("hwnd") == std::string::npos);
+        CHECK(formatted.find("HWND") == std::string::npos);
+        CHECK(formatted.find("title") == std::string::npos);
+        CHECK(formatted.find("Explorer") == std::string::npos);
+
+        CHECK(roundly::transition_stage_is_local(roundly::TransitionStage::SolverTarget));
+        CHECK(roundly::transition_stage_is_local(roundly::TransitionStage::HrgnApplied));
+        CHECK(!roundly::transition_stage_is_local(roundly::TransitionStage::RenderPresent));
+        CHECK(std::string(roundly::transition_stage_name(roundly::TransitionStage::RemoveFade)) == "remove_fade");
+        CHECK(std::string(roundly::transition_stage_name(roundly::TransitionStage::Count)) == "unknown");
+
+        const std::string tail = roundly::transition_trace().format_tail(4);
+        size_t lines = 0;
+        for (char c : tail) if (c == '\n') ++lines;
+        CHECK(lines == 4u);
+
+        // Thread-safe bounded recording
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([t, id2]() {
+                for (int i = 0; i < 50; ++i) {
+                    roundly::transition_trace().record(
+                        roundly::TransitionStage::LocalXamlMutation,
+                        static_cast<uint32_t>(t), static_cast<uint32_t>(i), id2,
+                        static_cast<uint64_t>(i), 0.0f, roundly::kTraceFlagLocal);
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        CHECK(roundly::transition_trace().size() == roundly::kTransitionTraceCapacity);
+        CHECK(roundly::transition_trace().dropped() == 44ull + 200ull);
+        roundly::transition_trace().clear();
+        CHECK(roundly::transition_trace().size() == 0 && roundly::transition_trace().dropped() == 0);
+    }
+
+    // 2. GeometryStore: previous/current/target, handle reuse, removal outline, root/HWND isolation
+    {
+        auto make_el = [](uint64_t h, uint32_t role, uint64_t fp, float x) {
+            anim_sync::ElementFrameInput fi{};
+            fi.handle = h;
+            fi.role = role;
+            fi.fingerprint = fp;
+            fi.measured = anim_sync::RectF{ x, 4.0f, 44.0f, 40.0f };
+            fi.chrome = fi.measured;
+            fi.content = anim_sync::RectF{ x + 10.0f, 12.0f, 24.0f, 24.0f };
+            fi.visible = true;
+            fi.validContentBox = true;
+            fi.glyphVisible = true;
+            return fi;
+        };
+        anim_sync::GeometryStore gs;
+        const auto el11 = make_el(11, 1, 0x1111ull, 620.0f);
+        const auto el12 = make_el(12, 3, 0x2222ull, 672.0f);
+        gs.update_root(100, 0xAAA, 1, { el11, el12 }, 0);
+        const auto* r11 = gs.find(100, 11);
+        CHECK(r11 != nullptr && r11->token != 0 && r11->instanceGeneration == 0);
+        CHECK(r11 && !r11->hasPrevious && r11->newInstance && r11->target.x == 620.0f);
+        const uint64_t token11 = r11 ? r11->token : 0;
+        const uint64_t token12 = gs.find(100, 12) ? gs.find(100, 12)->token : 0;
+        CHECK(token11 != token12); // per-instance token, not groupId
+
+        // Same instance moved 620 -> 622: previous/current/target recorded, token stable
+        auto el11b = el11; el11b.measured.x = 622.0f;
+        gs.update_root(100, 0xAAA, 2, { el11b, el12 }, 100);
+        r11 = gs.find(100, 11);
+        CHECK(r11 && r11->token == token11 && r11->instanceGeneration == 0);
+        CHECK(r11 && r11->hasPrevious && !r11->newInstance);
+        CHECK(r11 && r11->previous.x == 620.0f && r11->current.x == 622.0f && r11->target.x == 622.0f);
+
+        // Handle reuse with different XAML identity (recycled TaskListButton): new instance, no stale previous
+        auto el11Recycled = make_el(11, 3, 0x9999ull, 500.0f);
+        gs.update_root(100, 0xAAA, 3, { el11Recycled, el12 }, 200);
+        r11 = gs.find(100, 11);
+        CHECK(r11 && r11->token != token11 && r11->instanceGeneration == 1);
+        CHECK(r11 && !r11->hasPrevious && r11->previous.w == 0.0f && r11->target.x == 500.0f);
+        CHECK(gs.recycle_count() >= 1ull);
+
+        // Role change on same handle also invalidates instance
+        const uint64_t tokenRecycled = r11 ? r11->token : 0;
+        auto el11Role = make_el(11, 1, 0x9999ull, 510.0f);
+        gs.update_root(100, 0xAAA, 4, { el11Role, el12 }, 250);
+        r11 = gs.find(100, 11);
+        CHECK(r11 && r11->token != tokenRecycled && r11->instanceGeneration == 2);
+
+        // Absence -> numeric removal outline for 90 ms only, no hit-test data
+        const uint64_t tokenBeforeRemove = r11 ? r11->token : 0;
+        gs.update_root(100, 0xAAA, 5, { el12 }, 300);
+        CHECK(gs.find(100, 11) != nullptr);
+        auto outlines = gs.removal_outlines(300);
+        CHECK(outlines.size() == 1u);
+        if (!outlines.empty()) {
+            CHECK(outlines[0].token == tokenBeforeRemove);
+            CHECK(outlines[0].opacity == 1.0f && outlines[0].remainingMs == anim_sync::kRemovalOutlineMs);
+        }
+        outlines = gs.removal_outlines(345);
+        CHECK(outlines.size() == 1u);
+        if (!outlines.empty()) {
+            CHECK(std::fabs(outlines[0].opacity - 0.5f) <= 0.02f);
+            CHECK(outlines[0].remainingMs == 45ull);
+        }
+        outlines = gs.removal_outlines(391);
+        CHECK(outlines.empty());
+        gs.prune(391);
+        CHECK(gs.find(100, 11) == nullptr); // pruned after outline window
+
+        // Reappearing same handle after removal is a fresh instance
+        gs.update_root(100, 0xAAA, 6, { el11Role, el12 }, 500);
+        r11 = gs.find(100, 11);
+        CHECK(r11 && r11->token != tokenBeforeRemove && r11->newInstance && !r11->hasPrevious);
+
+        // Explicit XAML Remove marks removal before next layout pass
+        gs.note_removed(11, 600);
+        CHECK(gs.find(100, 11) && gs.find(100, 11)->removing && !gs.find(100, 11)->present);
+        outlines = gs.removal_outlines(620);
+        CHECK(outlines.size() == 1u);
+
+        // HWND/root rebind invalidates the root record set
+        const uint64_t token12Before = gs.find(100, 12) ? gs.find(100, 12)->token : 0;
+        gs.update_root(100, 0xBBB, 7, { el12 }, 700);
+        CHECK(gs.find(100, 12) && gs.find(100, 12)->token != token12Before);
+        CHECK(gs.find(100, 11) == nullptr);
+
+        // Detach / root removal
+        gs.invalidate_root(100);
+        CHECK(gs.size() == 0);
+
+        // 423 -> 425 -> 427 -> 423 repetition: token stable, target follows, no drift
+        float xs[4] = { 423.0f, 425.0f, 427.0f, 423.0f };
+        uint64_t seqToken = 0;
+        uint64_t t = 1000;
+        for (int i = 0; i < 4; ++i) {
+            auto e = make_el(21, 3, 0x3333ull, xs[i]);
+            gs.update_root(200, 0xCCC, static_cast<uint32_t>(i + 1), { e }, t + static_cast<uint64_t>(i) * 60);
+            const auto* rec = gs.find(200, 21);
+            CHECK(rec != nullptr);
+            if (i == 0) seqToken = rec->token;
+            CHECK(rec && rec->token == seqToken && rec->instanceGeneration == 0);
+            CHECK(rec && rec->target.x == xs[i]);
+        }
+        const auto* finalRec = gs.find(200, 21);
+        CHECK(finalRec && finalRec->previous.x == 427.0f && finalRec->target.x == 423.0f);
+        gs.invalidate_all();
+        CHECK(gs.size() == 0);
+
+        // Bound: never grows past kMaxGeometryRecords
+        std::vector<anim_sync::ElementFrameInput> many;
+        many.reserve(600);
+        for (uint64_t h = 1; h <= 600; ++h) many.push_back(make_el(h, 3, h, 10.0f + static_cast<float>(h)));
+        gs.update_root(300, 0xDDD, 1, many, 0);
+        CHECK(gs.size() <= anim_sync::kMaxGeometryRecords);
+        gs.invalidate_all();
+    }
+
+    // 3. RevealTracker: reserve immediately, reveal on content-box+glyph, neutral timeout, removal outline
+    {
+        anim_sync::RevealInput in{};
+        anim_sync::RevealTracker rt;
+        in.isNew = true;
+        in.nowMs = 1000;
+        in.validContentBox = false;
+        in.glyph = anim_sync::GlyphVisibility::Unknown;
+        auto d = rt.evaluate(in);
+        CHECK(d.reserveSpace && d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive);
+
+        // Valid content-box, unknown glyph -> neutral common backing <= 120 ms
+        in.nowMs = 1010;
+        in.validContentBox = true;
+        d = rt.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::NeutralCommon && d.opacity == 1.0f && !d.hitTestActive);
+        in.nowMs = 1120; // 110 ms after neutral start
+        d = rt.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::NeutralCommon && !d.timedOut);
+        in.nowMs = 1131; // > 120 ms -> safe static view, no empty active circle
+        d = rt.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Hidden && d.timedOut && !d.hitTestActive);
+
+        // Glyph hidden never activates a backing
+        anim_sync::RevealTracker rtHidden;
+        in = {};
+        in.isNew = true;
+        in.validContentBox = true;
+        in.glyph = anim_sync::GlyphVisibility::Hidden;
+        in.nowMs = 2000;
+        d = rtHidden.evaluate(in);
+        CHECK(d.reserveSpace && d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive);
+
+        // Visible glyph + valid content-box -> 160 ms fade 0.94 -> 1
+        anim_sync::RevealTracker rt2;
+        in = {};
+        in.validContentBox = true;
+        in.glyph = anim_sync::GlyphVisibility::Visible;
+        in.nowMs = 3000;
+        d = rt2.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Element && d.hitTestActive);
+        CHECK(d.opacity == 0.0f && std::fabs(d.scale - 0.94f) <= 1e-4f);
+        in.nowMs = 3080;
+        d = rt2.evaluate(in);
+        const float expectedMid = 1.0f - (1.0f - 0.5f) * (1.0f - 0.5f) * (1.0f - 0.5f);
+        CHECK(std::fabs(d.opacity - expectedMid) <= 0.01f);
+        CHECK(std::fabs(d.scale - (0.94f + 0.06f * expectedMid)) <= 0.01f);
+        in.nowMs = 3160;
+        d = rt2.evaluate(in);
+        CHECK(std::fabs(d.opacity - 1.0f) <= 1e-4f && std::fabs(d.scale - 1.0f) <= 1e-4f);
+
+        // Suppressed animation (DPI change, reorder, wake, initial bind): static, no replay
+        anim_sync::RevealTracker rt3;
+        in = {};
+        in.isNew = true;
+        in.validContentBox = true;
+        in.glyph = anim_sync::GlyphVisibility::Unknown;
+        in.animationSuppressed = true;
+        in.nowMs = 4000;
+        d = rt3.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Element && d.opacity == 1.0f && d.scale == 1.0f && d.hitTestActive);
+        in.validContentBox = false;
+        d = rt3.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive);
+
+        // Stagger: 20 ms per new element capped at 72 ms
+        anim_sync::RevealTracker rt4;
+        in = {};
+        in.isNew = true;
+        in.validContentBox = true;
+        in.glyph = anim_sync::GlyphVisibility::Visible;
+        in.staggerIndex = 5; // 100 -> capped at 72 ms
+        in.nowMs = 5000;
+        d = rt4.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Hidden);
+        in.nowMs = 5071;
+        d = rt4.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Hidden);
+        in.nowMs = 5072;
+        d = rt4.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Element);
+        in.nowMs = 5232;
+        d = rt4.evaluate(in);
+        CHECK(std::fabs(d.opacity - 1.0f) <= 1e-4f);
+
+        // Removal: numeric outline 90 ms, no hit-test, then hidden
+        anim_sync::RevealTracker rt5;
+        in = {};
+        in.validContentBox = true;
+        in.glyph = anim_sync::GlyphVisibility::Visible;
+        in.nowMs = 6000;
+        d = rt5.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Element && d.hitTestActive);
+        in.removing = true;
+        in.nowMs = 6100;
+        d = rt5.evaluate(in);
+        CHECK(!d.reserveSpace && !d.hitTestActive && d.mode == anim_sync::BackingMode::RemovalOutline);
+        CHECK(std::fabs(d.opacity - 1.0f) <= 1e-4f);
+        in.nowMs = 6145;
+        d = rt5.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::RemovalOutline && std::fabs(d.opacity - 0.5f) <= 0.02f);
+        in.nowMs = 6191;
+        d = rt5.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Hidden && d.timedOut && !d.hitTestActive);
+    }
+
+    // 4. First-frame entry check (supplements FITCHECK)
+    {
+        anim_sync::FirstFrameInput ff{};
+        ff.structuralTransition = true;
+        ff.emptyActiveCircle = true;
+        ff.glyphVisible = false;
+        ff.neutralCommonBacking = false;
+        auto dec = anim_sync::evaluate_first_frame_entry(ff);
+        CHECK(dec.checkRequired && !dec.passed && dec.emptyActiveCircleViolation);
+
+        ff.neutralCommonBacking = true;
+        ff.glyphUnknown = true;
+        dec = anim_sync::evaluate_first_frame_entry(ff);
+        CHECK(dec.passed && !dec.emptyActiveCircleViolation && dec.neutralFallbackUsed);
+
+        ff.glyphVisible = true;
+        ff.emptyActiveCircle = false;
+        dec = anim_sync::evaluate_first_frame_entry(ff);
+        CHECK(dec.passed && !dec.neutralFallbackUsed);
+
+        ff.structuralTransition = false;
+        ff.emptyActiveCircle = true;
+        dec = anim_sync::evaluate_first_frame_entry(ff);
+        CHECK(!dec.checkRequired && dec.passed);
+    }
+
+    // 5. CompensationTracker: 190 ms decay, retarget continuity, safety cancels, bounds clamp
+    {
+        const anim_sync::RectF bounds{ 0.0f, 0.0f, 1920.0f, 48.0f };
+        const anim_sync::RectF from{ 620.0f, 0.0f, 48.0f, 48.0f };
+        const anim_sync::RectF to{ 640.0f, 0.0f, 48.0f, 48.0f };
+        anim_sync::CompensationTracker ct;
+        CHECK(ct.duration_ms() == anim_sync::kCompensationDurationMs);
+        ct.retarget(from, to, 1000);
+        auto s = ct.sample(bounds, true, false, false, false, 1000);
+        CHECK(s.active && std::fabs(s.offsetX - (-20.0f)) <= 1e-3f && s.progress == 0.0f);
+        s = ct.sample(bounds, true, false, false, false, 1095);
+        CHECK(s.active && std::fabs(s.progress - 0.875f) <= 0.01f);
+        CHECK(std::fabs(s.offsetX - (-2.5f)) <= 0.05f);
+        s = ct.sample(bounds, true, false, false, false, 1190);
+        CHECK(!s.active && s.offsetX == 0.0f && s.progress == 1.0f);
+
+        // Retarget mid-flight continues from the current visual position (no jump)
+        ct.retarget(from, to, 2000);
+        const auto before = ct.sample(bounds, true, false, false, false, 2050);
+        const anim_sync::RectF to2{ 660.0f, 0.0f, 48.0f, 48.0f };
+        ct.retarget(to, to2, 2050);
+        const auto after = ct.sample(bounds, true, false, false, false, 2050);
+        CHECK(before.active && after.active);
+        CHECK(std::fabs((to.x + before.offsetX) - (to2.x + after.offsetX)) <= 0.01f); // same visual x
+        const auto end = ct.sample(bounds, true, false, false, false, 2240);
+        CHECK(!end.active && end.offsetX == 0.0f);
+
+        // Repeated 423 -> 425 -> 427 -> 423 targets: continuous, bounded, ends at 423 with zero offset
+        anim_sync::CompensationTracker seq;
+        float xs[4] = { 423.0f, 425.0f, 427.0f, 423.0f };
+        float prevTargetX = xs[0];
+        uint64_t now = 3000;
+        seq.retarget(anim_sync::RectF{ xs[0], 0.0f, 48.0f, 48.0f }, anim_sync::RectF{ xs[0], 0.0f, 48.0f, 48.0f }, now);
+        auto cur = seq.sample(bounds, true, false, false, false, now);
+        CHECK(cur.offsetX == 0.0f);
+        float lastVisual = xs[0] + cur.offsetX;
+        for (int i = 1; i < 4; ++i) {
+            now += 40;
+            const auto pre = seq.sample(bounds, true, false, false, false, now);
+            const float preVisual = prevTargetX + pre.offsetX;
+            seq.retarget(anim_sync::RectF{ prevTargetX, 0.0f, 48.0f, 48.0f }, anim_sync::RectF{ xs[i], 0.0f, 48.0f, 48.0f }, now);
+            const auto post = seq.sample(bounds, true, false, false, false, now);
+            const float postVisual = xs[i] + post.offsetX;
+            CHECK(std::fabs(postVisual - preVisual) <= 0.01f);
+            CHECK(std::fabs(post.offsetX) <= 32.0f);
+            lastVisual = postVisual;
+            (void)lastVisual;
+            prevTargetX = xs[i];
+        }
+        const auto settled = seq.sample(bounds, true, false, false, false, now + 300);
+        CHECK(!settled.active && settled.offsetX == 0.0f);
+        CHECK(prevTargetX == 423.0f);
+
+        // Safety cancels: image/input mismatch, foreign transform, drag, reduced motion
+        anim_sync::CompensationTracker c1;
+        c1.retarget(from, to, 4000);
+        CHECK(!c1.sample(bounds, false, false, false, false, 4050).active);
+        c1.retarget(from, to, 4000);
+        CHECK(!c1.sample(bounds, true, true, false, false, 4050).active);
+        c1.retarget(from, to, 4000);
+        CHECK(!c1.sample(bounds, true, false, true, false, 4050).active);
+        c1.retarget(from, to, 4000);
+        CHECK(!c1.sample(bounds, true, false, false, true, 4050).active);
+
+        // Bounds clamp: compensated visual never leaves interactive bounds
+        anim_sync::CompensationTracker c2;
+        const anim_sync::RectF narrow{ 0.0f, 0.0f, 650.0f, 48.0f };
+        const anim_sync::RectF farFrom{ 680.0f, 0.0f, 48.0f, 48.0f };
+        const anim_sync::RectF target{ 620.0f, 0.0f, 48.0f, 48.0f };
+        c2.retarget(farFrom, target, 5000);
+        auto cs = c2.sample(narrow, true, false, false, false, 5000);
+        CHECK(cs.active && cs.clamped);
+        CHECK(target.x + cs.offsetX >= narrow.x - 0.01f);
+        CHECK(target.x + cs.offsetX + target.w <= narrow.x + narrow.w + 0.01f);
+
+        // Target larger than bounds cancels compensation
+        anim_sync::CompensationTracker c3;
+        c3.retarget(from, anim_sync::RectF{ 0.0f, 0.0f, 700.0f, 48.0f }, 6000);
+        CHECK(!c3.sample(narrow, true, false, false, false, 6050).active);
+    }
+
+    // 6. FITCHECK extension: first-frame violation reported after settle, legacy calls unchanged
+    {
+        FitSettleState st{};
+        FitSettleInput in{};
+        in.configRev = 7u; in.mode = 3u; in.shapeCount = 5u;
+        in.mutatingState = true; in.nowTickMs = 100ull; in.boxSig = "c3:5,678,38,38";
+        in.sampleFirstFrame = true; in.firstFrameOk = false;
+        auto dec = evaluate_fitcheck_settle(st, in);
+        CHECK(!dec.readyForFitcheck && dec.needRefresh);
+        in.mutatingState = false;
+        for (int step = 1; step <= 10; ++step) {
+            in.nowTickMs = 100ull + static_cast<uint64_t>(step) * 60ull;
+            dec = evaluate_fitcheck_settle(st, in);
+        }
+        CHECK(dec.readyForFitcheck && dec.firstFrameViolation);
+
+        FitSettleState st2{};
+        FitSettleInput in2{};
+        in2.configRev = 8u; in2.mode = 3u; in2.shapeCount = 5u;
+        in2.mutatingState = true; in2.nowTickMs = 100ull; in2.boxSig = "c3:5,678,38,38";
+        in2.sampleFirstFrame = true; in2.firstFrameOk = true;
+        dec = evaluate_fitcheck_settle(st2, in2);
+        in2.mutatingState = false;
+        for (int step = 1; step <= 10; ++step) {
+            in2.nowTickMs = 100ull + static_cast<uint64_t>(step) * 60ull;
+            dec = evaluate_fitcheck_settle(st2, in2);
+        }
+        CHECK(dec.readyForFitcheck && !dec.firstFrameViolation);
+    }
+
+    // 7. HRGN guard: generated region stays inside allowed bounds; expansion into gaps is rejected
+    {
+        HWND dummyHwnd = CreateWindowExW(
+            0, L"STATIC", L"RoundlyAnimSyncRgnTest",
+            0, 0, 0, 48, 1440, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        CHECK(dummyHwnd != nullptr);
+        RoundlyConfigSnapshot cfg = make_default_config();
+        cfg.baseLayout.mode = static_cast<uint32_t>(LayoutMode::Islands);
+        cfg.baseLayout.islandGap = 8.0f;
+        cfg.baseLayout.outerMarginEnds = 8.0f;
+        cfg.baseLayout.clickThroughBetweenIslands = 1u;
+        cfg.baseLayout.clickThroughBetweenIcons = 0u;
+        cfg.baseLayout.fittsEdgeExtend = 1u;
+        LayoutCalcInput in{};
+        in.edge = TaskbarEdge::Left;
+        in.dpi = 96u;
+        in.widthPx = 48u;
+        in.heightPx = 1440u;
+        in.layout = cfg.baseLayout;
+        auto mk = [](uint64_t handle, TaskbarElementKind kind, float y, float h) {
+            MeasuredElement el{};
+            el.handle = handle;
+            el.kind = kind;
+            el.visible = true;
+            el.x = 0.0f; el.y = y; el.w = 48.0f; el.h = h;
+            el.chrome = { 5.0f, y + 5.0f, 38.0f, (std::max)(8.0f, h - 10.0f) };
+            el.content = { 12.0f, y + h * 0.5f - 12.0f, 24.0f, 24.0f };
+            return el;
+        };
+        in.elements = {
+            mk(11, TaskbarElementKind::StartButton, 600.0f, 55.0f),
+            mk(12, TaskbarElementKind::AppButton, 655.0f, 44.0f),
+            mk(60, TaskbarElementKind::TrayArea, 1248.0f, 192.0f)
+        };
+        const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+        CHECK(frame.shapeCount >= 2u);
+        RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
+        CHECK(rgn.useCustomRgn && !rgn.rgnRects.empty());
+        CHECK(RgnCalculator::rgn_within_allowed_bounds(rgn, in, frame));
+
+        // Region rectangle spanning an empty gap between islands must be rejected
+        RgnResult bad;
+        bad.useCustomRgn = true;
+        bad.rgnRects = rgn.rgnRects;
+        bad.rgnRects.push_back(RECT{ 0, 200, 48, 240 });
+        CHECK(!RgnCalculator::rgn_within_allowed_bounds(bad, in, frame));
+
+        // Region extending beyond window bounds must be rejected
+        RgnResult badOut;
+        badOut.useCustomRgn = true;
+        badOut.rgnRects = rgn.rgnRects;
+        badOut.rgnRects.push_back(RECT{ 0, 1430, 48, 1450 });
+        CHECK(!RgnCalculator::rgn_within_allowed_bounds(badOut, in, frame));
+
+        // No false rejection across all 4 edges, 4 modes, click-through variants and Fitts toggle
+        const TaskbarEdge allEdges[4] = { TaskbarEdge::Bottom, TaskbarEdge::Top, TaskbarEdge::Left, TaskbarEdge::Right };
+        for (TaskbarEdge e : allEdges) {
+            const bool vert = RgnCalculator::is_vertical_edge(e);
+            for (uint32_t modeVal = 0; modeVal <= 3; ++modeVal) {
+                for (uint32_t ctMask = 1; ctMask <= 2; ++ctMask) {
+                    for (uint32_t fittsVal = 0; fittsVal <= 1; ++fittsVal) {
+                        LayoutCalcInput li{};
+                        li.edge = e;
+                        li.dpi = 96u;
+                        li.widthPx = vert ? 48u : 1920u;
+                        li.heightPx = vert ? 1440u : 48u;
+                        li.layout = cfg.baseLayout;
+                        li.layout.mode = modeVal;
+                        li.layout.clickThroughBetweenIslands = (ctMask & 1u) ? 1u : 0u;
+                        li.layout.clickThroughBetweenIcons = (ctMask & 2u) ? 1u : 0u;
+                        li.layout.fittsEdgeExtend = fittsVal;
+                        if (vert) {
+                            li.elements = {
+                                mk(11, TaskbarElementKind::StartButton, 600.0f, 55.0f),
+                                mk(12, TaskbarElementKind::AppButton, 655.0f, 44.0f),
+                                mk(60, TaskbarElementKind::TrayArea, 1248.0f, 192.0f)
+                            };
+                        } else {
+                            auto mkh = [](uint64_t handle, TaskbarElementKind kind, float x, float w) {
+                                MeasuredElement el{};
+                                el.handle = handle;
+                                el.kind = kind;
+                                el.visible = true;
+                                el.x = x; el.y = 0.0f; el.w = w; el.h = 48.0f;
+                                el.chrome = { x + 5.0f, 5.0f, (std::max)(8.0f, w - 10.0f), 38.0f };
+                                el.content = { x + w * 0.5f - 12.0f, 12.0f, 24.0f, 24.0f };
+                                return el;
+                            };
+                            li.elements = {
+                                mkh(11, TaskbarElementKind::StartButton, 600.0f, 55.0f),
+                                mkh(12, TaskbarElementKind::AppButton, 655.0f, 44.0f),
+                                mkh(60, TaskbarElementKind::TrayArea, 1640.0f, 192.0f)
+                            };
+                        }
+                        const RoundlyLayoutFrame lf2 = RgnCalculator::compute_layout_frame(li);
+                        RgnResult rg2 = RgnCalculator::compute_window_rgn(li, lf2);
+                        if (rg2.useCustomRgn && !rg2.rgnRects.empty()) {
+                            CHECK(RgnCalculator::rgn_within_allowed_bounds(rg2, li, lf2));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (dummyHwnd) DestroyWindow(dummyHwnd);
+    }
+}
+
 } // namespace
 
 int wmain() {
@@ -3339,6 +3891,7 @@ int wmain() {
     test_tap_geometry_and_isolation();
     test_wave2_material_first();
     test_fitcheck_settle_window();
+    test_anim_sync_contracts();
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

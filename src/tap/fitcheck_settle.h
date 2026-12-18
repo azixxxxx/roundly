@@ -49,6 +49,8 @@ struct FitSettleState {
     std::string lastBoxSig;
     uint8_t pipRetryCount = 0;
     uint8_t unarrangedRetryCount = 0;
+    bool firstFrameChecked = false;
+    bool firstFrameOk = true;
 };
 
 struct FitSettleInput {
@@ -58,12 +60,17 @@ struct FitSettleInput {
     bool mutatingState = false;
     uint64_t nowTickMs = 0;
     std::string boxSig;
+    // v1.2 stream A: first-frame entry check captured on the first sample after
+    // a structural transition and reported with the settled FITCHECK result.
+    bool sampleFirstFrame = false;
+    bool firstFrameOk = true;
 };
 
 struct FitSettleDecision {
     bool readyForFitcheck = false;
     bool needRefresh = false;
     uint32_t refreshDelayMs = kFitSettleRefreshDelayMs;
+    bool firstFrameViolation = false;
 };
 
 // Gates [FITCHECK] until layout geometry stabilizes (>= 3 matching samples) AND
@@ -89,10 +96,17 @@ inline FitSettleDecision evaluate_fitcheck_settle(
         state.lastBoxSig = in.boxSig;
         state.stableTicks = 1u;
         state.retriesRemaining = kFitSettleMaxRetries;
+        state.firstFrameChecked = in.sampleFirstFrame;
+        state.firstFrameOk = in.sampleFirstFrame ? in.firstFrameOk : true;
         out.readyForFitcheck = false;
         out.needRefresh = true;
         out.refreshDelayMs = kFitSettleRefreshDelayMs;
         return out;
+    }
+
+    if (in.sampleFirstFrame && !state.firstFrameChecked) {
+        state.firstFrameChecked = true;
+        state.firstFrameOk = in.firstFrameOk;
     }
 
     if (in.boxSig != state.lastBoxSig) {
@@ -107,6 +121,7 @@ inline FitSettleDecision evaluate_fitcheck_settle(
         }
         out.readyForFitcheck = true;
         out.needRefresh = false;
+        out.firstFrameViolation = state.firstFrameChecked && !state.firstFrameOk;
         return out;
     }
 
@@ -126,6 +141,7 @@ inline FitSettleDecision evaluate_fitcheck_settle(
         state.retriesRemaining = 0u;
         out.readyForFitcheck = true;
         out.needRefresh = false;
+        out.firstFrameViolation = state.firstFrameChecked && !state.firstFrameOk;
         return out;
     }
 
@@ -139,6 +155,7 @@ inline FitSettleDecision evaluate_fitcheck_settle(
 
     out.readyForFitcheck = true;
     out.needRefresh = false;
+    out.firstFrameViolation = state.firstFrameChecked && !state.firstFrameOk;
     return out;
 }
 

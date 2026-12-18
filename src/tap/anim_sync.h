@@ -1,0 +1,651 @@
+#pragma once
+
+// Roundly v1.2 stream A (anim-sync): pure offline-testable building blocks for
+// stable target geometry, reveal/removal lifecycle, bounded compensation and
+// first-frame verification. Zero WinRT/Windows dependencies so tests can drive
+// synthetic Explorer-like sequences without a live desktop.
+//
+// Ownership: stream A (v1.2/anim-sync). Visual application (Composition/WUC)
+// stays in stream D; TAP consumes these decisions and exposes records for D.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace roundly::tap::anim_sync {
+
+// Proposal v1.2 §2 timing envelope (milliseconds).
+inline constexpr uint64_t kRevealDurationMs       = 160ull; // 140..180
+inline constexpr uint64_t kNeutralBackingMaxMs    = 120ull; // 100..150
+inline constexpr uint64_t kRemovalOutlineMs       = 90ull;  // 80..110
+inline constexpr uint64_t kCompensationDurationMs = 190ull; // 160..220
+inline constexpr uint64_t kStaggerStepMs          = 20ull;  // 18..24
+inline constexpr uint64_t kStaggerMaxMs           = 72ull;
+inline constexpr float    kRevealStartScale       = 0.94f;
+inline constexpr uint32_t kMaxGeometryRecords     = 512u;
+
+struct RectF {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+
+    bool valid() const noexcept {
+        return std::isfinite(x) && std::isfinite(y) &&
+               std::isfinite(w) && std::isfinite(h) &&
+               w > 0.5f && h > 0.5f;
+    }
+};
+
+inline bool rects_near(const RectF& a, const RectF& b, float tol = 0.5f) noexcept {
+    return std::fabs(a.x - b.x) <= tol && std::fabs(a.y - b.y) <= tol &&
+           std::fabs(a.w - b.w) <= tol && std::fabs(a.h - b.h) <= tol;
+}
+
+inline float clamp01(float v) noexcept {
+    return std::clamp(v, 0.0f, 1.0f);
+}
+
+inline float ease_out_cubic(float p) noexcept {
+    const float u = 1.0f - clamp01(p);
+    return 1.0f - u * u * u;
+}
+
+// FNV-1a identity fingerprint for a XAML node (type/name/automationId). Used
+// only internally to detect handle reuse; never logged or transmitted.
+inline uint64_t hash_node_identity(
+    std::wstring_view type,
+    std::wstring_view name,
+    std::wstring_view automationId) noexcept {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](std::wstring_view s) noexcept {
+        for (wchar_t c : s) {
+            const uint16_t lo = static_cast<uint16_t>(c & 0xFFFFu);
+            const uint16_t hi = static_cast<uint16_t>((static_cast<uint32_t>(c) >> 16) & 0xFFFFu);
+            h ^= static_cast<uint64_t>(lo);
+            h *= 1099511628211ull;
+            h ^= static_cast<uint64_t>(hi);
+            h *= 1099511628211ull;
+        }
+        h ^= 0xFFull;
+        h *= 1099511628211ull;
+    };
+    mix(type);
+    mix(name);
+    mix(automationId);
+    return h;
+}
+
+// ============================================================================
+// 1. Reveal / removal lifecycle (appearance sync)
+// ============================================================================
+
+enum class GlyphVisibility : uint8_t {
+    Unknown = 0, // no reliable glyph signal yet -> neutral common backing
+    Visible = 1, // first visible native glyph observed
+    Hidden = 2   // glyph known absent/off-screen
+};
+
+enum class BackingMode : uint8_t {
+    Hidden = 0,         // space reserved, no active circle/backing
+    NeutralCommon = 1,  // neutral shared backing while glyph signal unknown
+    Element = 2,        // own backing fading/scaling in with the glyph
+    RemovalOutline = 3  // numeric-only fading outline, no hit-test
+};
+
+struct RevealInput {
+    bool isNew = false;
+    bool validContentBox = false;
+    GlyphVisibility glyph = GlyphVisibility::Unknown;
+    bool animationSuppressed = false; // initial bind, DPI change, reorder, wake
+    bool removing = false;
+    uint32_t staggerIndex = 0;
+    uint64_t nowMs = 0;
+};
+
+struct RevealDecision {
+    bool reserveSpace = false;
+    BackingMode mode = BackingMode::Hidden;
+    bool hitTestActive = false;
+    bool timedOut = false;
+    float opacity = 0.0f;
+    float scale = 1.0f;
+};
+
+class RevealTracker {
+public:
+    RevealDecision evaluate(const RevealInput& in) noexcept {
+        RevealDecision out{};
+        if (!m_seen) {
+            m_seen = true;
+            m_firstSeenMs = in.nowMs;
+        }
+
+        if (in.removing) {
+            if (!m_removing) {
+                m_removing = true;
+                m_removeStartMs = in.nowMs;
+            }
+            out.reserveSpace = false;
+            out.hitTestActive = false;
+            const uint64_t elapsed = (in.nowMs >= m_removeStartMs) ? (in.nowMs - m_removeStartMs) : 0ull;
+            if (elapsed <= kRemovalOutlineMs) {
+                out.mode = BackingMode::RemovalOutline;
+                out.opacity = clamp01(1.0f - static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
+                out.scale = 1.0f;
+            } else {
+                out.mode = BackingMode::Hidden;
+                out.opacity = 0.0f;
+                out.timedOut = true;
+            }
+            return out;
+        }
+        m_removing = false;
+
+        // Reserve space immediately for every present element.
+        out.reserveSpace = true;
+
+        if (in.animationSuppressed) {
+            // No animation replay on DPI change, reorder, resume or initial bind.
+            if (in.validContentBox) {
+                out.mode = BackingMode::Element;
+                out.opacity = 1.0f;
+                out.scale = 1.0f;
+                out.hitTestActive = true;
+            } else {
+                out.mode = BackingMode::Hidden;
+                out.opacity = 0.0f;
+                out.hitTestActive = false;
+            }
+            return out;
+        }
+
+        const uint64_t stagger = in.isNew
+            ? std::min<uint64_t>(kStaggerMaxMs, static_cast<uint64_t>(in.staggerIndex) * kStaggerStepMs)
+            : 0ull;
+        const uint64_t elapsedSinceFirst = (in.nowMs >= m_firstSeenMs) ? (in.nowMs - m_firstSeenMs) : 0ull;
+        const bool delayPassed = elapsedSinceFirst >= stagger;
+
+        if (in.glyph == GlyphVisibility::Hidden) {
+            m_revealStarted = false;
+            out.mode = BackingMode::Hidden;
+            out.opacity = 0.0f;
+            out.hitTestActive = false;
+            return out;
+        }
+
+        if (in.validContentBox && in.glyph == GlyphVisibility::Visible && delayPassed) {
+            if (!m_revealStarted) {
+                m_revealStarted = true;
+                m_revealStartMs = in.nowMs;
+                m_neutralStarted = false;
+            }
+            const uint64_t elapsed = (in.nowMs >= m_revealStartMs) ? (in.nowMs - m_revealStartMs) : 0ull;
+            const float p = clamp01(static_cast<float>(elapsed) / static_cast<float>(kRevealDurationMs));
+            const float eased = ease_out_cubic(p);
+            out.mode = BackingMode::Element;
+            out.opacity = clamp01(eased);
+            out.scale = kRevealStartScale + (1.0f - kRevealStartScale) * eased;
+            out.hitTestActive = true;
+            return out;
+        }
+
+        // Glyph signal unknown (or no valid content box yet): hold a neutral
+        // common backing for at most kNeutralBackingMaxMs, then fall back to a
+        // safe static view with no empty active circle.
+        m_revealStarted = false;
+        if (in.validContentBox && delayPassed) {
+            if (!m_neutralStarted) {
+                m_neutralStarted = true;
+                m_neutralStartMs = in.nowMs;
+            }
+            const uint64_t neutralElapsed = (in.nowMs >= m_neutralStartMs) ? (in.nowMs - m_neutralStartMs) : 0ull;
+            if (neutralElapsed <= kNeutralBackingMaxMs) {
+                out.mode = BackingMode::NeutralCommon;
+                out.opacity = 1.0f;
+                out.scale = 1.0f;
+                out.hitTestActive = false;
+                return out;
+            }
+            out.mode = BackingMode::Hidden;
+            out.opacity = 0.0f;
+            out.hitTestActive = false;
+            out.timedOut = true;
+            return out;
+        }
+
+        out.mode = BackingMode::Hidden;
+        out.opacity = 0.0f;
+        out.hitTestActive = false;
+        return out;
+    }
+
+    void reset() noexcept { *this = RevealTracker{}; }
+
+private:
+    bool m_seen = false;
+    uint64_t m_firstSeenMs = 0;
+    bool m_neutralStarted = false;
+    uint64_t m_neutralStartMs = 0;
+    bool m_revealStarted = false;
+    uint64_t m_revealStartMs = 0;
+    bool m_removing = false;
+    uint64_t m_removeStartMs = 0;
+};
+
+// First-frame entry verification (supplements FITCHECK after settle).
+struct FirstFrameInput {
+    bool structuralTransition = false;
+    bool validContentBox = false;
+    bool glyphVisible = false;
+    bool glyphUnknown = false;
+    bool neutralCommonBacking = false;
+    bool emptyActiveCircle = false; // active hit-test backing without glyph
+};
+
+struct FirstFrameDecision {
+    bool checkRequired = false;
+    bool passed = true;
+    bool emptyActiveCircleViolation = false;
+    bool neutralFallbackUsed = false;
+};
+
+inline FirstFrameDecision evaluate_first_frame_entry(const FirstFrameInput& in) noexcept {
+    FirstFrameDecision out{};
+    out.checkRequired = in.structuralTransition;
+    if (!in.structuralTransition) {
+        return out;
+    }
+    out.neutralFallbackUsed = !in.glyphVisible && in.glyphUnknown && in.neutralCommonBacking;
+    if (in.emptyActiveCircle && !in.glyphVisible && !in.neutralCommonBacking) {
+        out.emptyActiveCircleViolation = true;
+        out.passed = false;
+    }
+    return out;
+}
+
+// ============================================================================
+// 2. Bounded compensation tracker (retarget continues from current position)
+// ============================================================================
+
+struct MotionSample {
+    float offsetX = 0.0f;
+    float offsetY = 0.0f;
+    float progress = 1.0f;
+    bool active = false;
+    bool clamped = false;
+};
+
+class CompensationTracker {
+public:
+    // Retargets from `fromRect` (natural previous position, without own
+    // compensation) to `toRect`. If a transition is already active, its
+    // current offset is carried over so repeated events never jump or accumulate.
+    void retarget(const RectF& fromRect, const RectF& toRect, uint64_t nowMs) noexcept {
+        if (!fromRect.valid() || !toRect.valid()) {
+            cancel();
+            return;
+        }
+        float carryX = 0.0f;
+        float carryY = 0.0f;
+        if (m_active) {
+            const uint64_t elapsed = (nowMs >= m_startMs) ? (nowMs - m_startMs) : 0ull;
+            const float p = clamp01(static_cast<float>(elapsed) / static_cast<float>(m_durationMs));
+            const float factor = 1.0f - ease_out_cubic(p);
+            carryX = m_startOffX * factor;
+            carryY = m_startOffY * factor;
+        }
+        m_target = toRect;
+        m_startOffX = (fromRect.x + carryX) - toRect.x;
+        m_startOffY = (fromRect.y + carryY) - toRect.y;
+        m_startMs = nowMs;
+        m_durationMs = kCompensationDurationMs;
+        m_active = true;
+    }
+
+    MotionSample sample(const RectF& interactiveBounds, bool imageMatchesInputArea,
+                        bool foreignTransform, bool dragging, bool reducedMotion,
+                        uint64_t nowMs) noexcept {
+        MotionSample out{};
+        if (!m_active) {
+            return out;
+        }
+        if (!imageMatchesInputArea || foreignTransform || dragging || reducedMotion ||
+            !interactiveBounds.valid() || !m_target.valid()) {
+            cancel();
+            return out;
+        }
+        const uint64_t elapsed = (nowMs >= m_startMs) ? (nowMs - m_startMs) : 0ull;
+        if (elapsed >= m_durationMs) {
+            cancel();
+            return out;
+        }
+        const float p = static_cast<float>(elapsed) / static_cast<float>(m_durationMs);
+        const float eased = ease_out_cubic(p);
+        const float factor = 1.0f - eased;
+        float ox = m_startOffX * factor;
+        float oy = m_startOffY * factor;
+
+        // Clamp compensated visual position inside the interactive area. If the
+        // target itself is wider/taller than bounds, cancel compensation.
+        const float minX = interactiveBounds.x - m_target.x;
+        const float maxX = interactiveBounds.x + interactiveBounds.w - (m_target.x + m_target.w);
+        const float minY = interactiveBounds.y - m_target.y;
+        const float maxY = interactiveBounds.y + interactiveBounds.h - (m_target.y + m_target.h);
+        if (minX > maxX + 0.001f || minY > maxY + 0.001f) {
+            cancel();
+            return out;
+        }
+        const float cx = std::clamp(ox, minX, maxX);
+        const float cy = std::clamp(oy, minY, maxY);
+        out.clamped = (std::fabs(cx - ox) > 0.001f) || (std::fabs(cy - oy) > 0.001f);
+        out.offsetX = cx;
+        out.offsetY = cy;
+        out.progress = eased;
+        out.active = true;
+        return out;
+    }
+
+    void cancel() noexcept {
+        m_active = false;
+        m_startOffX = 0.0f;
+        m_startOffY = 0.0f;
+    }
+
+    bool active() const noexcept { return m_active; }
+    uint64_t duration_ms() const noexcept { return m_durationMs; }
+
+private:
+    bool m_active = false;
+    RectF m_target{};
+    uint64_t m_startMs = 0;
+    uint64_t m_durationMs = kCompensationDurationMs;
+    float m_startOffX = 0.0f;
+    float m_startOffY = 0.0f;
+};
+
+// ============================================================================
+// 3. Geometry store: previous/current/target per root/HWND/instance/generation
+// ============================================================================
+
+struct ElementFrameInput {
+    uint64_t handle = 0;
+    uint32_t role = 0;        // TaskbarElementKind
+    uint64_t fingerprint = 0; // stable XAML identity hash (internal only)
+    RectF measured{};         // natural post-solver box, no own compensation
+    RectF chrome{};
+    RectF content{};
+    bool visible = true;
+    bool validContentBox = false;
+    bool glyphVisible = false;
+    bool glyphUnknown = false;
+};
+
+struct GeometryRecord {
+    uint64_t token = 0;               // unique instance token
+    uint64_t rootH = 0;
+    uint64_t hwndToken = 0;           // opaque, never logged
+    uint64_t handle = 0;
+    uint32_t role = 0;
+    uint64_t fingerprint = 0;
+    uint32_t generation = 0;
+    uint32_t instanceGeneration = 0;  // increments on recycle/reappearance
+    RectF previous{};
+    RectF current{};
+    RectF target{};
+    bool hasPrevious = false;
+    bool present = true;
+    bool removing = false;
+    uint64_t removeStartMs = 0;
+    bool newInstance = false;         // created/recycled during last update_root
+};
+
+struct RemovedOutline {
+    uint64_t token = 0;
+    uint64_t rootH = 0;
+    RectF rect{};
+    float opacity = 0.0f;
+    uint64_t remainingMs = 0;
+};
+
+class GeometryStore {
+public:
+    void update_root(
+        uint64_t rootH,
+        uint64_t hwndToken,
+        uint32_t generation,
+        const std::vector<ElementFrameInput>& elements,
+        uint64_t nowMs) noexcept {
+        // HWND/root rebind invalidates the whole root first.
+        if (m_rootHwnd.find(rootH) != m_rootHwnd.end() && m_rootHwnd[rootH] != hwndToken && hwndToken != 0) {
+            invalidate_root(rootH);
+        }
+        m_rootHwnd[rootH] = hwndToken;
+
+        std::unordered_set<Key, KeyHash> seen;
+        seen.reserve(elements.size());
+        uint32_t newIndex = 0;
+        for (const auto& el : elements) {
+            if (el.handle == 0) continue;
+            Key key{ rootH, el.handle };
+            seen.insert(key);
+            auto it = m_records.find(key);
+            const bool identityChanged = [&]() -> bool {
+                if (it == m_records.end()) return true;
+                const auto& rec = it->second;
+                if (rec.role != el.role) return true;
+                if (rec.fingerprint != 0 && el.fingerprint != 0 && rec.fingerprint != el.fingerprint) return true;
+                if (rec.hwndToken != hwndToken) return true;
+                return false;
+            }();
+            const bool wasGone = (it != m_records.end()) && (!it->second.present || it->second.removing);
+            if (it == m_records.end() || identityChanged || wasGone) {
+                GeometryRecord rec{};
+                if (it != m_records.end()) {
+                    // Preserve token continuity for same instance only; recycle/removal resets record.
+                    ++m_recycleCount;
+                    rec.instanceGeneration = it->second.instanceGeneration + 1u;
+                    byTokenErase(it->second.token);
+                    m_records.erase(it);
+                } else {
+                    rec.instanceGeneration = 0u;
+                }
+                rec.token = m_nextToken++;
+                rec.rootH = rootH;
+                rec.hwndToken = hwndToken;
+                rec.handle = el.handle;
+                rec.role = el.role;
+                rec.fingerprint = el.fingerprint;
+                rec.generation = generation;
+                rec.current = el.measured;
+                rec.target = el.measured;
+                rec.previous = RectF{};
+                rec.hasPrevious = false;
+                rec.present = true;
+                rec.removing = false;
+                rec.removeStartMs = 0;
+                rec.newInstance = true;
+                m_records.emplace(key, rec);
+                m_byToken[rec.token] = key;
+                ++newIndex;
+            } else {
+                auto& rec = it->second;
+                rec.newInstance = false;
+                rec.role = el.role;
+                if (el.fingerprint != 0) rec.fingerprint = el.fingerprint;
+                rec.generation = generation;
+                rec.hwndToken = hwndToken;
+                rec.present = true;
+                rec.removing = false;
+                rec.removeStartMs = 0;
+                if (!rects_near(rec.target, el.measured, 0.05f)) {
+                    rec.previous = rec.target;
+                    rec.hasPrevious = true;
+                }
+                rec.current = el.measured;
+                rec.target = el.measured;
+            }
+        }
+
+        // Elements absent from this root snapshot start the removal outline window.
+        for (auto& [key, rec] : m_records) {
+            if (key.rootH != rootH) continue;
+            if (seen.find(key) != seen.end()) continue;
+            if (rec.present || !rec.removing) {
+                rec.present = false;
+                if (!rec.removing) {
+                    rec.removing = true;
+                    rec.removeStartMs = nowMs;
+                }
+            }
+        }
+
+        prune(nowMs);
+        enforce_bound();
+    }
+
+    void note_removed(uint64_t handle, uint64_t nowMs) noexcept {
+        for (auto& [key, rec] : m_records) {
+            (void)key;
+            if (rec.handle != handle) continue;
+            rec.present = false;
+            if (!rec.removing) {
+                rec.removing = true;
+                rec.removeStartMs = nowMs;
+            }
+        }
+    }
+
+    void prune(uint64_t nowMs) noexcept {
+        for (auto it = m_records.begin(); it != m_records.end();) {
+            auto& rec = it->second;
+            if (rec.removing && !rec.present) {
+                const uint64_t elapsed = (nowMs >= rec.removeStartMs) ? (nowMs - rec.removeStartMs) : 0ull;
+                if (elapsed > kRemovalOutlineMs) {
+                    byTokenErase(rec.token);
+                    it = m_records.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+
+    void invalidate_root(uint64_t rootH) noexcept {
+        for (auto it = m_records.begin(); it != m_records.end();) {
+            if (it->second.rootH == rootH) {
+                byTokenErase(it->second.token);
+                it = m_records.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        m_rootHwnd.erase(rootH);
+    }
+
+    void invalidate_all() noexcept {
+        m_records.clear();
+        m_byToken.clear();
+        m_rootHwnd.clear();
+    }
+
+    const GeometryRecord* find(uint64_t rootH, uint64_t handle) const noexcept {
+        auto it = m_records.find(Key{ rootH, handle });
+        return (it == m_records.end()) ? nullptr : &it->second;
+    }
+
+    const GeometryRecord* find_by_token(uint64_t token) const noexcept {
+        auto it = m_byToken.find(token);
+        if (it == m_byToken.end()) return nullptr;
+        auto rit = m_records.find(it->second);
+        return (rit == m_records.end()) ? nullptr : &rit->second;
+    }
+
+    std::vector<RemovedOutline> removal_outlines(uint64_t nowMs) const {
+        std::vector<RemovedOutline> out;
+        for (const auto& [key, rec] : m_records) {
+            (void)key;
+            if (!rec.removing || rec.present) continue;
+            const uint64_t elapsed = (nowMs >= rec.removeStartMs) ? (nowMs - rec.removeStartMs) : 0ull;
+            if (elapsed > kRemovalOutlineMs) continue;
+            RemovedOutline o{};
+            o.token = rec.token;
+            o.rootH = rec.rootH;
+            o.rect = rec.target;
+            o.opacity = clamp01(1.0f - static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
+            o.remainingMs = kRemovalOutlineMs - elapsed;
+            out.push_back(o);
+        }
+        return out;
+    }
+
+    size_t size() const noexcept { return m_records.size(); }
+    uint64_t recycle_count() const noexcept { return m_recycleCount; }
+
+private:
+    struct Key {
+        uint64_t rootH = 0;
+        uint64_t handle = 0;
+        bool operator==(const Key& o) const noexcept { return rootH == o.rootH && handle == o.handle; }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            const uint64_t h = k.rootH * 0x9E3779B97F4A7C15ull ^ (k.handle + 0x9E3779B97F4A7C15ull + (k.rootH << 6) + (k.rootH >> 2));
+            return static_cast<size_t>(h);
+        }
+    };
+
+    void byTokenErase(uint64_t token) noexcept { m_byToken.erase(token); }
+
+    void enforce_bound() noexcept {
+        if (m_records.size() <= kMaxGeometryRecords) return;
+        // Drop non-present records first (oldest removal start first).
+        std::vector<std::pair<uint64_t, Key>> candidates;
+        candidates.reserve(m_records.size());
+        for (const auto& [key, rec] : m_records) {
+            if (!rec.present || rec.removing) {
+                candidates.emplace_back(rec.removeStartMs, key);
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [t, key] : candidates) {
+            (void)t;
+            if (m_records.size() <= kMaxGeometryRecords) break;
+            auto it = m_records.find(key);
+            if (it != m_records.end()) {
+                byTokenErase(it->second.token);
+                m_records.erase(it);
+            }
+        }
+        if (m_records.size() <= kMaxGeometryRecords) return;
+        // Still over bound with all-present records: drop oldest instance tokens first.
+        std::vector<std::pair<uint64_t, Key>> byToken;
+        byToken.reserve(m_records.size());
+        for (const auto& [key, rec] : m_records) {
+            byToken.emplace_back(rec.token, key);
+        }
+        std::sort(byToken.begin(), byToken.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [tok, key] : byToken) {
+            if (m_records.size() <= kMaxGeometryRecords) break;
+            auto it = m_records.find(key);
+            if (it != m_records.end()) {
+                m_byToken.erase(tok);
+                m_records.erase(it);
+            }
+        }
+    }
+
+    std::unordered_map<Key, GeometryRecord, KeyHash> m_records;
+    std::unordered_map<uint64_t, Key> m_byToken;
+    std::unordered_map<uint64_t, uint64_t> m_rootHwnd;
+    uint64_t m_nextToken = 1ull;
+    uint64_t m_recycleCount = 0ull;
+};
+
+} // namespace roundly::tap::anim_sync

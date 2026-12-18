@@ -1140,6 +1140,84 @@ ChromeFitPlan RgnCalculator::compute_chrome_fit_plan(const LayoutCalcInput& inpu
     return compute_plan_for_input(input, vertical, mainSize, crossSize);
 }
 
+bool RgnCalculator::rgn_within_allowed_bounds(
+    const RgnResult& rgn,
+    const LayoutCalcInput& input,
+    const RoundlyLayoutFrame& frame) noexcept {
+    if (!rgn.useCustomRgn || rgn.rgnRects.empty()) {
+        return true;
+    }
+    if (input.widthPx == 0 || input.heightPx == 0) {
+        return false;
+    }
+    const int winW = static_cast<int>(input.widthPx);
+    const int winH = static_cast<int>(input.heightPx);
+    const float dpiScale = static_cast<float>(frame.dpi > 0 ? frame.dpi : (input.dpi > 0 ? input.dpi : 96u)) / 96.0f;
+    const float bleedDips = std::max(input.shadowExpandPx, kVisualBleedDips);
+    const float guard = std::ceil(bleedDips * dpiScale);
+    const bool fitts = (input.layout.fittsEdgeExtend != 0);
+
+    HRGN allowed = CreateRectRgn(0, 0, 0, 0);
+    if (!allowed) {
+        return false;
+    }
+    auto add_allowed_rect = [&](const RECT& rawRc) noexcept {
+        RECT rc = rawRc;
+        rc.left = std::clamp(static_cast<int>(rc.left), 0, winW);
+        rc.top = std::clamp(static_cast<int>(rc.top), 0, winH);
+        rc.right = std::clamp(static_cast<int>(rc.right), 0, winW);
+        rc.bottom = std::clamp(static_cast<int>(rc.bottom), 0, winH);
+        if (rc.right <= rc.left || rc.bottom <= rc.top) {
+            return;
+        }
+        if (HRGN piece = make_rectangular_guard_region(rc, input.edge, fitts, winW, winH)) {
+            CombineRgn(allowed, allowed, piece, RGN_OR);
+            DeleteObject(piece);
+        }
+    };
+
+    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+        const auto& s = frame.shapes[i];
+        RECT rc{};
+        rc.left = static_cast<int>(std::floor(s.x - guard));
+        rc.top = static_cast<int>(std::floor(s.y - guard));
+        rc.right = static_cast<int>(std::ceil(s.x + s.w + guard));
+        rc.bottom = static_cast<int>(std::ceil(s.y + s.h + guard));
+        add_allowed_rect(rc);
+    }
+    for (const auto& el : input.elements) {
+        if (el.kind != TaskbarElementKind::ShowDesktop || !el.visible || el.w <= 0.5f || el.h <= 0.5f) {
+            continue;
+        }
+        RECT sdRc{};
+        sdRc.left = static_cast<int>(std::floor(el.x));
+        sdRc.top = static_cast<int>(std::floor(el.y));
+        sdRc.right = static_cast<int>(std::ceil(el.x + el.w));
+        sdRc.bottom = static_cast<int>(std::ceil(el.y + el.h));
+        add_allowed_rect(sdRc);
+    }
+
+    bool ok = true;
+    for (const RECT& rc : rgn.rgnRects) {
+        if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+        HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+        if (!piece) {
+            ok = false;
+            break;
+        }
+        CombineRgn(piece, piece, allowed, RGN_DIFF);
+        RECT diffBox{};
+        const int diffType = GetRgnBox(piece, &diffBox);
+        DeleteObject(piece);
+        if (diffType != NULLREGION && diffType != ERROR) {
+            ok = false;
+            break;
+        }
+    }
+    DeleteObject(allowed);
+    return ok;
+}
+
 bool RgnCalculator::hit_test(const RgnResult& rgn, int x, int y, uint32_t widthPx, uint32_t heightPx) noexcept {
     if (x < 0 || y < 0 || x >= static_cast<int>(widthPx) || y >= static_cast<int>(heightPx)) {
         return false;

@@ -29,8 +29,10 @@
 #include "roundly_ipc.h"
 #include "roundly_preset_codec.h"
 #include "roundly_presets.h"
+#include "roundly_transition_trace.h"
 #include "roundly_types.h"
 
+#include "anim_sync.h"
 #include "compact_dock_controller.h"
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
@@ -76,6 +78,12 @@ using namespace roundly::tap;
 
 constexpr UINT_PTR kTaskbarSubclassId = 0x524E4459u; // "RNDY"
 constexpr uint64_t kSyntheticHandleBit = (1ULL << 63);
+
+uint64_t tap_qpc_now() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return static_cast<uint64_t>(li.QuadPart);
+}
 
 uint64_t make_synthetic_handle(const void* comId) noexcept {
     return kSyntheticHandleBit | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comId));
@@ -586,19 +594,26 @@ public:
                 }
 
                 if (role != TaskbarNodeRole::Unknown || anyDescRoleTracked) {
+                    uint64_t genAfter = 0;
                     {
                         std::lock_guard<std::mutex> lock(m_treeMutex);
                         ++m_treeGeneration;
+                        genAfter = m_treeGeneration;
                     }
                     if (nodeRootH != 0) {
                         m_compactController.notify_structural_change(nodeRootH);
                     }
+                    roundly::transition_trace().record(
+                        roundly::TransitionStage::LocalXamlMutation,
+                        0u, static_cast<uint32_t>(genAfter), 0ull, tap_qpc_now(),
+                        1.0f, roundly::kTraceFlagLocal);
                     schedule_layout_refresh(35);
                 }
             } else if (mutationType == Remove) {
                 const uint64_t h = static_cast<uint64_t>(element.Handle);
                 cleanup_persistent_tree_for_handle(h);
                 m_compactController.on_element_removed(h);
+                m_animGeometry.note_removed(h, static_cast<uint64_t>(GetTickCount64()));
                 m_pipOriginByHandle.erase(h);
                 m_loggedPipOverlapHandles.erase(h);
                 m_rollback.forget_element(h);
@@ -607,7 +622,9 @@ public:
                 bool wasTracked = false;
                 bool signalHealth = false;
                 uint64_t removedRootHwndCleanup = 0;
+                uint64_t removedRootHandle = 0;
                 HWND removedRootHwnd = nullptr;
+                uint64_t genAfterRemove = 0;
                 {
                     std::lock_guard<std::mutex> lock(m_treeMutex);
                     const uint64_t parentRootH = m_treeIndex.root_handle(h);
@@ -615,6 +632,7 @@ public:
                     auto rhit = m_rootToHwnd.find(h);
                     if (rhit != m_rootToHwnd.end()) {
                         removedRootHwndCleanup = h;
+                        removedRootHandle = h;
                         removedRootHwnd = rhit->second;
                         m_rootToHwnd.erase(rhit);
                     } else if (parentRootH != 0 && parentRootH != h) {
@@ -625,6 +643,7 @@ public:
                     if (it != m_handleRole.end()) {
                         wasTracked = true;
                         ++m_treeGeneration;
+                        genAfterRemove = m_treeGeneration;
                         auto rit = m_roleHandles.find(it->second);
                         if (rit != m_roleHandles.end()) {
                             rit->second.erase(h);
@@ -634,12 +653,22 @@ public:
                     RoundlyRoleHealthPayload dummyHealth{};
                     signalHealth = queue_role_health_if_changed_locked(dummyHealth, false);
                 }
+                roundly::transition_trace().record(
+                    roundly::TransitionStage::LocalXamlMutation,
+                    0u, static_cast<uint32_t>(genAfterRemove), 0ull, tap_qpc_now(),
+                    -1.0f, roundly::kTraceFlagLocal);
+                roundly::transition_trace().record(
+                    roundly::TransitionStage::RemoveFade,
+                    0u, static_cast<uint32_t>(genAfterRemove), 0ull, tap_qpc_now(),
+                    static_cast<float>(anim_sync::kRemovalOutlineMs), roundly::kTraceFlagLocal);
                 if (removedRootHwnd != nullptr) {
                     m_compactController.on_root_removed(h, m_rollback);
+                    m_animGeometry.invalidate_root(h);
                     m_rgnDedup.restore_hwnd(removedRootHwnd);
                 } else if (removedRootHwndCleanup != 0 && wasTracked) {
                     m_compactController.notify_structural_change(removedRootHwndCleanup);
                 }
+                (void)removedRootHandle;
                 if (signalHealth && m_sendEvent) {
                     SetEvent(m_sendEvent);
                 }
@@ -863,7 +892,9 @@ private:
     }
 
     void perform_ui_teardown_on_current_thread() noexcept {
+        flush_transition_trace_log();
         m_compactController.reset_all(m_rollback);
+        reset_anim_sync_state();
         remove_all_subclasses_and_restore_rgn();
         cleanup_all_persistent_trees();
         m_rollback.rollback_all();
@@ -1224,7 +1255,9 @@ private:
 
     void apply_reset_on_ui_thread() noexcept {
         try {
+            flush_transition_trace_log();
             m_compactController.reset_all(m_rollback);
+            reset_anim_sync_state();
             cleanup_all_persistent_trees();
             m_rollback.rollback_all();
             for (const auto& [sh, obj] : m_syntheticObjects) {
@@ -1663,6 +1696,7 @@ private:
 
                 if (!hasConfirmedHwndBinding) {
                     m_compactController.reset_root(rootH, m_rollback);
+                    m_animGeometry.invalidate_root(rootH);
                     for (const auto& [h, fe] : get_role_elements(rolesMap, TaskbarNodeRole::BackgroundControl)) {
                         (void)fe;
                         cleanup_persistent_tree_for_handle(h);
@@ -2324,6 +2358,90 @@ private:
                     schedule_layout_refresh(24);
                 }
 
+                // Stream A (anim-sync): stable target, previous/current/target geometry
+                // per root/HWND/instance/generation, reveal decisions and local trace.
+                const uint64_t animNowMs = static_cast<uint64_t>(GetTickCount64());
+                uint64_t animPrevTid = 0;
+                {
+                    auto tidIt = m_animTransitionIdByMonitor.find(monitorKey);
+                    if (tidIt != m_animTransitionIdByMonitor.end()) animPrevTid = tidIt->second;
+                }
+                const uint64_t animTid = ensure_anim_transition_id(
+                    monitorKey, configRev, static_cast<uint32_t>(mode), treeGen, bgCalcInput.dpi);
+                const bool animNewTransition = (animPrevTid == 0ull) || (animPrevTid != animTid);
+                roundly::transition_trace().record(
+                    roundly::TransitionStage::SolverTarget,
+                    monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                    static_cast<float>(cdRes.appliedAppsOffsetPx), roundly::kTraceFlagLocal);
+
+                std::vector<anim_sync::ElementFrameInput> animInputs;
+                animInputs.reserve(winElements.size());
+                for (const auto& me : winElements) {
+                    anim_sync::ElementFrameInput fi{};
+                    fi.handle = me.handle;
+                    fi.role = static_cast<uint32_t>(me.kind);
+                    if (const auto* ni = treeSnap.find(me.handle)) {
+                        fi.fingerprint = anim_sync::hash_node_identity(ni->type, ni->name, ni->automationId);
+                    }
+                    fi.measured = anim_sync::RectF{ me.x, me.y, me.w, me.h };
+                    fi.chrome = anim_sync::RectF{ me.chrome.x, me.chrome.y, me.chrome.w, me.chrome.h };
+                    fi.content = anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h };
+                    fi.visible = me.visible;
+                    fi.validContentBox = me.content.valid();
+                    fi.glyphVisible = fi.validContentBox && me.visible;
+                    fi.glyphUnknown = !fi.validContentBox;
+                    animInputs.push_back(fi);
+                }
+                const uint64_t animHwndToken = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tbHwnd));
+                m_animGeometry.update_root(rootH, animHwndToken, static_cast<uint32_t>(treeGen), animInputs, animNowMs);
+
+                bool animEmptyActiveCircle = false;
+                bool animNeutralBacking = false;
+                bool animAnyGlyphVisible = false;
+                bool animAnyGlyphUnknown = false;
+                bool animAnyValidContent = false;
+                uint32_t animNewSeen = 0;
+                std::unordered_set<uint64_t> animLiveTokens;
+                animLiveTokens.reserve(animInputs.size());
+                for (const auto& fi : animInputs) {
+                    const auto* rec = m_animGeometry.find(rootH, fi.handle);
+                    if (!rec) continue;
+                    animLiveTokens.insert(rec->token);
+                    animAnyValidContent = animAnyValidContent || fi.validContentBox;
+                    animAnyGlyphVisible = animAnyGlyphVisible || fi.glyphVisible;
+                    animAnyGlyphUnknown = animAnyGlyphUnknown || fi.glyphUnknown;
+                    auto& tracker = m_animRevealByToken[rec->token];
+                    anim_sync::RevealInput rin{};
+                    rin.isNew = rec->newInstance;
+                    rin.validContentBox = fi.validContentBox;
+                    rin.glyph = fi.glyphVisible ? anim_sync::GlyphVisibility::Visible
+                        : (fi.glyphUnknown ? anim_sync::GlyphVisibility::Unknown : anim_sync::GlyphVisibility::Hidden);
+                    rin.animationSuppressed = !animEnabled;
+                    rin.removing = false;
+                    rin.staggerIndex = animNewSeen;
+                    rin.nowMs = animNowMs;
+                    const auto rdec = tracker.evaluate(rin);
+                    if (rec->newInstance && animNewSeen < 64u) ++animNewSeen;
+                    if (rdec.mode == anim_sync::BackingMode::NeutralCommon) animNeutralBacking = true;
+                    if (rdec.hitTestActive && !fi.glyphVisible) animEmptyActiveCircle = true;
+                }
+                for (auto itR = m_animRevealByToken.begin(); itR != m_animRevealByToken.end();) {
+                    if (animLiveTokens.find(itR->first) == animLiveTokens.end()) {
+                        itR = m_animRevealByToken.erase(itR);
+                    } else {
+                        ++itR;
+                    }
+                }
+                anim_sync::FirstFrameInput ffin{};
+                ffin.structuralTransition = animNewTransition;
+                ffin.validContentBox = animAnyValidContent;
+                ffin.glyphVisible = animAnyGlyphVisible;
+                ffin.glyphUnknown = animAnyGlyphUnknown;
+                ffin.neutralCommonBacking = animNeutralBacking;
+                ffin.emptyActiveCircle = animEmptyActiveCircle;
+                const auto animFirstFrame = anim_sync::evaluate_first_frame_entry(ffin);
+                const bool animFirstFrameOk = animFirstFrame.passed;
+
                 // Shift post-solver coordinates into BackgroundControl-local frame for layout & T1/T2
                 bgCalcInput.compactDockActive = cdRes.active;
                 bgCalcInput.elements.reserve(winElements.size());
@@ -2342,6 +2460,10 @@ private:
                 }
 
                 const RoundlyLayoutFrame layoutFrame = RgnCalculator::compute_layout_frame(bgCalcInput);
+                roundly::transition_trace().record(
+                    roundly::TransitionStage::GeometryCommitted,
+                    monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                    static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
 
                 // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication
                 if (tbHwnd && IsWindow(tbHwnd)) {
@@ -2363,7 +2485,18 @@ private:
                     }
 
                     RgnResult rgn = RgnCalculator::compute_window_rgn(winCalcInput, winLayoutFrame);
-                    m_rgnDedup.apply_rgn(tbHwnd, rgn);
+                    // Stream A HRGN guard: never accept a region that expands past
+                    // allowed visual bounds (compensation must not widen hit areas).
+                    const bool rgnAllowed = RgnCalculator::rgn_within_allowed_bounds(rgn, winCalcInput, winLayoutFrame);
+                    if (rgnAllowed) {
+                        m_rgnDedup.apply_rgn(tbHwnd, rgn);
+                    } else if (!m_loggedRgnGuard.exchange(true, std::memory_order_acq_rel)) {
+                        queue_tap_log("[ANIM] HRGN guard rejected out-of-bounds region");
+                    }
+                    roundly::transition_trace().record(
+                        roundly::TransitionStage::HrgnApplied,
+                        monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                        static_cast<float>(rgnAllowed ? rgn.rgnRects.size() : 0u), roundly::kTraceFlagLocal);
                 }
 
                 // 5. Bind pending external surfaces FIRST, then attach Composition backdrop visual
@@ -3493,6 +3626,8 @@ private:
                     settleIn.mutatingState = cdRes.transformsWritten || anyLayoutPropWritten || cdRes.needStabilizationCheck;
                     settleIn.nowTickMs = static_cast<uint64_t>(GetTickCount64());
                     settleIn.boxSig = std::move(boxSig);
+                    settleIn.sampleFirstFrame = animNewTransition;
+                    settleIn.firstFrameOk = animFirstFrameOk;
                     const FitSettleDecision settleDec = evaluate_fitcheck_settle(fitSettle, settleIn);
                     if (settleDec.needRefresh && !cdRes.needStabilizationCheck) {
                         schedule_layout_refresh(settleDec.refreshDelayMs);
@@ -3659,7 +3794,8 @@ private:
                         " cir=" + std::to_string(fitPlan.circlePx) +
                         " mg=" + std::to_string(fitPlan.marginPx) +
                         " viol=" + std::to_string(viol) +
-                        " vsm=" + std::to_string(vsmBorderOverride);
+                        " vsm=" + std::to_string(vsmBorderOverride) +
+                        " ff=" + std::to_string(settleDec.firstFrameViolation ? 1 : 0);
                     auto itFit = m_lastFitcheckByMonitor.find(monitorKey);
                     if (itFit == m_lastFitcheckByMonitor.end() || itFit->second != fitKey) {
                         m_lastFitcheckByMonitor[monitorKey] = fitKey;
@@ -3694,10 +3830,17 @@ private:
                             if (m_pendingLayoutFrames.size() >= 16) m_pendingLayoutFrames.pop_front();
                             m_pendingLayoutFrames.push_back(layoutFrame);
                         }
+                        m_traceMetaByMonitor[layoutFrame.monitorIndex] = TraceMeta{ animTid, static_cast<uint32_t>(treeGen) };
                         changed = true;
                     }
                 }
-                if (changed && m_sendEvent) SetEvent(m_sendEvent);
+                if (changed) {
+                    roundly::transition_trace().record(
+                        roundly::TransitionStage::LayoutQueued,
+                        monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                        static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
+                    if (m_sendEvent) SetEvent(m_sendEvent);
+                }
             }
 
             if (anyConfirmedRoot && !m_syntheticObjects.empty()) {
@@ -3949,8 +4092,23 @@ private:
                 }
                 for (const auto& frame : toSendLayouts) {
                     if (send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(RoundlyLayoutFrame))) {
-                        std::lock_guard<std::mutex> lock(m_outboundMutex);
-                        m_lastSentLayoutsByMonitor[frame.monitorIndex] = frame;
+                        TraceMeta tm{};
+                        bool hasMeta = false;
+                        {
+                            std::lock_guard<std::mutex> lock(m_outboundMutex);
+                            m_lastSentLayoutsByMonitor[frame.monitorIndex] = frame;
+                            auto mit = m_traceMetaByMonitor.find(frame.monitorIndex);
+                            if (mit != m_traceMetaByMonitor.end()) {
+                                tm = mit->second;
+                                hasMeta = true;
+                            }
+                        }
+                        if (hasMeta) {
+                            roundly::transition_trace().record(
+                                roundly::TransitionStage::LayoutSent,
+                                frame.monitorIndex, tm.generation, tm.transitionId, tap_qpc_now(),
+                                static_cast<float>(frame.shapeCount), roundly::kTraceFlagLocal);
+                        }
                     }
                 }
                 for (const auto& logBatch : logChunks) {
@@ -4265,6 +4423,7 @@ private:
     std::atomic<bool> m_loggedObserveHold{ false };
     std::atomic<bool> m_loggedVisualDump{ false };
     std::atomic<bool> m_loggedT1Caps{ false };
+    std::atomic<bool> m_loggedRgnGuard{ false };
     std::atomic<bool> m_needResyncLiveObjects{ false };
     std::atomic<bool> m_needRefreshWallpaperBrush{ false };
 
@@ -4281,6 +4440,74 @@ private:
     PropertyRollbackJournal m_rollback;
     HwndRgnDeduplicator m_rgnDedup;
     CompactDockController m_compactController;
+
+    // Stream A (anim-sync): per-root/HWND/instance/generation geometry store,
+    // reveal lifecycle trackers, and local transition trace state. UI-thread only
+    // except m_traceMetaByMonitor (guarded by m_outboundMutex).
+    anim_sync::GeometryStore m_animGeometry;
+    std::unordered_map<uint64_t, anim_sync::RevealTracker> m_animRevealByToken;
+    struct AnimTransitionKey {
+        uint32_t rev = 0;
+        uint32_t mode = 0;
+        uint32_t dpi = 0;
+        uint64_t treeGen = 0;
+    };
+    std::unordered_map<uint32_t, AnimTransitionKey> m_animTransitionKeyByMonitor;
+    std::unordered_map<uint32_t, uint64_t> m_animTransitionIdByMonitor;
+    struct TraceMeta {
+        uint64_t transitionId = 0;
+        uint32_t generation = 0;
+    };
+    std::unordered_map<uint32_t, TraceMeta> m_traceMetaByMonitor;
+
+    uint64_t ensure_anim_transition_id(
+        uint32_t monitorKey, uint32_t configRev, uint32_t mode, uint64_t treeGen, uint32_t dpi) noexcept {
+        try {
+            const AnimTransitionKey key{ configRev, mode, dpi, treeGen };
+            auto it = m_animTransitionKeyByMonitor.find(monitorKey);
+            const bool changed = (it == m_animTransitionKeyByMonitor.end()) ||
+                it->second.rev != key.rev || it->second.mode != key.mode ||
+                it->second.dpi != key.dpi || it->second.treeGen != key.treeGen;
+            if (changed) {
+                m_animTransitionKeyByMonitor[monitorKey] = key;
+                m_animTransitionIdByMonitor[monitorKey] = roundly::next_transition_id();
+            }
+            return m_animTransitionIdByMonitor[monitorKey];
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    void flush_transition_trace_log() noexcept {
+        try {
+            const std::string tail = roundly::transition_trace().format_tail(64);
+            size_t pos = 0;
+            while (pos < tail.size()) {
+                const size_t nl = tail.find('\n', pos);
+                const size_t end = (nl == std::string::npos) ? tail.size() : nl;
+                if (end > pos) {
+                    queue_tap_log(tail.substr(pos, end - pos));
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+        } catch (...) {
+        }
+    }
+
+    void reset_anim_sync_state() noexcept {
+        try {
+            m_animGeometry.invalidate_all();
+            m_animRevealByToken.clear();
+            m_animTransitionKeyByMonitor.clear();
+            m_animTransitionIdByMonitor.clear();
+            {
+                std::lock_guard<std::mutex> olock(m_outboundMutex);
+                m_traceMetaByMonitor.clear();
+            }
+        } catch (...) {
+        }
+    }
 
     struct PersistentTreeSlot {
         PersistentGlassVisualTree tree;

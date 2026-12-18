@@ -146,6 +146,14 @@ public:
     // Computes window HRGN for click-through + shadow margin + Fitts's Law edge extension across all 4 edges.
     static RgnResult compute_window_rgn(const LayoutCalcInput& input, const RoundlyLayoutFrame& frame);
 
+    // Verifies that every clickable HRGN rectangle stays inside the allowed
+    // visual bounds (frame shapes + guard bleed + Fitts edge strip + visible
+    // ShowDesktop sliver). Compensation must never expand HRGN into gaps.
+    static bool rgn_within_allowed_bounds(
+        const RgnResult& rgn,
+        const LayoutCalcInput& input,
+        const RoundlyLayoutFrame& frame) noexcept;
+
     // Evaluates whether a window-local pixel (x, y) is clickable (true) or click-through (false).
     static bool hit_test(const RgnResult& rgn, int x, int y, uint32_t widthPx, uint32_t heightPx) noexcept;
 };
