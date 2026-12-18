@@ -4300,6 +4300,35 @@ void test_v12_fix8_regressions() {
         cfg3.activePresetIndex ^= 1u;
         CHECK(config_snapshot_push_needed(true, cfg, cfg3));
     }
+
+    // FIX-LIVE-2: TAP attach/reattach must force SetConfig even after a prior push,
+    // while repeated state signals without a style change stay deduped.
+    {
+        ConfigPushGate gate;
+        RoundlyConfigSnapshot effective = make_default_config();
+        effective.enabled = 1u;
+        CHECK(gate.should_push(effective));
+        gate.mark_pushed(effective);
+        CHECK(!gate.should_push(effective)); // repeated signal, same style
+
+        // TAP attach transition / Hello reattach resets the dedupe gate.
+        gate.reset_for_attach();
+        CHECK(!gate.hasPushed);
+        CHECK(gate.should_push(effective));
+        gate.mark_pushed(effective);
+        CHECK(!gate.should_push(effective));
+
+        // A real style change still pushes without attach.
+        RoundlyConfigSnapshot changed = effective;
+        changed.baseMaterial.tintR += 0.01f;
+        CHECK(gate.should_push(changed));
+        gate.mark_pushed(changed);
+        CHECK(!gate.should_push(changed));
+
+        // Second attach after another push must push again.
+        gate.reset_for_attach();
+        CHECK(gate.should_push(changed));
+    }
 }
 
 

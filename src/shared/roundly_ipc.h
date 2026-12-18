@@ -905,6 +905,14 @@ inline bool ipc_detach_client_allowed(DWORD clientPid, DWORD expectedDaemonPid) 
     return ipc_image_name_equals(ipc_process_image_name(clientPid), L"roundlyd.exe");
 }
 
+// A live TAP that survived a daemon restart must accept the new daemon PID on Hello.
+// Only a same-user/same-session process running the daemon image (roundlyd.exe) may rebind.
+inline bool ipc_hello_can_rebind_daemon(DWORD clientPid) noexcept {
+    if (clientPid == 0) return false;
+    if (!ipc_process_same_user_and_session(clientPid)) return false;
+    return ipc_image_name_equals(ipc_process_image_name(clientPid), L"roundlyd.exe");
+}
+
 inline bool ipc_role_allowed_for_message(IpcPeerRole role, RoundlyIpcMsgType type) noexcept {
     switch (role) {
         case IpcPeerRole::Settings:

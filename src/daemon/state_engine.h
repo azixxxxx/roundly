@@ -72,6 +72,33 @@ bool config_snapshot_push_needed(
     const RoundlyConfigSnapshot& previous,
     const RoundlyConfigSnapshot& next) noexcept;
 
+// SetConfig forwarding dedupe gate for the daemon's effective config.
+// Repeated signals with unchanged effective style must not re-push SetConfig,
+// while a TAP attach/reattach starts from the TAP default disabled config and
+// therefore requires the current effective style to be pushed again.
+struct ConfigPushGate {
+    bool hasPushed = false;
+    RoundlyConfigSnapshot lastPushed{};
+
+    bool should_push(const RoundlyConfigSnapshot& next) const noexcept {
+        return config_snapshot_push_needed(hasPushed, lastPushed, next);
+    }
+
+    void mark_pushed(const RoundlyConfigSnapshot& next) noexcept {
+        lastPushed = next;
+        hasPushed = true;
+    }
+
+    void invalidate() noexcept {
+        hasPushed = false;
+    }
+
+    void reset_for_attach() noexcept {
+        hasPushed = false;
+        lastPushed = RoundlyConfigSnapshot{};
+    }
+};
+
 struct StateMotionPlan {
     bool styleChanged = false;
     bool stopDecorations = false;

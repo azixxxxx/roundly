@@ -46,6 +46,7 @@
 #include "selector_engine.h"
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
+#include "tap_config_gate.h"
 #include "tap_debug_privacy.h"
 
 #include <algorithm>
@@ -1464,7 +1465,12 @@ private:
         if (daemonPid == 0) return;
 
         HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, daemonPid);
-        if (!hProc) return;
+        if (!hProc) {
+            // Keep the new daemon authorized even if its process handle cannot be opened.
+            std::lock_guard<std::mutex> lock(m_daemonMutex);
+            m_daemonPid = daemonPid;
+            return;
+        }
 
         HANDLE hWait = nullptr;
         if (!RegisterWaitForSingleObject(
@@ -1475,6 +1481,8 @@ private:
                 INFINITE,
                 WT_EXECUTEONLYONCE)) {
             CloseHandle(hProc);
+            std::lock_guard<std::mutex> lock(m_daemonMutex);
+            m_daemonPid = daemonPid;
             return;
         }
 
@@ -1912,7 +1920,8 @@ private:
                 configRev = m_configRevision;
             }
 
-            if (cfg.enabled == 0) {
+            if (decide_tap_config_apply(cfg.enabled, RoundlyRoleHealthPayload{}) ==
+                TapConfigApplyAction::ResetDisabled) {
                 apply_reset_on_ui_thread();
                 return;
             }
@@ -1930,7 +1939,7 @@ private:
                 std::lock_guard<std::mutex> lock(m_treeMutex);
                 health = SelectorEngine::compute_role_health(m_roleHandles, m_treeIndex.size(), m_selectorProfile);
             }
-            if (health.observationOnly != 0 && health.stylingAllowed == 0) {
+            if (decide_tap_config_apply(cfg.enabled, health) == TapConfigApplyAction::HoldObservation) {
                 apply_reset_on_ui_thread();
                 if (!m_loggedObserveHold.exchange(true, std::memory_order_acq_rel)) {
                     queue_tap_log(std::string("Observation mode holding style on profile ") +
@@ -5135,6 +5144,20 @@ private:
                     break;
 
                 case RoundlyIpcMsgType::Hello: {
+                    // FIX-LIVE-2: a restarted daemon (new roundlyd.exe PID) reattaches to a live TAP
+                    // via Hello. Rebind the authorized daemon PID and watcher only for a same-user
+                    // roundlyd.exe process; the visual tree/session stays intact.
+                    if (ipc_hello_can_rebind_daemon(clientPid)) {
+                        DWORD currentDaemonPid = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(m_daemonMutex);
+                            currentDaemonPid = m_daemonPid;
+                        }
+                        if (currentDaemonPid != clientPid) {
+                            start_daemon_watcher(clientPid);
+                            queue_tap_log("Hello reattached daemon pid=" + std::to_string(clientPid));
+                        }
+                    }
                     RoundlyTapHelloPayload hello{};
                     hello.protocolVersion = kProtocolVersion;
                     hello.tapPid = GetCurrentProcessId();

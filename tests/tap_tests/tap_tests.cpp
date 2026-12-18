@@ -41,6 +41,7 @@
 #include "selector_engine.h"
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
+#include "tap_config_gate.h"
 #include "tap_debug_privacy.h"
 
 #include <cstring>
@@ -76,6 +77,227 @@ int g_checks = 0;
             std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                \
         }                                                                                \
     } while (0)
+
+bool tap_ipc_test_exchange(
+    const std::wstring& pipeName,
+    RoundlyIpcMsgType type,
+    const void* payload,
+    uint32_t payloadSize,
+    RoundlyIpcHeader& outHdr,
+    std::vector<uint8_t>& outPayload) {
+    HANDLE hp = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 80; ++i) {
+        hp = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hp != INVALID_HANDLE_VALUE) break;
+        Sleep(25);
+    }
+    if (hp == INVALID_HANDLE_VALUE) return false;
+    RoundlyIpcHeader req{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(type), payloadSize };
+    const bool ok = ipc_write_exact(hp, &req, sizeof(req)) &&
+                    (payloadSize == 0 || ipc_write_exact(hp, payload, payloadSize)) &&
+                    ipc_recv_message(hp, outHdr, outPayload);
+    CloseHandle(hp);
+    return ok;
+}
+
+// Helper mode for FIX-LIVE-2 tap_tests: launched from a copied test executable named
+// roundlyd.exe (authorized daemon image) or foreign.exe (foreign image) to exercise the
+// TAP Hello PID rebind and authorization boundary across real process identities.
+int run_tap_ipc_helper(const std::wstring& pipeName, DWORD explorerPid) {
+    std::printf("ready\n");
+    std::fflush(stdout);
+
+    bool hasLastSurf = false;
+    RoundlySurfaceTransferPayload lastSurf{};
+
+    char line[256]{};
+    while (std::fgets(line, sizeof(line), stdin)) {
+        if (std::strncmp(line, "hello", 5) == 0) {
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            const bool ok = tap_ipc_test_exchange(pipeName, RoundlyIpcMsgType::Hello, nullptr, 0, hdr, payload);
+            std::printf("hello %d %u\n", ok ? 1 : 0, ok ? static_cast<unsigned>(hdr.type) : 0u);
+        } else if (std::strncmp(line, "setconfig", 9) == 0) {
+            unsigned rev = 1u;
+            unsigned enabled = 1u;
+            (void)sscanf_s(line + 9, "%u %u", &rev, &enabled);
+            RoundlyConfigSnapshot cfg = make_default_config();
+            cfg.revision = rev;
+            cfg.enabled = enabled ? 1u : 0u;
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            const bool ok = tap_ipc_test_exchange(pipeName, RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg), hdr, payload);
+            std::printf("setconfig %d %u\n", ok ? 1 : 0, ok ? static_cast<unsigned>(hdr.type) : 0u);
+        } else if (std::strncmp(line, "transfer", 8) == 0) {
+            unsigned monKey = 0u;
+            (void)sscanf_s(line + 8, "%u", &monKey);
+            bool ok = false;
+            uint32_t respType = 0u;
+            HANDLE hSurf = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (hSurf && explorerPid != 0) {
+                HANDLE hExplorer = OpenProcess(PROCESS_DUP_HANDLE, FALSE, explorerPid);
+                HANDLE dup = nullptr;
+                if (hExplorer &&
+                    DuplicateHandle(GetCurrentProcess(), hSurf, hExplorer, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                    RoundlySurfaceTransferPayload surf{};
+                    surf.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dup));
+                    surf.widthPx = 1920u;
+                    surf.heightPx = 48u;
+                    surf.monitorIndex = monKey;
+                    surf.reserved = explorerPid;
+                    RoundlyIpcHeader hdr{};
+                    std::vector<uint8_t> payload;
+                    ok = tap_ipc_test_exchange(pipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &surf, sizeof(surf), hdr, payload);
+                    respType = ok ? hdr.type : 0u;
+                    if (ok && hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                        lastSurf = surf;
+                        hasLastSurf = true;
+                    } else {
+                        HANDLE dummy = nullptr;
+                        (void)DuplicateHandle(hExplorer, dup, nullptr, &dummy, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+                    }
+                }
+                if (hExplorer) CloseHandle(hExplorer);
+            }
+            if (hSurf) CloseHandle(hSurf);
+            std::printf("transfer %d %u\n", ok ? 1 : 0, respType);
+        } else if (std::strncmp(line, "cancel", 6) == 0) {
+            bool ok = false;
+            uint32_t respType = 0u;
+            if (hasLastSurf) {
+                RoundlyIpcHeader hdr{};
+                std::vector<uint8_t> payload;
+                ok = tap_ipc_test_exchange(pipeName, RoundlyIpcMsgType::TransferSurfaceCancel, &lastSurf, sizeof(lastSurf), hdr, payload);
+                respType = ok ? hdr.type : 0u;
+                if (ok && hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                    hasLastSurf = false;
+                }
+            }
+            std::printf("cancel %d %u\n", ok ? 1 : 0, respType);
+        } else if (std::strncmp(line, "quit", 4) == 0) {
+            break;
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+struct TapIpcChildProcess {
+    PROCESS_INFORMATION pi{};
+    HANDLE inWrite = nullptr;
+    HANDLE outRead = nullptr;
+    bool started = false;
+
+    ~TapIpcChildProcess() { stop(); }
+
+    bool read_line(std::string& line, DWORD timeoutMs) {
+        line.clear();
+        if (!outRead) return false;
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(outRead, nullptr, 0, nullptr, &avail, nullptr)) return false;
+            if (avail == 0) {
+                Sleep(5);
+                continue;
+            }
+            char ch = 0;
+            DWORD rd = 0;
+            if (!ReadFile(outRead, &ch, 1, &rd, nullptr) || rd != 1) return false;
+            if (ch == '\n') {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                return true;
+            }
+            line.push_back(ch);
+        }
+        return false;
+    }
+
+    bool start(const std::wstring& exePath, const std::wstring& pipeName, DWORD explorerPid) {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE inRead = nullptr;
+        HANDLE inWriteLocal = nullptr;
+        HANDLE outReadLocal = nullptr;
+        HANDLE outWrite = nullptr;
+        if (!CreatePipe(&inRead, &inWriteLocal, &sa, 0)) return false;
+        if (!CreatePipe(&outReadLocal, &outWrite, &sa, 0)) {
+            CloseHandle(inRead);
+            CloseHandle(inWriteLocal);
+            return false;
+        }
+        SetHandleInformation(inWriteLocal, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(outReadLocal, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = inRead;
+        si.hStdOutput = outWrite;
+        si.hStdError = outWrite;
+        std::wstring cmd = L"\"" + exePath + L"\" --tap-ipc-helper \"" + pipeName + L"\" " +
+            std::to_wstring(explorerPid);
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+        const BOOL ok = CreateProcessW(
+            exePath.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &si, &pi);
+        CloseHandle(inRead);
+        CloseHandle(outWrite);
+        if (!ok) {
+            CloseHandle(inWriteLocal);
+            CloseHandle(outReadLocal);
+            return false;
+        }
+        inWrite = inWriteLocal;
+        outRead = outReadLocal;
+        started = true;
+        std::string ready;
+        if (!read_line(ready, 5000) || ready != "ready") {
+            stop();
+            return false;
+        }
+        return true;
+    }
+
+    bool command(const std::string& cmd, std::string& reply, DWORD timeoutMs = 4000) {
+        if (!started || !inWrite) return false;
+        const std::string wire = cmd + "\n";
+        DWORD written = 0;
+        if (!WriteFile(inWrite, wire.data(), static_cast<DWORD>(wire.size()), &written, nullptr) ||
+            written != static_cast<DWORD>(wire.size())) {
+            return false;
+        }
+        return read_line(reply, timeoutMs);
+    }
+
+    void stop() {
+        if (started) {
+            if (inWrite) {
+                const char quit[] = "quit\n";
+                DWORD written = 0;
+                (void)WriteFile(inWrite, quit, 5, &written, nullptr);
+            }
+            if (WaitForSingleObject(pi.hProcess, 1500) != WAIT_OBJECT_0) {
+                TerminateProcess(pi.hProcess, 0);
+                WaitForSingleObject(pi.hProcess, 1000);
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            pi = {};
+            started = false;
+        }
+        if (inWrite) {
+            CloseHandle(inWrite);
+            inWrite = nullptr;
+        }
+        if (outRead) {
+            CloseHandle(outRead);
+            outRead = nullptr;
+        }
+    }
+};
+
 
 // =============================================================================
 // 1. SelectorEngine tests on real Windows Build 26300.10075 XAML tree
@@ -1628,6 +1850,97 @@ void test_tap_dll_com_exports() {
                     CHECK(mockVts->adviseCalls.load() == 2);
                     CHECK(mockVts->snapshotEvents.load() == 10);
                     CHECK(rsite->SetSite(nullptr) == S_OK);
+                }
+            }
+
+            // FIX-LIVE-2: Hello from a restarted same-user roundlyd.exe rebinds m_daemonPid,
+            // while a foreign process Hello must not. SetConfig/TransferSurface follow the rebind.
+            {
+                const std::wstring helloTapPipe =
+                    L"\\\\.\\pipe\\RoundlyTapHelloRebind_" + std::to_wstring(GetCurrentProcessId());
+                winrt::com_ptr<IClassFactory> hfactory;
+                CHECK(SUCCEEDED(pGetClassObject(CLSID_RoundlyTap, IID_IClassFactory, reinterpret_cast<void**>(hfactory.put()))));
+                winrt::com_ptr<IObjectWithSite> hsite;
+                CHECK(hfactory && SUCCEEDED(hfactory->CreateInstance(nullptr, __uuidof(IObjectWithSite), reinterpret_cast<void**>(hsite.put()))));
+                if (hsite) {
+                    winrt::com_ptr<IXamlDiagnostics> hdiag;
+                    hdiag.attach(new MockXamlDiagnostics(
+                        mockDaemonPipe + L"|pid=" + std::to_wstring(GetCurrentProcessId()) +
+                        L"|tappipe=" + helloTapPipe));
+                    CHECK(hsite->SetSite(hdiag.get()) == S_OK);
+
+                    auto hreq = [&helloTapPipe](RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize,
+                                      RoundlyIpcHeader& outHdr, std::vector<uint8_t>& outPayload) -> bool {
+                        return tap_ipc_test_exchange(helloTapPipe, type, payload, payloadSize, outHdr, outPayload);
+                    };
+
+                    // Baseline: current process PID (from init string) is authorized for SetConfig.
+                    RoundlyConfigSnapshot cfg = make_default_config();
+                    cfg.enabled = 1u;
+                    cfg.revision = 10u;
+                    RoundlyIpcHeader bh{};
+                    std::vector<uint8_t> bp;
+                    CHECK(hreq(RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg), bh, bp));
+                    CHECK(bh.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+                    // Prepare helper processes: same helper binary copied as roundlyd.exe and foreign.exe.
+                    wchar_t selfPath[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+                    wchar_t tmpPath[MAX_PATH]{};
+                    GetTempPathW(MAX_PATH, tmpPath);
+                    const std::wstring helperDir = std::wstring(tmpPath) +
+                        L"roundly_tap_hello_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+                        std::to_wstring(GetTickCount64());
+                    std::filesystem::create_directories(helperDir);
+                    const std::wstring daemonHelperExe = helperDir + L"\\roundlyd.exe";
+                    const std::wstring foreignHelperExe = helperDir + L"\\foreign.exe";
+                    CHECK(CopyFileW(selfPath, daemonHelperExe.c_str(), FALSE) != FALSE);
+                    CHECK(CopyFileW(selfPath, foreignHelperExe.c_str(), FALSE) != FALSE);
+
+                    TapIpcChildProcess daemonHelper;
+                    TapIpcChildProcess foreignHelper;
+                    const bool daemonStarted = daemonHelper.start(daemonHelperExe, helloTapPipe, GetCurrentProcessId());
+                    CHECK(daemonStarted);
+                    if (daemonStarted) {
+                        std::string reply;
+                        CHECK(daemonHelper.command("hello", reply));
+                        CHECK(reply == "hello 1 11");
+                        // New daemon PID is now authorized: SetConfig and TransferSurface are accepted.
+                        CHECK(daemonHelper.command("setconfig 11 1", reply));
+                        CHECK(reply == "setconfig 1 100");
+                        CHECK(daemonHelper.command("transfer 0", reply));
+                        CHECK(reply == "transfer 1 100");
+                        CHECK(daemonHelper.command("cancel 0", reply));
+                        CHECK(reply == "cancel 1 100");
+
+                        // Old daemon PID (test process) must no longer be authorized.
+                        RoundlyConfigSnapshot staleCfg = cfg;
+                        staleCfg.revision = 12u;
+                        bh = {};
+                        bp.clear();
+                        CHECK(hreq(RoundlyIpcMsgType::SetConfig, &staleCfg, sizeof(staleCfg), bh, bp));
+                        CHECK(bh.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                        // Foreign same-user process Hello must NOT rebind the daemon PID.
+                        const bool foreignStarted = foreignHelper.start(foreignHelperExe, helloTapPipe, GetCurrentProcessId());
+                        CHECK(foreignStarted);
+                        if (foreignStarted) {
+                            CHECK(foreignHelper.command("hello", reply));
+                            CHECK(reply == "hello 1 11");
+                            CHECK(foreignHelper.command("setconfig 13 1", reply));
+                            CHECK(reply == "setconfig 1 101");
+                            CHECK(foreignHelper.command("transfer 1", reply));
+                            CHECK(reply == "transfer 1 101");
+                            // Authorized daemon helper remains authorized after foreign Hello.
+                            CHECK(daemonHelper.command("setconfig 14 1", reply));
+                            CHECK(reply == "setconfig 1 100");
+                            foreignHelper.stop();
+                        }
+                        daemonHelper.stop();
+                    }
+                    CHECK(hsite->SetSite(nullptr) == S_OK);
+                    std::error_code ec;
+                    std::filesystem::remove_all(helperDir, ec);
                 }
             }
 
@@ -4856,10 +5169,50 @@ void test_v12_motion_composition_tree() {
     tree.reset();
 }
 
+void test_fix_live2_tap_config_gate() {
+    std::printf("--- test_fix_live2_tap_config_gate ---\n");
+    RoundlyRoleHealthPayload healthy{};
+    healthy.observationOnly = 1u;
+    healthy.stylingAllowed = 1u;
+    healthy.foundRoleMask = kCriticalRoleMask;
+    healthy.criticalRoleMask = kCriticalRoleMask;
+    CHECK(decide_tap_config_apply(1u, healthy) == TapConfigApplyAction::Apply);
+    CHECK(decide_tap_config_apply(0u, healthy) == TapConfigApplyAction::ResetDisabled);
+    RoundlyRoleHealthPayload blocked{};
+    blocked.observationOnly = 1u;
+    blocked.stylingAllowed = 0u;
+    CHECK(decide_tap_config_apply(1u, blocked) == TapConfigApplyAction::HoldObservation);
+
+    // After attach and SetConfig(enabled=1) on a healthy tree, styling applies (no reset/flush path).
+    RoundlyConfigSnapshot cfg = make_default_config();
+    cfg.enabled = 1u;
+    CHECK(cfg.enabled != 0u);
+    const RoundlySelectorProfile profile = SelectorEngine::make_builtin_default_profile();
+    std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>> roles;
+    roles[TaskbarNodeRole::TaskbarFrame].insert(1);
+    roles[TaskbarNodeRole::BackgroundControl].insert(2);
+    roles[TaskbarNodeRole::BackgroundFill].insert(3);
+    roles[TaskbarNodeRole::ItemsRepeater].insert(4);
+    const RoundlyRoleHealthPayload computed = SelectorEngine::compute_role_health(roles, 4, profile);
+    CHECK((computed.foundRoleMask & kCriticalRoleMask) == kCriticalRoleMask);
+    CHECK(decide_tap_config_apply(cfg.enabled, computed) == TapConfigApplyAction::Apply);
+
+    // Regression: a fresh TAP with default disabled config would hit reset/flush.
+    RoundlyConfigSnapshot fresh{};
+    CHECK(fresh.enabled == 0u);
+    CHECK(decide_tap_config_apply(fresh.enabled, computed) == TapConfigApplyAction::ResetDisabled);
+}
+
 
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc >= 4 && std::wstring(argv[1]) == L"--tap-ipc-helper") {
+        const std::wstring pipeName = argv[2];
+        const DWORD explorerPid = static_cast<DWORD>(wcstoul(argv[3], nullptr, 10));
+        return run_tap_ipc_helper(pipeName, explorerPid);
+    }
+
     winrt::init_apartment(winrt::apartment_type::single_threaded);
 
     test_fix7_tapdump_identifier_privacy();
@@ -4881,6 +5234,7 @@ int wmain() {
     test_fix4_appearance_epoch_cache();
     test_anim_sync_contracts();
 
+    test_fix_live2_tap_config_gate();
     test_v12_motion_adapter();
     test_v12_motion_composition_tree();
 

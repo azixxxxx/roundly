@@ -785,6 +785,9 @@ private:
                     coordinator_.on_explorer_session_changed();
                     motionRouter_.reset_connection();
                     pointerMailbox_.reset();
+                    // A fresh or restarted TAP starts with the default disabled config, so the
+                    // dedupe gate must be reset before the attach push below.
+                    effectiveConfigGate_.reset_for_attach();
                 }
                 // Heartbeat is a TAP readiness signal: bounded caps retry if not negotiated yet.
                 motionRouter_.note_peer_ready(MotionPeer::Tap);
@@ -882,7 +885,7 @@ private:
                 }
                 // Render worker analysis event is a readiness signal for late-started worker.
                 motionRouter_.note_peer_ready(MotionPeer::Render);
-                needConfigPush = !hasLastPushedEffective_;
+                needConfigPush = !effectiveConfigGate_.hasPushed;
             }
             {
                 std::lock_guard<std::mutex> lock(dispatchMutex_);
@@ -1098,7 +1101,7 @@ private:
                         if (!renderAck) {
                             // Worker not ready or refused: re-push config when it becomes ready.
                             std::lock_guard<std::mutex> lock(stateMutex_);
-                            hasLastPushedEffective_ = false;
+                            effectiveConfigGate_.invalidate();
                         }
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Tap);
@@ -1855,10 +1858,9 @@ private:
             effectiveSnap.baseMaterial = eff.material;
             effectiveSnap.baseLayout = eff.layout;
             // R12: dedupe repeated signals with unchanged effective style.
-            pushConfig = config_snapshot_push_needed(hasLastPushedEffective_, lastPushedEffectiveSnap_, effectiveSnap);
+            pushConfig = effectiveConfigGate_.should_push(effectiveSnap);
             if (pushConfig) {
-                lastPushedEffectiveSnap_ = effectiveSnap;
-                hasLastPushedEffective_ = true;
+                effectiveConfigGate_.mark_pushed(effectiveSnap);
             }
             monitorKeys = coordinator_.analyzed_monitor_keys();
             hasPrimary = coordinator_.has_analysis(0);
@@ -2142,7 +2144,7 @@ private:
             disabledSnapshot = config_;
             motionRouter_.reset_all();
             pointerMailbox_.reset();
-            hasLastPushedEffective_ = false;
+            effectiveConfigGate_.invalidate();
         }
         cleanup_all_pending_surface_ownership();
         DispatchItem item{};
@@ -2179,7 +2181,7 @@ private:
                 coordinator_.reset_all(true);
                 motionRouter_.reset_all();
                 pointerMailbox_.reset();
-                hasLastPushedEffective_ = false;
+                effectiveConfigGate_.invalidate();
                 resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
             } else {
                 status_.safeModeActive = 1;
@@ -2306,7 +2308,7 @@ private:
                 motionRouter_.reset_connection();
             }
             pointerMailbox_.reset();
-            hasLastPushedEffective_ = false;
+            effectiveConfigGate_.invalidate();
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
@@ -2413,7 +2415,7 @@ private:
             coordinator_.reset_all(true);
             motionRouter_.reset_connection();
             pointerMailbox_.reset();
-            hasLastPushedEffective_ = false;
+            effectiveConfigGate_.invalidate();
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
@@ -2678,6 +2680,8 @@ private:
                         status_.tapAttached = 1;
                         status_.explorerPid = explorerPid;
                         coordinator_.on_explorer_session_changed();
+                        // Reattached TAP starts disabled; force the effective config push below.
+                        effectiveConfigGate_.reset_for_attach();
                     }
                     tray_.update_state(build_tray_state());
                     enqueue_selector_profile_push();
@@ -2843,8 +2847,7 @@ private:
     MotionRouter motionRouter_;
     MotionPointerMailbox pointerMailbox_;
     uint64_t qpcHz_ = kMotionQpcHzDefault;
-    bool hasLastPushedEffective_ = false;
-    RoundlyConfigSnapshot lastPushedEffectiveSnap_{};
+    ConfigPushGate effectiveConfigGate_;
     RoundlyConfigSnapshot config_{};
     RoundlyStatusSnapshot status_{};
     StateSignals lastSignals_{};
