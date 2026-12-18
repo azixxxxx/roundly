@@ -10,6 +10,7 @@
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 
+#include "roundly_motion.h"
 #include "roundly_types.h"
 #include "squircle_geometry.h"
 
@@ -71,6 +72,12 @@ struct VisualUpdateParams {
     bool hasResolvedAppearance = false;
     float minBackgroundY = 0.0f;
     float maxBackgroundY = 1.0f;
+    // Stream D own-layer motion (T1): Offset/Scale/Opacity and explicit clip transition flag.
+    float motionOffsetX = 0.0f;
+    float motionOffsetY = 0.0f;
+    float motionScale = 1.0f;
+    float motionOpacity = 1.0f;
+    bool motionClipTransition = false;
 };
 
 // Reusable Windows.UI.Composition visual hierarchy for one taskbar or overflow host element (fixes D4).
@@ -95,6 +102,21 @@ public:
         const winrt::Windows::UI::Composition::CompositionPropertySet& pointerProps,
         float specularIntensity,
         bool animationsEnabled) noexcept;
+
+    // Stream D: apply sampled T1 own-layer motion (Offset, Scale, Opacity) without touching native glyphs.
+    void apply_motion_visual(
+        float offsetX,
+        float offsetY,
+        float scale,
+        float opacity,
+        bool animationsEnabled) noexcept;
+
+    // Stream D: press compresses own highlight to 0.96 and lowers reflection by 20%.
+    // Caller must reset on PointerReleased/Canceled/CaptureLost/leave/removal.
+    void set_press_active(bool pressed, bool animationsEnabled) noexcept;
+
+    // Stream D: immediate cancel of hover/press effects (reduced motion, High Contrast, leave, removal).
+    void reset_interaction(bool animationsEnabled) noexcept;
 
     // Allows native Mica blurred-wallpaper brush probe to re-evaluate after resume/theme/unlock.
     void refresh_wallpaper_brush_on_resume() noexcept {
@@ -138,9 +160,15 @@ public:
     uint32_t capabilities_mask() const noexcept { return m_capabilitiesMask; }
     bool animations_enabled() const noexcept { return m_animationsApplied; }
     bool is_hovered() const noexcept { return m_isHovered; }
+    bool is_pressed() const noexcept { return m_pressed; }
+    float highlight_scale() const noexcept { return m_highlightScale; }
+    float reflection_gain() const noexcept { return m_reflectionGain; }
+    uint32_t motion_apply_count() const noexcept { return m_motionApplyCount; }
+    uint32_t clip_transition_count() const noexcept { return m_clipTransitionCount; }
 
 private:
     void apply_implicit_animations(bool enable) noexcept;
+    void apply_highlight_scale(float targetScale, uint32_t durationMs, bool animationsEnabled, bool spring) noexcept;
     void try_init_effect_brush() noexcept;
     void try_init_blurred_wallpaper_brush() noexcept;
     void try_init_noise_layer() noexcept;
@@ -231,6 +259,17 @@ private:
     float m_lastMinBgY = 0.0f;
     float m_lastMaxBgY = 1.0f;
     bool m_isHovered = false;
+    bool m_pressed = false;
+    bool m_systemEffectsBlocked = false;
+    float m_hoverBaseOpacity = 0.0f;
+    float m_highlightScale = 1.0f;
+    float m_reflectionGain = 1.0f;
+    float m_lastMotionOffsetX = 0.0f;
+    float m_lastMotionOffsetY = 0.0f;
+    float m_lastMotionScale = 1.0f;
+    float m_lastMotionOpacity = 1.0f;
+    uint32_t m_motionApplyCount = 0;
+    uint32_t m_clipTransitionCount = 0;
     uint32_t m_creationCount = 0;
     uint32_t m_clipUpdateCount = 0;
     uint32_t m_noiseCreationCount = 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "roundly_types.h"
+#include "roundly_motion.h"
 
 #include <Windows.h>
 #include <sddl.h>
@@ -46,6 +47,10 @@ enum class RoundlyIpcMsgType : uint32_t {
     SetMonitorAppearance = 18,     // daemon -> render/TAP AND TAP -> daemon (phase=Applied): 244 B req, Ack + 0 B
     WallpaperAnalysisChanged = 19, // render -> daemon: 32 B req, Ack + 0 B
     GetMonitorAppearance = 20,     // Settings -> daemon: 12 B req, Ack + 244 B resp
+    MotionCaps = 21,               // v1.2 motion capability query: empty/8 B -> Ack + RoundlyMotionCapsPayload (8 B)
+    MotionPlan = 22,               // v1.2 motion plan: RoundlyMotionPlanHeader + count records
+    MotionPointer = 23,            // v1.2 pointer: RoundlyMotionPointerPayload (32 B) -> Ack
+    SurfaceState = 24,             // v1.2 surface state: RoundlySurfaceStatePayload (24 B) -> Ack
     Ack = 100,
     Error = 101
 };

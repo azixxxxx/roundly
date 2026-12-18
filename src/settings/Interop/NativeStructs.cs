@@ -12,6 +12,11 @@ public static class RoundlyProtocol
     public const int DynamicStateCount = 7;
     public const uint MaxProfileSelectorRules = 32;
     public const uint AppearancePayloadVersion = 1;
+    public const uint MotionCapsVersion = 1;
+    public const uint MotionMaxPlanRecords = 64;
+    public const int MotionPlanHeaderBytes = 40;
+    public const int MotionPlanRecordBytes = 80;
+    public const int MotionPlanMaxWireBytes = MotionPlanHeaderBytes + (int)MotionMaxPlanRecords * MotionPlanRecordBytes;
 
     public const uint IpcMagic = 0x524E4459u; // "RNDY"
     public const uint MaxIpcPayloadBytes = 1024u * 1024u;
@@ -180,6 +185,10 @@ public enum RoundlyIpcMsgType : uint
     SetMonitorAppearance = 18,
     WallpaperAnalysisChanged = 19,
     GetMonitorAppearance = 20,
+    MotionCaps = 21,
+    MotionPlan = 22,
+    MotionPointer = 23,
+    SurfaceState = 24,
     Ack = 100,
     Error = 101
 }
@@ -606,6 +615,58 @@ public struct RoundlyWallpaperAnalysisChangedPayload
     public ulong Generation;
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyMotionCapsPayload
+{
+    public uint Version;
+    public uint Flags;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyMotionPlanHeader
+{
+    public uint MonitorKey;
+    public uint Epoch;
+    public uint Generation;
+    public uint DurationMs;
+    public uint Count;
+    public uint Flags;
+    public ulong TransitionId;
+    public ulong StartQpc;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyMotionPlanRecord
+{
+    public ulong Token;
+    public uint Role;
+    public uint Action;
+    public RoundlyShapeRect From;
+    public RoundlyShapeRect To;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyMotionPointerPayload
+{
+    public uint MonitorKey;
+    public uint Epoch;
+    public uint Generation;
+    public uint Phase;
+    public float XPx;
+    public float YPx;
+    public ulong Qpc;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlySurfaceStatePayload
+{
+    public uint MonitorKey;
+    public uint Epoch;
+    public uint Generation;
+    public uint State;
+    public ulong TransitionId;
+}
+
 public sealed record StructSizeCheckItem(string Name, int ExpectedBytes, int MarshalSize, int UnsafeSize)
 {
     public bool Passed => MarshalSize == ExpectedBytes && UnsafeSize == ExpectedBytes;
@@ -673,6 +734,35 @@ public static class NativeStructs
         if (!allPassed && throwOnMismatch)
         {
             throw new InvalidOperationException($"Native struct ABI size verification failed:\n{report.FormatSummary()}");
+        }
+        return report;
+    }
+
+    public static unsafe StructVerificationReport VerifyMotionStructSizes(bool throwOnMismatch = false)
+    {
+        var items = new List<StructSizeCheckItem>(5)
+        {
+            Check<RoundlyMotionCapsPayload>(nameof(RoundlyMotionCapsPayload), 8, sizeof(RoundlyMotionCapsPayload)),
+            Check<RoundlyMotionPlanHeader>(nameof(RoundlyMotionPlanHeader), 40, sizeof(RoundlyMotionPlanHeader)),
+            Check<RoundlyMotionPlanRecord>(nameof(RoundlyMotionPlanRecord), 80, sizeof(RoundlyMotionPlanRecord)),
+            Check<RoundlyMotionPointerPayload>(nameof(RoundlyMotionPointerPayload), 32, sizeof(RoundlyMotionPointerPayload)),
+            Check<RoundlySurfaceStatePayload>(nameof(RoundlySurfaceStatePayload), 24, sizeof(RoundlySurfaceStatePayload)),
+        };
+
+        bool allPassed = true;
+        foreach (var item in items)
+        {
+            if (!item.Passed)
+            {
+                allPassed = false;
+                break;
+            }
+        }
+
+        var report = new StructVerificationReport(allPassed, items);
+        if (!allPassed && throwOnMismatch)
+        {
+            throw new InvalidOperationException($"Motion wire struct verification failed:\n{report.FormatSummary()}");
         }
         return report;
     }

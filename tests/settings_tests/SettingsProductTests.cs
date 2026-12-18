@@ -1355,6 +1355,74 @@ internal static partial class Program
         Check(!string.IsNullOrEmpty(resolvedIcon) && File.Exists(resolvedIcon), "RoundlyBrandAssets.TryResolveIconPath() failed");
     }
 
+    private static void TestMotionWireMirrorLayouts()
+    {
+        Console.WriteLine("[TEST] v1.2 motion wire mirror layouts (messages 21..24, sizes and offsets)...");
+
+        StructVerificationReport motionAbi = NativeStructs.VerifyMotionStructSizes(throwOnMismatch: false);
+        Check(motionAbi.Items.Count == 5, $"Expected 5 motion wire structs, got {motionAbi.Items.Count}");
+        Check(motionAbi.AllPassed, $"Motion wire ABI verification failed:\n{motionAbi.FormatSummary()}");
+
+        Check((uint)RoundlyIpcMsgType.MotionCaps == 21u, "MotionCaps enum != 21");
+        Check((uint)RoundlyIpcMsgType.MotionPlan == 22u, "MotionPlan enum != 22");
+        Check((uint)RoundlyIpcMsgType.MotionPointer == 23u, "MotionPointer enum != 23");
+        Check((uint)RoundlyIpcMsgType.SurfaceState == 24u, "SurfaceState enum != 24");
+
+        Check(Unsafe.SizeOf<RoundlyMotionCapsPayload>() == 8, "RoundlyMotionCapsPayload != 8");
+        Check(Unsafe.SizeOf<RoundlyMotionPlanHeader>() == 40, "RoundlyMotionPlanHeader != 40");
+        Check(Unsafe.SizeOf<RoundlyMotionPlanRecord>() == 80, "RoundlyMotionPlanRecord != 80");
+        Check(Unsafe.SizeOf<RoundlyMotionPointerPayload>() == 32, "RoundlyMotionPointerPayload != 32");
+        Check(Unsafe.SizeOf<RoundlySurfaceStatePayload>() == 24, "RoundlySurfaceStatePayload != 24");
+
+        Check((int)Marshal.OffsetOf<RoundlyMotionPlanHeader>(nameof(RoundlyMotionPlanHeader.TransitionId)) == 24, "TransitionId offset != 24");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPlanHeader>(nameof(RoundlyMotionPlanHeader.StartQpc)) == 32, "StartQpc offset != 32");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPlanRecord>(nameof(RoundlyMotionPlanRecord.Token)) == 0, "Token offset != 0");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPlanRecord>(nameof(RoundlyMotionPlanRecord.Role)) == 8, "Role offset != 8");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPlanRecord>(nameof(RoundlyMotionPlanRecord.From)) == 16, "From offset != 16");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPlanRecord>(nameof(RoundlyMotionPlanRecord.To)) == 48, "To offset != 48");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPointerPayload>(nameof(RoundlyMotionPointerPayload.XPx)) == 16, "XPx offset != 16");
+        Check((int)Marshal.OffsetOf<RoundlyMotionPointerPayload>(nameof(RoundlyMotionPointerPayload.Qpc)) == 24, "Qpc offset != 24");
+        Check((int)Marshal.OffsetOf<RoundlySurfaceStatePayload>(nameof(RoundlySurfaceStatePayload.TransitionId)) == 16, "Surface TransitionId offset != 16");
+
+        Check(RoundlyProtocol.MotionCapsVersion == 1u, "MotionCapsVersion != 1");
+        Check(RoundlyProtocol.MotionMaxPlanRecords == 64u, "MotionMaxPlanRecords != 64");
+        Check(RoundlyProtocol.MotionPlanHeaderBytes == 40, "MotionPlanHeaderBytes != 40");
+        Check(RoundlyProtocol.MotionPlanRecordBytes == 80, "MotionPlanRecordBytes != 80");
+        Check(RoundlyProtocol.MotionPlanMaxWireBytes == 5160, "MotionPlanMaxWireBytes != 5160");
+        Check((uint)RoundlyProtocol.MotionPlanMaxWireBytes <= RoundlyProtocol.MaxIpcPayloadBytes, "MotionPlanMaxWireBytes exceeds 1 MiB");
+
+        var header = new RoundlyMotionPlanHeader
+        {
+            MonitorKey = 1001u,
+            Epoch = 1u,
+            Generation = 2u,
+            DurationMs = 160u,
+            Count = 2u,
+            Flags = 0u,
+            TransitionId = 7u,
+            StartQpc = 123456u
+        };
+        byte[] bytes = NativeStructs.ToBytes(in header);
+        Check(bytes.Length == 40, $"Serialized plan header length {bytes.Length} != 40");
+        RoundlyMotionPlanHeader roundTrip = NativeStructs.FromBytes<RoundlyMotionPlanHeader>(bytes);
+        Check(roundTrip.TransitionId == 7u && roundTrip.StartQpc == 123456u && roundTrip.Count == 2u, "Plan header byte round-trip failed");
+
+        var ptr = new RoundlyMotionPointerPayload
+        {
+            MonitorKey = 1001u,
+            Epoch = 1u,
+            Generation = 2u,
+            Phase = 1u,
+            XPx = 24.0f,
+            YPx = 413.0f,
+            Qpc = 987654u
+        };
+        byte[] ptrBytes = NativeStructs.ToBytes(in ptr);
+        Check(ptrBytes.Length == 32, $"Serialized pointer length {ptrBytes.Length} != 32");
+        RoundlyMotionPointerPayload ptrRoundTrip = NativeStructs.FromBytes<RoundlyMotionPointerPayload>(ptrBytes);
+        Check(ptrRoundTrip.XPx == 24.0f && ptrRoundTrip.Qpc == 987654u, "Pointer byte round-trip failed");
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -1363,6 +1431,7 @@ internal static partial class Program
         TestStringsServiceCultureSwitching();
         TestZeroCyrillicInSourceAndMaterialFirstUi(repoRoot);
         TestAbi19StructsAndMaterialCatalog();
+        TestMotionWireMirrorLayouts();
         TestMaterialFirstJsonFixturesParity(repoRoot);
         TestMaterialCardNonTruncationAndThumbnails(repoRoot);
         TestApplyMaterialAndLayoutSelection();

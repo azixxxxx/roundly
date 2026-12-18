@@ -5,12 +5,14 @@
 #include "roundly_appearance.h"
 #include "roundly_ipc.h"
 #include "roundly_log.h"
+#include "roundly_motion.h"
 #include "roundly_preset_codec.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
 #include "state_engine.h"
 #include "tray_icon.h"
 #include "watchdog.h"
+#include "motion_scheduler.h"
 
 #include <Windows.h>
 #include <aclapi.h>
@@ -22,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -567,6 +570,13 @@ void test_ipc_named_pipe() {
     RoundlyMonitorAppearancePayload mockStoredAppearance{};
     bool hasMockMonitor = false;
     bool hasMockAnalysis = false;
+    RoundlyMotionPlanHeader lastMotionPlanHeader{};
+    std::vector<RoundlyMotionPlanRecord> lastMotionPlanRecords;
+    bool gotMotionPlan = false;
+    RoundlyMotionPointerPayload lastMotionPointer{};
+    bool gotMotionPointer = false;
+    RoundlySurfaceStatePayload lastSurfaceState{};
+    bool gotSurfaceState = false;
 
     DaemonIpcHandlers handlers{};
     handlers.onGetConfig = [&]() {
@@ -661,6 +671,26 @@ void test_ipc_named_pipe() {
             return false;
         }
         outAppearance = mockStoredAppearance;
+        return true;
+    };
+
+    handlers.onMotionPlan = [&](const RoundlyMotionPlanHeader& header, const std::vector<RoundlyMotionPlanRecord>& records) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastMotionPlanHeader = header;
+        lastMotionPlanRecords = records;
+        gotMotionPlan = true;
+        return true;
+    };
+    handlers.onMotionPointer = [&](const RoundlyMotionPointerPayload& pointer) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastMotionPointer = pointer;
+        gotMotionPointer = true;
+        return true;
+    };
+    handlers.onSurfaceState = [&](const RoundlySurfaceStatePayload& state) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastSurfaceState = state;
+        gotSurfaceState = true;
         return true;
     };
 
@@ -948,6 +978,103 @@ void test_ipc_named_pipe() {
             }
             CloseHandle(pData);
         }
+    }
+
+    // D7: v1.2 motion wire messages 21..24 (caps, plan, pointer, surface state) and malformed rejects
+    {
+        // MotionCaps query returns daemon caps with plan/pointer/surface flags.
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionCaps, nullptr, 0, hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        CHECK(payload.size() == sizeof(RoundlyMotionCapsPayload));
+        RoundlyMotionCapsPayload caps{};
+        std::memcpy(&caps, payload.data(), sizeof(caps));
+        CHECK(caps.version == kMotionCapsVersion);
+        CHECK((caps.flags & kMotionCapsFlagPlan) != 0u);
+        CHECK((caps.flags & kMotionCapsFlagPointer) != 0u);
+        CHECK((caps.flags & kMotionCapsFlagSurface) != 0u);
+
+        // Valid MotionPlan with 2 records round-trips exact bytes.
+        RoundlyMotionPlanHeader planHdr{};
+        planHdr.monitorKey = 1001u;
+        planHdr.epoch = 1u;
+        planHdr.generation = 1u;
+        planHdr.durationMs = 160u;
+        planHdr.count = 2u;
+        planHdr.flags = 0u;
+        planHdr.transitionId = 55u;
+        planHdr.startQpc = 1000u;
+        RoundlyMotionPlanRecord recs[2]{};
+        recs[0].token = 11u;
+        recs[0].role = static_cast<uint32_t>(MotionRole::StartButton);
+        recs[0].action = static_cast<uint32_t>(MotionAction::Appear);
+        recs[0].from = RoundlyShapeRect{ 4.0f, 10.0f, 40.0f, 40.0f, 20.0f, 4.0f, 1u, 0u };
+        recs[0].to = RoundlyShapeRect{ 4.0f, 10.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        recs[1].token = 12u;
+        recs[1].role = static_cast<uint32_t>(MotionRole::AppButton);
+        recs[1].action = static_cast<uint32_t>(MotionAction::Move);
+        recs[1].from = RoundlyShapeRect{ 10.0f, 100.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        recs[1].to = RoundlyShapeRect{ 10.0f, 150.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        std::vector<uint8_t> planBytes = motion_encode_plan(planHdr, recs);
+        CHECK(planBytes.size() == motion_plan_wire_size(2u));
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPlan, planBytes.data(), static_cast<uint32_t>(planBytes.size()), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotMotionPlan);
+            CHECK(lastMotionPlanHeader.transitionId == 55u);
+            CHECK(lastMotionPlanRecords.size() == 2u);
+            CHECK(lastMotionPlanRecords[1].to.y == 150.0f);
+        }
+
+        // Wrong plan length (header + 1 record while count=2) must be rejected.
+        std::vector<uint8_t> shortPlan(planBytes.begin(), planBytes.begin() + static_cast<long long>(sizeof(RoundlyMotionPlanHeader) + sizeof(RoundlyMotionPlanRecord)));
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPlan, shortPlan.data(), static_cast<uint32_t>(shortPlan.size()), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+        // Valid MotionPointer round-trips.
+        RoundlyMotionPointerPayload ptr{};
+        ptr.monitorKey = 1001u;
+        ptr.epoch = 1u;
+        ptr.generation = 1u;
+        ptr.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+        ptr.xPx = 24.0f;
+        ptr.yPx = 413.0f;
+        ptr.qpc = 123456u;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotMotionPointer);
+            CHECK(lastMotionPointer.xPx == 24.0f && lastMotionPointer.yPx == 413.0f);
+        }
+
+        // Non-finite pointer coordinate must be rejected.
+        RoundlyMotionPointerPayload badPtr = ptr;
+        badPtr.xPx = std::numeric_limits<float>::quiet_NaN();
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPointer, &badPtr, sizeof(badPtr), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+        // Valid SurfaceState round-trips.
+        RoundlySurfaceStatePayload sst{};
+        sst.monitorKey = 1001u;
+        sst.epoch = 1u;
+        sst.generation = 1u;
+        sst.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        sst.transitionId = 55u;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::SurfaceState, &sst, sizeof(sst), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotSurfaceState);
+            CHECK(lastSurfaceState.state == static_cast<uint32_t>(SurfaceStateKind::Ready));
+            CHECK(lastSurfaceState.transitionId == 55u);
+        }
+
+        // Invalid surface state enum must be rejected.
+        RoundlySurfaceStatePayload badSst = sst;
+        badSst.state = static_cast<uint32_t>(SurfaceStateKind::Count);
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::SurfaceState, &badSst, sizeof(badSst), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
     }
 
     server.stop();
@@ -2147,6 +2274,841 @@ void test_wave3b1_dirty_refresh_and_prep_retry() {
     CHECK(prepTracker.pending_count() == 0u);
 }
 
+// ============================================================================
+// v1.2 Stream D: Motion contracts, sampling, routing, scheduler
+// ============================================================================
+void test_v12_motion_contracts() {
+    std::printf("[TEST] v1.2 motion contracts & validation...\n");
+
+    static_assert(sizeof(RoundlyMotionCapsPayload) == 8);
+    static_assert(sizeof(RoundlyMotionPlanHeader) == 40);
+    static_assert(sizeof(RoundlyMotionPlanRecord) == 80);
+    static_assert(sizeof(RoundlyMotionPointerPayload) == 32);
+    static_assert(sizeof(RoundlySurfaceStatePayload) == 24);
+    static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::MotionCaps) == 21u);
+    static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::MotionPlan) == 22u);
+    static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::MotionPointer) == 23u);
+    static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::SurfaceState) == 24u);
+
+    // Caps validation
+    RoundlyMotionCapsPayload caps{};
+    caps.version = kMotionCapsVersion;
+    caps.flags = kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface;
+    CHECK(is_valid_motion_caps_payload(caps));
+    caps.version = 2u;
+    CHECK(!is_valid_motion_caps_payload(caps));
+    caps.version = kMotionCapsVersion;
+    caps.flags = 1u << 31;
+    CHECK(!is_valid_motion_caps_payload(caps));
+
+    // Plan header validation
+    RoundlyMotionPlanHeader h{};
+    h.monitorKey = 1001u;
+    h.epoch = 1u;
+    h.generation = 1u;
+    h.durationMs = 160u;
+    h.count = 1u;
+    h.flags = 0u;
+    h.transitionId = 7u;
+    h.startQpc = 1000000u;
+    CHECK(is_valid_motion_plan_header(h));
+    CHECK(motion_plan_wire_size(0u) == sizeof(RoundlyMotionPlanHeader));
+    CHECK(motion_plan_wire_size(1u) == sizeof(RoundlyMotionPlanHeader) + sizeof(RoundlyMotionPlanRecord));
+    CHECK(motion_plan_wire_size(64u) == kMotionPlanMaxWireBytes);
+    CHECK(motion_plan_wire_size(65u) == 0u);
+    CHECK(kMotionPlanMaxWireBytes <= kMaxIpcPayloadBytes);
+
+    auto badHeader = h;
+    badHeader.monitorKey = 0u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.epoch = 0u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.generation = 0u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.transitionId = 0u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.durationMs = 0u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.durationMs = kMotionPlanDurationMaxMs + 1u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.count = kMotionMaxPlanRecords + 1u;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+    badHeader = h; badHeader.flags = 1u << 30;
+    CHECK(!is_valid_motion_plan_header(badHeader));
+
+    // Plan record validation
+    RoundlyMotionPlanRecord r{};
+    r.token = 11u;
+    r.role = static_cast<uint32_t>(MotionRole::StartButton);
+    r.action = static_cast<uint32_t>(MotionAction::Move);
+    r.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    r.to = RoundlyShapeRect{ 0.0f, 20.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    CHECK(is_valid_motion_plan_record(r));
+    auto badR = r;
+    badR.token = 0u;
+    CHECK(!is_valid_motion_plan_record(badR));
+    badR = r; badR.role = static_cast<uint32_t>(MotionRole::Count);
+    CHECK(!is_valid_motion_plan_record(badR));
+    badR = r; badR.action = static_cast<uint32_t>(MotionAction::None);
+    CHECK(!is_valid_motion_plan_record(badR));
+    badR = r; badR.action = static_cast<uint32_t>(MotionAction::Count);
+    CHECK(!is_valid_motion_plan_record(badR));
+    badR = r; badR.from.x = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!is_valid_motion_plan_record(badR));
+    badR = r; badR.to.w = -1.0f;
+    CHECK(!is_valid_motion_plan_record(badR));
+    badR = r; badR.to.squircleExp = -2.0f;
+    CHECK(!is_valid_motion_plan_record(badR));
+
+    // Exact wire length validation and encode/decode round-trip
+    RoundlyMotionPlanRecord recs[2]{};
+    recs[0] = r;
+    recs[1] = r;
+    recs[1].token = 12u;
+    recs[1].role = static_cast<uint32_t>(MotionRole::AppButton);
+    RoundlyMotionPlanHeader h2 = h;
+    h2.count = 2u;
+    const uint32_t expectedBytes = motion_plan_wire_size(2u);
+    CHECK(expectedBytes == 40u + 2u * 80u);
+    CHECK(is_valid_motion_plan(h2, recs, expectedBytes));
+    CHECK(!is_valid_motion_plan(h2, recs, expectedBytes - 1u));
+    CHECK(!is_valid_motion_plan(h2, recs, expectedBytes + 1u));
+    CHECK(!is_valid_motion_plan(h2, nullptr, expectedBytes));
+    RoundlyMotionPlanRecord badRecs[2]{};
+    std::memcpy(badRecs, recs, sizeof(recs));
+    badRecs[1].token = 0u;
+    CHECK(!is_valid_motion_plan(h2, badRecs, expectedBytes));
+
+    const std::vector<uint8_t> encoded = motion_encode_plan(h2, recs);
+    CHECK(encoded.size() == expectedBytes);
+    RoundlyMotionPlanHeader decodedH{};
+    std::memcpy(&decodedH, encoded.data(), sizeof(decodedH));
+    CHECK(decodedH.count == 2u && decodedH.transitionId == 7u);
+    RoundlyMotionPlanRecord decodedRecs[2]{};
+    std::memcpy(decodedRecs, encoded.data() + sizeof(decodedH), sizeof(decodedRecs));
+    CHECK(decodedRecs[1].token == 12u && decodedRecs[1].role == static_cast<uint32_t>(MotionRole::AppButton));
+
+    // Pointer validation
+    RoundlyMotionPointerPayload ptr{};
+    ptr.monitorKey = 1001u;
+    ptr.epoch = 1u;
+    ptr.generation = 1u;
+    ptr.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+    ptr.xPx = 24.0f;
+    ptr.yPx = 413.0f;
+    ptr.qpc = 42u;
+    CHECK(is_valid_motion_pointer(ptr));
+    auto badPtr = ptr;
+    badPtr.phase = static_cast<uint32_t>(MotionPointerPhase::None);
+    CHECK(!is_valid_motion_pointer(badPtr));
+    badPtr = ptr; badPtr.phase = static_cast<uint32_t>(MotionPointerPhase::Count);
+    CHECK(!is_valid_motion_pointer(badPtr));
+    badPtr = ptr; badPtr.xPx = std::numeric_limits<float>::infinity();
+    CHECK(!is_valid_motion_pointer(badPtr));
+    badPtr = ptr; badPtr.monitorKey = 0u;
+    CHECK(!is_valid_motion_pointer(badPtr));
+
+    // SurfaceState validation
+    RoundlySurfaceStatePayload sst{};
+    sst.monitorKey = 1001u;
+    sst.epoch = 1u;
+    sst.generation = 1u;
+    sst.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+    sst.transitionId = 7u;
+    CHECK(is_valid_surface_state(sst));
+    auto badS = sst;
+    badS.state = static_cast<uint32_t>(SurfaceStateKind::None);
+    CHECK(!is_valid_surface_state(badS));
+    badS = sst; badS.state = static_cast<uint32_t>(SurfaceStateKind::Count);
+    CHECK(!is_valid_surface_state(badS));
+    badS = sst; badS.transitionId = 0u;
+    CHECK(!is_valid_surface_state(badS));
+}
+
+void test_v12_motion_sampling_and_policy() {
+    std::printf("[TEST] v1.2 motion sampling, retarget, press/hover, matching...\n");
+
+    // Shape interpolation: center, half sizes, radius, exponent, endpoints
+    RoundlyShapeRect from{ 10.0f, 20.0f, 40.0f, 60.0f, 8.0f, 4.0f, 1u, 0u };
+    RoundlyShapeRect to{ 30.0f, 40.0f, 80.0f, 20.0f, 20.0f, 2.0f, 2u, 3u };
+    RoundlyShapeRect s0 = motion_interpolate_shape(from, to, 0.0f);
+    CHECK(approx_eq(s0.x, from.x) && approx_eq(s0.y, from.y) && approx_eq(s0.w, from.w) && approx_eq(s0.h, from.h));
+    CHECK(approx_eq(s0.cornerRadius, from.cornerRadius) && approx_eq(s0.squircleExp, from.squircleExp));
+    RoundlyShapeRect s1 = motion_interpolate_shape(from, to, 1.0f);
+    CHECK(approx_eq(s1.x, to.x) && approx_eq(s1.y, to.y) && approx_eq(s1.w, to.w) && approx_eq(s1.h, to.h));
+    CHECK(approx_eq(s1.cornerRadius, to.cornerRadius) && approx_eq(s1.squircleExp, to.squircleExp));
+    CHECK(s1.groupId == to.groupId && s1.flags == to.flags);
+    RoundlyShapeRect sm = motion_interpolate_shape(from, to, 0.5f);
+    CHECK(approx_eq(sm.x + sm.w * 0.5f, 0.5f * ((from.x + from.w * 0.5f) + (to.x + to.w * 0.5f))));
+    CHECK(approx_eq(sm.w, 60.0f) && approx_eq(sm.h, 40.0f));
+    CHECK(approx_eq(sm.cornerRadius, 14.0f) && approx_eq(sm.squircleExp, 3.0f));
+    for (int i = 0; i <= 20; ++i) {
+        const float t = static_cast<float>(i) / 20.0f;
+        const RoundlyShapeRect s = motion_interpolate_shape(from, to, t);
+        const float minX = std::min(from.x, to.x), maxX = std::max(from.x, to.x);
+        const float minY = std::min(from.y, to.y), maxY = std::max(from.y, to.y);
+        CHECK(s.x >= minX - 1e-3f && s.x <= maxX + 1e-3f);
+        CHECK(s.y >= minY - 1e-3f && s.y <= maxY + 1e-3f);
+        CHECK(s.w >= std::min(from.w, to.w) - 1e-3f && s.w <= std::max(from.w, to.w) + 1e-3f);
+        CHECK(s.h >= std::min(from.h, to.h) - 1e-3f && s.h <= std::max(from.h, to.h) + 1e-3f);
+    }
+
+    // Appear/backdrop: 0.94 -> 1 and opacity 0 -> 1 over 140-180 ms
+    CHECK(approx_eq(motion_appear_scale(0.0f), 0.94f));
+    CHECK(approx_eq(motion_appear_scale(1.0f), 1.0f));
+    CHECK(approx_eq(motion_appear_opacity(0.0f), 0.0f));
+    CHECK(approx_eq(motion_appear_opacity(1.0f), 1.0f));
+    CHECK(motion_appear_duration_ms(100u) == 140u);
+    CHECK(motion_appear_duration_ms(220u) == 180u);
+    CHECK(motion_appear_duration_ms(160u) == 160u);
+    for (int i = 1; i <= 20; ++i) {
+        CHECK(motion_appear_scale(static_cast<float>(i) / 20.0f) >= motion_appear_scale(static_cast<float>(i - 1) / 20.0f) - 1e-5f);
+        CHECK(motion_appear_opacity(static_cast<float>(i) / 20.0f) >= motion_appear_opacity(static_cast<float>(i - 1) / 20.0f) - 1e-5f);
+    }
+    // Stagger 18-24 ms per item, total <= 72 ms
+    CHECK(motion_stagger_delay_ms(0u) == 0u);
+    CHECK(motion_stagger_delay_ms(1u, 18u) == 18u);
+    CHECK(motion_stagger_delay_ms(1u, 24u) == 24u);
+    CHECK(motion_stagger_delay_ms(1u, 5u) == 18u);
+    CHECK(motion_stagger_delay_ms(1u, 99u) == 24u);
+    CHECK(motion_stagger_delay_ms(4u, 20u) == 72u);
+    CHECK(motion_stagger_delay_ms(100u, 24u) == 72u);
+
+    // Press: 0.96 over 60-80 ms, reflection -20%
+    CHECK(approx_eq(motion_press_scale(false, 30.0f), 1.0f));
+    CHECK(approx_eq(motion_press_scale(true, 0.0f), 1.0f));
+    CHECK(approx_eq(motion_press_scale(true, 1000.0f), 0.96f));
+    CHECK(motion_press_duration_ms(10u) == 60u);
+    CHECK(motion_press_duration_ms(200u) == 80u);
+    CHECK(approx_eq(kMotionPressReflectionGain, 0.8f));
+    for (int i = 1; i <= 10; ++i) {
+        CHECK(motion_press_scale(true, static_cast<float>(i * 7)) <= motion_press_scale(true, static_cast<float>((i - 1) * 7)) + 1e-5f);
+    }
+
+    // Hover spring bounds, response and exit
+    MotionHoverSpring sp{};
+    sp.dampingRatio = 0.10f;
+    sp.periodMs = 10.0f;
+    MotionHoverSpring clamped = motion_hover_spring_clamped(sp);
+    CHECK(approx_eq(clamped.dampingRatio, 0.82f));
+    CHECK(approx_eq(clamped.periodMs, 180.0f));
+    sp.dampingRatio = 2.0f;
+    sp.periodMs = 500.0f;
+    clamped = motion_hover_spring_clamped(sp);
+    CHECK(approx_eq(clamped.dampingRatio, 0.90f));
+    CHECK(approx_eq(clamped.periodMs, 220.0f));
+    const MotionHoverSpring def{};
+    CHECK(approx_eq(motion_spring_response(0.0f, def), 0.0f));
+    CHECK(motion_hover_scale(2000.0f, def) > 1.055f);
+    CHECK(motion_hover_scale(2000.0f, def) <= 1.0601f);
+    CHECK(motion_hover_exit_duration_ms(10u) == 120u);
+    CHECK(motion_hover_exit_duration_ms(999u) == 160u);
+    CHECK(approx_eq(motion_hover_exit_scale(0.0f), 1.06f));
+    CHECK(approx_eq(motion_hover_exit_scale(500.0f), 1.0f));
+
+    // Linear color mixing differs from naive sRGB midpoint at 0.5
+    MotionRgb black{ 0.0f, 0.0f, 0.0f };
+    MotionRgb white{ 1.0f, 1.0f, 1.0f };
+    MotionRgb mid = motion_mix_color_linear(black, white, 0.5f);
+    CHECK(mid.r > 0.70f && mid.r < 0.74f);
+    MotionRgb startMix = motion_mix_color_linear(black, white, 0.0f);
+    MotionRgb endMix = motion_mix_color_linear(black, white, 1.0f);
+    CHECK(approx_eq(startMix.r, 0.0f) && approx_eq(endMix.r, 1.0f));
+
+    // Exactly one highlight source
+    CHECK(select_highlight_source(true, true) == HighlightSource::Wuc);
+    CHECK(select_highlight_source(true, false) == HighlightSource::Wuc);
+    CHECK(select_highlight_source(false, true) == HighlightSource::Shader);
+    CHECK(select_highlight_source(false, false) == HighlightSource::None);
+
+    // Reduced motion / system constraints
+    CHECK(should_enable_motion_effects(true, false, false));
+    CHECK(!should_enable_motion_effects(false, false, false));
+    CHECK(!should_enable_motion_effects(true, true, false));
+    CHECK(!should_enable_motion_effects(true, false, true));
+
+    // Split/merge matching by role and overlap
+    {
+        std::vector<MotionShapeCandidate> prev = {
+            { 1u, static_cast<uint32_t>(MotionRole::AppButton), RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u } },
+            { 2u, static_cast<uint32_t>(MotionRole::SystemTray), RoundlyShapeRect{ 100.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u } }
+        };
+        std::vector<MotionShapeCandidate> next = {
+            { 10u, static_cast<uint32_t>(MotionRole::AppButton), RoundlyShapeRect{ 2.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u } },
+            { 11u, static_cast<uint32_t>(MotionRole::SystemTray), RoundlyShapeRect{ 102.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u } }
+        };
+        auto pairs = match_motion_shapes(prev, next);
+        CHECK(pairs.size() == 2u);
+        CHECK(pairs[0].action == MotionAction::Move && pairs[0].fromToken == 1u && pairs[0].toToken == 10u);
+        CHECK(pairs[1].action == MotionAction::Move && pairs[1].fromToken == 2u && pairs[1].toToken == 11u);
+
+        // Cross-role overlap must never match (protects Apps/System gap)
+        std::vector<MotionShapeCandidate> crossNext = {
+            { 12u, static_cast<uint32_t>(MotionRole::SystemTray), RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u } }
+        };
+        std::vector<MotionShapeCandidate> onlyApp = { prev[0] };
+        auto crossPairs = match_motion_shapes(onlyApp, crossNext);
+        CHECK(crossPairs.size() == 2u);
+        bool sawAppear = false, sawRemove = false;
+        for (const auto& p : crossPairs) {
+            if (p.action == MotionAction::Appear) sawAppear = true;
+            if (p.action == MotionAction::Remove) sawRemove = true;
+            CHECK(p.action != MotionAction::Move);
+        }
+        CHECK(sawAppear && sawRemove);
+
+        // Ambiguous two predecessors for one target -> dissolve, no morph
+        std::vector<MotionShapeCandidate> twoPrev = {
+            { 20u, static_cast<uint32_t>(MotionRole::AppButton), RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u } },
+            { 21u, static_cast<uint32_t>(MotionRole::AppButton), RoundlyShapeRect{ 2.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u } }
+        };
+        std::vector<MotionShapeCandidate> oneNext = {
+            { 30u, static_cast<uint32_t>(MotionRole::AppButton), RoundlyShapeRect{ 1.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u } }
+        };
+        auto ambPairs = match_motion_shapes(twoPrev, oneNext);
+        bool sawDissolve = false;
+        for (const auto& p : ambPairs) {
+            if (p.action == MotionAction::Dissolve) sawDissolve = true;
+        }
+        CHECK(sawDissolve);
+    }
+
+    // MotionSampler: interpolation, retarget continuation, no overshoot, duplicate rejection, speed cap
+    {
+        MotionSampler sampler;
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 100u;
+        ph.startQpc = 1000000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 501u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 10.0f, 10.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 10.0f, 110.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(sampler.submit(ph, &rec, ph.startQpc));
+        CHECK(!sampler.submit(ph, &rec, ph.startQpc)); // duplicate transition rejected
+        MotionSample sampStart = sampler.sample(ph.startQpc);
+        CHECK(sampStart.active && sampStart.count == 1u);
+        CHECK(approx_eq(sampStart.shapes[0].shape.y, 10.0f));
+        const uint64_t midQpc = ph.startQpc + motion_ms_to_qpc(80u);
+        MotionSample smid = sampler.sample(midQpc);
+        CHECK(smid.shapes[0].shape.y > 10.0f && smid.shapes[0].shape.y < 110.0f);
+        const uint64_t endQpc = motion_plan_deadline_qpc(ph);
+        MotionSample send = sampler.sample(endQpc);
+        CHECK(!send.active);
+        CHECK(approx_eq(send.shapes[0].shape.y, 110.0f));
+        CHECK(sampler.active(ph.startQpc));
+        CHECK(!sampler.active(endQpc));
+        CHECK(sampler.next_deadline_qpc() == endQpc);
+
+        // Retarget while in flight: new plan continues from current position, no overshoot.
+        RoundlyMotionPlanHeader ph2 = ph;
+        ph2.transitionId = 101u;
+        ph2.generation = 2u;
+        ph2.startQpc = midQpc;
+        ph2.durationMs = 160u;
+        RoundlyMotionPlanRecord rec2 = rec;
+        rec2.to = RoundlyShapeRect{ 10.0f, 30.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(sampler.submit(ph2, &rec2, midQpc));
+        MotionSample sRetarget = sampler.sample(midQpc);
+        CHECK(approx_eq(sRetarget.shapes[0].shape.y, smid.shapes[0].shape.y, 1e-3f));
+        const float curY = smid.shapes[0].shape.y;
+        const uint64_t end2 = motion_plan_deadline_qpc(ph2);
+        for (int i = 0; i <= 16; ++i) {
+            const uint64_t t = midQpc + (end2 - midQpc) * static_cast<uint64_t>(i) / 16u;
+            MotionSample ss = sampler.sample(t);
+            CHECK(ss.shapes[0].shape.y >= std::min(curY, 30.0f) - 1e-3f);
+            CHECK(ss.shapes[0].shape.y <= std::max(curY, 30.0f) + 1e-3f);
+        }
+
+        // Speed cap: huge jump over short duration clamps effective start toward target.
+        RoundlyMotionPlanHeader ph3 = ph;
+        ph3.transitionId = 102u;
+        ph3.generation = 3u;
+        ph3.durationMs = 100u;
+        ph3.startQpc = 5000000u;
+        RoundlyMotionPlanRecord rec3 = rec;
+        rec3.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec3.to = RoundlyShapeRect{ 0.0f, 1000.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(sampler.submit(ph3, &rec3, ph3.startQpc));
+        MotionSample s3 = sampler.sample(ph3.startQpc);
+        const float distFromTarget = 1000.0f - s3.shapes[0].shape.y;
+        CHECK(distFromTarget <= kMotionMaxSpeedPxPerMs * 100.0f + 1e-2f);
+        CHECK(distFromTarget > 0.0f);
+    }
+
+    // Pointer mailbox: one latest coordinate per monitor, one wake on empty -> non-empty, stop on exit
+    {
+        MotionPointerMailbox mb;
+        RoundlyMotionPointerPayload p{};
+        p.monitorKey = 1001u;
+        p.epoch = 1u;
+        p.generation = 1u;
+        p.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+        p.xPx = 10.0f; p.yPx = 20.0f; p.qpc = 1u;
+        CHECK(mb.post(p));
+        CHECK(mb.wake_count() == 1u);
+        p.xPx = 30.0f; p.yPx = 40.0f; p.qpc = 2u;
+        CHECK(!mb.post(p)); // coalesced, no second wake
+        CHECK(mb.wake_count() == 1u);
+        CHECK(mb.pending_monitor_count() == 1u);
+        RoundlyMotionPointerPayload out{};
+        CHECK(mb.take_latest(1001u, out));
+        CHECK(approx_eq(out.xPx, 30.0f) && approx_eq(out.yPx, 40.0f));
+        CHECK(!mb.take_latest(1001u, out));
+        CHECK(mb.post(p));
+        CHECK(mb.wake_count() == 2u);
+
+        RoundlyMotionPointerPayload other = p;
+        other.monitorKey = 1002u;
+        CHECK(mb.post(other));
+        CHECK(mb.wake_count() == 3u);
+        CHECK(mb.pending_monitor_count() == 2u);
+
+        mb.stop();
+        CHECK(mb.stopped());
+        CHECK(!mb.post(p));
+        CHECK(mb.pending_monitor_count() == 0u);
+        mb.reset();
+        CHECK(!mb.stopped());
+        CHECK(mb.post(p));
+    }
+
+    // Source switch T1 <-> T2: Prepare -> first valid Ready -> 120-180 ms blend; stale/failed keep old T1
+    {
+        SourceSwitchState st{};
+        const uint64_t t0 = 1000000u;
+        CHECK(source_switch_begin(st, 1001u, 1u, 1u, 77u, t0, 150u));
+        CHECK(st.phase == SourceSwitchPhase::Preparing);
+        CHECK(approx_eq(static_cast<float>(st.blendDurationMs), 150.0f));
+        // Late/wrong Ready rejected
+        CHECK(!source_switch_on_ready(st, 1u, 1u, 77u, false, t0 + 100u));
+        CHECK(!source_switch_on_ready(st, 1u, 1u, 78u, true, t0 + 100u));
+        CHECK(!source_switch_on_ready(st, 1u, 2u, 77u, true, t0 + 100u));
+        CHECK(st.phase == SourceSwitchPhase::Preparing);
+        SourceBlendSample before = source_switch_sample(st, t0 + 100u);
+        CHECK(approx_eq(before.oldWeight, 1.0f) && approx_eq(before.newWeight, 0.0f));
+        // First valid frame enables blend
+        const uint64_t readyAt = t0 + 200u;
+        CHECK(source_switch_on_ready(st, 1u, 1u, 77u, true, readyAt));
+        CHECK(!source_switch_on_ready(st, 1u, 1u, 77u, true, readyAt + 1u)); // duplicate Ready
+        SourceBlendSample sb0 = source_switch_sample(st, readyAt);
+        CHECK(approx_eq(sb0.oldWeight, 1.0f) && approx_eq(sb0.newWeight, 0.0f));
+        SourceBlendSample bm = source_switch_sample(st, readyAt + motion_ms_to_qpc(75u));
+        CHECK(bm.progress > 0.45f && bm.progress < 0.55f);
+        CHECK(approx_eq(bm.oldWeight + bm.newWeight, 1.0f, 1e-4f));
+        SourceBlendSample b1 = source_switch_sample(st, readyAt + motion_ms_to_qpc(150u));
+        CHECK(approx_eq(b1.oldWeight, 0.0f) && approx_eq(b1.newWeight, 1.0f));
+        CHECK(st.phase == SourceSwitchPhase::Settled);
+
+        // Failure keeps old source fully visible
+        SourceSwitchState fail{};
+        CHECK(source_switch_begin(fail, 1001u, 1u, 1u, 88u, t0, 150u));
+        CHECK(source_switch_on_failed(fail, 88u));
+        CHECK(fail.phase == SourceSwitchPhase::Failed);
+        SourceBlendSample bf = source_switch_sample(fail, t0 + motion_ms_to_qpc(50u));
+        CHECK(approx_eq(bf.oldWeight, 1.0f) && approx_eq(bf.newWeight, 0.0f));
+
+        // Premultiplied edge blend has no transparent dip (constant sum for equal edge alpha)
+        for (int i = 0; i <= 10; ++i) {
+            const float t = static_cast<float>(i) / 10.0f;
+            PremultipliedBlend pb = source_blend_premultiplied(0.5f, 0.5f, t);
+            CHECK(approx_eq(pb.totalAlpha, 0.5f, 1e-4f));
+            CHECK(approx_eq(pb.oldAlpha + pb.newAlpha, pb.totalAlpha, 1e-4f));
+        }
+        PremultipliedBlend pb2 = source_blend_premultiplied(0.2f, 0.8f, 0.5f);
+        CHECK(approx_eq(pb2.oldAlpha, 0.1f) && approx_eq(pb2.newAlpha, 0.4f));
+        CHECK(pb2.totalAlpha >= 0.2f);
+    }
+}
+
+void test_v12_motion_state_and_router() {
+    std::printf("[TEST] v1.2 motion state policy & daemon router...\n");
+
+    // State engine: equal effective styles -> zero rebuilds; Start/Search 120-160; Maximized 180-220 no spring
+    {
+        RoundlyConfigSnapshot cfg = make_default_config();
+        StateSignals desktop{};
+        StateSignals visible{};
+        visible.visibleWindow = true;
+        EffectiveConfig effDesk = resolve_effective_config(cfg, desktop);
+        EffectiveConfig effVis = resolve_effective_config(cfg, visible);
+        CHECK(effective_configs_style_equal(effDesk, effVis));
+        StateMotionPlan pSame = plan_state_motion(effDesk, effVis, visible, true);
+        CHECK(!pSame.styleChanged);
+        CHECK(pSame.durationMs == 0u);
+        CHECK(!pSame.stopDecorations);
+
+        // Tiny epsilon difference still equal
+        EffectiveConfig effTiny = effDesk;
+        effTiny.material.tintR += 1e-6f;
+        CHECK(effective_configs_style_equal(effDesk, effTiny));
+        effTiny.material.tintR += 0.01f;
+        CHECK(!effective_configs_style_equal(effDesk, effTiny));
+
+        // StartOpen with explicit style change -> 140 ms in [120, 160]
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].enabled = 1u;
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = cfg.baseMaterial;
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].material.tintR = 0.5f;
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].layout = cfg.baseLayout;
+        StateSignals start{};
+        start.startOpen = true;
+        EffectiveConfig effStart = resolve_effective_config(cfg, start);
+        CHECK(!effective_configs_style_equal(effDesk, effStart));
+        StateMotionPlan pStart = plan_state_motion(effDesk, effStart, start, true);
+        CHECK(pStart.styleChanged);
+        CHECK(pStart.durationMs >= 120u && pStart.durationMs <= 160u);
+        CHECK(!pStart.useSpring);
+        CHECK(!pStart.stopDecorations);
+
+        // Search -> Start redirect uses same 120-160 range
+        StateSignals search{};
+        search.searchOpen = true;
+        cfg.states[static_cast<size_t>(DynamicStateId::SearchOpen)].enabled = 1u;
+        cfg.states[static_cast<size_t>(DynamicStateId::SearchOpen)].material = cfg.baseMaterial;
+        cfg.states[static_cast<size_t>(DynamicStateId::SearchOpen)].material.tintR = 0.8f;
+        cfg.states[static_cast<size_t>(DynamicStateId::SearchOpen)].layout = cfg.baseLayout;
+        EffectiveConfig effSearch = resolve_effective_config(cfg, search);
+        StateMotionPlan pSearchToStart = plan_state_motion(effSearch, effStart, start, true);
+        CHECK(pSearchToStart.styleChanged);
+        CHECK(pSearchToStart.durationMs >= 120u && pSearchToStart.durationMs <= 160u);
+
+        // Maximized explicit layout override -> 180-220 ms, no spring
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].enabled = 1u;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material = cfg.baseMaterial;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].layout = cfg.baseLayout;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].layout.mode = static_cast<uint32_t>(LayoutMode::Docked);
+        StateSignals maxSig{};
+        maxSig.maximizedWindow = true;
+        EffectiveConfig effMax = resolve_effective_config(cfg, maxSig);
+        StateMotionPlan pMax = plan_state_motion(effDesk, effMax, maxSig, true);
+        CHECK(pMax.styleChanged);
+        CHECK(pMax.durationMs >= 180u && pMax.durationMs <= 220u);
+        CHECK(!pMax.useSpring);
+
+        // Fullscreen/BatterySaver/HighContrast stop decorations immediately
+        StateSignals fs{};
+        fs.fullscreenApp = true;
+        StateMotionPlan pFs = plan_state_motion(effDesk, effStart, fs, true);
+        CHECK(pFs.stopDecorations && !pFs.motionAllowed && pFs.durationMs == 0u);
+        StateSignals saver{};
+        saver.batterySaver = true;
+        StateMotionPlan pSaver = plan_state_motion(effDesk, effStart, saver, true);
+        CHECK(pSaver.stopDecorations && !pSaver.motionAllowed && pSaver.durationMs == 0u);
+        StateSignals hc{};
+        hc.highContrast = true;
+        StateMotionPlan pHc = plan_state_motion(effDesk, effStart, hc, true);
+        CHECK(pHc.stopDecorations && !pHc.motionAllowed && pHc.durationMs == 0u);
+        StateMotionPlan pAnimOff = plan_state_motion(effDesk, effStart, start, false);
+        CHECK(!pAnimOff.motionAllowed && pAnimOff.stopDecorations && pAnimOff.durationMs == 0u);
+    }
+
+    // MotionRouter: caps negotiation, fallback without per-frame retries, epoch/generation ordering
+    {
+        MotionRouter router;
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.flags = 0u;
+        ph.transitionId = 10u;
+        ph.startQpc = 1000000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t now = ph.startQpc + motion_ms_to_qpc(10u);
+
+        // No caps -> static fallback, not accepted
+        MotionRouteDecision d = router.route_plan(ph, &rec, bytes, now);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::NoCaps && d.staticFallback);
+        RoundlyMotionPointerPayload ptr{};
+        ptr.monitorKey = 1001u; ptr.epoch = 1u; ptr.generation = 1u;
+        ptr.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+        ptr.xPx = 12.0f; ptr.yPx = 12.0f; ptr.qpc = 1u;
+        CHECK(!router.route_pointer(ptr).accepted);
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        CHECK(router.should_query_caps(MotionPeer::Tap));
+
+        // Failed query disables retries until reset
+        RoundlyMotionCapsPayload emptyCaps{};
+        router.note_peer_caps(MotionPeer::Render, false, emptyCaps);
+        CHECK(!router.should_query_caps(MotionPeer::Render));
+        CHECK(!router.can_forward_plan());
+        router.reset_connection();
+        CHECK(router.should_query_caps(MotionPeer::Render));
+
+        // Both peers with plan+pointer but render lacks surface -> plan/pointer ok, surface no
+        RoundlyMotionCapsPayload tapCaps{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagPointer };
+        RoundlyMotionCapsPayload renderCaps{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagPointer };
+        router.note_peer_caps(MotionPeer::Tap, true, tapCaps);
+        router.note_peer_caps(MotionPeer::Render, true, renderCaps);
+        CHECK(router.can_forward_plan());
+        CHECK(router.can_forward_pointer());
+        CHECK(!router.can_forward_surface_state());
+
+        d = router.route_plan(ph, &rec, bytes, now);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.has_monitor(1001u));
+        CHECK(router.monitor_state(1001u).generation == 1u);
+
+        // Duplicate transition rejected
+        d = router.route_plan(ph, &rec, bytes, now);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::DuplicateTransition);
+        // Stale generation rejected
+        auto phStaleGen = ph;
+        phStaleGen.transitionId = 11u;
+        phStaleGen.generation = 1u;
+        d = router.route_plan(phStaleGen, &rec, bytes, now);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::StaleGeneration);
+        // Stale epoch rejected
+        auto phStaleEpoch = ph;
+        phStaleEpoch.epoch = 0u;
+        // epoch 0 is invalid header
+        CHECK(!router.route_plan(phStaleEpoch, &rec, bytes, now).accepted);
+
+        // Expired plan -> static fallback
+        auto phExpired = ph;
+        phExpired.generation = 2u;
+        phExpired.transitionId = 12u;
+        d = router.route_plan(phExpired, &rec, bytes, motion_plan_deadline_qpc(phExpired) + 1u);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::Expired && d.staticFallback);
+        // Future start beyond lead window rejected as invalid
+        auto phFuture = ph;
+        phFuture.generation = 3u;
+        phFuture.transitionId = 13u;
+        phFuture.startQpc = now + motion_ms_to_qpc(6000u);
+        d = router.route_plan(phFuture, &rec, bytes, now);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::Invalid);
+
+        // Pointer ordering: accepted for current epoch/generation, stale generation rejected
+        d = router.route_pointer(ptr);
+        CHECK(d.accepted && d.forward);
+        ptr.generation = 0u;
+        CHECK(!router.route_pointer(ptr).accepted);
+        ptr.generation = 1u;
+        ptr.epoch = 2u;
+        CHECK(!router.route_pointer(ptr).accepted); // epoch must match active plan epoch
+
+        // New epoch resets generation progression
+        auto phEpoch2 = ph;
+        phEpoch2.epoch = 2u;
+        phEpoch2.generation = 1u;
+        phEpoch2.transitionId = 14u;
+        d = router.route_plan(phEpoch2, &rec, bytes, now);
+        CHECK(d.accepted);
+        ptr.epoch = 2u;
+        ptr.generation = 1u;
+        CHECK(router.route_pointer(ptr).accepted);
+    }
+
+    // Surface state gate: Prepare -> Ready(first frame) -> Released; stale Ready and failure do not switch source
+    {
+        MotionRouter router;
+        RoundlyMotionCapsPayload caps{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        router.note_peer_caps(MotionPeer::Tap, true, caps);
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        CHECK(router.can_forward_surface_state());
+
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 50u;
+        ph.startQpc = 1000000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t now = ph.startQpc + motion_ms_to_qpc(10u);
+        CHECK(router.route_plan(ph, &rec, bytes, now).accepted);
+
+        RoundlySurfaceStatePayload ready{};
+        ready.monitorKey = 1001u;
+        ready.epoch = 1u;
+        ready.generation = 1u;
+        ready.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        ready.transitionId = 50u;
+        // Ready before Prepare -> rejected
+        CHECK(!router.route_surface_state(ready).accepted);
+        // Wrong prepare transition -> rejected
+        CHECK(!router.note_surface_prepare(1001u, 1u, 1u, 999u));
+        CHECK(router.note_surface_prepare(1001u, 1u, 1u, 50u));
+        // Stale Ready transition -> rejected
+        auto staleReady = ready;
+        staleReady.transitionId = 51u;
+        CHECK(router.route_surface_state(staleReady).reason == MotionRejectReason::StaleReady);
+        // Valid Ready accepted, duplicate rejected
+        MotionRouteDecision d = router.route_surface_state(ready);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.monitor_state(1001u).surfaceReady);
+        CHECK(router.route_surface_state(ready).reason == MotionRejectReason::DuplicateReady);
+        // Cannot release before Released
+        CHECK(!router.can_release_surface(1001u, 50u));
+
+        // New plan arriving while surface is ready invalidates old Ready for new transition
+        auto ph2 = ph;
+        ph2.generation = 2u;
+        ph2.transitionId = 60u;
+        CHECK(router.route_plan(ph2, &rec, bytes, now).accepted);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        auto lateReady = ready;
+        lateReady.generation = 2u;
+        lateReady.transitionId = 50u;
+        CHECK(!router.route_surface_state(lateReady).accepted);
+
+        // Failure during prepare leaves old T1 and does not mark surface ready
+        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u));
+        RoundlySurfaceStatePayload failed{};
+        failed.monitorKey = 1001u; failed.epoch = 1u; failed.generation = 2u;
+        failed.state = static_cast<uint32_t>(SurfaceStateKind::Failed);
+        failed.transitionId = 60u;
+        CHECK(router.route_surface_state(failed).accepted);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+        CHECK(!router.monitor_state(1001u).hasPreparedSurface);
+
+        // Ready then Released -> release permitted only after Released
+        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u));
+        auto ready2 = ready;
+        ready2.generation = 2u;
+        ready2.transitionId = 60u;
+        CHECK(router.route_surface_state(ready2).accepted);
+        CHECK(!router.can_release_surface(1001u, 60u));
+        RoundlySurfaceStatePayload released = ready2;
+        released.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+        CHECK(router.route_surface_state(released).accepted);
+        CHECK(router.can_release_surface(1001u, 60u));
+        CHECK(!router.can_release_surface(1001u, 50u));
+        CHECK(router.route_surface_state(released).reason == MotionRejectReason::SurfaceNotInUse);
+
+        // Connection break resets caps/epoch but keeps in-use guard until Released arrives
+        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u));
+        CHECK(router.route_surface_state(ready2).accepted);
+        router.reset_connection();
+        CHECK(!router.can_forward_surface_state());
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        CHECK(!router.can_release_surface(1001u, 60u));
+        router.note_peer_caps(MotionPeer::Tap, true, caps);
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        CHECK(router.route_surface_state(released).accepted);
+        CHECK(router.can_release_surface(1001u, 60u));
+    }
+}
+
+void test_v12_motion_scheduler_and_cadence() {
+    std::printf("[TEST] v1.2 motion scheduler cadence & metrics...\n");
+
+    const uint64_t hz = kMotionQpcHzDefault;
+    const uint64_t now = 1000000u;
+    const uint64_t step = motion_ms_to_qpc(8u, hz); // 8 ms refresh
+    CHECK(motion_scheduler_timeout_ms(now, now + motion_ms_to_qpc(8u), false, hz) == kMotionSchedulerInfiniteTimeoutMs);
+    CHECK(motion_scheduler_timeout_ms(now, now, true, hz) == 0u);
+    CHECK(motion_scheduler_timeout_ms(now, now - 100u, true, hz) == 0u);
+    CHECK(motion_scheduler_timeout_ms(now, now + motion_ms_to_qpc(8u), true, hz) == 8u);
+    CHECK(motion_scheduler_timeout_ms(now, now + motion_ms_to_qpc(9u), true, hz) == 9u);
+
+    // Missed deadlines are skipped: next deadline is now + refresh, not old deadline + refresh
+    const uint64_t oldDeadline = now - motion_ms_to_qpc(100u);
+    const uint64_t next = motion_scheduler_next_deadline(now, oldDeadline, true, hz, 8u);
+    CHECK(next == now + step);
+    CHECK(motion_scheduler_skipped_missed_tick(now, oldDeadline, hz, 8u));
+    const uint64_t future = now + motion_ms_to_qpc(5u);
+    CHECK(motion_scheduler_next_deadline(now, future, true, hz, 8u) == future);
+    CHECK(!motion_scheduler_skipped_missed_tick(now, future, hz, 8u));
+    CHECK(motion_scheduler_next_deadline(now, future, false, hz, 8u) == 0u);
+
+    // Synthetic 120 Hz cadence: 121 timestamps at 8.33 ms -> p95 <= 10 ms, zero intervals > 1.5 period
+    {
+        std::vector<uint64_t> ts;
+        const uint64_t step833 = 83300u; // 8.33 ms at 10 MHz
+        for (int i = 0; i <= 120; ++i) {
+            ts.push_back(now + static_cast<uint64_t>(i) * step833);
+        }
+        MotionCadenceStats st = compute_motion_cadence_stats(ts, 8.33, hz);
+        CHECK(st.count == 120u);
+        CHECK(st.avgIntervalMs > 8.2 && st.avgIntervalMs < 8.5);
+        CHECK(st.p95IntervalMs <= 10.0);
+        CHECK(st.over150PeriodRatio == 0.0);
+    }
+    // Jitter with 2 missed frames among 100 -> share > 1.5 period = 2% and p95 still measured
+    {
+        std::vector<uint64_t> ts;
+        uint64_t t = now;
+        for (int i = 0; i < 101; ++i) {
+            ts.push_back(t);
+            t += 83300u;
+            if (i == 30 || i == 70) {
+                t += 250000u; // 25 ms gap
+            }
+        }
+        MotionCadenceStats st = compute_motion_cadence_stats(ts, 8.33, hz);
+        CHECK(st.count == 100u);
+        CHECK(st.over150PeriodRatio > 0.015 && st.over150PeriodRatio < 0.025);
+        CHECK(st.maxIntervalMs > 33.0 && st.maxIntervalMs < 34.0);
+    }
+    // Empty/degenerate input safe
+    {
+        std::vector<uint64_t> ts;
+        MotionCadenceStats st = compute_motion_cadence_stats(ts, 8.33, hz);
+        CHECK(st.count == 0u);
+    }
+
+    // Offline sampler throughput measurement (printed as evidence, no live desktop).
+    {
+        MotionSampler sampler;
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 16u;
+        ph.transitionId = 900u;
+        ph.startQpc = 1000000u;
+        RoundlyMotionPlanRecord recs[16]{};
+        for (uint32_t i = 0; i < 16u; ++i) {
+            recs[i].token = i + 1u;
+            recs[i].role = static_cast<uint32_t>(MotionRole::AppButton);
+            recs[i].action = static_cast<uint32_t>(MotionAction::Move);
+            recs[i].from = RoundlyShapeRect{ 10.0f, static_cast<float>(i) * 50.0f, 48.0f, 48.0f, 24.0f, 4.0f, i, 0u };
+            recs[i].to = RoundlyShapeRect{ 10.0f, static_cast<float>(i) * 50.0f + 20.0f, 48.0f, 48.0f, 24.0f, 4.0f, i, 0u };
+        }
+        CHECK(sampler.submit(ph, recs, ph.startQpc));
+        LARGE_INTEGER freq{}, c0{}, c1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&c0);
+        constexpr int kIters = 20000;
+        volatile float sink = 0.0f;
+        for (int i = 0; i < kIters; ++i) {
+            const uint64_t t = ph.startQpc + static_cast<uint64_t>(i % 161) * 10000u;
+            MotionSample s = sampler.sample(t);
+            sink = sink + s.shapes[0].shape.y;
+        }
+        QueryPerformanceCounter(&c1);
+        const double totalMs = static_cast<double>(c1.QuadPart - c0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        const double perSampleUs = (totalMs * 1000.0) / static_cast<double>(kIters);
+        (void)sink;
+        std::printf("  [metric] MotionSampler 16 shapes: %.3f us/sample (%d samples)\n", perSampleUs, kIters);
+        CHECK(perSampleUs < 100.0); // 16-shape sample must stay far below 1 ms offline budget
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2165,6 +3127,10 @@ int main() {
     test_wave1a_analysis_retry_and_cancellation();
     test_wave3b0_surface_transfer_and_retry();
     test_wave3b1_dirty_refresh_and_prep_retry();
+    test_v12_motion_contracts();
+    test_v12_motion_sampling_and_policy();
+    test_v12_motion_state_and_router();
+    test_v12_motion_scheduler_and_cadence();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

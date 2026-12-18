@@ -368,6 +368,85 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                 send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
                 break;
             }
+            case RoundlyIpcMsgType::MotionCaps: {
+                bool ok = true;
+                if (!reqPayload.empty()) {
+                    if (reqPayload.size() == sizeof(RoundlyMotionCapsPayload)) {
+                        RoundlyMotionCapsPayload peerCaps{};
+                        std::memcpy(&peerCaps, reqPayload.data(), sizeof(peerCaps));
+                        ok = is_valid_motion_caps_payload(peerCaps);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    RoundlyMotionCapsPayload caps{};
+                    caps.version = kMotionCapsVersion;
+                    caps.flags = kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface;
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &caps, sizeof(caps), stopEvent_, ioEvent);
+                } else {
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                }
+                break;
+            }
+            case RoundlyIpcMsgType::MotionPlan: {
+                bool ok = false;
+                if (handlers_.onMotionPlan &&
+                    reqPayload.size() >= sizeof(RoundlyMotionPlanHeader) &&
+                    reqPayload.size() <= kMaxIpcPayloadBytes) {
+                    RoundlyMotionPlanHeader header{};
+                    std::memcpy(&header, reqPayload.data(), sizeof(header));
+                    if (header.count <= kMotionMaxPlanRecords) {
+                        const uint32_t expected = motion_plan_wire_size(header.count);
+                        if (expected != 0u && reqPayload.size() == expected &&
+                            is_valid_motion_plan_header(header)) {
+                            std::vector<RoundlyMotionPlanRecord> records(header.count);
+                            bool recordsOk = true;
+                            if (header.count > 0u) {
+                                std::memcpy(
+                                    records.data(),
+                                    reqPayload.data() + sizeof(header),
+                                    static_cast<size_t>(header.count) * sizeof(RoundlyMotionPlanRecord));
+                                for (const auto& r : records) {
+                                    if (!is_valid_motion_plan_record(r)) {
+                                        recordsOk = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (recordsOk) {
+                                ok = handlers_.onMotionPlan(header, records);
+                            }
+                        }
+                    }
+                }
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                break;
+            }
+            case RoundlyIpcMsgType::MotionPointer: {
+                bool ok = false;
+                if (handlers_.onMotionPointer && reqPayload.size() == sizeof(RoundlyMotionPointerPayload)) {
+                    RoundlyMotionPointerPayload pointer{};
+                    std::memcpy(&pointer, reqPayload.data(), sizeof(pointer));
+                    if (is_valid_motion_pointer(pointer)) {
+                        ok = handlers_.onMotionPointer(pointer);
+                    }
+                }
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                break;
+            }
+            case RoundlyIpcMsgType::SurfaceState: {
+                bool ok = false;
+                if (handlers_.onSurfaceState && reqPayload.size() == sizeof(RoundlySurfaceStatePayload)) {
+                    RoundlySurfaceStatePayload state{};
+                    std::memcpy(&state, reqPayload.data(), sizeof(state));
+                    if (is_valid_surface_state(state)) {
+                        ok = handlers_.onSurfaceState(state);
+                    }
+                }
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                break;
+            }
             case RoundlyIpcMsgType::GetMonitorAppearance: {
                 RoundlyMonitorAppearancePayload resp{};
                 std::string errCode = "INVALID_REQUEST";
@@ -431,7 +510,12 @@ bool ipc_client_request(
             break;
         }
         DWORD err = GetLastError();
-        if (err != ERROR_PIPE_BUSY) {
+        const bool transientPipeError =
+            err == ERROR_PIPE_BUSY ||
+            err == ERROR_PIPE_NOT_CONNECTED ||
+            err == ERROR_FILE_NOT_FOUND ||
+            err == ERROR_NO_DATA;
+        if (!transientPipeError) {
             return false;
         }
         ULONGLONG now = GetTickCount64();
@@ -439,8 +523,21 @@ bool ipc_client_request(
             return false;
         }
         DWORD rem = static_cast<DWORD>(deadline - now);
-        if (!WaitNamedPipeW(pipeName.c_str(), rem)) {
-            return false;
+        if (err == ERROR_PIPE_BUSY) {
+            // Server may be between accepting a client and publishing its next listening instance.
+            if (!WaitNamedPipeW(pipeName.c_str(), rem)) {
+                const DWORD waitErr = GetLastError();
+                if (waitErr == ERROR_FILE_NOT_FOUND || waitErr == ERROR_SEM_TIMEOUT) {
+                    if (GetTickCount64() >= deadline) {
+                        return false;
+                    }
+                    Sleep(1);
+                    continue;
+                }
+                return false;
+            }
+        } else {
+            Sleep(1);
         }
     }
 
