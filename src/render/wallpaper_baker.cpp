@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -34,6 +35,34 @@ struct ScopedComInit {
         return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
     }
 };
+
+std::atomic<bool> g_forceWicScalerFailure{ false };
+
+double qpc_now_ms() noexcept {
+    static const double freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0) ? static_cast<double>(f.QuadPart) : 1.0;
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) * 1000.0 / freq;
+}
+
+bool sleep_interruptible_ms(uint32_t ms, const std::atomic<bool>* cancelFlag) {
+    const double endMs = qpc_now_ms() + static_cast<double>(ms);
+    while (true) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            return false;
+        }
+        const double remaining = endMs - qpc_now_ms();
+        if (remaining <= 0.0) {
+            return true;
+        }
+        const DWORD chunk = static_cast<DWORD>(std::min(10.0, remaining));
+        Sleep(chunk > 0 ? chunk : 1u);
+    }
+}
 
 HRESULT upload_bgra_texture(
     ID3D11Device* device,
@@ -568,6 +597,15 @@ HRESULT upload_bgra_texture(
     return S_OK;
 }
 
+HRESULT copy_bgra_blocks(
+    IWICImagingFactory* wicFactory,
+    IWICBitmapSource* frame,
+    uint32_t regionL,
+    uint32_t regionT,
+    uint32_t regionW,
+    uint32_t regionH,
+    std::vector<uint8_t>& outPixels);
+
 HRESULT decode_image_bgra_cpu(
     const std::wstring& filePath,
     uint32_t maxDim,
@@ -612,6 +650,7 @@ HRESULT decode_image_bgra_cpu(
     UINT texW = imgW;
     UINT texH = imgH;
     winrt::com_ptr<IWICBitmapSource> source = frame;
+    bool scalerFailed = false;
 
     if (maxDim > 0 && (imgW > maxDim || imgH > maxDim)) {
         const double scale = std::min(
@@ -622,15 +661,31 @@ HRESULT decode_image_bgra_cpu(
 
         winrt::com_ptr<IWICBitmapScaler> scaler;
         hr = wicFactory->CreateBitmapScaler(scaler.put());
-        if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(hr) && !g_forceWicScalerFailure.load(std::memory_order_acquire)) {
             hr = scaler->Initialize(source.get(), texW, texH, WICBitmapInterpolationModeFant);
             if (SUCCEEDED(hr)) {
                 source = scaler;
             } else {
                 texW = imgW;
                 texH = imgH;
+                scalerFailed = true;
             }
+        } else {
+            texW = imgW;
+            texH = imgH;
+            scalerFailed = true;
         }
+    }
+
+    if (scalerFailed) {
+        // Bounded row-block fallback when WIC scaler is unavailable or fails.
+        HRESULT hrBlock = copy_bgra_blocks(wicFactory.get(), frame.get(), 0, 0, imgW, imgH, outPixels);
+        if (FAILED(hrBlock)) {
+            return hrBlock;
+        }
+        outTexW = imgW;
+        outTexH = imgH;
+        return S_OK;
     }
 
     winrt::com_ptr<IWICFormatConverter> converter;
@@ -647,7 +702,12 @@ HRESULT decode_image_bgra_cpu(
     if (FAILED(hr)) return hr;
 
     const uint32_t stride = texW * 4u;
-    outPixels.resize(static_cast<size_t>(stride) * static_cast<size_t>(texH));
+    const uint64_t outBytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(texH);
+    if (outBytes > WallpaperBaker::kScratchBudgetBytes) {
+        outPixels.clear();
+        return E_OUTOFMEMORY;
+    }
+    outPixels.resize(static_cast<size_t>(outBytes));
     hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
     if (FAILED(hr)) {
         outPixels.clear();
@@ -656,6 +716,189 @@ HRESULT decode_image_bgra_cpu(
 
     outTexW = texW;
     outTexH = texH;
+    return S_OK;
+}
+
+// Streams a rectangular region of the WIC frame into BGRA8 pixels in bounded row blocks.
+// Validates stride, byte-count overflow, and the global scratch budget before allocation.
+HRESULT copy_bgra_blocks(
+    IWICImagingFactory* wicFactory,
+    IWICBitmapSource* frame,
+    uint32_t regionL,
+    uint32_t regionT,
+    uint32_t regionW,
+    uint32_t regionH,
+    std::vector<uint8_t>& outPixels) {
+    outPixels.clear();
+    if (!wicFactory || !frame || regionW == 0 || regionH == 0) {
+        return E_INVALIDARG;
+    }
+    const uint64_t stride64 = static_cast<uint64_t>(regionW) * 4ULL;
+    const uint64_t totalBytes = stride64 * static_cast<uint64_t>(regionH);
+    if (stride64 > 0xFFFFFFFFULL || totalBytes > WallpaperBaker::kScratchBudgetBytes) {
+        return E_OUTOFMEMORY;
+    }
+    outPixels.resize(static_cast<size_t>(totalBytes));
+    const uint32_t stride = static_cast<uint32_t>(stride64);
+    constexpr uint32_t kMaxBandBytes = 4u * 1024u * 1024u;
+    uint32_t bandH = kMaxBandBytes / std::max(1u, stride);
+    bandH = std::clamp(bandH, 1u, regionH);
+    std::vector<uint8_t> band;
+
+    for (uint32_t y = 0; y < regionH; y += bandH) {
+        const uint32_t bh = std::min(bandH, regionH - y);
+        winrt::com_ptr<IWICBitmapClipper> clipper;
+        HRESULT hr = wicFactory->CreateBitmapClipper(clipper.put());
+        if (FAILED(hr)) return hr;
+        WICRect rc{ static_cast<INT>(regionL), static_cast<INT>(regionT + y), static_cast<INT>(regionW), static_cast<INT>(bh) };
+        hr = clipper->Initialize(frame, &rc);
+        if (FAILED(hr)) return hr;
+
+        winrt::com_ptr<IWICFormatConverter> converter;
+        hr = wicFactory->CreateFormatConverter(converter.put());
+        if (FAILED(hr)) return hr;
+        hr = converter->Initialize(
+            clipper.get(),
+            GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0f,
+            WICBitmapPaletteTypeCustom);
+        if (FAILED(hr)) return hr;
+
+        const uint64_t bandBytes64 = static_cast<uint64_t>(stride) * static_cast<uint64_t>(bh);
+        if (bandBytes64 > kMaxBandBytes) return E_OUTOFMEMORY;
+        band.resize(static_cast<size_t>(bandBytes64));
+        hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(band.size()), band.data());
+        if (FAILED(hr)) {
+            outPixels.clear();
+            return hr;
+        }
+        std::memcpy(outPixels.data() + static_cast<size_t>(y) * stride, band.data(), static_cast<size_t>(bandBytes64));
+    }
+    return S_OK;
+}
+
+// Decodes a source region either through WIC clipper+scaler (ROI path) or, when the scaler is
+// unavailable/fails, via bounded row-block streaming. Returns final output dimensions in outW/outH.
+HRESULT decode_region_scaled_or_blocked(
+    IWICImagingFactory* wicFactory,
+    IWICBitmapSource* frame,
+    uint32_t imgW,
+    uint32_t imgH,
+    uint32_t regionL,
+    uint32_t regionT,
+    uint32_t regionW,
+    uint32_t regionH,
+    uint32_t targetW,
+    uint32_t targetH,
+    bool allowScaler,
+    std::vector<uint8_t>& outPixels,
+    uint32_t& outW,
+    uint32_t& outH,
+    bool& outUsedBlock) {
+    outW = 0;
+    outH = 0;
+    outUsedBlock = false;
+    outPixels.clear();
+    if (!wicFactory || !frame || regionW == 0 || regionH == 0 || targetW == 0 || targetH == 0) {
+        return E_INVALIDARG;
+    }
+    const uint64_t outBytes = static_cast<uint64_t>(targetW) * targetH * 4ULL;
+    if (outBytes > WallpaperBaker::kScratchBudgetBytes) {
+        return E_OUTOFMEMORY;
+    }
+
+    if (allowScaler && !g_forceWicScalerFailure.load(std::memory_order_acquire)) {
+        bool ok = false;
+        HRESULT hr = S_OK;
+        winrt::com_ptr<IWICBitmapClipper> clipper;
+        winrt::com_ptr<IWICBitmapSource> regionSource;
+        regionSource.copy_from(frame);
+        if (regionL != 0 || regionT != 0 || regionW != imgW || regionH != imgH) {
+            hr = wicFactory->CreateBitmapClipper(clipper.put());
+            if (SUCCEEDED(hr)) {
+                WICRect rc{ static_cast<INT>(regionL), static_cast<INT>(regionT), static_cast<INT>(regionW), static_cast<INT>(regionH) };
+                hr = clipper->Initialize(frame, &rc);
+                if (SUCCEEDED(hr)) {
+                    regionSource.copy_from(clipper.get());
+                }
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            winrt::com_ptr<IWICBitmapScaler> scaler;
+            hr = wicFactory->CreateBitmapScaler(scaler.put());
+            if (SUCCEEDED(hr)) {
+                hr = scaler->Initialize(regionSource.get(), targetW, targetH, WICBitmapInterpolationModeFant);
+            }
+            if (SUCCEEDED(hr)) {
+                winrt::com_ptr<IWICFormatConverter> converter;
+                hr = wicFactory->CreateFormatConverter(converter.put());
+                if (SUCCEEDED(hr)) {
+                    hr = converter->Initialize(
+                        scaler.get(),
+                        GUID_WICPixelFormat32bppBGRA,
+                        WICBitmapDitherTypeNone,
+                        nullptr,
+                        0.0f,
+                        WICBitmapPaletteTypeCustom);
+                }
+                if (SUCCEEDED(hr)) {
+                    outPixels.resize(static_cast<size_t>(outBytes));
+                    const uint32_t stride = targetW * 4u;
+                    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
+                    if (SUCCEEDED(hr)) {
+                        outW = targetW;
+                        outH = targetH;
+                        ok = true;
+                    } else {
+                        outPixels.clear();
+                    }
+                }
+            }
+        }
+        if (ok) {
+            return S_OK;
+        }
+    }
+
+    // Block fallback: copy the source region at native resolution in bounded row bands.
+    HRESULT hrBlock = copy_bgra_blocks(wicFactory, frame, regionL, regionT, regionW, regionH, outPixels);
+    if (FAILED(hrBlock)) {
+        outPixels.clear();
+        return hrBlock;
+    }
+    outW = regionW;
+    outH = regionH;
+    outUsedBlock = true;
+    return S_OK;
+}
+
+HRESULT open_wic_frame(
+    const std::wstring& filePath,
+    winrt::com_ptr<IWICImagingFactory>& outFactory,
+    winrt::com_ptr<IWICBitmapFrameDecode>& outFrame,
+    uint32_t& outW,
+    uint32_t& outH) {
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(outFactory.put()));
+    if (FAILED(hr)) {
+        hr = CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(outFactory.put()));
+    }
+    if (FAILED(hr)) return hr;
+
+    winrt::com_ptr<IWICBitmapDecoder> decoder;
+    hr = outFactory->CreateDecoderFromFilename(
+        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.put());
+    if (FAILED(hr)) return hr;
+    hr = decoder->GetFrame(0, outFrame.put());
+    if (FAILED(hr)) return hr;
+    UINT w = 0, h = 0;
+    hr = outFrame->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0) return FAILED(hr) ? hr : E_FAIL;
+    outW = w;
+    outH = h;
     return S_OK;
 }
 
@@ -1365,33 +1608,31 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     uint32_t taskbarHeightPx,
     uint32_t blurMarginPx,
     CpuBakedBackdrop& outCpu,
-    const std::atomic<bool>* cancelFlag) {
+    const std::atomic<bool>* cancelFlag,
+    bool lightweight,
+    uint32_t artificialDelayMs) {
     outCpu = {};
     if (filePath.empty()) {
         return E_INVALIDARG;
     }
+    ScopedComInit comInit;
+    if (!comInit.ok()) {
+        return comInit.hr;
+    }
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         return E_ABORT;
     }
+    if (artificialDelayMs > 0 && !sleep_interruptible_ms(artificialDelayMs, cancelFlag)) {
+        return E_ABORT;
+    }
 
+    const double tTotalStart = qpc_now_ms();
     const int monW = std::max<int>(1, static_cast<int>(monRect.right - monRect.left));
     const int monH = std::max<int>(1, static_cast<int>(monRect.bottom - monRect.top));
 
-    std::vector<uint8_t> srcPixels;
-    uint32_t origImgW = 0, origImgH = 0, srcTexW = 0, srcTexH = 0;
-    HRESULT hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origImgW, origImgH, srcTexW, srcTexH);
-    if (FAILED(hr) || srcTexW == 0 || srcTexH == 0) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-        return E_ABORT;
-    }
-
-    float monU0 = 0.0f, monV0 = 0.0f, monU1 = 1.0f, monV1 = 1.0f;
-    compute_monitor_uv_for_position(pos, origImgW, origImgH, monRect, monU0, monV0, monU1, monV1);
-
     const StripCropPlan plan = ComputeStripCropPlan(monRect, edge, taskbarWidthPx, taskbarHeightPx, blurMarginPx);
-    std::vector<uint32_t> stripPixels(static_cast<size_t>(plan.texWidth) * static_cast<size_t>(plan.texHeight));
+    uint32_t micaW = 0, micaH = 0;
+    compute_mica_dimensions(static_cast<uint32_t>(monW), static_cast<uint32_t>(monH), micaW, micaH);
 
     const uint32_t bgBgra =
         (0xFFu << 24) |
@@ -1401,45 +1642,152 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     float bgRLin = 0.0f, bgGLin = 0.0f, bgBLin = 0.0f;
     srgb_to_linear_rgb(bgBgra, bgRLin, bgGLin, bgBLin);
 
+    winrt::com_ptr<IWICImagingFactory> wicFactory;
+    winrt::com_ptr<IWICBitmapFrameDecode> frame;
+    uint32_t origImgW = 0, origImgH = 0;
+    double tDecodeStart = qpc_now_ms();
+    HRESULT hr = open_wic_frame(filePath, wicFactory, frame, origImgW, origImgH);
+    if (FAILED(hr) || origImgW == 0 || origImgH == 0) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    double decodeMsAccum = qpc_now_ms() - tDecodeStart;
+    double resizeMsAccum = 0.0;
+
+    float monU0 = 0.0f, monV0 = 0.0f, monU1 = 1.0f, monV1 = 1.0f;
+    compute_monitor_uv_for_position(pos, origImgW, origImgH, monRect, monU0, monV0, monU1, monV1);
+
     const float uSpan = monU1 - monU0;
     const float vSpan = monV1 - monV0;
     const float invMonW = 1.0f / static_cast<float>(monW);
     const float invMonH = 1.0f / static_cast<float>(monH);
     const bool isTile = (pos == DWPOS_TILE);
 
-    for (uint32_t py = 0; py < plan.texHeight; ++py) {
-        const float ny = (static_cast<float>(plan.stripRectInMonitor.top) + static_cast<float>(py) + 0.5f) * invMonH;
-        float v = monV0 + vSpan * ny;
-        if (isTile) {
-            v = v - std::floor(v);
-        }
-        const bool vOut = (!isTile && (v < 0.0f || v >= 1.0f));
-        uint32_t* dstRow = stripPixels.data() + static_cast<size_t>(py) * plan.texWidth;
+    // Overview dimensions for Mica / adaptive palette (max side 512).
+    uint32_t ovTargetW = origImgW;
+    uint32_t ovTargetH = origImgH;
+    constexpr uint32_t kOverviewMaxDim = 512u;
+    if (origImgW > kOverviewMaxDim || origImgH > kOverviewMaxDim) {
+        const double sc = std::min(
+            static_cast<double>(kOverviewMaxDim) / static_cast<double>(origImgW),
+            static_cast<double>(kOverviewMaxDim) / static_cast<double>(origImgH));
+        ovTargetW = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(origImgW) * sc)));
+        ovTargetH = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(origImgH) * sc)));
+    }
 
-        for (uint32_t px = 0; px < plan.texWidth; ++px) {
-            if (vOut) {
-                dstRow[px] = bgBgra;
-                continue;
+    // Decide ROI path for large images (bounded scratch): decode only strip region + margin.
+    bool useRoi = false;
+    uint32_t roiL = 0, roiT = 0, roiW = 0, roiH = 0, roiOutW = 0, roiOutH = 0;
+    const uint64_t fullImageBytes = static_cast<uint64_t>(origImgW) * static_cast<uint64_t>(origImgH) * 4ULL;
+    const bool largeImage = fullImageBytes > 16ULL * 1024ULL * 1024ULL;
+    if (!lightweight && largeImage && !isTile && pos != DWPOS_SPAN) {
+        const float nx0 = static_cast<float>(plan.stripRectInMonitor.left) * invMonW;
+        const float ny0 = static_cast<float>(plan.stripRectInMonitor.top) * invMonH;
+        const float nx1 = static_cast<float>(plan.stripRectInMonitor.right) * invMonW;
+        const float ny1 = static_cast<float>(plan.stripRectInMonitor.bottom) * invMonH;
+        const float u0m = monU0 + uSpan * nx0;
+        const float u1m = monU0 + uSpan * nx1;
+        const float v0m = monV0 + vSpan * ny0;
+        const float v1m = monV0 + vSpan * ny1;
+        if (u0m >= 0.0f && u1m <= 1.0f && v0m >= 0.0f && v1m <= 1.0f && u1m > u0m && v1m > v0m) {
+            const double exactL = static_cast<double>(u0m) * static_cast<double>(origImgW);
+            const double exactR = static_cast<double>(u1m) * static_cast<double>(origImgW);
+            const double exactT = static_cast<double>(v0m) * static_cast<double>(origImgH);
+            const double exactB = static_cast<double>(v1m) * static_cast<double>(origImgH);
+            constexpr double kRoiMarginSrcPx = 4.0;
+            const uint32_t l = static_cast<uint32_t>(std::clamp(
+                static_cast<double>(std::floor(exactL) - kRoiMarginSrcPx), 0.0, static_cast<double>(origImgW)));
+            const uint32_t t = static_cast<uint32_t>(std::clamp(
+                static_cast<double>(std::floor(exactT) - kRoiMarginSrcPx), 0.0, static_cast<double>(origImgH)));
+            const uint32_t r = static_cast<uint32_t>(std::clamp(
+                static_cast<double>(std::ceil(exactR) + kRoiMarginSrcPx), 0.0, static_cast<double>(origImgW)));
+            const uint32_t b = static_cast<uint32_t>(std::clamp(
+                static_cast<double>(std::ceil(exactB) + kRoiMarginSrcPx), 0.0, static_cast<double>(origImgH)));
+            const double spanX = std::max(1.0, exactR - exactL);
+            const double spanY = std::max(1.0, exactB - exactT);
+            if (r > l && b > t) {
+                const uint32_t outW = static_cast<uint32_t>(std::clamp(
+                    std::ceil(static_cast<double>(plan.texWidth) * static_cast<double>(r - l) / spanX), 1.0, 8192.0));
+                const uint32_t outH = static_cast<uint32_t>(std::clamp(
+                    std::ceil(static_cast<double>(plan.texHeight) * static_cast<double>(b - t) / spanY), 1.0, 8192.0));
+                if (static_cast<uint64_t>(outW) * outH * 4ULL <= kScratchBudgetBytes / 2ULL) {
+                    roiL = l;
+                    roiT = t;
+                    roiW = r - l;
+                    roiH = b - t;
+                    roiOutW = outW;
+                    roiOutH = outH;
+                    useRoi = true;
+                }
             }
-            const float nx = (static_cast<float>(plan.stripRectInMonitor.left) + static_cast<float>(px) + 0.5f) * invMonW;
-            float u = monU0 + uSpan * nx;
-            if (isTile) {
-                u = u - std::floor(u);
-            } else if (u < 0.0f || u >= 1.0f) {
-                dstRow[px] = bgBgra;
-                continue;
-            }
-            dstRow[px] = sample_bgra_bilinear(srcPixels.data(), srcTexW, srcTexH, u, v);
         }
+    }
+
+    // Pre-allocation scratch budget estimate (peaks target WS <=120 MiB / Private <=140 MiB in v1.2).
+    const uint64_t stripBytes = lightweight ? 0ULL : static_cast<uint64_t>(plan.texWidth) * plan.texHeight * 4ULL;
+    const uint64_t overviewBytesEst = static_cast<uint64_t>(ovTargetW) * ovTargetH * 4ULL;
+    uint64_t fullDecodeBytesEst = 0ULL;
+    if (!lightweight && !useRoi) {
+        uint32_t scaledW = origImgW;
+        uint32_t scaledH = origImgH;
+        if (origImgW > 4096u || origImgH > 4096u) {
+            const double sc = std::min(4096.0 / static_cast<double>(origImgW), 4096.0 / static_cast<double>(origImgH));
+            scaledW = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(origImgW) * sc)));
+            scaledH = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(origImgH) * sc)));
+        }
+        fullDecodeBytesEst = static_cast<uint64_t>(scaledW) * scaledH * 4ULL;
+    }
+    const uint64_t roiBytesEst = useRoi
+        ? static_cast<uint64_t>(roiOutW) * roiOutH * 4ULL
+        : fullDecodeBytesEst;
+    const uint64_t micaBytesEst = static_cast<uint64_t>(micaW) * micaH * 4ULL;
+    const uint64_t mipBytesEst = stripBytes / 3ULL;
+    const uint64_t estimatedScratch =
+        overviewBytesEst + roiBytesEst + stripBytes + micaBytesEst + mipBytesEst;
+    outCpu.timings.scratchBytes = estimatedScratch;
+    outCpu.timings.peakScratchBytes = estimatedScratch;
+    hr = ValidateScratchBudget(estimatedScratch);
+    if (FAILED(hr)) {
+        return hr;
     }
 
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         return E_ABORT;
     }
 
-    // Build visible full-monitor thumbnail (<= 36,864 bytes) via 4x4 linear box supersampling across all 6 modes.
-    uint32_t micaW = 0, micaH = 0;
-    compute_mica_dimensions(static_cast<uint32_t>(monW), static_cast<uint32_t>(monH), micaW, micaH);
+    // 1. Decode bounded overview for Mica and adaptive palette.
+    std::vector<uint8_t> overviewBytes;
+    uint32_t ovW = 0, ovH = 0;
+    bool ovUsedBlock = false;
+    tDecodeStart = qpc_now_ms();
+    hr = decode_region_scaled_or_blocked(
+        wicFactory.get(),
+        frame.get(),
+        origImgW,
+        origImgH,
+        0,
+        0,
+        origImgW,
+        origImgH,
+        ovTargetW,
+        ovTargetH,
+        true,
+        overviewBytes,
+        ovW,
+        ovH,
+        ovUsedBlock);
+    decodeMsAccum += qpc_now_ms() - tDecodeStart;
+    if (FAILED(hr) || ovW == 0 || ovH == 0) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    outCpu.timings.usedOverview = true;
+    outCpu.timings.usedBlockFallback = ovUsedBlock;
+
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        return E_ABORT;
+    }
+
+    // 2. Build Mica thumbnail + adaptive analysis from overview (and strip when available).
+    double tResizeStart = qpc_now_ms();
     std::vector<uint32_t> micaPixels(static_cast<size_t>(micaW) * static_cast<size_t>(micaH));
     for (uint32_t ty = 0; ty < micaH; ++ty) {
         const float nyBase = static_cast<float>(ty) / static_cast<float>(micaH);
@@ -1469,7 +1817,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
                         accB += bgBLin;
                         continue;
                     }
-                    const uint32_t samplePx = sample_bgra_bilinear(srcPixels.data(), srcTexW, srcTexH, u, v);
+                    const uint32_t samplePx = sample_bgra_bilinear(overviewBytes.data(), ovW, ovH, u, v);
                     float rLin = 0.0f, gLin = 0.0f, bLin = 0.0f;
                     srgb_to_linear_rgb(samplePx, rLin, gLin, bLin);
                     accR += rLin;
@@ -1480,8 +1828,106 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             dstRow[tx] = linear_rgb_to_bgra(accR * (1.0f / 16.0f), accG * (1.0f / 16.0f), accB * (1.0f / 16.0f));
         }
     }
+    resizeMsAccum += qpc_now_ms() - tResizeStart;
 
-    // Analyze full-monitor thumbnail + unblurred taskbar strip BEFORE blurring into Mica.
+    // 3. Decode/sample sharp strip (skipped on lightweight T0/T1 path).
+    std::vector<uint32_t> stripPixels;
+    if (!lightweight) {
+        stripPixels.resize(static_cast<size_t>(plan.texWidth) * static_cast<size_t>(plan.texHeight));
+        if (useRoi) {
+            std::vector<uint8_t> roiBytes;
+            uint32_t roiFW = 0, roiFH = 0;
+            bool roiUsedBlock = false;
+            tDecodeStart = qpc_now_ms();
+            hr = decode_region_scaled_or_blocked(
+                wicFactory.get(),
+                frame.get(),
+                origImgW,
+                origImgH,
+                roiL,
+                roiT,
+                roiW,
+                roiH,
+                roiOutW,
+                roiOutH,
+                true,
+                roiBytes,
+                roiFW,
+                roiFH,
+                roiUsedBlock);
+            decodeMsAccum += qpc_now_ms() - tDecodeStart;
+            if (FAILED(hr) || roiFW == 0 || roiFH == 0) {
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+            outCpu.timings.usedRoiDecode = true;
+            outCpu.timings.usedBlockFallback = outCpu.timings.usedBlockFallback || roiUsedBlock;
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                return E_ABORT;
+            }
+            tResizeStart = qpc_now_ms();
+            const float invRoiW = 1.0f / static_cast<float>(roiW);
+            const float invRoiH = 1.0f / static_cast<float>(roiH);
+            for (uint32_t py = 0; py < plan.texHeight; ++py) {
+                const float ny = (static_cast<float>(plan.stripRectInMonitor.top) + static_cast<float>(py) + 0.5f) * invMonH;
+                const float v = std::clamp(monV0 + vSpan * ny, 0.0f, 1.0f);
+                const float srcY = v * static_cast<float>(origImgH);
+                const float rv = std::clamp((srcY - static_cast<float>(roiT)) * invRoiH, 0.0f, 1.0f);
+                uint32_t* dstRow = stripPixels.data() + static_cast<size_t>(py) * plan.texWidth;
+                for (uint32_t px = 0; px < plan.texWidth; ++px) {
+                    const float nx = (static_cast<float>(plan.stripRectInMonitor.left) + static_cast<float>(px) + 0.5f) * invMonW;
+                    const float u = std::clamp(monU0 + uSpan * nx, 0.0f, 1.0f);
+                    const float srcX = u * static_cast<float>(origImgW);
+                    const float ru = std::clamp((srcX - static_cast<float>(roiL)) * invRoiW, 0.0f, 1.0f);
+                    dstRow[px] = sample_bgra_bilinear(roiBytes.data(), roiFW, roiFH, ru, rv);
+                }
+            }
+            resizeMsAccum += qpc_now_ms() - tResizeStart;
+        } else {
+            std::vector<uint8_t> srcPixels;
+            uint32_t origW2 = 0, origH2 = 0, srcTexW = 0, srcTexH = 0;
+            tDecodeStart = qpc_now_ms();
+            hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origW2, origH2, srcTexW, srcTexH);
+            decodeMsAccum += qpc_now_ms() - tDecodeStart;
+            if (FAILED(hr) || srcTexW == 0 || srcTexH == 0) {
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                return E_ABORT;
+            }
+            tResizeStart = qpc_now_ms();
+            for (uint32_t py = 0; py < plan.texHeight; ++py) {
+                const float ny = (static_cast<float>(plan.stripRectInMonitor.top) + static_cast<float>(py) + 0.5f) * invMonH;
+                float v = monV0 + vSpan * ny;
+                if (isTile) {
+                    v = v - std::floor(v);
+                }
+                const bool vOut = (!isTile && (v < 0.0f || v >= 1.0f));
+                uint32_t* dstRow = stripPixels.data() + static_cast<size_t>(py) * plan.texWidth;
+                for (uint32_t px = 0; px < plan.texWidth; ++px) {
+                    if (vOut) {
+                        dstRow[px] = bgBgra;
+                        continue;
+                    }
+                    const float nx = (static_cast<float>(plan.stripRectInMonitor.left) + static_cast<float>(px) + 0.5f) * invMonW;
+                    float u = monU0 + uSpan * nx;
+                    if (isTile) {
+                        u = u - std::floor(u);
+                    } else if (u < 0.0f || u >= 1.0f) {
+                        dstRow[px] = bgBgra;
+                        continue;
+                    }
+                    dstRow[px] = sample_bgra_bilinear(srcPixels.data(), srcTexW, srcTexH, u, v);
+                }
+            }
+            resizeMsAccum += qpc_now_ms() - tResizeStart;
+        }
+    }
+
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        return E_ABORT;
+    }
+
+    const double tAnalysisStart = qpc_now_ms();
     const roundly::BgraImageView monitorView{
         reinterpret_cast<const uint8_t*>(micaPixels.data()),
         micaW,
@@ -1489,20 +1935,50 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         micaW * 4u
     };
     roundly::BgraImageView stripNoMarginView{};
-    compute_mica_strip_coord_rect(
-        edge, plan.texWidth, plan.texHeight, taskbarWidthPx, taskbarHeightPx, stripPixels, stripNoMarginView);
+    if (!lightweight) {
+        compute_mica_strip_coord_rect(
+            edge, plan.texWidth, plan.texHeight, taskbarWidthPx, taskbarHeightPx, stripPixels, stripNoMarginView);
+    } else {
+        // Lightweight path: derive taskbar strip luma from overview region.
+        float fx0 = 0.0f, fy0 = 0.0f, fx1 = 1.0f, fy1 = 1.0f;
+        const float tbWF = std::clamp(
+            static_cast<float>(taskbarWidthPx > 0 ? taskbarWidthPx : 48u) * invMonW, 0.0f, 1.0f);
+        const float tbHF = std::clamp(
+            static_cast<float>(taskbarHeightPx > 0 ? taskbarHeightPx : 48u) * invMonH, 0.0f, 1.0f);
+        switch (edge) {
+            case TaskbarEdge::Top:    fy1 = tbHF; break;
+            case TaskbarEdge::Left:   fx1 = tbWF; break;
+            case TaskbarEdge::Right:  fx0 = 1.0f - tbWF; break;
+            case TaskbarEdge::Bottom:
+            default:                  fy0 = 1.0f - tbHF; break;
+        }
+        const uint32_t x0 = std::min(ovW - 1u, static_cast<uint32_t>(std::lround(fx0 * static_cast<float>(ovW))));
+        const uint32_t y0 = std::min(ovH - 1u, static_cast<uint32_t>(std::lround(fy0 * static_cast<float>(ovH))));
+        const uint32_t x1 = std::clamp(
+            static_cast<uint32_t>(std::lround(fx1 * static_cast<float>(ovW))), x0 + 1u, ovW);
+        const uint32_t y1 = std::clamp(
+            static_cast<uint32_t>(std::lround(fy1 * static_cast<float>(ovH))), y0 + 1u, ovH);
+        stripNoMarginView = roundly::BgraImageView{
+            overviewBytes.data() + static_cast<size_t>(y0) * ovW * 4u + static_cast<size_t>(x0) * 4u,
+            x1 - x0,
+            y1 - y0,
+            ovW * 4u
+        };
+    }
 
     outCpu.analysis = roundly::analyze_wallpaper(monitorView, stripNoMarginView);
     outCpu.monitorKey = ComputeMonitorKey(monRect);
     outCpu.analysis.monitorKey = outCpu.monitorKey;
     outCpu.analysis.edge = edge;
     outCpu.analysis.colorSource = roundly::WallpaperColorSource::StaticWallpaper;
+    const double analysisMs = qpc_now_ms() - tAnalysisStart;
 
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         outCpu = {};
         return E_ABORT;
     }
 
+    const double tBlurStart = qpc_now_ms();
     apply_mica_gaussian_blur(micaPixels, micaW, micaH, static_cast<uint32_t>(monW), static_cast<uint32_t>(monH));
 
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
@@ -1510,20 +1986,24 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         return E_ABORT;
     }
 
-    build_blurred_mip_pyramid_data(
-        stripPixels.data(),
-        plan.texWidth,
-        plan.texHeight,
-        outCpu.bw0, outCpu.bh0, outCpu.mip0,
-        outCpu.bw1, outCpu.bh1, outCpu.mip1,
-        outCpu.bw2, outCpu.bh2, outCpu.mip2,
-        outCpu.bw3, outCpu.bh3, outCpu.mip3);
+    if (!lightweight) {
+        build_blurred_mip_pyramid_data(
+            stripPixels.data(),
+            plan.texWidth,
+            plan.texHeight,
+            outCpu.bw0, outCpu.bh0, outCpu.mip0,
+            outCpu.bw1, outCpu.bh1, outCpu.mip1,
+            outCpu.bw2, outCpu.bh2, outCpu.mip2,
+            outCpu.bw3, outCpu.bh3, outCpu.mip3);
+    }
+    const double blurMs = qpc_now_ms() - tBlurStart;
 
     outCpu.valid = true;
     outCpu.isTiled = false;
     outCpu.isSyntheticFallback = false;
     outCpu.isSolidFallback = false;
     outCpu.isPreCroppedStrip = true;
+    outCpu.lightweight = lightweight;
     outCpu.position = pos;
     outCpu.backgroundColor = bgColor;
     outCpu.wallpaperPath = filePath;
@@ -1534,8 +2014,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     outCpu.monitorV1 = monV1;
     outCpu.stripRectInMonitor = plan.stripRectInMonitor;
     outCpu.stripUvInTexture = plan.taskbarUvInStrip;
-    outCpu.texWidth = plan.texWidth;
-    outCpu.texHeight = plan.texHeight;
+    outCpu.texWidth = lightweight ? 0u : plan.texWidth;
+    outCpu.texHeight = lightweight ? 0u : plan.texHeight;
     outCpu.sharpPixels = std::move(stripPixels);
     outCpu.micaWidth = micaW;
     outCpu.micaHeight = micaH;
@@ -1551,6 +2031,13 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         ? static_cast<uint32_t>(monH)
         : std::clamp(taskbarHeightPx > 0 ? taskbarHeightPx : 48u, 1u, static_cast<uint32_t>(monH));
     outCpu.monitorBackdropUv = ComputeMicaUvRect(uvProbe, edge, tbStripW, tbStripH);
+
+    outCpu.timings.decodeMs = decodeMsAccum;
+    outCpu.timings.resizeMs = resizeMsAccum;
+    outCpu.timings.analysisMs = analysisMs;
+    outCpu.timings.blurMs = blurMs;
+    outCpu.timings.peakScratchBytes = std::max(outCpu.timings.peakScratchBytes, estimatedScratch);
+    (void)tTotalStart;
     return S_OK;
 }
 
@@ -1810,30 +2297,35 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
     ID3D11Device* device,
     const CpuBakedBackdrop& cpu,
     BakedWallpaper& outBaked) {
-    if (!device || !cpu.valid || cpu.sharpPixels.empty() || cpu.texWidth == 0 || cpu.texHeight == 0) {
+    if (!device || !cpu.valid) {
+        return E_INVALIDARG;
+    }
+    if (!cpu.lightweight && (cpu.sharpPixels.empty() || cpu.texWidth == 0 || cpu.texHeight == 0)) {
         return E_INVALIDARG;
     }
 
     BakedWallpaper wp{};
-    HRESULT hr = upload_bgra_texture(
-        device,
-        cpu.texWidth,
-        cpu.texHeight,
-        cpu.sharpPixels.data(),
-        cpu.texWidth * 4u,
-        wp.texture,
-        wp.srv);
-    if (FAILED(hr)) return hr;
+    if (!cpu.lightweight) {
+        HRESULT hr = upload_bgra_texture(
+            device,
+            cpu.texWidth,
+            cpu.texHeight,
+            cpu.sharpPixels.data(),
+            cpu.texWidth * 4u,
+            wp.texture,
+            wp.srv);
+        if (FAILED(hr)) return hr;
 
-    upload_blurred_mip_pyramid(
-        device,
-        cpu.mip0.data(), cpu.bw0, cpu.bh0,
-        cpu.mip1.data(), cpu.bw1, cpu.bh1,
-        cpu.mip2.data(), cpu.bw2, cpu.bh2,
-        cpu.mip3.data(), cpu.bw3, cpu.bh3,
-        wp.blurredTexture,
-        wp.blurredSrv,
-        wp.blurredVramBytes);
+        upload_blurred_mip_pyramid(
+            device,
+            cpu.mip0.data(), cpu.bw0, cpu.bh0,
+            cpu.mip1.data(), cpu.bw1, cpu.bh1,
+            cpu.mip2.data(), cpu.bw2, cpu.bh2,
+            cpu.mip3.data(), cpu.bw3, cpu.bh3,
+            wp.blurredTexture,
+            wp.blurredSrv,
+            wp.blurredVramBytes);
+    }
 
     if (!cpu.micaPixels.empty() && cpu.micaWidth > 0 && cpu.micaHeight > 0) {
         if (SUCCEEDED(upload_bgra_texture(
@@ -1846,6 +2338,10 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
                 wp.micaSrv))) {
             wp.micaVramBytes = static_cast<uint64_t>(cpu.micaWidth) * cpu.micaHeight * 4ULL;
         }
+    }
+
+    if (cpu.lightweight && !wp.micaSrv) {
+        return E_FAIL;
     }
 
     wp.textureWidth = cpu.texWidth;
@@ -1862,13 +2358,17 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
     wp.isSyntheticFallback = cpu.isSyntheticFallback;
     wp.isSolidFallback = cpu.isSolidFallback;
     wp.isPreCroppedStrip = cpu.isPreCroppedStrip;
+    wp.isLightweight = cpu.lightweight;
     wp.stripRectInMonitor = cpu.stripRectInMonitor;
     wp.stripUvInTexture = cpu.stripUvInTexture;
     wp.monitorBackdropUv = cpu.monitorBackdropUv;
-    wp.vramBytes = static_cast<uint64_t>(cpu.texWidth) * cpu.texHeight * 4ULL;
+    wp.vramBytes = cpu.lightweight
+        ? 0ULL
+        : static_cast<uint64_t>(cpu.texWidth) * cpu.texHeight * 4ULL;
     wp.signature = cpu.signature;
     wp.analysis = cpu.analysis;
     wp.monitorKey = cpu.monitorKey;
+    wp.timings = cpu.timings;
 
     outBaked = std::move(wp);
     return S_OK;
@@ -2240,6 +2740,242 @@ HRESULT WallpaperBaker::LoadForMonitor(
 
     outBaked = std::move(baked);
     return S_OK;
+}
+
+HRESULT WallpaperBaker::ValidateScratchBudget(uint64_t bytes) noexcept {
+    return (bytes <= kScratchBudgetBytes) ? S_OK : E_OUTOFMEMORY;
+}
+
+uint64_t WallpaperBaker::EstimateDecodeScratchBytes(
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t roiW,
+    uint32_t roiH,
+    uint32_t overviewW,
+    uint32_t overviewH,
+    uint32_t stripW,
+    uint32_t stripH,
+    uint32_t micaW,
+    uint32_t micaH) noexcept {
+    const uint64_t srcBytes = (roiW > 0 && roiH > 0)
+        ? static_cast<uint64_t>(roiW) * roiH * 4ULL
+        : static_cast<uint64_t>(srcW) * srcH * 4ULL;
+    const uint64_t ovBytes = static_cast<uint64_t>(overviewW) * overviewH * 4ULL;
+    const uint64_t stripBytes = static_cast<uint64_t>(stripW) * stripH * 4ULL;
+    const uint64_t micaBytes = static_cast<uint64_t>(micaW) * micaH * 4ULL;
+    return srcBytes + ovBytes + stripBytes + micaBytes + stripBytes / 3ULL;
+}
+
+void WallpaperBaker::SetForceWicScalerFailureForTests(bool force) noexcept {
+    g_forceWicScalerFailure.store(force, std::memory_order_release);
+}
+
+bool WallpaperBaker::ResolveWallpaperSourceForRect(
+    const RECT& targetMonRect,
+    std::wstring& outPath,
+    DESKTOP_WALLPAPER_POSITION& outPos,
+    COLORREF& outBgColor,
+    RECT& outResolvedRect) {
+    return query_wallpaper_info_for_rect(targetMonRect, outResolvedRect, outPath, outPos, outBgColor);
+}
+
+bool WallpaperBaker::IsForceWicScalerFailureForTests() noexcept {
+    return g_forceWicScalerFailure.load(std::memory_order_acquire);
+}
+
+MonitorTopologyReconcileResult WallpaperBaker::ReconcileMonitorTopology(
+    const std::vector<uint32_t>& pipelineKeys,
+    const std::vector<uint32_t>& enumeratedKeys,
+    uint32_t currentPrimaryKey) {
+    MonitorTopologyReconcileResult out{};
+    auto isEnumerated = [&](uint32_t key) {
+        return std::find(enumeratedKeys.begin(), enumeratedKeys.end(), key) != enumeratedKeys.end();
+    };
+    for (uint32_t key : pipelineKeys) {
+        if (isEnumerated(key)) {
+            out.activeKeys.push_back(key);
+        } else {
+            out.staleKeys.push_back(key);
+        }
+    }
+    if (!enumeratedKeys.empty()) {
+        const bool primaryStale = !isEnumerated(currentPrimaryKey);
+        if (primaryStale || currentPrimaryKey == 0u) {
+            out.primaryKey = enumeratedKeys.front();
+            out.primaryReassigned = (out.primaryKey != currentPrimaryKey);
+        } else {
+            out.primaryKey = currentPrimaryKey;
+        }
+    } else {
+        out.primaryKey = currentPrimaryKey;
+    }
+    return out;
+}
+
+float WallpaperBaker::ComputeCrossfadeAlpha(uint64_t elapsedMs, uint64_t durationMs) noexcept {
+    if (durationMs == 0u) return 1.0f;
+    const float rawT = std::clamp(
+        static_cast<float>(elapsedMs) / static_cast<float>(durationMs), 0.0f, 1.0f);
+    return rawT * rawT * (3.0f - 2.0f * rawT);
+}
+
+bool WallpaperBaker::ShouldReleaseIdleGpu(
+    bool allPipelinesLightTier,
+    bool hasActiveCrossfade,
+    bool hasPendingPrep,
+    uint64_t idleMs,
+    uint64_t thresholdMs) noexcept {
+    return allPipelinesLightTier && !hasActiveCrossfade && !hasPendingPrep && idleMs >= thresholdMs;
+}
+
+void WallpaperPrepQueue::Request(const WallpaperJobSnapshot& job) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_topologyEpoch == 0u) {
+        m_topologyEpoch = job.topologyEpoch;
+    }
+    if (job.topologyEpoch != m_topologyEpoch) {
+        return;
+    }
+    WallpaperJobSnapshot stamped = job;
+    stamped.requestSeq = ++m_nextSeq;
+    if (m_hasActive && m_active.monitorKey == stamped.monitorKey) {
+        // Newer request for the in-flight monitor cancels it; latest snapshot is kept as pending.
+        m_activeCancel.store(true, std::memory_order_release);
+        m_activeAccepted = false;
+    }
+    m_pending[stamped.monitorKey] = stamped;
+    m_ready.erase(stamped.monitorKey);
+}
+
+bool WallpaperPrepQueue::PopNext(WallpaperJobSnapshot& outJob) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_hasActive || m_pending.empty()) {
+        return false;
+    }
+    auto it = m_pending.begin();
+    uint64_t bestSeq = it->second.requestSeq;
+    for (auto cur = m_pending.begin(); cur != m_pending.end(); ++cur) {
+        if (cur->second.requestSeq < bestSeq) {
+            bestSeq = cur->second.requestSeq;
+            it = cur;
+        }
+    }
+    m_active = it->second;
+    m_pending.erase(it);
+    m_hasActive = true;
+    m_activeAccepted = false;
+    m_activeCancel.store(false, std::memory_order_release);
+    outJob = m_active;
+    return true;
+}
+
+bool WallpaperPrepQueue::Complete(const WallpaperJobSnapshot& job, HRESULT hr, CpuBakedBackdrop&& cpu) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_hasActive || job.requestSeq != m_active.requestSeq || job.monitorKey != m_active.monitorKey) {
+        return false;
+    }
+    const bool canceled = m_activeCancel.load(std::memory_order_acquire);
+    const bool epochOk = (job.topologyEpoch == m_topologyEpoch);
+    m_hasActive = false;
+    m_activeAccepted = false;
+    m_activeCancel.store(false, std::memory_order_release);
+    if (canceled || !epochOk) {
+        return false;
+    }
+    ReadyEntry entry{};
+    entry.job = job;
+    entry.hr = hr;
+    entry.cpu = std::move(cpu);
+    m_ready[job.monitorKey] = std::move(entry);
+    return true;
+}
+
+bool WallpaperPrepQueue::TakeReady(
+    uint32_t monitorKey,
+    WallpaperJobSnapshot& outJob,
+    HRESULT& outHr,
+    CpuBakedBackdrop& outCpu) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_ready.find(monitorKey);
+    if (it == m_ready.end()) {
+        return false;
+    }
+    outJob = it->second.job;
+    outHr = it->second.hr;
+    outCpu = std::move(it->second.cpu);
+    m_ready.erase(it);
+    return true;
+}
+
+void WallpaperPrepQueue::CancelActive() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_hasActive) {
+        m_activeCancel.store(true, std::memory_order_release);
+        m_activeAccepted = false;
+    }
+}
+
+void WallpaperPrepQueue::CancelAll() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_hasActive) {
+        m_activeCancel.store(true, std::memory_order_release);
+        m_activeAccepted = false;
+    }
+    m_pending.clear();
+    m_ready.clear();
+}
+
+void WallpaperPrepQueue::InvalidateTopology(uint64_t newTopologyEpoch) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_topologyEpoch = newTopologyEpoch;
+    if (m_hasActive && m_active.topologyEpoch != newTopologyEpoch) {
+        m_activeCancel.store(true, std::memory_order_release);
+        m_activeAccepted = false;
+    }
+    for (auto it = m_pending.begin(); it != m_pending.end();) {
+        if (it->second.topologyEpoch != newTopologyEpoch) {
+            it = m_pending.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_ready.begin(); it != m_ready.end();) {
+        if (it->second.job.topologyEpoch != newTopologyEpoch) {
+            it = m_ready.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool WallpaperPrepQueue::HasActive() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_hasActive;
+}
+
+bool WallpaperPrepQueue::HasPending() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return !m_pending.empty();
+}
+
+size_t WallpaperPrepQueue::ReadyCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_ready.size();
+}
+
+std::vector<uint32_t> WallpaperPrepQueue::PendingKeys() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<uint32_t> keys;
+    keys.reserve(m_pending.size());
+    for (const auto& kv : m_pending) {
+        keys.push_back(kv.first);
+    }
+    return keys;
+}
+
+uint64_t WallpaperPrepQueue::CurrentTopologyEpoch() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_topologyEpoch;
 }
 
 } // namespace roundly::render

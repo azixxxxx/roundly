@@ -2,7 +2,9 @@
 #include "roundly_glass_embedded.h"
 #include "roundly_visual_constants.h"
 
+#ifndef NDEBUG
 #include <d3dcompiler.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -13,7 +15,120 @@
 
 namespace roundly::render {
 
+struct DeviceShaderCacheState {
+    ID3D11Device* device = nullptr;
+    winrt::com_ptr<ID3D11VertexShader> vs;
+    winrt::com_ptr<ID3D11PixelShader> ps;
+    winrt::com_ptr<ID3D11SamplerState> sampler;
+    uint32_t refs = 0;
+};
+
 namespace {
+
+std::mutex g_gpuStatsMutex;
+GpuResourceStats g_gpuStats{};
+
+void stats_add_pipelines(int delta) {
+    std::lock_guard<std::mutex> lock(g_gpuStatsMutex);
+    if (delta > 0) g_gpuStats.pipelines += static_cast<uint32_t>(delta);
+    else if (g_gpuStats.pipelines >= static_cast<uint32_t>(-delta)) g_gpuStats.pipelines -= static_cast<uint32_t>(-delta);
+}
+
+void stats_add_surfaces(int delta) {
+    std::lock_guard<std::mutex> lock(g_gpuStatsMutex);
+    if (delta > 0) g_gpuStats.surfaces += static_cast<uint32_t>(delta);
+    else if (g_gpuStats.surfaces >= static_cast<uint32_t>(-delta)) g_gpuStats.surfaces -= static_cast<uint32_t>(-delta);
+}
+
+void stats_add_backdrops(int delta) {
+    std::lock_guard<std::mutex> lock(g_gpuStatsMutex);
+    if (delta > 0) g_gpuStats.backdrops += static_cast<uint32_t>(delta);
+    else if (g_gpuStats.backdrops >= static_cast<uint32_t>(-delta)) g_gpuStats.backdrops -= static_cast<uint32_t>(-delta);
+}
+
+void stats_add_idle_release() {
+    std::lock_guard<std::mutex> lock(g_gpuStatsMutex);
+    ++g_gpuStats.idleReleases;
+}
+
+std::mutex g_deviceCacheMutex;
+std::unordered_map<ID3D11Device*, std::shared_ptr<DeviceShaderCacheState>> g_deviceShaderCaches;
+
+std::shared_ptr<DeviceShaderCacheState> acquire_device_shader_cache(
+    ID3D11Device* device,
+    const std::vector<uint8_t>& vsBytes,
+    const std::vector<uint8_t>& psBytes) {
+    if (!device || vsBytes.empty() || psBytes.empty()) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_deviceCacheMutex);
+    auto it = g_deviceShaderCaches.find(device);
+    if (it != g_deviceShaderCaches.end() && it->second) {
+        ++it->second->refs;
+        return it->second;
+    }
+
+    auto state = std::make_shared<DeviceShaderCacheState>();
+    state->device = device;
+    if (FAILED(device->CreateVertexShader(vsBytes.data(), vsBytes.size(), nullptr, state->vs.put())) || !state->vs) {
+        return nullptr;
+    }
+    if (FAILED(device->CreatePixelShader(psBytes.data(), psBytes.size(), nullptr, state->ps.put())) || !state->ps) {
+        return nullptr;
+    }
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxAnisotropy = 1;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MinLOD = 0.0f;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device->CreateSamplerState(&sd, state->sampler.put())) || !state->sampler) {
+        return nullptr;
+    }
+    state->refs = 1;
+    g_deviceShaderCaches.emplace(device, state);
+    return state;
+}
+
+void release_device_shader_cache(const std::shared_ptr<DeviceShaderCacheState>& state) {
+    if (!state) return;
+    std::lock_guard<std::mutex> lock(g_deviceCacheMutex);
+    auto it = g_deviceShaderCaches.find(state->device);
+    if (it == g_deviceShaderCaches.end() || it->second.get() != state.get()) {
+        return;
+    }
+    if (state->refs > 0) {
+        --state->refs;
+    }
+    if (state->refs == 0) {
+        g_deviceShaderCaches.erase(it);
+    }
+}
+
+bool shader_file_matches_embedded(const std::wstring& path) {
+    const size_t embeddedLen = std::strlen(kEmbeddedRoundlyGlassHlsl);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    bool matches = false;
+    if (GetFileSizeEx(h, &size) && size.QuadPart == static_cast<LONGLONG>(embeddedLen) && embeddedLen > 0) {
+        std::vector<char> bytes(embeddedLen);
+        DWORD read = 0;
+        if (ReadFile(h, bytes.data(), static_cast<DWORD>(embeddedLen), &read, nullptr) &&
+            read == static_cast<DWORD>(embeddedLen) &&
+            std::memcmp(bytes.data(), kEmbeddedRoundlyGlassHlsl, embeddedLen) == 0) {
+            matches = true;
+        }
+    }
+    CloseHandle(h);
+    return matches;
+}
 
 void module_anchor() {}
 
@@ -53,15 +168,6 @@ bool query_file_stamp(const std::wstring& path, uint64_t& outWriteTime, uint64_t
               static_cast<uint64_t>(fad.nFileSizeLow);
     return true;
 }
-
-struct CachedShaderProgram {
-    std::vector<uint8_t> vsBytecode;
-    std::vector<uint8_t> psBytecode;
-    bool fromFile = false;
-    std::wstring shaderSource;
-    uint64_t fileLastWrite = 0;
-    uint64_t fileSize = 0;
-};
 
 std::wstring find_shader_file() {
     const std::wstring modDir = get_current_module_dir();
@@ -340,118 +446,78 @@ HRESULT GlassRenderer::InitializeDeviceAndPipeline(bool forceEmbeddedShader) {
     hr = CreatePipelineResources();
     if (FAILED(hr)) return hr;
 
+    if (!m_statsPipelineCounted) {
+        stats_add_pipelines(1);
+        m_statsPipelineCounted = true;
+    }
     m_startTickMs = GetTickCount64();
     return S_OK;
 }
 
 HRESULT GlassRenderer::CompileShaders(bool forceEmbeddedShader) {
-    static std::mutex s_cacheMutex;
-    static std::unordered_map<std::wstring, std::shared_ptr<const CachedShaderProgram>> s_shaderCache;
-
     const std::wstring shaderPath = forceEmbeddedShader ? std::wstring() : find_shader_file();
-    const std::wstring cacheKey = shaderPath.empty() ? std::wstring(L"<embedded>") : shaderPath;
-    uint64_t diskWrite = 0;
-    uint64_t diskSize = 0;
-    const bool haveDiskStamp = !shaderPath.empty() && query_file_stamp(shaderPath, diskWrite, diskSize);
+    std::vector<uint8_t> vsBytes;
+    std::vector<uint8_t> psBytes;
+    bool fromFile = false;
+    std::wstring shaderSource;
 
-    std::shared_ptr<const CachedShaderProgram> program;
-    {
-        std::lock_guard<std::mutex> lock(s_cacheMutex);
-        auto it = s_shaderCache.find(cacheKey);
-        if (it != s_shaderCache.end() && it->second) {
-            const CachedShaderProgram& cached = *it->second;
-            const bool stampMatches =
-                !cached.fromFile ||
-                (haveDiskStamp && cached.fileLastWrite == diskWrite && cached.fileSize == diskSize);
-            if (stampMatches && !cached.vsBytecode.empty() && !cached.psBytecode.empty()) {
-                program = it->second;
-            }
-        }
-
-        if (!program) {
-            winrt::com_ptr<ID3DBlob> vsBlob;
-            winrt::com_ptr<ID3DBlob> psBlob;
-            winrt::com_ptr<ID3DBlob> errBlob;
-
-            const UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-            HRESULT hrVs = E_FAIL;
-            HRESULT hrPs = E_FAIL;
-            bool fromFile = false;
-            std::wstring shaderSource;
-
-            if (!shaderPath.empty()) {
-                hrVs = D3DCompileFromFile(
-                    shaderPath.c_str(), nullptr, nullptr, "VSMain", "vs_5_0",
-                    compileFlags, 0, vsBlob.put(), errBlob.put());
-                hrPs = D3DCompileFromFile(
-                    shaderPath.c_str(), nullptr, nullptr, "PSMain", "ps_5_0",
-                    compileFlags, 0, psBlob.put(), errBlob.put());
-                if (SUCCEEDED(hrVs) && SUCCEEDED(hrPs) && vsBlob && psBlob) {
-                    fromFile = true;
-                    shaderSource = shaderPath;
-                }
-            }
-
-            if (!fromFile) {
-                if (cacheKey != L"<embedded>") {
-                    auto embIt = s_shaderCache.find(L"<embedded>");
-                    if (embIt != s_shaderCache.end() && embIt->second &&
-                        !embIt->second->vsBytecode.empty() && !embIt->second->psBytecode.empty()) {
-                        program = embIt->second;
-                    }
-                }
-
-                if (!program) {
-                    vsBlob = nullptr;
-                    psBlob = nullptr;
-                    errBlob = nullptr;
-
-                    const char* src = kEmbeddedRoundlyGlassHlsl;
-                    const size_t srcLen = std::strlen(src);
-                    hrVs = D3DCompile(
-                        src, srcLen, "roundly_glass_embedded.hlsl", nullptr, nullptr,
-                        "VSMain", "vs_5_0", compileFlags, 0, vsBlob.put(), errBlob.put());
-                    if (FAILED(hrVs) || !vsBlob) {
-                        return FAILED(hrVs) ? hrVs : E_FAIL;
-                    }
-
-                    hrPs = D3DCompile(
-                        src, srcLen, "roundly_glass_embedded.hlsl", nullptr, nullptr,
-                        "PSMain", "ps_5_0", compileFlags, 0, psBlob.put(), errBlob.put());
-                    if (FAILED(hrPs) || !psBlob) {
-                        return FAILED(hrPs) ? hrPs : E_FAIL;
-                    }
-
-                    shaderSource = L"<embedded>";
-                }
-            }
-
-            if (!program) {
-                auto entry = std::make_shared<CachedShaderProgram>();
-                const auto* vsPtr = static_cast<const uint8_t*>(vsBlob->GetBufferPointer());
-                const auto* psPtr = static_cast<const uint8_t*>(psBlob->GetBufferPointer());
-                entry->vsBytecode.assign(vsPtr, vsPtr + vsBlob->GetBufferSize());
-                entry->psBytecode.assign(psPtr, psPtr + psBlob->GetBufferSize());
-                entry->fromFile = fromFile;
-                entry->shaderSource = std::move(shaderSource);
-                entry->fileLastWrite = fromFile ? diskWrite : 0;
-                entry->fileSize = fromFile ? diskSize : 0;
-                s_shaderCache[fromFile ? cacheKey : std::wstring(L"<embedded>")] = entry;
-                program = std::move(entry);
-            }
-        }
+    if (!shaderPath.empty() && shader_file_matches_embedded(shaderPath)) {
+        // Disk shader matches the single build-time source: use precompiled bytecode (no runtime compile).
+        const size_t vsLen = std::size(kEmbeddedRoundlyGlassVsBytecode) - 1u;
+        const size_t psLen = std::size(kEmbeddedRoundlyGlassPsBytecode) - 1u;
+        vsBytes.assign(kEmbeddedRoundlyGlassVsBytecode, kEmbeddedRoundlyGlassVsBytecode + vsLen);
+        psBytes.assign(kEmbeddedRoundlyGlassPsBytecode, kEmbeddedRoundlyGlassPsBytecode + psLen);
+        fromFile = true;
+        shaderSource = shaderPath;
     }
 
-    m_shaderFromFile = program->fromFile;
-    m_shaderSource = program->shaderSource;
+#ifndef NDEBUG
+    if (vsBytes.empty() && !shaderPath.empty()) {
+        // Debug-only hot reload when the HLSL file differs from the embedded build snapshot.
+        winrt::com_ptr<ID3DBlob> vsBlob;
+        winrt::com_ptr<ID3DBlob> psBlob;
+        winrt::com_ptr<ID3DBlob> errBlob;
+        const UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        HRESULT hrVs = D3DCompileFromFile(
+            shaderPath.c_str(), nullptr, nullptr, "VSMain", "vs_5_0",
+            compileFlags, 0, vsBlob.put(), errBlob.put());
+        HRESULT hrPs = D3DCompileFromFile(
+            shaderPath.c_str(), nullptr, nullptr, "PSMain", "ps_5_0",
+            compileFlags, 0, psBlob.put(), errBlob.put());
+        if (SUCCEEDED(hrVs) && SUCCEEDED(hrPs) && vsBlob && psBlob) {
+            const auto* vsPtr = static_cast<const uint8_t*>(vsBlob->GetBufferPointer());
+            const auto* psPtr = static_cast<const uint8_t*>(psBlob->GetBufferPointer());
+            vsBytes.assign(vsPtr, vsPtr + vsBlob->GetBufferSize());
+            psBytes.assign(psPtr, psPtr + psBlob->GetBufferSize());
+            fromFile = true;
+            shaderSource = shaderPath;
+        }
+    }
+#endif
 
-    HRESULT hr = m_device->CreateVertexShader(
-        program->vsBytecode.data(), program->vsBytecode.size(), nullptr, m_vs.put());
-    if (FAILED(hr)) return hr;
+    if (vsBytes.empty() || psBytes.empty()) {
+        const size_t vsLen = std::size(kEmbeddedRoundlyGlassVsBytecode) - 1u;
+        const size_t psLen = std::size(kEmbeddedRoundlyGlassPsBytecode) - 1u;
+        vsBytes.assign(kEmbeddedRoundlyGlassVsBytecode, kEmbeddedRoundlyGlassVsBytecode + vsLen);
+        psBytes.assign(kEmbeddedRoundlyGlassPsBytecode, kEmbeddedRoundlyGlassPsBytecode + psLen);
+        fromFile = false;
+        shaderSource = L"<embedded>";
+    }
 
-    hr = m_device->CreatePixelShader(
-        program->psBytecode.data(), program->psBytecode.size(), nullptr, m_ps.put());
-    return hr;
+    auto cache = acquire_device_shader_cache(m_device.get(), vsBytes, psBytes);
+    if (!cache) {
+        return E_FAIL;
+    }
+    if (m_deviceShaderCache) {
+        release_device_shader_cache(m_deviceShaderCache);
+    }
+    m_deviceShaderCache = std::move(cache);
+    m_vs = m_deviceShaderCache->vs;
+    m_ps = m_deviceShaderCache->ps;
+    m_sampler = m_deviceShaderCache->sampler;
+    m_shaderFromFile = fromFile;
+    m_shaderSource = std::move(shaderSource);
+    return S_OK;
 }
 
 HRESULT GlassRenderer::CreatePipelineResources() {
@@ -479,18 +545,6 @@ HRESULT GlassRenderer::CreatePipelineResources() {
     srvd.Buffer.FirstElement = 0;
     srvd.Buffer.NumElements = kMaxShapes;
     hr = m_device->CreateShaderResourceView(m_shapeBuffer.get(), &srvd, m_shapeSrv.put());
-    if (FAILED(hr)) return hr;
-
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.MaxAnisotropy = 1;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MinLOD = 0.0f;
-    sd.MaxLOD = D3D11_FLOAT32_MAX;
-    hr = m_device->CreateSamplerState(&sd, m_sampler.put());
     if (FAILED(hr)) return hr;
 
     for (uint32_t i = 0; i < kQuerySlots; ++i) {
@@ -585,6 +639,7 @@ HRESULT GlassRenderer::InitializeComposition(uint32_t widthPx, uint32_t heightPx
     if (FAILED(hr)) return hr;
 
     SetConfigForPreview(make_default_config());
+    mark_surface_counted();
     return S_OK;
 }
 
@@ -636,7 +691,14 @@ HRESULT GlassRenderer::InitializeForSurfaceHandle(
     hr = CreateRenderTargetViewFromSwapChain();
     if (FAILED(hr)) return hr;
 
-    return LoadSyntheticBackdrop();
+    hr = LoadSyntheticBackdrop();
+    if (FAILED(hr)) return hr;
+    mark_surface_counted();
+    if (!m_statsPipelineCounted) {
+        stats_add_pipelines(1);
+        m_statsPipelineCounted = true;
+    }
+    return S_OK;
 }
 
 HRESULT GlassRenderer::InitializeWithSharedDevice(
@@ -712,7 +774,14 @@ HRESULT GlassRenderer::InitializeWithSharedDevice(
     hr = CreateRenderTargetViewFromSwapChain();
     if (FAILED(hr)) return hr;
 
-    return LoadSyntheticBackdrop();
+    hr = LoadSyntheticBackdrop();
+    if (FAILED(hr)) return hr;
+    mark_surface_counted();
+    if (!m_statsPipelineCounted) {
+        stats_add_pipelines(1);
+        m_statsPipelineCounted = true;
+    }
+    return S_OK;
 }
 
 HRESULT GlassRenderer::InitializeOffscreenWithSharedDevice(
@@ -758,7 +827,14 @@ HRESULT GlassRenderer::InitializeOffscreenWithSharedDevice(
     hr = CreateOffscreenTarget(widthPx, heightPx);
     if (FAILED(hr)) return hr;
 
-    return LoadSyntheticBackdrop();
+    hr = LoadSyntheticBackdrop();
+    if (FAILED(hr)) return hr;
+    mark_surface_counted();
+    if (!m_statsPipelineCounted) {
+        stats_add_pipelines(1);
+        m_statsPipelineCounted = true;
+    }
+    return S_OK;
 }
 
 HRESULT GlassRenderer::InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader) {
@@ -775,7 +851,10 @@ HRESULT GlassRenderer::InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, 
     hr = CreateOffscreenTarget(widthPx, heightPx);
     if (FAILED(hr)) return hr;
 
-    return LoadSyntheticBackdrop();
+    hr = LoadSyntheticBackdrop();
+    if (FAILED(hr)) return hr;
+    mark_surface_counted();
+    return S_OK;
 }
 
 RenderTier GlassRenderer::EvaluateAutoTierPolicy(const AutoTierInput& in) noexcept {
@@ -882,6 +961,45 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     return S_OK;
 }
 
+void GlassRenderer::mark_surface_counted() noexcept {
+    if (!m_statsSurfaceCounted) {
+        stats_add_surfaces(1);
+        m_statsSurfaceCounted = true;
+    }
+}
+
+void GlassRenderer::mark_backdrop_counted(bool active) noexcept {
+    if (active && !m_statsBackdropCounted) {
+        stats_add_backdrops(1);
+        m_statsBackdropCounted = true;
+    } else if (!active && m_statsBackdropCounted) {
+        stats_add_backdrops(-1);
+        m_statsBackdropCounted = false;
+    }
+}
+
+void GlassRenderer::release_tracked_stats() noexcept {
+    if (m_statsPipelineCounted) {
+        stats_add_pipelines(-1);
+        m_statsPipelineCounted = false;
+    }
+    if (m_statsSurfaceCounted) {
+        stats_add_surfaces(-1);
+        m_statsSurfaceCounted = false;
+    }
+    mark_backdrop_counted(false);
+}
+
+uint32_t GlassRenderer::GetDeviceShaderCacheEntries() noexcept {
+    std::lock_guard<std::mutex> lock(g_deviceCacheMutex);
+    return static_cast<uint32_t>(g_deviceShaderCaches.size());
+}
+
+GpuResourceStats GlassRenderer::QueryGpuResourceStats() noexcept {
+    std::lock_guard<std::mutex> lock(g_gpuStatsMutex);
+    return g_gpuStats;
+}
+
 bool GlassRenderer::IsDeviceLostHr(HRESULT hr) noexcept {
     return hr == DXGI_ERROR_DEVICE_REMOVED ||
            hr == DXGI_ERROR_DEVICE_RESET ||
@@ -900,6 +1018,12 @@ void GlassRenderer::Shutdown() {
         m_context->ClearState();
         m_context->Flush();
     }
+    release_tracked_stats();
+    if (m_deviceShaderCache) {
+        release_device_shader_cache(m_deviceShaderCache);
+        m_deviceShaderCache.reset();
+    }
+    m_idleGpuReleased = false;
     for (auto& q : m_queries) {
         q.disjoint = nullptr;
         q.start = nullptr;
@@ -946,6 +1070,7 @@ void GlassRenderer::Shutdown() {
     m_hasValidGpuMs = false;
     m_deviceLost = false;
     m_deviceRemovedReason = S_OK;
+    m_idleGpuReleased = false;
 }
 
 HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
@@ -1049,14 +1174,24 @@ void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
     };
 
     if (shapes && clamped > 0) {
-        // Stable-sort by groupId so contiguous runs in HLSL evalSceneSdf smooth-min accurately per island group
-        std::vector<uint32_t> indices(clamped);
-        for (uint32_t i = 0; i < clamped; ++i) indices[i] = i;
-        std::stable_sort(indices.begin(), indices.end(), [&](uint32_t a, uint32_t b) {
-            return shapes[a].groupId < shapes[b].groupId;
-        });
+        // Stable-sort by groupId so contiguous runs in HLSL evalSceneSdf smooth-min accurately per island group.
+        // Fixed stack buffer avoids per-frame heap allocation; skip sort when already ordered (common case).
+        uint32_t indices[kMaxShapes]{};
+        bool alreadyOrdered = true;
+        for (uint32_t i = 0; i < clamped; ++i) {
+            indices[i] = i;
+            if (i > 0 && shapes[i].groupId < shapes[i - 1u].groupId) {
+                alreadyOrdered = false;
+            }
+        }
+        if (!alreadyOrdered) {
+            std::stable_sort(indices, indices + clamped, [&](uint32_t a, uint32_t b) {
+                return shapes[a].groupId < shapes[b].groupId;
+            });
+        }
 
-        for (uint32_t idx : indices) {
+        for (uint32_t i = 0; i < clamped; ++i) {
+            const uint32_t idx = indices[i];
             const RoundlyShapeRect& s = shapes[idx];
             const float fullW = std::max(s.w, 1.0f);
             const float fullH = std::max(s.h, 1.0f);
@@ -1460,6 +1595,8 @@ HRESULT GlassRenderer::LoadSyntheticBackdrop() {
     m_micaUvRect = m_wallpaper.monitorBackdropUv;
     m_backdropBgColor = m_wallpaper.backgroundColor;
     m_backdropTiled = false;
+    m_idleGpuReleased = false;
+    mark_backdrop_counted(m_wallpaper.srv != nullptr || m_wallpaper.micaSrv != nullptr);
     RecomputeLocalAppearance();
     return S_OK;
 }
@@ -1479,9 +1616,11 @@ void GlassRenderer::RefreshPreviewUvRect() noexcept {
 
 void GlassRenderer::SetBakedWallpaper(BakedWallpaper&& wp, TaskbarEdge edge) noexcept {
     m_wallpaper = std::move(wp);
+    m_idleGpuReleased = false;
     m_activeBackdropSrv = m_wallpaper.srv;
     m_activeBlurredSrv = m_wallpaper.blurredSrv;
     m_activeMicaSrv = m_wallpaper.micaSrv;
+    mark_backdrop_counted(m_wallpaper.srv != nullptr || m_wallpaper.micaSrv != nullptr);
     m_backdropUvRect = WallpaperBaker::ComputeStripUvRect(m_wallpaper, edge, m_width, m_height);
     if ((m_hasPreviewConfig || m_mode == RenderTargetMode::CompositionSwapChain) &&
         m_wallpaper.isPreCroppedStrip &&
@@ -1508,6 +1647,8 @@ void GlassRenderer::SetCustomBackdrop(
     m_activeBackdropSrv.copy_from(srv);
     m_activeBlurredSrv.copy_from(blurredSrv);
     m_activeMicaSrv.copy_from(micaSrv);
+    m_idleGpuReleased = false;
+    mark_backdrop_counted(srv != nullptr || blurredSrv != nullptr || micaSrv != nullptr);
     m_backdropUvRect = uvRect;
     m_micaUvRect = micaUvRect;
     m_backdropBgColor = bgColor;
@@ -1515,6 +1656,33 @@ void GlassRenderer::SetCustomBackdrop(
     if (!m_hasDaemonAppearance) {
         RecomputeLocalAppearance();
     }
+}
+
+void GlassRenderer::ReleaseIdleGpuResources() noexcept {
+    const bool hadBackdrop =
+        m_statsBackdropCounted ||
+        m_activeBackdropSrv != nullptr || m_activeBlurredSrv != nullptr || m_activeMicaSrv != nullptr ||
+        m_prevBackdropSrv != nullptr || m_prevBlurredSrv != nullptr || m_prevMicaSrv != nullptr ||
+        m_wallpaper.srv != nullptr || m_wallpaper.micaSrv != nullptr;
+    m_prevBackdropSrv = nullptr;
+    m_prevBlurredSrv = nullptr;
+    m_prevMicaSrv = nullptr;
+    m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_prevBackdropTiled = false;
+    m_crossfadeAlpha = 1.0f;
+    m_activeMicaSrv = nullptr;
+    m_activeBlurredSrv = nullptr;
+    m_activeBackdropSrv = nullptr;
+    m_micaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_wallpaper = {};
+    m_customOverride = false;
+    if (hadBackdrop) {
+        mark_backdrop_counted(false);
+    }
+    m_idleGpuReleased = true;
+    stats_add_idle_release();
+    RecomputeLocalAppearance();
 }
 
 void GlassRenderer::SetCrossfadeBackdrop(

@@ -2185,6 +2185,439 @@ bool test_phase3_t2_and_preview_gates() {
     return true;
 }
 
+// ============================================================================
+// Test 9 (v1.2 B): Async wallpaper prep, ROI/overview/block fallback, scratch
+// budget, lightweight path, topology reconcile, device cache, idle release,
+// precompiled shader (no D3DCompiler in Release), worker Ping during decode.
+// ============================================================================
+bool write_gradient_bmp24(const std::wstring& path, uint32_t w, uint32_t h) {
+    const uint32_t rowStride = ((w * 3u + 3u) / 4u) * 4u;
+    const uint32_t pixelBytes = rowStride * h;
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + pixelBytes;
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h);
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = pixelBytes;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(f, &bfh, sizeof(bfh), &written, nullptr) &&
+              WriteFile(f, &bih, sizeof(bih), &written, nullptr);
+    std::vector<uint8_t> row(rowStride, 0u);
+    for (uint32_t imgY = 0; imgY < h && ok; ++imgY) {
+        const uint32_t y = h - 1u - imgY;
+        const uint8_t g = static_cast<uint8_t>((y * 255u) / std::max(1u, h - 1u));
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t r = static_cast<uint8_t>((x * 255u) / std::max(1u, w - 1u));
+            row[x * 3 + 0] = 64u;
+            row[x * 3 + 1] = g;
+            row[x * 3 + 2] = r;
+        }
+        ok = WriteFile(f, row.data(), rowStride, &written, nullptr) && written == rowStride;
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+bool test_v12_wallpaper_memory() {
+    using namespace roundly::render;
+    const char* kName = "V12WallpaperMemory";
+
+    // 1. Prep queue: latest per key, other keys preserved, stale/canceled rejected, topology epoch.
+    {
+        WallpaperPrepQueue q;
+        WallpaperJobSnapshot a{};
+        a.monitorKey = 100; a.topologyEpoch = 1; a.wallpaperGeneration = 2; a.filePath = L"a";
+        WallpaperJobSnapshot b = a; b.monitorKey = 200; b.filePath = L"b";
+        WallpaperJobSnapshot a2 = a; a2.filePath = L"a2";
+        q.Request(a);
+        q.Request(b);
+        q.Request(a2); // replaces pending a, keeps b
+        CHECK(kName, q.PendingKeys().size() == 2u, "Queue must keep latest per key and preserve other monitors");
+        WallpaperJobSnapshot popped{};
+        CHECK(kName, q.PopNext(popped) && popped.monitorKey == 200 && popped.filePath == L"b",
+            "Queue must pop oldest pending monitor request");
+        CHECK(kName, q.PendingKeys().size() == 1u && q.PendingKeys()[0] == 100u, "Latest request for monitor 100 preserved");
+        // New request for active key cancels active decode.
+        WallpaperJobSnapshot b2 = b; b2.filePath = L"b2";
+        q.Request(b2);
+        CpuBakedBackdrop cpu{};
+        cpu.valid = true;
+        CHECK(kName, !q.Complete(popped, S_OK, std::move(cpu)), "Canceled active job must be rejected on Complete");
+        CHECK(kName, q.ReadyCount() == 0u, "Canceled job must not become ready");
+        WallpaperJobSnapshot next{};
+        CHECK(kName, q.PopNext(next) && next.monitorKey == 100 && next.filePath == L"a2",
+            "PopNext after cancel must return latest snapshot for monitor 100");
+        // Complete active valid job.
+        CpuBakedBackdrop okCpu{};
+        okCpu.valid = true;
+        CHECK(kName, q.Complete(next, S_OK, std::move(okCpu)), "Active valid job must complete");
+        WallpaperJobSnapshot readyJob{};
+        HRESULT readyHr = E_FAIL;
+        CpuBakedBackdrop readyCpu{};
+        CHECK(kName, q.TakeReady(next.monitorKey, readyJob, readyHr, readyCpu) && readyHr == S_OK && readyCpu.valid,
+            "Ready result must be retrievable");
+        // Cancel pending b2 and test topology invalidation.
+        q.CancelAll();
+        WallpaperJobSnapshot oldEpoch{};
+        oldEpoch.monitorKey = 300; oldEpoch.topologyEpoch = 1; oldEpoch.filePath = L"old";
+        q.Request(oldEpoch);
+        q.InvalidateTopology(2);
+        CHECK(kName, !q.HasPending(), "Topology invalidation must drop old-epoch pending jobs");
+        WallpaperJobSnapshot newEpoch = oldEpoch; newEpoch.topologyEpoch = 2; newEpoch.monitorKey = 301;
+        q.Request(newEpoch);
+        CHECK(kName, q.HasPending() && q.CurrentTopologyEpoch() == 2u, "New epoch jobs accepted after invalidation");
+        q.CancelAll();
+    }
+
+    // 2. Crossfade smoothstep + idle release decision + topology reconcile 20 cycles.
+    {
+        CHECK(kName, WallpaperBaker::ComputeCrossfadeAlpha(0, 300) == 0.0f, "Crossfade alpha at 0ms must be 0");
+        CHECK(kName, near_eq(WallpaperBaker::ComputeCrossfadeAlpha(150, 300), 0.5f), "Crossfade alpha at mid must be 0.5");
+        CHECK(kName, WallpaperBaker::ComputeCrossfadeAlpha(300, 300) == 1.0f, "Crossfade alpha at end must be 1");
+        CHECK(kName, !WallpaperBaker::ShouldReleaseIdleGpu(true, false, false, 19999, 20000), "Idle release before threshold");
+        CHECK(kName, WallpaperBaker::ShouldReleaseIdleGpu(true, false, false, 20000, 20000), "Idle release at threshold");
+        CHECK(kName, !WallpaperBaker::ShouldReleaseIdleGpu(false, false, false, 60000, 20000), "No idle release in T2");
+        CHECK(kName, !WallpaperBaker::ShouldReleaseIdleGpu(true, true, false, 60000, 20000), "No idle release during crossfade");
+        CHECK(kName, !WallpaperBaker::ShouldReleaseIdleGpu(true, false, true, 60000, 20000), "No idle release with pending prep");
+
+        // 20 connect/rotate cycles: active key set follows enumerated keys, stale entries detected and
+        // primary reassigned; final active count equals enumerated count (no growth).
+        uint32_t primary = 1000u;
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            const uint32_t keyA = 2000u + static_cast<uint32_t>(cycle * 10u);
+            const uint32_t keyB = keyA + 5u;
+            std::vector<uint32_t> enumerated{ keyA, keyB };
+            std::vector<uint32_t> pipelines{ primary, keyA, keyB };
+            const auto rec = WallpaperBaker::ReconcileMonitorTopology(pipelines, enumerated, primary);
+            CHECK(kName, rec.staleKeys.size() == 1u && rec.staleKeys[0] == primary,
+                "Topology reconcile must flag removed monitor as stale");
+            CHECK(kName, rec.activeKeys.size() == 2u, "Topology reconcile must keep enumerated pipelines");
+            if (std::find(enumerated.begin(), enumerated.end(), primary) == enumerated.end()) {
+                CHECK(kName, rec.primaryReassigned && rec.primaryKey == keyA,
+                    "Stale primary must be reassigned to first enumerated key");
+            }
+            primary = rec.primaryKey;
+            // Next enumeration confirms detach and removes stale key.
+            const auto rec2 = WallpaperBaker::ReconcileMonitorTopology(rec.activeKeys, enumerated, primary);
+            CHECK(kName, rec2.staleKeys.empty() && rec2.activeKeys.size() == enumerated.size(),
+                "After stale removal active keys must equal enumerated keys");
+        }
+    }
+
+    // 3. ROI decode + overview + stage timings + block fallback + lightweight path + budget.
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tempDir);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring sfx = std::to_wstring(GetCurrentProcessId());
+        const std::wstring smallBmp = std::wstring(tempDir) + L"roundly_v12_small_" + sfx + L".bmp";
+        const std::wstring largeBmp = std::wstring(tempDir) + L"roundly_v12_large_" + sfx + L".bmp";
+        struct Cleanup {
+            std::wstring a, b;
+            ~Cleanup() { DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); }
+        } cleanup{ smallBmp, largeBmp };
+
+        CHECK(kName, write_solid_bmp24(smallBmp, 640u, 360u, 180u, 90u, 40u), "write small BMP failed");
+        CHECK(kName, write_gradient_bmp24(largeBmp, 2600u, 1700u), "write large gradient BMP failed");
+
+        // Budget helpers
+        CHECK(kName, SUCCEEDED(WallpaperBaker::ValidateScratchBudget(WallpaperBaker::kScratchBudgetBytes)),
+            "Budget equal to limit must pass");
+        CHECK(kName, WallpaperBaker::ValidateScratchBudget(WallpaperBaker::kScratchBudgetBytes + 1ULL) == E_OUTOFMEMORY,
+            "Budget above limit must fail with E_OUTOFMEMORY");
+        const uint64_t est8kFull = WallpaperBaker::EstimateDecodeScratchBytes(7680u, 4320u, 0u, 0u, 512u, 288u, 7680u, 96u, 128u, 72u);
+        CHECK(kName, WallpaperBaker::ValidateScratchBudget(est8kFull) == E_OUTOFMEMORY,
+            "Unbounded 8K full-image estimate must exceed scratch budget");
+        const uint64_t est8kRoi = WallpaperBaker::EstimateDecodeScratchBytes(7680u, 4320u, 512u, 200u, 512u, 288u, 96u, 1440u, 72u, 128u);
+        CHECK(kName, SUCCEEDED(WallpaperBaker::ValidateScratchBudget(est8kRoi)),
+            "8K ROI estimate must fit scratch budget");
+
+        const RECT smallMon{ 0, 0, 640, 360 };
+        const RECT largeMon{ 0, 0, 2600, 1700 };
+
+        // Full decode small image (non-ROI) with timings.
+        CpuBakedBackdrop smallCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         smallBmp, DWPOS_FILL, RGB(18, 22, 30), smallMon,
+                         roundly::TaskbarEdge::Bottom, 640u, 48u, 48u, smallCpu)),
+            "Small full decode failed");
+        CHECK(kName, smallCpu.valid && !smallCpu.lightweight && !smallCpu.timings.usedRoiDecode &&
+                     smallCpu.timings.usedOverview && !smallCpu.timings.usedBlockFallback,
+            "Small decode flags mismatch");
+        CHECK(kName, smallCpu.timings.scratchBytes <= WallpaperBaker::kScratchBudgetBytes &&
+                     smallCpu.timings.decodeMs >= 0.0 && smallCpu.timings.resizeMs >= 0.0 &&
+                     smallCpu.timings.analysisMs >= 0.0 && smallCpu.timings.blurMs >= 0.0,
+            "Stage timings must be populated and non-negative");
+        CHECK(kName, !smallCpu.sharpPixels.empty() && !smallCpu.micaPixels.empty() && smallCpu.texWidth == 640u && smallCpu.texHeight == 96u,
+            "Small decode dimensions/pixels mismatch");
+
+        // Large image: ROI path bounded, overview used.
+        CpuBakedBackdrop largeCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         largeBmp, DWPOS_FILL, RGB(18, 22, 30), largeMon,
+                         roundly::TaskbarEdge::Bottom, 2600u, 48u, 48u, largeCpu)),
+            "Large ROI decode failed");
+        CHECK(kName, largeCpu.valid && largeCpu.timings.usedRoiDecode && largeCpu.timings.usedOverview &&
+                     !largeCpu.timings.usedBlockFallback,
+            "Large image must use ROI decode + overview");
+        CHECK(kName, largeCpu.timings.scratchBytes <= WallpaperBaker::kScratchBudgetBytes,
+            "Large ROI scratch estimate exceeds budget");
+        CHECK(kName, largeCpu.sharpPixels.size() == static_cast<size_t>(largeCpu.texWidth) * largeCpu.texHeight,
+            "Large ROI strip pixel count mismatch");
+        // Bottom-left pixel should reflect left/bottom gradient (R low, G low-ish, B=64).
+        const uint32_t bl = largeCpu.sharpPixels[static_cast<size_t>(largeCpu.texHeight - 2u) * largeCpu.texWidth + 2u];
+        const uint8_t blR = static_cast<uint8_t>((bl >> 16) & 0xFFu);
+        const uint8_t blG = static_cast<uint8_t>((bl >> 8) & 0xFFu);
+        const uint8_t blB = static_cast<uint8_t>(bl & 0xFFu);
+        CHECK(kName, blB >= 56u && blB <= 72u && blR < 40u && blG > 200u,
+            "Large ROI sampled pixel does not match gradient source");
+        CHECK(kName, largeCpu.micaWidth >= 8u && largeCpu.micaHeight == 72u &&
+                     static_cast<uint64_t>(largeCpu.micaWidth) * largeCpu.micaHeight * 4ULL <= 36864ULL,
+            "Large image Mica dims mismatch");
+
+        // Scaler failure -> bounded row-block fallback (small full and large ROI paths).
+        WallpaperBaker::SetForceWicScalerFailureForTests(true);
+        CpuBakedBackdrop blockSmall{};
+        HRESULT hrBlockSmall = WallpaperBaker::DecodeStripFromImageFileCpu(
+            smallBmp, DWPOS_FILL, RGB(18, 22, 30), smallMon,
+            roundly::TaskbarEdge::Bottom, 640u, 48u, 48u, blockSmall);
+        CpuBakedBackdrop blockLarge{};
+        HRESULT hrBlockLarge = WallpaperBaker::DecodeStripFromImageFileCpu(
+            largeBmp, DWPOS_FILL, RGB(18, 22, 30), largeMon,
+            roundly::TaskbarEdge::Bottom, 2600u, 48u, 48u, blockLarge);
+        WallpaperBaker::SetForceWicScalerFailureForTests(false);
+        CHECK(kName, SUCCEEDED(hrBlockSmall) && blockSmall.valid && blockSmall.timings.usedBlockFallback,
+            "Scaler failure must fall back to row-block copy on small image");
+        CHECK(kName, SUCCEEDED(hrBlockLarge) && blockLarge.valid && blockLarge.timings.usedBlockFallback &&
+                     blockLarge.timings.usedRoiDecode && blockLarge.timings.scratchBytes <= WallpaperBaker::kScratchBudgetBytes,
+            "Scaler failure must fall back to row-block copy on large ROI image within budget");
+        CHECK(kName, blockSmall.sharpPixels.size() == smallCpu.sharpPixels.size() && !blockSmall.micaPixels.empty(),
+            "Block fallback output dimensions mismatch");
+
+        // Lightweight T0/T1 path: analysis + Mica only, no sharp strip.
+        CpuBakedBackdrop lightCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         smallBmp, DWPOS_FILL, RGB(18, 22, 30), smallMon,
+                         roundly::TaskbarEdge::Bottom, 640u, 48u, 48u, lightCpu, nullptr, true)),
+            "Lightweight decode failed");
+        CHECK(kName, lightCpu.valid && lightCpu.lightweight && lightCpu.sharpPixels.empty() &&
+                     !lightCpu.micaPixels.empty() && (lightCpu.analysis.flags & roundly::kAnalysisValid) != 0u,
+            "Lightweight decode must keep analysis + Mica and skip sharp strip");
+        CHECK(kName, lightCpu.timings.usedOverview && lightCpu.timings.scratchBytes <= WallpaperBaker::kScratchBudgetBytes,
+            "Lightweight decode must use overview within budget");
+
+        // Artificially delayed decode is interruptible via cancel flag.
+        std::atomic<bool> cancelFlag{ true };
+        CpuBakedBackdrop canceledCpu{};
+        const ULONGLONG tCancel0 = GetTickCount64();
+        HRESULT hrCancel = WallpaperBaker::DecodeStripFromImageFileCpu(
+            smallBmp, DWPOS_FILL, RGB(18, 22, 30), smallMon,
+            roundly::TaskbarEdge::Bottom, 640u, 48u, 48u, canceledCpu, &cancelFlag, false, 450u);
+        const ULONGLONG cancelMs = GetTickCount64() - tCancel0;
+        CHECK(kName, hrCancel == E_ABORT && cancelMs < 150u,
+            "Canceled delayed decode must abort promptly");
+
+        // Upload lightweight and full backdrops on GPU.
+        GlassRenderer renderer;
+        CHECK(kName, SUCCEEDED(renderer.InitializeOffscreen(640u, 96u, false)), "V12 renderer init failed");
+        BakedWallpaper lightWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::UploadCpuBackdropToGpu(renderer.Device(), lightCpu, lightWp)),
+            "Lightweight upload failed");
+        CHECK(kName, lightWp.isLightweight && lightWp.srv == nullptr && lightWp.micaSrv != nullptr && lightWp.vramBytes == 0u,
+            "Lightweight upload must create only Mica SRV");
+        BakedWallpaper fullWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::UploadCpuBackdropToGpu(renderer.Device(), smallCpu, fullWp)),
+            "Full upload failed");
+        CHECK(kName, !fullWp.isLightweight && fullWp.srv != nullptr && fullWp.blurredSrv != nullptr && fullWp.micaSrv != nullptr,
+            "Full upload must create sharp/blur/mica SRVs");
+
+        // Idle release: releases wallpaper SRVs, keeps pipeline renderable after re-apply.
+        renderer.SetBakedWallpaper(std::move(fullWp), roundly::TaskbarEdge::Bottom);
+        CHECK(kName, renderer.CurrentWallpaper().srv != nullptr, "Wallpaper not applied");
+        renderer.ReleaseIdleGpuResources();
+        CHECK(kName, renderer.IdleGpuReleased() && renderer.CurrentWallpaper().srv == nullptr &&
+                     renderer.CurrentWallpaper().micaSrv == nullptr,
+            "Idle GPU release must drop wallpaper textures/SRVs");
+        CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "Render after idle release failed");
+        BakedWallpaper restoreWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::UploadCpuBackdropToGpu(renderer.Device(), smallCpu, restoreWp)),
+            "Restore upload after idle release failed");
+        renderer.SetBakedWallpaper(std::move(restoreWp), roundly::TaskbarEdge::Bottom);
+        CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)) && !renderer.IdleGpuReleased(),
+            "Render after wallpaper restore failed");
+        renderer.Shutdown();
+    }
+
+    // 4. Device-scoped shader/sampler cache + 20 create/destroy cycles resource counters.
+    {
+        const GpuResourceStats baseline = GlassRenderer::QueryGpuResourceStats();
+        const uint32_t cacheBefore = GlassRenderer::GetDeviceShaderCacheEntries();
+        GlassRenderer owner;
+        CHECK(kName, SUCCEEDED(owner.InitializeOffscreen(320u, 48u, false)), "Owner init failed");
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBefore + 1u, "Device shader cache entry not created");
+        GlassRenderer sibling;
+        CHECK(kName, SUCCEEDED(sibling.InitializeOffscreenWithSharedDevice(
+                         nullptr, owner.Device(), owner.Context(), owner.AdapterName(), 320u, 48u, false)),
+            "Sibling shared device init failed");
+        CHECK(kName, sibling.VertexShaderPtr() == owner.VertexShaderPtr() &&
+                     sibling.PixelShaderPtr() == owner.PixelShaderPtr() &&
+                     sibling.SamplerPtr() == owner.SamplerPtr(),
+            "Immutable shaders/sampler must be shared per device");
+        sibling.Shutdown();
+        CHECK(kName, SUCCEEDED(owner.RenderFrame(nullptr, false)), "Owner render after sibling shutdown failed");
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBefore + 1u,
+            "Cache entry must persist while one renderer owns device");
+        owner.Shutdown();
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBefore,
+            "Device shader cache entry must be erased after last renderer shutdown");
+
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            GlassRenderer r;
+            CHECK(kName, SUCCEEDED(r.InitializeOffscreen(320u, 48u, false)), "Cycle init failed");
+            BakedWallpaper wp{};
+            CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(40, 80, 160), 320u, 48u, wp)),
+                "Cycle solid backdrop failed");
+            r.SetBakedWallpaper(std::move(wp), roundly::TaskbarEdge::Bottom);
+            CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Cycle render failed");
+            r.ReleaseIdleGpuResources();
+            r.Shutdown();
+        }
+        const GpuResourceStats after = GlassRenderer::QueryGpuResourceStats();
+        CHECK(kName, after.pipelines == baseline.pipelines && after.surfaces == baseline.surfaces &&
+                     after.backdrops == baseline.backdrops,
+            "20 create/destroy cycles must return pipeline/surface/backdrop counters to baseline");
+        CHECK(kName, after.idleReleases == baseline.idleReleases + 20u,
+            "Idle release counter must increment per release");
+    }
+
+    // 5. Release binaries must not import D3DCompiler (precompiled VS/PS bytecode).
+    {
+        auto file_contains_ci = [](const std::wstring& path, const char* needle) -> bool {
+            std::ifstream ifs(path, std::ios::binary);
+            if (!ifs) return false;
+            std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            std::string lower(data.size(), '\0');
+            for (size_t i = 0; i < data.size(); ++i) {
+                char c = data[i];
+                lower[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            }
+            return lower.find(needle) != std::string::npos;
+        };
+        const std::wstring exePath = ROUNDLY_RENDER_EXE_PATH;
+        const std::wstring corePath = exePath.substr(0, exePath.find_last_of(L"\\/")) + L"\\roundly_render_core.dll";
+        if (GetFileAttributesW(exePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CHECK(kName, !file_contains_ci(exePath, "d3dcompiler"),
+                "Release roundly_render.exe must not import/load d3dcompiler");
+        }
+        if (GetFileAttributesW(corePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CHECK(kName, !file_contains_ci(corePath, "d3dcompiler"),
+                "Release roundly_render_core.dll must not import/load d3dcompiler");
+        }
+    }
+
+    // 6. Isolated worker: async decode with 450 ms artificial delay; Ping answered before decode ends,
+    //    analysis generation advances only after decode completes.
+    if (GetFileAttributesW(ROUNDLY_RENDER_EXE_PATH) != INVALID_FILE_ATTRIBUTES) {
+        const std::wstring isoPipe =
+            L"\\\\.\\pipe\\RoundlyRenderV12Test_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        std::wstring cmdLine = std::wstring(L"\"") + ROUNDLY_RENDER_EXE_PATH + L"\" --pipe \"" + isoPipe +
+            L"\" --tier t2 --monitor 0 --width 1200 --height 48 --decode-delay-ms 450";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back(L'\0');
+        CHECK(kName, CreateProcessW(ROUNDLY_RENDER_EXE_PATH, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != FALSE,
+            "Failed to launch isolated worker for delay test");
+        HANDLE hPipe = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 1200; ++attempt) {
+            if (WaitNamedPipeW(isoPipe.c_str(), 25)) {
+                hPipe = CreateFileW(isoPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (hPipe != INVALID_HANDLE_VALUE) break;
+            }
+            if (WaitForSingleObject(pi.hProcess, 25) == WAIT_OBJECT_0) break;
+        }
+        CHECK(kName, hPipe != INVALID_HANDLE_VALUE, "Delay-test worker pipe not connected");
+        bool workerOk = true;
+        roundly::RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        // Initial Ping + LayoutUpdate (size change triggers async prep job).
+        workerOk = workerOk &&
+            roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::Ping, nullptr, 0) &&
+            roundly::ipc_recv_message(hPipe, hdr, payload) &&
+            hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+        roundly::RoundlyLayoutFrame frame{};
+        frame.protocolVersion = roundly::kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(roundly::TaskbarEdge::Bottom);
+        frame.dpi = 96;
+        frame.widthPx = 1200;
+        frame.heightPx = 96;
+        frame.shapeCount = 1;
+        frame.shapes[0] = { 200.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1, 1 };
+        const ULONGLONG tTrigger = GetTickCount64();
+        workerOk = workerOk &&
+            roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(frame)) &&
+            roundly::ipc_recv_message(hPipe, hdr, payload) &&
+            hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+        // Ping immediately after scheduling decode; must return well before 450 ms decode delay.
+        const ULONGLONG tPing0 = GetTickCount64();
+        workerOk = workerOk &&
+            roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::Ping, nullptr, 0) &&
+            roundly::ipc_recv_message(hPipe, hdr, payload) &&
+            hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+        const ULONGLONG pingMs = GetTickCount64() - tPing0;
+        CHECK(kName, workerOk, "Worker Ping/LayoutUpdate during delayed decode failed");
+        CHECK(kName, pingMs < 250u, "Ping must be answered before 450 ms decode completes");
+
+        uint64_t maxGeneration = 0;
+        ULONGLONG tGen2 = 0;
+        for (int poll = 0; poll < 100; ++poll) {
+            roundly::RoundlyMonitorQueryPayload mq{};
+            mq.version = roundly::kAppearancePayloadVersion;
+            mq.sizeBytes = sizeof(mq);
+            mq.monitorKey = 0u;
+            if (!roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::GetWallpaperAnalysis, &mq, sizeof(mq)) ||
+                !roundly::ipc_recv_message(hPipe, hdr, payload) ||
+                hdr.type != static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack) ||
+                payload.size() != sizeof(roundly::RoundlyWallpaperAnalysisPayload)) {
+                workerOk = false;
+                break;
+            }
+            roundly::RoundlyWallpaperAnalysisPayload ar{};
+            std::memcpy(&ar, payload.data(), sizeof(ar));
+            maxGeneration = std::max<uint64_t>(maxGeneration, ar.generation);
+            if (ar.generation >= 2u) {
+                tGen2 = GetTickCount64();
+                break;
+            }
+            Sleep(40);
+        }
+        CHECK(kName, workerOk, "Worker analysis poll failed");
+        CHECK(kName, maxGeneration >= 2u, "Worker analysis generation did not advance after delayed decode");
+        const ULONGLONG decodeElapsed = tGen2 - tTrigger;
+        std::printf("[INFO] %s: worker delay pingMs=%llu decodeElapsedMs=%llu gen=%llu\n",
+            kName, static_cast<unsigned long long>(pingMs), static_cast<unsigned long long>(decodeElapsed),
+            static_cast<unsigned long long>(maxGeneration));
+        CHECK(kName, decodeElapsed >= 400u, "Analysis generation advanced before 450 ms decode delay elapsed");
+        CloseHandle(hPipe);
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    std::printf("[PASS] %s (prep queue, ROI+overview, block fallback, budget, lightweight, topology 20x, device cache, idle release, no D3DCompiler, worker delay/Ping)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2208,6 +2641,7 @@ int main(int argc, char** argv) {
     test_m3_strip_crop_multimonitor_and_crossfade();
     test_m4_auto_tier_and_startup_benchmark();
     test_phase3_t2_and_preview_gates();
+    test_v12_wallpaper_memory();
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");
