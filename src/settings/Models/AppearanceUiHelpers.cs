@@ -54,6 +54,49 @@ public static class LightDirectionPadMath
     }
 }
 
+public static class MaterialDensityMath
+{
+    public static GlassMaterialParams Apply(in GlassMaterialParams material, float opacity)
+    {
+        GlassMaterialParams next = material;
+        next.TintOpacity = float.IsFinite(opacity) ? Math.Clamp(opacity, 0f, 1f) : 0f;
+        return next;
+    }
+}
+
+public static class LiquidFrostCurve
+{
+    private static float EvalQuad(float y0, float yMid, float y1, float t)
+    {
+        float u = 1.0f - t;
+        float ctrl = 2.0f * yMid - 0.5f * (y0 + y1);
+        return u * u * y0 + 2.0f * u * t * ctrl + t * t * y1;
+    }
+
+    public static int EstimatePercent(float blur, float tintOpacity)
+    {
+        float[] targets = [blur, tintOpacity];
+        float[] starts = [1.2f, 0.08f];
+        float[] mids = [4.5f, 0.18f];
+        float[] ends = [10.0f, 0.38f];
+        float bestT = 0.0f;
+        for (int i = 0; i < targets.Length; i++)
+        {
+            if (!float.IsFinite(targets[i])) continue;
+            float lo = 0.0f;
+            float hi = 1.0f;
+            for (int iter = 0; iter < 24; iter++)
+            {
+                float mid = 0.5f * (lo + hi);
+                if (EvalQuad(starts[i], mids[i], ends[i], mid) < targets[i]) lo = mid;
+                else hi = mid;
+            }
+            bestT = Math.Max(bestT, 0.5f * (lo + hi));
+        }
+        return Math.Clamp((int)MathF.Round(bestT * 100.0f), 0, 100);
+    }
+}
+
 /// <summary>
 /// Preserves factory 999 full-stadium/circle radius sentinels instead of clamping them down when unrelated controls change.
 /// </summary>
@@ -430,12 +473,17 @@ public static class AppearanceResolver
         SrgbColorF resTint = baseTint;
         float resTintOpacity = tintOpacity;
 
-        if (customOverride && !adaptiveWallpaperColor)
+        if (customOverride)
         {
-            resTint = new SrgbColorF(Math.Clamp(material.TintR, 0f, 1f), Math.Clamp(material.TintG, 0f, 1f), Math.Clamp(material.TintB, 0f, 1f));
+            if (!adaptiveWallpaperColor)
+            {
+                resTint = new SrgbColorF(Math.Clamp(material.TintR, 0f, 1f), Math.Clamp(material.TintG, 0f, 1f), Math.Clamp(material.TintB, 0f, 1f));
+            }
+            // Adaptive wallpaper selection changes hue, never the user's manual opacity.
             resTintOpacity = Math.Clamp(material.TintOpacity, 0f, 1f);
         }
-        else if (adaptiveWallpaperColor && supportsAdaptive)
+
+        if (adaptiveWallpaperColor && supportsAdaptive)
         {
             if ((analysis.Flags & WallpaperAnalysisFlags.HasHue) != 0u)
             {
@@ -447,11 +495,11 @@ public static class AppearanceResolver
                     ? (Math.Clamp(0.85f * src.C, 0.018f, 0.050f) * conf)
                     : (Math.Min(cMax, 0.65f * src.C) * conf);
                 resTint = GamutMapOklch(new OklchColorF(targetL, c, src.H));
-                if (kind == MaterialKind.Acrylic && systemLight)
+                flags |= AppearanceFlags.TintApplied;
+                if (kind == MaterialKind.Acrylic && systemLight && !customOverride)
                 {
                     resTintOpacity = Math.Max(resTintOpacity, 0.08f);
                 }
-                flags |= AppearanceFlags.TintApplied;
             }
             else
             {
@@ -465,6 +513,35 @@ public static class AppearanceResolver
             luminosityOpacity = 1.0f;
             noiseOpacity = 0.0f;
             flags |= AppearanceFlags.TransparencyOff;
+        }
+
+        if (kind == MaterialKind.LiquidGlassIos26 || kind == MaterialKind.LiquidGlassIos27)
+        {
+            if ((analysis.Flags & WallpaperAnalysisFlags.HasLuma) != 0u)
+            {
+                float p10 = Math.Clamp(analysis.StripLumaP10, 0f, 1f);
+                float p50 = Math.Clamp(analysis.StripLumaP50, 0f, 1f);
+                float p90 = Math.Clamp(analysis.StripLumaP90, 0f, 1f);
+                float lo = Math.Min(p10, Math.Min(p50, p90));
+                float hi = Math.Max(p10, Math.Max(p50, p90));
+                float spread = hi - lo;
+                float brightnessT = Smoothstep01(0.15f, 0.75f, p50);
+                float contrastT = Smoothstep01(0.05f, 0.50f, spread);
+                float reflectionGain = Lerp(1.15f, 0.62f, brightnessT) * (1.0f - 0.10f * contrastT);
+                bool lightBackground = p50 >= 0.55f;
+                bool darkBackground = p50 <= 0.15f;
+
+                strokeOpacity = Math.Clamp(strokeOpacity * reflectionGain, 0f, 1f);
+                if (noiseOpacity <= 0.0005f)
+                {
+                    noiseOpacity = spread > 0.04f && spread < 0.85f && p50 > 0.03f && p50 < 0.97f
+                        ? 1.0f / 255.0f
+                        : 0.0f;
+                }
+                flags |= AppearanceFlags.LumaAdapted;
+                if (lightBackground) flags |= AppearanceFlags.LumaLightBg;
+                if (darkBackground) flags |= AppearanceFlags.LumaDarkBg;
+            }
         }
 
         return new ResolvedMaterialAppearance(
@@ -895,6 +972,16 @@ public static class AppearanceResolver
     }
 
     private static float Lerp(float a, float b, float t) => a + (b - a) * t;
+
+    private static float Smoothstep01(float edge0, float edge1, float value)
+    {
+        if (edge1 <= edge0)
+        {
+            return value >= edge1 ? 1.0f : 0.0f;
+        }
+        float t = Math.Clamp((value - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
 
     private static float NormalizeAngle(float rad)
     {

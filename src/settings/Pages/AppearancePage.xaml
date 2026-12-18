@@ -786,7 +786,7 @@
                                         </StackPanel>
                                         <TextBlock x:Name="RefractionValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </Grid>
-                                    <Slider x:Name="RefractionSlider" Minimum="0" Maximum="40" StepFrequency="0.5" ValueChanged="RefractionSlider_ValueChanged" />
+                                    <Slider x:Name="RefractionSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RefractionSlider_ValueChanged" />
                                 </StackPanel>
 
                                 <StackPanel>
@@ -803,7 +803,7 @@
                                         </StackPanel>
                                         <TextBlock x:Name="EdgeWidthValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </Grid>
-                                    <Slider x:Name="EdgeWidthSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="EdgeWidthSlider_ValueChanged" />
+                                    <Slider x:Name="EdgeWidthSlider" Minimum="8" Maximum="12" StepFrequency="0.1" ValueChanged="EdgeWidthSlider_ValueChanged" />
                                 </StackPanel>
 
                                 <StackPanel>
@@ -820,7 +820,7 @@
                                         </StackPanel>
                                         <TextBlock x:Name="DispersionValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </Grid>
-                                    <Slider x:Name="DispersionSlider" Minimum="0" Maximum="8" StepFrequency="0.1" ValueChanged="DispersionSlider_ValueChanged" />
+                                    <Slider x:Name="DispersionSlider" Minimum="0" Maximum="0.55" StepFrequency="0.01" ValueChanged="DispersionSlider_ValueChanged" />
                                 </StackPanel>
 
                                 <StackPanel>
@@ -885,7 +885,7 @@
                                         <TextBlock x:Name="SpecularSharpnessLabel" x:Uid="MaterialSpecularSharpnessLabel" Grid.Column="0" Text="Specular Sharpness" TextTrimming="CharacterEllipsis" />
                                         <TextBlock x:Name="SpecularSharpnessValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </Grid>
-                                    <Slider x:Name="SpecularSharpnessSlider" Minimum="1" Maximum="64" StepFrequency="1" Value="12" ValueChanged="SpecularSharpnessSlider_ValueChanged" />
+                                    <Slider x:Name="SpecularSharpnessSlider" Minimum="14" Maximum="24" StepFrequency="1" ValueChanged="SpecularSharpnessSlider_ValueChanged" />
                                 </StackPanel>
 
                                 <StackPanel>
@@ -897,7 +897,7 @@
                                         <TextBlock x:Name="FresnelLabel" x:Uid="MaterialFresnelLabel" Grid.Column="0" Text="Fresnel Glow" TextTrimming="CharacterEllipsis" />
                                         <TextBlock x:Name="FresnelValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </Grid>
-                                    <Slider x:Name="FresnelSlider" Minimum="0" Maximum="2" StepFrequency="0.05" ValueChanged="FresnelSlider_ValueChanged" />
+                                    <Slider x:Name="FresnelSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="FresnelSlider_ValueChanged" />
                                 </StackPanel>
                             </StackPanel>
 

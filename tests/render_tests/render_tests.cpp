@@ -282,6 +282,7 @@ bool test_wallpaper_crop_modes() {
 // Test 2: HLSL compilation (file + embedded) and rendering all MaterialKind 0..8
 // ============================================================================
 bool test_shader_and_all_materials() {
+    using namespace roundly;
     const char* kName = "ShaderAndAll9Materials";
     const uint32_t W = 512;
     const uint32_t H = 96;
@@ -617,6 +618,112 @@ bool test_shader_and_all_materials() {
         CHECK(kName, measure_on_backdrop(blackWp,    roundly::MaterialId::MicaAlt, 0u, false, true, yMicaAltB, aTmp), "MicaAlt black failed");
         CHECK(kName, yMicaAltT < yMicaT && yMicaAltB < yMicaB,
             "Dark MicaAlt (lum=0.96, #0A0A0A) must render visibly deeper than Dark Mica on colored and black wallpapers");
+
+        // U04: legacy Fresnel > 1 must clamp exactly like 1 in every optical term.
+        {
+            roundly::RoundlyShapeRect fresnelPill[1] = { { 156.0f, 12.0f, 200.0f, 72.0f, 24.0f, 4.2f, 1, 0 } };
+            renderer.SetShapes(fresnelPill, 1);
+            renderer.SetCustomBackdrop(blackWp.srv.get(), blackWp.stripUvInTexture, blackWp.backgroundColor,
+                blackWp.isTiled, blackWp.blurredSrv.get(), blackWp.micaSrv.get(), blackWp.monitorBackdropUv);
+            GlassMaterialParams fresnelMat = roundly::make_material_ios26();
+            AppearanceContext fresnelCtx{};
+            fresnelCtx.surfaceReady = true;
+            const auto fresnelResolved = roundly::resolve_material_appearance(fresnelMat, blackWp.analysis, fresnelCtx);
+            RoundlyMonitorAppearancePayload fresnelAp{};
+            fresnelAp.version = roundly::kAppearancePayloadVersion;
+            fresnelAp.sizeBytes = sizeof(fresnelAp);
+            fresnelAp.material = fresnelMat;
+            fresnelAp.analysis = roundly::analysis_to_payload(blackWp.analysis);
+            fresnelAp.tintR = fresnelResolved.tint.r;
+            fresnelAp.tintG = fresnelResolved.tint.g;
+            fresnelAp.tintB = fresnelResolved.tint.b;
+            fresnelAp.tintOpacity = fresnelResolved.tintOpacity;
+            fresnelAp.luminosityOpacity = fresnelResolved.luminosityOpacity;
+            fresnelAp.noiseOpacity = fresnelResolved.noiseOpacity;
+            fresnelAp.strokeR = fresnelResolved.stroke.r;
+            fresnelAp.strokeG = fresnelResolved.stroke.g;
+            fresnelAp.strokeB = fresnelResolved.stroke.b;
+            fresnelAp.strokeOpacity = fresnelResolved.strokeOpacity;
+            fresnelAp.minBackgroundY = fresnelResolved.minBackgroundY;
+            fresnelAp.maxBackgroundY = fresnelResolved.maxBackgroundY;
+            fresnelAp.flags = fresnelResolved.flags;
+            renderer.SetAppearance(fresnelAp);
+            fresnelMat.fresnel = 1.0f;
+            renderer.SetMaterial(fresnelMat);
+            CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "Fresnel 1 render failed");
+            std::vector<uint32_t> fresnelOne;
+            uint32_t rw = 0, rh = 0;
+            CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(fresnelOne, rw, rh)), "Fresnel 1 readback failed");
+            fresnelMat.fresnel = 2.0f;
+            renderer.SetMaterial(fresnelMat);
+            CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "Fresnel 2 render failed");
+            std::vector<uint32_t> fresnelTwo;
+            CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(fresnelTwo, rw, rh)), "Fresnel 2 readback failed");
+            CHECK(kName, fresnelOne == fresnelTwo, "Fresnel values above 1 must be optically identical");
+
+            // VC02: the HLSL boundary clamps legacy/out-of-range optics exactly like the factory preset.
+            fresnelMat.fresnel = 1.0f;
+            renderer.SetMaterial(fresnelMat);
+            CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "Factory optics render failed");
+            std::vector<uint32_t> factoryPixels;
+            CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(factoryPixels, rw, rh)), "Factory optics readback failed");
+            fresnelMat.refraction = 40.0f;
+            fresnelMat.edgeWidth = 99.0f;
+            fresnelMat.dispersion = 8.0f;
+            fresnelMat.specularSharpness = 99.0f;
+            fresnelMat.fresnel = 2.0f;
+            renderer.SetMaterial(fresnelMat);
+            CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "Legacy optics render failed");
+            std::vector<uint32_t> legacyPixels;
+            CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(legacyPixels, rw, rh)), "Legacy optics readback failed");
+            uint32_t legacyDiffPixels = 0u;
+            uint32_t legacyMaxChannelDiff = 0u;
+            for (size_t i = 0; i < factoryPixels.size(); ++i) {
+                if (factoryPixels[i] != legacyPixels[i]) ++legacyDiffPixels;
+                for (uint32_t shift = 0; shift < 32; shift += 8) {
+                    const uint32_t delta = ((factoryPixels[i] >> shift) & 0xFFu) > ((legacyPixels[i] >> shift) & 0xFFu)
+                        ? ((factoryPixels[i] >> shift) & 0xFFu) - ((legacyPixels[i] >> shift) & 0xFFu)
+                        : ((legacyPixels[i] >> shift) & 0xFFu) - ((factoryPixels[i] >> shift) & 0xFFu);
+                    legacyMaxChannelDiff = (std::max)(legacyMaxChannelDiff, delta);
+                }
+            }
+            std::printf("[INFO] %s: legacy optics diffPixels=%u maxChannelDiff=%u\n", kName, legacyDiffPixels, legacyMaxChannelDiff);
+            CHECK(kName, factoryPixels == legacyPixels, "Legacy optics must clamp to the factory result at the render boundary");
+        }
+
+        // VC04: smooth-min ownership must not create a luma step between overlapping shapes.
+        {
+            roundly::RoundlyShapeRect seamShapes[2] = {
+                { 40.0f, 8.0f, 160.0f, 64.0f, 20.0f, 4.2f, 1, 0 },
+                { 170.0f, 16.0f, 140.0f, 64.0f, 20.0f, 4.2f, 1, 0 }
+            };
+            renderer.SetShapes(seamShapes, 2);
+            renderer.SetCursor(-1000.0f, -1000.0f);
+            renderer.SetDpi(96u);
+            renderer.SetCustomBackdrop(blackWp.srv.get(), blackWp.stripUvInTexture, blackWp.backgroundColor,
+                blackWp.isTiled, blackWp.blurredSrv.get(), blackWp.micaSrv.get(), blackWp.monitorBackdropUv);
+            GlassMaterialParams seamMat = roundly::make_material_ios26();
+            seamMat.refraction = 1.0f;
+            seamMat.smoothK = 8.0f;
+            seamMat.specularIntensity = 0.45f;
+            seamMat.fresnel = 1.0f;
+            renderer.SetMaterial(seamMat);
+            CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "Seam fixture render failed");
+            std::vector<uint32_t> seamPixels;
+            uint32_t rw = 0, rh = 0;
+            CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(seamPixels, rw, rh)), "Seam fixture readback failed");
+            auto luma = [](uint32_t px) {
+                return 0.2126 * static_cast<double>((px >> 16) & 0xFFu) +
+                       0.7152 * static_cast<double>((px >> 8) & 0xFFu) +
+                       0.0722 * static_cast<double>(px & 0xFFu);
+            };
+            double maxStep = 0.0;
+            for (uint32_t x = 166u; x < 204u; ++x) {
+                maxStep = (std::max)(maxStep, std::abs(luma(seamPixels[64u * rw + x]) - luma(seamPixels[64u * rw + x - 1u])));
+            }
+            std::printf("[INFO] %s: smooth-min seam max luma step=%.3f\n", kName, maxStep);
+            CHECK(kName, maxStep < 3.0, "Overlapping Liquid shapes produced a visible smooth-min seam");
+        }
 
         renderer.ClearAppearance();
     }

@@ -304,7 +304,8 @@ static_assert(sizeof(RoundlyWallpaperAnalysisChangedPayload) == 32, "RoundlyWall
 #pragma pack(pop)
 
 inline constexpr uint32_t kAnalysisAllFlags = 0xFFu;
-inline constexpr uint32_t kAppearanceAllFlags = 0x7FFu;
+// Bits 0..10 plus v1.2 glass-optics luma flags (1<<11..1<<13).
+inline constexpr uint32_t kAppearanceAllFlags = 0x3FFFu;
 inline constexpr uint32_t kProfileAllFlags =
     kProfileFlagObservationOnly | kProfileFlagAllowStyleOnHealthy;
 inline constexpr uint32_t kSelectorRuleAllFlags =

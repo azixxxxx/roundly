@@ -80,6 +80,9 @@ public static class AppearanceFlags
     public const uint Applied = 1u << 8;
     public const uint Custom = 1u << 9;
     public const uint Disabled = 1u << 10;
+    public const uint LumaAdapted = 1u << 11;
+    public const uint LumaLightBg = 1u << 12;
+    public const uint LumaDarkBg = 1u << 13;
 }
 
 public static class WallpaperChangeFlags
@@ -636,7 +639,8 @@ public sealed record StructVerificationReport(bool AllPassed, IReadOnlyList<Stru
 public static class AppearancePayloadValidator
 {
     public const uint AnalysisAllFlags = 0xFFu;
-    public const uint AppearanceAllFlags = 0x7FFu;
+    // Bits 0..10 plus v1.2 glass-optics luma flags (1<<11..1<<13).
+    public const uint AppearanceAllFlags = 0x3FFFu;
 
     public static bool IsValidMaterialParams(in GlassMaterialParams m)
     {
