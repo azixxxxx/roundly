@@ -177,6 +177,25 @@ bool file_exists(const std::wstring& path) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+// D03: delete a file and confirm it is gone on disk. Missing path counts as success;
+// an occupied non-file path (e.g. directory) or access denial counts as failure.
+bool delete_file_verified(const std::wstring& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    if (DeleteFileW(path.c_str()) == FALSE) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            return false;
+        }
+    }
+    return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
 } // namespace
 
 std::wstring default_roundly_data_dir() {
@@ -539,7 +558,11 @@ bool parse_explorer_crash_event_xml(
     if (get_basename_lower(appName) != L"explorer.exe") {
         return false;
     }
-    if (expectedExplorerPid != 0 && !pidStr.empty()) {
+    if (expectedExplorerPid != 0) {
+        if (pidStr.empty()) {
+            // D07: without a matching PID in the record, attribution is not precise.
+            return false;
+        }
         if (!parse_pid_string(pidStr, expectedExplorerPid)) {
             return false;
         }
@@ -570,6 +593,37 @@ bool is_roundly_tap_crash_event_xml(
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return lowerMod.find("roundlytap") != std::string::npos;
+}
+
+CrashEventXmlScanner::CrashEventXmlScanner(
+    DWORD expectedExplorerPid,
+    int64_t nowUnix,
+    int64_t lookbackSeconds) noexcept
+    : expectedExplorerPid_(expectedExplorerPid),
+      nowUnix_(nowUnix),
+      lookbackSeconds_(lookbackSeconds) {}
+
+bool CrashEventXmlScanner::process(std::wstring_view eventXml, EventLogCrashCheck& result) {
+    int64_t evtUnix = 0;
+    if (lookbackSeconds_ > 0 && parse_event_system_time_unix(eventXml, evtUnix)) {
+        if (evtUnix < nowUnix_ - lookbackSeconds_) {
+            return false;
+        }
+    }
+
+    std::string faultMod;
+    if (parse_explorer_crash_event_xml(eventXml, expectedExplorerPid_, faultMod)) {
+        result.foundExplorerCrash = true;
+        if (result.faultingModule.empty()) {
+            result.faultingModule = faultMod;
+        }
+        if (is_roundly_tap_crash_event_xml(eventXml, expectedExplorerPid_, &faultMod)) {
+            result.roundlyTapFaulted = true;
+            result.faultingModule = faultMod;
+            return false;
+        }
+    }
+    return true;
 }
 
 EventLogCrashCheck check_application_log_for_tap_crash(
@@ -609,12 +663,22 @@ EventLogCrashCheck check_application_log_for_tap_crash(
 
     result.querySucceeded = true;
     const int64_t nowUnix = current_unix_seconds();
+    CrashEventXmlScanner scanner(explorerPid, nowUnix, lookbackSeconds);
 
-    EVT_HANDLE events[16]{};
-    DWORD returned = 0;
-    if (pEvtNext(hQuery, 16, events, 500, 0, &returned)) {
-        std::vector<wchar_t> xmlBuf(8192);
+    constexpr int kMaxPages = 64;
+    bool stop = false;
+    std::vector<wchar_t> xmlBuf(8192);
+    for (int page = 0; page < kMaxPages && !stop; ++page) {
+        EVT_HANDLE events[16]{};
+        DWORD returned = 0;
+        if (!pEvtNext(hQuery, 16, events, 500, 0, &returned) || returned == 0) {
+            break;
+        }
         for (DWORD i = 0; i < returned; ++i) {
+            if (stop) {
+                pEvtClose(events[i]);
+                continue;
+            }
             DWORD bufUsed = 0;
             DWORD propCount = 0;
             BOOL rendered = pEvtRender(
@@ -641,31 +705,8 @@ EventLogCrashCheck check_application_log_for_tap_crash(
                 size_t wcharLen = (bufUsed / sizeof(wchar_t));
                 if (wcharLen > 0 && xmlBuf[wcharLen - 1] == L'\0') --wcharLen;
                 std::wstring_view xmlView(xmlBuf.data(), wcharLen);
-
-                int64_t evtUnix = 0;
-                if (lookbackSeconds > 0 && parse_event_system_time_unix(xmlView, evtUnix)) {
-                    if (evtUnix < nowUnix - lookbackSeconds) {
-                        pEvtClose(events[i]);
-                        for (DWORD j = i + 1; j < returned; ++j) pEvtClose(events[j]);
-                        returned = 0;
-                        break;
-                    }
-                }
-
-                std::string faultMod;
-                if (parse_explorer_crash_event_xml(xmlView, explorerPid, faultMod)) {
-                    result.foundExplorerCrash = true;
-                    if (result.faultingModule.empty()) {
-                        result.faultingModule = faultMod;
-                    }
-                    if (is_roundly_tap_crash_event_xml(xmlView, explorerPid, &faultMod)) {
-                        result.roundlyTapFaulted = true;
-                        result.faultingModule = faultMod;
-                        pEvtClose(events[i]);
-                        for (DWORD j = i + 1; j < returned; ++j) pEvtClose(events[j]);
-                        returned = 0;
-                        break;
-                    }
+                if (!scanner.process(xmlView, result)) {
+                    stop = true;
                 }
             }
             pEvtClose(events[i]);
@@ -942,7 +983,7 @@ bool Watchdog::mark_injection_started(DWORD explorerPid, int64_t nowSec) {
 
 bool Watchdog::clear_injection_marker() {
     if (!has_injection_marker()) return true;
-    return DeleteFileW(marker_path().c_str()) != FALSE;
+    return delete_file_verified(marker_path());
 }
 
 bool Watchdog::has_injection_marker() const {
@@ -970,6 +1011,7 @@ bool Watchdog::record_crash(int64_t nowSec) {
     save_crash_history();
 
     if (crashTimestamps_.size() >= kSafeModeCrashThreshold) {
+        // D03: stay in Safe Mode even when the flag cannot be persisted (conservative in-memory state).
         safeModeActive_ = true;
         write_safe_mode_flag();
     }
@@ -977,11 +1019,23 @@ bool Watchdog::record_crash(int64_t nowSec) {
 }
 
 bool Watchdog::reset_safe_mode() {
+    // D03: confirm on-disk deletion before leaving Safe Mode; uncertainty keeps Safe Mode active.
+    if (!delete_file_verified(safe_mode_flag_path())) {
+        return false;
+    }
+    if (!delete_file_verified(marker_path())) {
+        return false;
+    }
+    if (!delete_file_verified(crash_history_path())) {
+        return false;
+    }
+    if (GetFileAttributesW(safe_mode_flag_path().c_str()) != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(marker_path().c_str()) != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(crash_history_path().c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
     safeModeActive_ = false;
     crashTimestamps_.clear();
-    DeleteFileW(safe_mode_flag_path().c_str());
-    DeleteFileW(marker_path().c_str());
-    DeleteFileW(crash_history_path().c_str());
     return true;
 }
 

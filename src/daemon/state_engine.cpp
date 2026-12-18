@@ -98,9 +98,22 @@ bool is_user_app_window(HWND hwnd) {
 }
 
 bool is_window_fullscreen(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (!hwnd || !IsWindow(hwnd)) return false;
+
+    FullscreenWindowTraits traits{};
+    traits.visible = IsWindowVisible(hwnd) != FALSE;
+    traits.iconic = IsIconic(hwnd) != FALSE;
+    if (!traits.visible || traits.iconic) return false;
     std::wstring cls = get_window_class(hwnd);
-    if (is_shell_desktop_class(cls)) return false;
+    traits.shellDesktopClass = is_shell_desktop_class(cls);
+    if (traits.shellDesktopClass) return false;
+
+    traits.cloaked = is_cloaked_window(hwnd);
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    traits.toolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
+    traits.noActivate = (exStyle & WS_EX_NOACTIVATE) != 0;
+    HWND owner = GetWindow(hwnd, GW_OWNER);
+    traits.hasOwnerWithoutAppWindow = (owner != nullptr && (exStyle & WS_EX_APPWINDOW) == 0);
 
     HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (!hMon) return false;
@@ -113,17 +126,17 @@ bool is_window_fullscreen(HWND hwnd) {
 
     // A fullscreen window covers the entire monitor rect (not just work area)
     // and typically lacks caption/thickframe (borderless fullscreen or exclusive).
-    const bool coversMonitor =
+    traits.coversMonitor =
         rc.left <= mi.rcMonitor.left &&
         rc.top <= mi.rcMonitor.top &&
         rc.right >= mi.rcMonitor.right &&
         rc.bottom >= mi.rcMonitor.bottom;
-    if (!coversMonitor) return false;
 
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
-    const bool hasBorder = (style & WS_THICKFRAME) != 0;
-    return !hasCaption || !hasBorder;
+    traits.hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    traits.hasBorder = (style & WS_THICKFRAME) != 0;
+
+    return is_fullscreen_window_candidate(traits);
 }
 
 struct WindowScanContext {
@@ -762,6 +775,105 @@ bool is_active_monitor_key(uint32_t monitorKey) noexcept {
     }
 }
 
+uint64_t ExplorerWatchGate::begin_watch(DWORD pid) noexcept {
+    watchedPid_ = pid;
+    ++generation_;
+    if (generation_ == 0) generation_ = 1;
+    return generation_;
+}
+
+void ExplorerWatchGate::clear_watch() noexcept {
+    watchedPid_ = 0;
+    ++generation_;
+    if (generation_ == 0) generation_ = 1;
+}
+
+bool ExplorerWatchGate::is_current(uint64_t generation, DWORD pid) const noexcept {
+    return pid != 0 && watchedPid_ == pid && generation == generation_;
+}
+
+bool explorer_pid_transition_requires_reattach(uint32_t prevPid, DWORD newPid) noexcept {
+    return prevPid != 0 && newPid != 0 && prevPid != newPid;
+}
+
+void RenderRestartBudget::prune(uint64_t nowMs) noexcept {
+    while (!timestamps_.empty() && nowMs >= timestamps_.front() &&
+           (nowMs - timestamps_.front()) >= kWindowMs) {
+        timestamps_.pop_front();
+    }
+    if (!timestamps_.empty() && nowMs < timestamps_.front()) {
+        // Clock moved backwards; reset stale budget rather than blocking restarts forever.
+        timestamps_.clear();
+    }
+}
+
+bool RenderRestartBudget::can_restart(uint64_t nowMs) noexcept {
+    prune(nowMs);
+    return timestamps_.size() < kMaxRestarts;
+}
+
+bool RenderRestartBudget::record_restart(uint64_t nowMs) noexcept {
+    prune(nowMs);
+    if (timestamps_.size() >= kMaxRestarts) {
+        return false;
+    }
+    timestamps_.push_back(nowMs);
+    return true;
+}
+
+std::optional<uint64_t> RenderRestartBudget::next_retry_delay_ms(uint64_t nowMs) noexcept {
+    prune(nowMs);
+    if (timestamps_.size() < kMaxRestarts) {
+        return std::nullopt;
+    }
+    const uint64_t expiry = timestamps_.front() + kWindowMs;
+    const uint64_t delay = (expiry > nowMs) ? (expiry - nowMs) : 1ULL;
+    return delay == 0 ? 1ULL : delay;
+}
+
+size_t RenderRestartBudget::recent_count(uint64_t nowMs) noexcept {
+    prune(nowMs);
+    return timestamps_.size();
+}
+
+RenderPeerAction decide_render_peer_action(const RenderPeerFacts& facts) noexcept {
+    if (facts.alreadyOwned) {
+        return RenderPeerAction::None;
+    }
+    if (!facts.pingOk) {
+        return RenderPeerAction::SpawnOwned;
+    }
+    if (facts.verifiedSameUserSession && facts.verifiedImageName) {
+        return RenderPeerAction::AdoptMonitorOnly;
+    }
+    return RenderPeerAction::None;
+}
+
+bool is_fullscreen_window_candidate(const FullscreenWindowTraits& traits) noexcept {
+    if (!traits.visible || traits.iconic) return false;
+    if (traits.cloaked || traits.shellDesktopClass) return false;
+    if (traits.toolWindow || traits.noActivate || traits.hasOwnerWithoutAppWindow) return false;
+    if (!traits.coversMonitor) return false;
+    return !traits.hasCaption || !traits.hasBorder;
+}
+
+bool analysis_response_matches_request(uint32_t requestedKey, uint32_t responseKey) noexcept {
+    if (responseKey == 0) return false;
+    return requestedKey == 0 || requestedKey == responseKey;
+}
+
+bool analysis_response_is_primary(
+    uint32_t responseKey,
+    uint32_t requestedKey,
+    uint32_t coordinatorPrimaryKey,
+    uint32_t osPrimaryKey) noexcept {
+    if (responseKey == 0) return false;
+    if (coordinatorPrimaryKey != 0) return responseKey == coordinatorPrimaryKey;
+    if (osPrimaryKey != 0) return responseKey == osPrimaryKey;
+    if (requestedKey != 0) return responseKey == requestedKey;
+    return true;
+}
+
 bool DaemonDispatchQueue::is_control(DispatchKind kind) noexcept {
     return kind == DispatchKind::ResetAll || kind == DispatchKind::NotifyWallpaperChanged;
 }
@@ -1071,6 +1183,30 @@ std::vector<uint32_t> MonitorAppearanceCoordinator::analyzed_monitor_keys() cons
         }
     }
     return keys;
+}
+
+std::vector<uint32_t> MonitorAppearanceCoordinator::tracked_monitor_keys() const {
+    std::vector<uint32_t> keys;
+    keys.reserve(entries_.size() + knownMonitorKeys_.size());
+    for (const auto& [key, entry] : entries_) {
+        (void)entry;
+        if (key != 0) keys.push_back(key);
+    }
+    for (uint32_t key : knownMonitorKeys_) {
+        if (key != 0 && entries_.find(key) == entries_.end()) {
+            keys.push_back(key);
+        }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
+}
+
+std::vector<uint32_t> MonitorAppearanceCoordinator::analysis_sync_targets(uint32_t monitorKey) const {
+    if (monitorKey != 0) {
+        return { monitorKey };
+    }
+    return tracked_monitor_keys();
 }
 
 MonitorRoutingDecision MonitorAppearanceCoordinator::evaluate_monitor(

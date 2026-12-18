@@ -78,9 +78,26 @@ bool is_roundly_tap_crash_event_xml(
     std::string* outFaultingModule = nullptr);
 
 // Queries the Windows Application Event Log (Event ID 1000) via wevtapi.dll for recent explorer.exe crashes.
+// Pages through reverse-chronological batches until the lookback boundary or a confirmed RoundlyTAP fault.
 EventLogCrashCheck check_application_log_for_tap_crash(
     DWORD explorerPid,
     int64_t lookbackSeconds = 120);
+
+// D07: pure page scanner used by check_application_log_for_tap_crash so pagination and time
+// boundaries are testable without touching the live event log.
+class CrashEventXmlScanner {
+public:
+    CrashEventXmlScanner(DWORD expectedExplorerPid, int64_t nowUnix, int64_t lookbackSeconds) noexcept;
+
+    // Processes one rendered event XML. Returns false when scanning must stop
+    // (lookback boundary reached or confirmed RoundlyTAP fault found).
+    bool process(std::wstring_view eventXml, EventLogCrashCheck& result);
+
+private:
+    DWORD expectedExplorerPid_ = 0;
+    int64_t nowUnix_ = 0;
+    int64_t lookbackSeconds_ = 0;
+};
 
 // Live read-only scan of modules loaded in the specified explorer.exe PID.
 ConflictInfo detect_explorer_conflicts(DWORD explorerPid);

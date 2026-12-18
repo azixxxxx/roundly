@@ -2692,6 +2692,293 @@ void test_fix2_ipc_contract() {
     }
 }
 
+void test_fix4_daemon_state() {
+    std::printf("[TEST] FIX-4 daemon restart, watchdog, wildcard, reset and fullscreen state...\n");
+
+    // D01: stale explorer exit message must not clear a newer watch/attach.
+    {
+        ExplorerWatchGate gate;
+        const uint64_t gen1 = gate.begin_watch(100u);
+        CHECK(gate.is_current(gen1, 100u));
+        // TaskbarCreated + attach replaces watch with new explorer PID before old exit message is handled.
+        const uint64_t gen2 = gate.begin_watch(200u);
+        CHECK(!gate.is_current(gen1, 100u));
+        CHECK(!gate.is_current(gen1, 200u));
+        CHECK(!gate.is_current(gen2, 100u));
+        CHECK(gate.is_current(gen2, 200u));
+        CHECK(gate.watched_pid() == 200u);
+        gate.clear_watch();
+        CHECK(!gate.is_current(gen2, 200u));
+        CHECK(explorer_pid_transition_requires_reattach(100u, 200u));
+        CHECK(!explorer_pid_transition_requires_reattach(0u, 200u));
+        CHECK(!explorer_pid_transition_requires_reattach(200u, 200u));
+    }
+
+    // D02: bounded render restart budget plus one delayed retry after the window.
+    {
+        RenderRestartBudget budget;
+        CHECK(budget.record_restart(1000));
+        CHECK(budget.record_restart(2000));
+        CHECK(budget.record_restart(3000));
+        CHECK(!budget.record_restart(11000)); // 4th exit within 60s rejected
+        CHECK(budget.recent_count(11000) == 3);
+        const auto delay = budget.next_retry_delay_ms(11000);
+        CHECK(delay.has_value());
+        if (delay.has_value()) {
+            CHECK(*delay == 50000ull); // 1000 + 60000 - 11000
+        }
+        CHECK(!budget.can_restart(60999));
+        CHECK(budget.can_restart(61000));
+        CHECK(!budget.next_retry_delay_ms(61000).has_value());
+        CHECK(budget.record_restart(61000));
+        budget.reset();
+        CHECK(budget.can_restart(62000));
+    }
+
+    // D03: watchdog confirms disk state before leaving Safe Mode and checks marker deletion.
+    {
+        ScopedTempDir dir(L"wd_fix4_disk_fail");
+        Watchdog wd(dir.path.wstring());
+        CHECK(!wd.initialize(1000));
+        CHECK(wd.mark_injection_started(4242u, 1001));
+        CHECK(wd.has_injection_marker());
+        const std::wstring markerPath = wd.marker_path();
+        CHECK(SetFileAttributesW(markerPath.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+        CHECK(!wd.clear_injection_marker());
+        CHECK(wd.has_injection_marker());
+        CHECK(SetFileAttributesW(markerPath.c_str(), FILE_ATTRIBUTE_NORMAL) != 0);
+        CHECK(wd.clear_injection_marker());
+        CHECK(!wd.has_injection_marker());
+
+        CHECK(!wd.record_crash(1010));
+        CHECK(wd.record_crash(1020));
+        CHECK(wd.is_safe_mode());
+        const std::wstring flagPath = wd.safe_mode_flag_path();
+        CHECK(SetFileAttributesW(flagPath.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+        CHECK(!wd.reset_safe_mode());
+        CHECK(wd.is_safe_mode());
+        CHECK(SetFileAttributesW(flagPath.c_str(), FILE_ATTRIBUTE_NORMAL) != 0);
+        CHECK(wd.reset_safe_mode());
+        CHECK(!wd.is_safe_mode());
+
+        // Flag write failure keeps Safe Mode active in memory (conservative uncertainty).
+        ScopedTempDir dir2(L"wd_fix4_write_fail");
+        Watchdog wd2(dir2.path.wstring());
+        CHECK(!wd2.initialize(2000));
+        std::error_code ec;
+        fs::create_directories(wd2.safe_mode_flag_path(), ec);
+        CHECK(fs::exists(wd2.safe_mode_flag_path()));
+        CHECK(!wd2.record_crash(2010));
+        CHECK(wd2.record_crash(2020));
+        CHECK(wd2.is_safe_mode());
+        CHECK(!wd2.reset_safe_mode()); // occupied flag path must not report success
+        CHECK(wd2.is_safe_mode());
+        fs::remove(wd2.safe_mode_flag_path(), ec);
+        CHECK(wd2.reset_safe_mode());
+
+        // Marker creation failure is reported to the caller.
+        ScopedTempDir dir3(L"wd_fix4_marker_fail");
+        Watchdog wd3(dir3.path.wstring());
+        CHECK(!wd3.initialize(3000));
+        fs::create_directories(wd3.marker_path(), ec);
+        CHECK(!wd3.mark_injection_started(4243u, 3001));
+        fs::remove(wd3.marker_path(), ec);
+        CHECK(wd3.mark_injection_started(4243u, 3002));
+    }
+
+    // D04: wildcard analysis event expands into all known monitors; response keys are validated.
+    {
+        auto makeAnalysis = [](uint32_t key, uint64_t gen) {
+            RoundlyWallpaperAnalysisPayload p{};
+            p.version = kAppearancePayloadVersion;
+            p.sizeBytes = sizeof(RoundlyWallpaperAnalysisPayload);
+            p.monitorKey = key;
+            p.flags = kAnalysisValid | kAnalysisHasStrip;
+            p.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+            p.workerEpoch = 1u;
+            p.generation = gen;
+            p.confidence = 0.9f;
+            p.stripLumaP10 = 0.1f;
+            p.stripLumaP50 = 0.2f;
+            p.stripLumaP90 = 0.3f;
+            return p;
+        };
+        MonitorAppearanceCoordinator coord(55u);
+        coord.set_known_monitor_keys({ 1001u, 1002u });
+        coord.note_layout_frame(1001u, 1920u, 48u);
+        coord.note_layout_frame(1002u, 2560u, 48u);
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(1001u, 1u), true));
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(1002u, 1u), false));
+        coord.mark_analysis_dirty(0u, 5u);
+        const auto targets = coord.analysis_sync_targets(0u);
+        CHECK(targets.size() == 2u);
+        CHECK(coord.needs_analysis_sync(1001u));
+        CHECK(coord.needs_analysis_sync(1002u));
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(1001u, 4u), true));
+        CHECK(coord.needs_analysis_sync(1001u));
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(1001u, 5u), true));
+        CHECK(!coord.needs_analysis_sync(1001u));
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(1002u, 5u), false));
+        CHECK(!coord.needs_analysis_sync(1002u));
+        CHECK(analysis_response_matches_request(1001u, 1001u));
+        CHECK(!analysis_response_matches_request(1001u, 1002u));
+        CHECK(analysis_response_matches_request(0u, 1002u));
+        CHECK(!analysis_response_matches_request(1001u, 0u));
+        CHECK(analysis_response_is_primary(1001u, 0u, 0u, 1001u));
+        CHECK(!analysis_response_is_primary(1002u, 0u, 0u, 1001u));
+        CHECK(analysis_response_is_primary(1002u, 1002u, 1002u, 1001u));
+    }
+
+    // D05: reset command is idempotent, keeps emergency priority, and disables effective config.
+    {
+        DaemonDispatchQueue q;
+        DispatchItem reset{};
+        reset.kind = DispatchKind::ResetAll;
+        reset.config = make_default_config();
+        reset.config.enabled = 0u;
+        q.push_front(reset);
+        q.clear();
+        q.push_front(reset); // repeated Reset replaces previous pending reset
+        CHECK(q.size() == 1u);
+        for (uint32_t i = 0; i < 80u; ++i) {
+            DispatchItem layout{};
+            layout.kind = DispatchKind::ForwardLayout;
+            layout.layout.monitorIndex = 2000u + i;
+            q.enqueue(layout);
+        }
+        CHECK(q.size() == DaemonDispatchQueue::kMaxItems);
+        CHECK(q.contains(DispatchKind::ResetAll, 0u));
+        DispatchItem first{};
+        CHECK(q.pop_front(first));
+        CHECK(first.kind == DispatchKind::ResetAll);
+        CHECK(first.config.enabled == 0u);
+
+        RoundlyConfigSnapshot disabled = make_default_config();
+        disabled.enabled = 0u;
+        StateSignals signals{};
+        signals.fullscreenApp = true;
+        const EffectiveConfig eff = resolve_effective_config(disabled, signals);
+        CHECK(!eff.enabled);
+        MonitorAppearanceCoordinator coord(77u);
+        coord.set_known_monitor_keys({ 1001u });
+        coord.note_layout_frame(1001u, 1920u, 48u);
+        coord.mark_surface_transferred(1001u, true);
+        coord.reset_all(true);
+        CHECK(coord.entry_count() == 0u);
+        CHECK(!coord.session_mica_brush_unavailable());
+    }
+
+    // D07: missing PID in named fields is rejected for precise attribution; page scanner continues.
+    {
+        const std::wstring noPidXml =
+            L"<Event><System><EventID>1000</EventID></System><EventData>"
+            L"<Data Name='AppName'>explorer.exe</Data>"
+            L"<Data Name='ModuleName'>RoundlyTAP.dll</Data>"
+            L"</EventData></Event>";
+        std::string mod;
+        CHECK(!parse_explorer_crash_event_xml(noPidXml, 8340u, mod));
+        CHECK(parse_explorer_crash_event_xml(noPidXml, 0u, mod)); // without expected PID still parses
+        const std::wstring otherPidXml =
+            L"<Event><System><EventID>1000</EventID></System><EventData>"
+            L"<Data Name='AppName'>explorer.exe</Data>"
+            L"<Data Name='ModuleName'>RoundlyTAP.dll</Data>"
+            L"<Data Name='ProcessId'>9999</Data>"
+            L"</EventData></Event>";
+        CHECK(!parse_explorer_crash_event_xml(otherPidXml, 8340u, mod));
+
+        const int64_t nowUnix = current_unix_seconds();
+        auto makeCrashXml = [](int64_t unixSec, const wchar_t* module, const wchar_t* pid) {
+            SYSTEMTIME st{};
+            ULARGE_INTEGER ui{};
+            ui.QuadPart = (static_cast<uint64_t>(unixSec) + 11644473600ULL) * 10000000ULL;
+            FILETIME ft{ ui.LowPart, ui.HighPart };
+            FileTimeToSystemTime(&ft, &st);
+            wchar_t timeBuf[48]{};
+            swprintf_s(timeBuf, L"%04u-%02u-%02uT%02u:%02u:%02u.0000000Z",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            std::wstring xml =
+                L"<Event><System><EventID>1000</EventID><TimeCreated SystemTime='" + std::wstring(timeBuf) +
+                L"'/></System><EventData>"
+                L"<Data Name='AppName'>explorer.exe</Data>"
+                L"<Data Name='ModuleName'>" + std::wstring(module) + L"</Data>"
+                L"<Data Name='ProcessId'>" + std::wstring(pid) +
+                L"</Data></EventData></Event>";
+            return xml;
+        };
+        CrashEventXmlScanner scanner(8340u, nowUnix, 120);
+        EventLogCrashCheck result{};
+        // Page 1: unrelated explorer crash; page 2: RoundlyTAP crash after the first page boundary.
+        CHECK(scanner.process(makeCrashXml(nowUnix - 30, L"ShellExt.dll", L"8340"), result));
+        CHECK(result.foundExplorerCrash);
+        CHECK(!result.roundlyTapFaulted);
+        CHECK(!scanner.process(makeCrashXml(nowUnix - 10, L"RoundlyTAP.dll", L"8340"), result));
+        CHECK(result.roundlyTapFaulted);
+        CHECK(result.faultingModule == "RoundlyTAP.dll");
+
+        CrashEventXmlScanner expiredScanner(8340u, nowUnix, 120);
+        EventLogCrashCheck expiredResult{};
+        CHECK(!expiredScanner.process(makeCrashXml(nowUnix - 500, L"RoundlyTAP.dll", L"8340"), expiredResult));
+        CHECK(!expiredResult.foundExplorerCrash);
+        CHECK(!expiredResult.roundlyTapFaulted);
+    }
+
+    // D09: verified existing render peer is monitored without ownership; foreign peer is not adopted.
+    {
+        RenderPeerFacts none{};
+        CHECK(decide_render_peer_action(none) == RenderPeerAction::SpawnOwned);
+        RenderPeerFacts verified{};
+        verified.pingOk = true;
+        verified.verifiedSameUserSession = true;
+        verified.verifiedImageName = true;
+        CHECK(decide_render_peer_action(verified) == RenderPeerAction::AdoptMonitorOnly);
+        RenderPeerFacts foreign = verified;
+        foreign.verifiedImageName = false;
+        CHECK(decide_render_peer_action(foreign) == RenderPeerAction::None);
+        RenderPeerFacts owned = verified;
+        owned.alreadyOwned = true;
+        CHECK(decide_render_peer_action(owned) == RenderPeerAction::None);
+    }
+
+    // D11: fullscreen candidate filters cloaked/tool/service windows and keeps real borderless apps.
+    {
+        FullscreenWindowTraits borderlessGame{};
+        borderlessGame.visible = true;
+        borderlessGame.coversMonitor = true;
+        borderlessGame.hasCaption = false;
+        borderlessGame.hasBorder = false;
+        CHECK(is_fullscreen_window_candidate(borderlessGame));
+
+        FullscreenWindowTraits presentation = borderlessGame;
+        presentation.hasCaption = true;
+        presentation.hasBorder = true;
+        CHECK(!is_fullscreen_window_candidate(presentation));
+
+        FullscreenWindowTraits toolWindow = borderlessGame;
+        toolWindow.toolWindow = true;
+        CHECK(!is_fullscreen_window_candidate(toolWindow));
+
+        FullscreenWindowTraits cloaked = borderlessGame;
+        cloaked.cloaked = true;
+        CHECK(!is_fullscreen_window_candidate(cloaked));
+
+        FullscreenWindowTraits noActivate = borderlessGame;
+        noActivate.noActivate = true;
+        CHECK(!is_fullscreen_window_candidate(noActivate));
+
+        FullscreenWindowTraits shellDesktop = borderlessGame;
+        shellDesktop.shellDesktopClass = true;
+        CHECK(!is_fullscreen_window_candidate(shellDesktop));
+
+        FullscreenWindowTraits owned = borderlessGame;
+        owned.hasOwnerWithoutAppWindow = true;
+        CHECK(!is_fullscreen_window_candidate(owned));
+
+        FullscreenWindowTraits notCovering = borderlessGame;
+        notCovering.coversMonitor = false;
+        CHECK(!is_fullscreen_window_candidate(notCovering));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2712,6 +2999,7 @@ int main() {
     test_wave3b1_dirty_refresh_and_prep_retry();
     test_fix1_config_safety();
     test_fix2_ipc_contract();
+    test_fix4_daemon_state();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

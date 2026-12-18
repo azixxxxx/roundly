@@ -202,6 +202,81 @@ uint32_t query_primary_monitor_key() noexcept;
 std::vector<uint32_t> query_active_monitor_keys() noexcept;
 bool is_active_monitor_key(uint32_t monitorKey) noexcept;
 
+// D01: immutable registration gate for explorer exit wait callbacks.
+// A late exit message from an old registration must never clear a newer watch.
+class ExplorerWatchGate {
+public:
+    uint64_t begin_watch(DWORD pid) noexcept;
+    void clear_watch() noexcept;
+    bool is_current(uint64_t generation, DWORD pid) const noexcept;
+    uint64_t generation() const noexcept { return generation_; }
+    DWORD watched_pid() const noexcept { return watchedPid_; }
+
+private:
+    uint64_t generation_ = 0;
+    DWORD watchedPid_ = 0;
+};
+
+// D01: true when an attach observes a different explorer PID and must drop stale attach state.
+bool explorer_pid_transition_requires_reattach(uint32_t prevPid, DWORD newPid) noexcept;
+
+// D02: bounded render restart budget (max restarts per sliding window) with one delayed retry.
+class RenderRestartBudget {
+public:
+    static constexpr size_t kMaxRestarts = 3;
+    static constexpr uint64_t kWindowMs = 60000;
+
+    bool record_restart(uint64_t nowMs) noexcept;
+    bool can_restart(uint64_t nowMs) noexcept;
+    std::optional<uint64_t> next_retry_delay_ms(uint64_t nowMs) noexcept;
+    size_t recent_count(uint64_t nowMs) noexcept;
+    void reset() noexcept { timestamps_.clear(); }
+
+private:
+    void prune(uint64_t nowMs) noexcept;
+    std::deque<uint64_t> timestamps_;
+};
+
+// D09: separate monitoring from ownership for an already running render worker peer.
+enum class RenderPeerAction {
+    None = 0,
+    AdoptMonitorOnly = 1,
+    SpawnOwned = 2
+};
+
+struct RenderPeerFacts {
+    bool pingOk = false;
+    bool verifiedSameUserSession = false;
+    bool verifiedImageName = false;
+    bool alreadyOwned = false;
+};
+
+RenderPeerAction decide_render_peer_action(const RenderPeerFacts& facts) noexcept;
+
+// D11: pure foreground fullscreen candidate classification (filters hidden, cloaked and service windows).
+struct FullscreenWindowTraits {
+    bool visible = false;
+    bool iconic = false;
+    bool cloaked = false;
+    bool shellDesktopClass = false;
+    bool coversMonitor = false;
+    bool hasCaption = false;
+    bool hasBorder = false;
+    bool toolWindow = false;
+    bool noActivate = false;
+    bool hasOwnerWithoutAppWindow = false;
+};
+
+bool is_fullscreen_window_candidate(const FullscreenWindowTraits& traits) noexcept;
+
+// D04: analysis response validation helpers for explicit monitor keys and wildcard requests.
+bool analysis_response_matches_request(uint32_t requestedKey, uint32_t responseKey) noexcept;
+bool analysis_response_is_primary(
+    uint32_t responseKey,
+    uint32_t requestedKey,
+    uint32_t coordinatorPrimaryKey,
+    uint32_t osPrimaryKey) noexcept;
+
 enum class DispatchKind {
     PushConfig,
     PushSelectorProfile,
@@ -280,6 +355,9 @@ public:
     bool needs_analysis_sync(uint32_t monitorKey) const noexcept;
     bool has_analysis(uint32_t monitorKey) const noexcept;
     std::vector<uint32_t> analyzed_monitor_keys() const;
+    // D04: expand a wildcard (0) or explicit monitor event into concrete keys to sync.
+    std::vector<uint32_t> analysis_sync_targets(uint32_t monitorKey) const;
+    std::vector<uint32_t> tracked_monitor_keys() const;
 
     MonitorRoutingDecision evaluate_monitor(
         uint32_t monitorKey,

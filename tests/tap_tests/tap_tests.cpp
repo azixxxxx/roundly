@@ -28,6 +28,7 @@
 #include "roundly_visual_constants.h"
 #include "squircle_sdf.h"
 
+#include "appearance_epoch_cache.h"
 #include "compact_dock_controller.h"
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
@@ -3492,6 +3493,60 @@ void test_fitcheck_settle_window() {
     CHECK(dec.readyForFitcheck && !dec.needRefresh);
 }
 
+void test_fix4_appearance_epoch_cache() {
+    std::printf("--- test_fix4_appearance_epoch_cache ---\n");
+    auto makePayload = [](uint32_t monitorKey, uint64_t epoch, uint64_t serial) {
+        RoundlyMonitorAppearancePayload p{};
+        p.version = kAppearancePayloadVersion;
+        p.sizeBytes = sizeof(RoundlyMonitorAppearancePayload);
+        p.daemonEpoch = epoch;
+        p.serial = serial;
+        p.configRevision = 1u;
+        p.analysis.version = kAppearancePayloadVersion;
+        p.analysis.sizeBytes = sizeof(RoundlyWallpaperAnalysisPayload);
+        p.analysis.monitorKey = monitorKey;
+        return p;
+    };
+
+    // T13: new epoch for monitor A must not leave stale monitor B payload from old epoch.
+    TapAppearanceEpochCache cache;
+    CHECK(cache.offer(makePayload(1001u, 1000ull, 1ull)) == TapAppearanceEpochCache::OfferResult::AcceptedNewEpoch);
+    CHECK(cache.offer(makePayload(1002u, 1000ull, 2ull)) == TapAppearanceEpochCache::OfferResult::Accepted);
+    CHECK(cache.payload_count() == 2u);
+    CHECK(cache.find(1001u) != nullptr && cache.find(1001u)->serial == 1ull);
+    CHECK(cache.find(1002u) != nullptr && cache.find(1002u)->serial == 2ull);
+    // New daemon epoch arrives only for monitor A: old B payload must be dropped atomically.
+    CHECK(cache.offer(makePayload(1001u, 2000ull, 1ull)) == TapAppearanceEpochCache::OfferResult::AcceptedNewEpoch);
+    CHECK(cache.max_daemon_epoch() == 2000ull);
+    CHECK(cache.payload_count() == 1u);
+    CHECK(cache.find(1001u) != nullptr && cache.find(1001u)->daemonEpoch == 2000ull);
+    CHECK(cache.find(1002u) == nullptr);
+    CHECK(cache.watermark_count() == 1u);
+    // Stale old-epoch payload rejected after new epoch.
+    CHECK(cache.offer(makePayload(1002u, 1000ull, 99ull)) == TapAppearanceEpochCache::OfferResult::Rejected);
+
+    // T14: Reset within same epoch clears payloads but keeps serial watermark protection.
+    TapAppearanceEpochCache resetCache;
+    CHECK(resetCache.offer(makePayload(2001u, 3000ull, 5ull)) == TapAppearanceEpochCache::OfferResult::AcceptedNewEpoch);
+    CHECK(resetCache.offer(makePayload(2002u, 3000ull, 6ull)) == TapAppearanceEpochCache::OfferResult::Accepted);
+    resetCache.clear_payloads_keep_watermarks();
+    CHECK(resetCache.payload_count() == 0u);
+    CHECK(resetCache.watermark_count() == 2u);
+    CHECK(resetCache.max_daemon_epoch() == 3000ull);
+    // Replayed stale serial after Reset is still rejected.
+    CHECK(resetCache.offer(makePayload(2001u, 3000ull, 5ull)) == TapAppearanceEpochCache::OfferResult::Rejected);
+    CHECK(resetCache.offer(makePayload(2002u, 3000ull, 6ull)) == TapAppearanceEpochCache::OfferResult::Rejected);
+    // New serial after Reset accepted in same epoch.
+    CHECK(resetCache.offer(makePayload(2001u, 3000ull, 7ull)) == TapAppearanceEpochCache::OfferResult::Accepted);
+    CHECK(resetCache.find(2001u) != nullptr && resetCache.find(2001u)->serial == 7ull);
+    // Full session teardown clears watermarks so a fresh attach starts clean.
+    resetCache.clear_all();
+    CHECK(resetCache.payload_count() == 0u);
+    CHECK(resetCache.watermark_count() == 0u);
+    CHECK(resetCache.max_daemon_epoch() == 0ull);
+    CHECK(resetCache.offer(makePayload(2001u, 3000ull, 1ull)) == TapAppearanceEpochCache::OfferResult::AcceptedNewEpoch);
+}
+
 } // namespace
 
 int wmain() {
@@ -3511,6 +3566,7 @@ int wmain() {
     test_tap_geometry_and_isolation();
     test_wave2_material_first();
     test_fitcheck_settle_window();
+    test_fix4_appearance_epoch_cache();
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

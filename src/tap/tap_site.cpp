@@ -34,6 +34,7 @@
 #include "compact_dock_controller.h"
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
+#include "appearance_epoch_cache.h"
 #include "fitcheck_settle.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
@@ -920,9 +921,7 @@ private:
         m_fitSettleByMonitor.clear();
         {
             std::lock_guard<std::mutex> alock(m_appearanceMutex);
-            m_appearanceByMonitor.clear();
-            m_appearanceWatermarks.clear();
-            m_maxAppearanceDaemonEpoch = 0;
+            m_appearanceCache.clear_all();
         }
         {
             std::lock_guard<std::mutex> olock(m_outboundMutex);
@@ -1288,9 +1287,15 @@ private:
             m_lastStateLogByMonitor.clear();
             m_fitSettleByMonitor.clear();
             {
+                // T14: Reset stays inside the current daemon epoch session boundary.
+                // Payloads are dropped, but serial watermarks are kept so replayed stale commands stay rejected
+                // until a newer daemon epoch (or full TAP teardown) begins.
                 std::lock_guard<std::mutex> alock(m_appearanceMutex);
-                m_appearanceByMonitor.clear();
+                m_appearanceCache.clear_payloads_keep_watermarks();
             }
+            m_loggedVisualDump.store(false, std::memory_order_release);
+            m_loggedT1Caps.store(false, std::memory_order_release);
+            m_loggedObserveHold.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> olock(m_outboundMutex);
                 m_pendingAppliedAppearances.clear();
@@ -1771,12 +1776,12 @@ private:
                 std::optional<RoundlyMonitorAppearancePayload> optApp;
                 {
                     std::lock_guard<std::mutex> alock(m_appearanceMutex);
-                    auto ait = m_appearanceByMonitor.find(monitorKey);
-                    if (ait == m_appearanceByMonitor.end() && isPrimary) {
-                        ait = m_appearanceByMonitor.find(0u);
+                    const RoundlyMonitorAppearancePayload* cached = m_appearanceCache.find(monitorKey);
+                    if (cached == nullptr && isPrimary) {
+                        cached = m_appearanceCache.find(0u);
                     }
-                    if (ait != m_appearanceByMonitor.end()) {
-                        const auto& cand = ait->second;
+                    if (cached != nullptr) {
+                        const auto& cand = *cached;
                         if (cand.configRevision == 0u || cfg.revision == 0u || cand.configRevision >= cfg.revision) {
                             optApp = cand;
                         }
@@ -4245,7 +4250,7 @@ private:
                             }
                             {
                                 std::lock_guard<std::mutex> alock(m_appearanceMutex);
-                                m_appearanceByMonitor.clear();
+                                m_appearanceCache.clear_payloads_keep_watermarks();
                             }
                             dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
@@ -4270,25 +4275,8 @@ private:
                             bool accepted = false;
                             {
                                 std::lock_guard<std::mutex> alock(m_appearanceMutex);
-                                if (incoming.daemonEpoch > m_maxAppearanceDaemonEpoch) {
-                                    m_maxAppearanceDaemonEpoch = incoming.daemonEpoch;
-                                    m_appearanceWatermarks.clear();
-                                    m_appearanceWatermarks[incoming.analysis.monitorKey] = AppearanceWatermark{
-                                        incoming.daemonEpoch, incoming.serial
-                                    };
-                                    m_appearanceByMonitor[incoming.analysis.monitorKey] = incoming;
-                                    accepted = true;
-                                } else if (incoming.daemonEpoch == m_maxAppearanceDaemonEpoch) {
-                                    auto wit = m_appearanceWatermarks.find(incoming.analysis.monitorKey);
-                                    if (wit == m_appearanceWatermarks.end() ||
-                                        incoming.serial > wit->second.serial) {
-                                        m_appearanceWatermarks[incoming.analysis.monitorKey] = AppearanceWatermark{
-                                            incoming.daemonEpoch, incoming.serial
-                                        };
-                                        m_appearanceByMonitor[incoming.analysis.monitorKey] = incoming;
-                                        accepted = true;
-                                    }
-                                }
+                                accepted = (m_appearanceCache.offer(incoming) !=
+                                            TapAppearanceEpochCache::OfferResult::Rejected);
                             }
                             if (accepted) {
                                 dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
@@ -4506,14 +4494,8 @@ private:
     std::atomic<bool> m_needResyncLiveObjects{ false };
     std::atomic<bool> m_needRefreshWallpaperBrush{ false };
 
-    struct AppearanceWatermark {
-        uint64_t daemonEpoch = 0;
-        uint64_t serial = 0;
-    };
     std::mutex m_appearanceMutex;
-    uint64_t m_maxAppearanceDaemonEpoch = 0;
-    std::unordered_map<uint32_t, AppearanceWatermark> m_appearanceWatermarks;
-    std::unordered_map<uint32_t, RoundlyMonitorAppearancePayload> m_appearanceByMonitor;
+    TapAppearanceEpochCache m_appearanceCache;
 
     XamlPropertyRollbackBackend m_xamlBackend;
     PropertyRollbackJournal m_rollback;
