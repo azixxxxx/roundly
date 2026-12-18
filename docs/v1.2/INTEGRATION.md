@@ -96,3 +96,17 @@ git diff --check
 - `perf_gate.ps1 -SkipBuild -Arch x64 -IdleSeconds 15`: exit 0, `9/9 PASS`. 24-SDF avg `0,3565 мс`, p95 `0,7795 мс`, idle `0,0704%` одного ядра. Пороги не менялись.
 - `pnpm.cmd build`: exit 0. Smoke Chrome и Edge: PASS, по 10 ширин на каждом языке, без horizontal overflow и runtime errors.
 - `git diff --check`: без ошибок.
+
+## 6. Live-проверка на рабочем столе
+
+Проведена на Windows 11 build `26300.10253` (2560x1440, DPI 96, левая панель 48x1440, один монитор) на сборке `1.2.0.0` после исправлений FIX-LIVE, FIX-LIVE-2, FIX-FULLSCREEN и FIX-SOAK:
+
+- Запуск: TAP attach за 0,6-1,5 с, `RoleHealth nodes=227/375`, `[STATE]` и `[FITCHECK]` появились, конфиг применился визуально. Ошибок `[ERR]`, `watchdog initialization failed` и `Surface transfer rejected` в сегменте v1.2 нет.
+- `live_soak.ps1 -UseRunningDaemon -IdleSeconds 15`: `=== LIVE SOAK PASSED ===`, exit 0. Все 7 материалов и 7 комбинаций форм, 16 быстрых переключений, 5 страниц Settings и `ResetTaskbar` прошли; Event ID 1000 crashes=0.
+- 30 открытий и 30 закрытий Notepad: 360 кадров, 153 уникальных SHA-256, 0 пустых кругов и 0 срезов Start по визуальной проверке 10 контактных листов. Дополнительный смоук 10/10 циклов: 120 кадров, 0 проблем.
+- Матрица материалов и форм: 32 кадра панели и 32 полноэкранных кадра, 32 уникальных SHA-256, 0 чёрных экранов; Liquid Glass 0/35/100, Mica, Mica Alt, Acrylic, Blur и Islands, Capsule, Circles, Full Width на трёх обоях. T2 и T3 работают.
+- Full Width (`LayoutMode::Docked`, левая панель): на трёх обоях полоса непрерывна по всей высоте после исправления восстановления settled shapes на финальном кадре motion-перехода.
+- MaximizedWindow: `State=2`, возврат в `State=0` после закрытия окна.
+- FullscreenApp: `State=6` и остановка декора подтверждены при принудительно активированном полноэкранном Chrome (`AttachThreadInput` + `SetForegroundWindow`); при запуске из фонового процесса без активации окно не становится foreground, поэтому проверка должна явно активировать полноэкранное окно.
+- FITCHECK: единичные кратковременные `viol=1` относятся к нативному вертикальному `RunningIndicator` 32 px, выступающему ниже app island в compact Islands; это косметический остаток без влияния на HRGN, порог не ослаблялся.
+- SKIPPED на этом стенде: Reduced Motion (SPI не применил изменение), High Contrast и Battery Saver (не менялись из-за риска), перенос панели Left/Top/Right/Bottom через IPC, второй монитор, RTL и DPI, отличный от 96. Эти сценарии требуют отдельного стенда.
