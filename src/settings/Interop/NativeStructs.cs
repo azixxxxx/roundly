@@ -80,6 +80,9 @@ public static class AppearanceFlags
     public const uint Applied = 1u << 8;
     public const uint Custom = 1u << 9;
     public const uint Disabled = 1u << 10;
+    public const uint LumaAdapted = 1u << 11;
+    public const uint LumaLightBg = 1u << 12;
+    public const uint LumaDarkBg = 1u << 13;
 }
 
 public static class WallpaperChangeFlags

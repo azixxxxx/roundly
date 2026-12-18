@@ -1286,6 +1286,13 @@ void test_glass_optics_contracts() {
     CHECK(aGrad.noiseOpacity > 0.0f && aGrad.noiseOpacity <= (1.0f / 255.0f) + 1e-6f);
     CHECK(aGrad.noiseOpacity * 0.5f <= 0.5f / 255.0f + 1e-6f);
     CHECK(compute_liquid_luma_adaptation(blackSolid).noiseOpacity == 0.0f);
+    // Paired with AppearanceResolverLumaVectors in SettingsProductTests.cs.
+    CHECK(near_eq(aDark.reflectionGain, 1.14605624f, 1e-5f));
+    CHECK(near_eq(aDark.shadowGain, 0.75f, 1e-5f));
+    CHECK(near_eq(aLight.reflectionGain, 0.59414540f, 1e-5f));
+    CHECK(near_eq(aLight.shadowGain, 1.35f, 1e-5f));
+    CHECK(near_eq(aGrad.reflectionGain, 0.7965f, 1e-5f));
+    CHECK(near_eq(aGrad.shadowGain, 1.05f, 1e-5f));
 
     AppearanceContext ctxLight{};
     ctxLight.systemLight = true;
@@ -1342,6 +1349,21 @@ void test_glass_optics_contracts() {
     CHECK(near_eq(f35.edgeWidth, make_material(MaterialId::LiquidGlass, 35u).edgeWidth));
     CHECK(near_eq(f35.specularSharpness, make_material(MaterialId::LiquidGlass, 35u).specularSharpness));
     CHECK(near_eq(f0.dispersion, 0.55f));
+
+    const uint8_t frostLevels[] = { 0u, 49u, 50u, 51u, 100u };
+    for (uint8_t level : frostLevels) {
+        const GlassMaterialParams preset = make_liquid_glass_material(level);
+        CHECK(compute_liquid_frost_level(preset.blur, preset.tintOpacity) == level);
+    }
+
+    GlassMaterialParams manual = make_material_acrylic();
+    manual.tintOpacity = 0.0f;
+    AppearanceContext adaptiveCtx{};
+    adaptiveCtx.customOverride = true;
+    adaptiveCtx.adaptiveWallpaperColor = true;
+    const ResolvedMaterialAppearance manualAdaptive = resolve_material_appearance(manual, lightLuma, adaptiveCtx);
+    CHECK(near_eq(manualAdaptive.tintOpacity, 0.0f, 1e-6f));
+    CHECK((manualAdaptive.flags & kAppearanceAdaptive) != 0u);
 }
 
 void test_render_api_types() {

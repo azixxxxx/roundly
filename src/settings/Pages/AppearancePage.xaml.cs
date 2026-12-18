@@ -664,7 +664,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             {
                 bool isCustomVariant = decoded.Variant > PresetCodec.LiquidFrostMax;
                 int level = isCustomVariant
-                    ? EstimateLiquidFrostPercent(m.Blur)
+                    ? LiquidFrostCurve.EstimatePercent(m.Blur, m.TintOpacity)
                     : (int)decoded.Variant;
                 LiquidFrostSlider.Value = level;
                 LiquidFrostValueText.Text = $"{level}%";
@@ -752,14 +752,15 @@ public sealed partial class AppearancePage : Page, IDisposable
             QuickBlurValueText.Text = $"{m.Blur:F1}";
             QuickSpecularValueText.Text = $"{m.SpecularIntensity:F2}";
 
-            RefractionSlider.Value = Math.Clamp(m.Refraction, 0f, 40f);
-            EdgeWidthSlider.Value = Math.Clamp(m.EdgeWidth, 0f, 32f);
-            DispersionSlider.Value = Math.Clamp(m.Dispersion, 0f, 8f);
+            // Clamp only the interactive thumb. Legacy stored values stay untouched and remain visible in the labels.
+            RefractionSlider.Value = Math.Clamp(m.Refraction, 0f, 1f);
+            EdgeWidthSlider.Value = Math.Clamp(m.EdgeWidth, 8f, 12f);
+            DispersionSlider.Value = Math.Clamp(m.Dispersion, 0f, 0.55f);
             SmoothKSlider.Value = Math.Clamp(m.SmoothK, 0f, 20f);
             SaturationSlider.Value = Math.Clamp(m.Saturation, 0.5f, 2.0f);
             RimDarkeningSlider.Value = Math.Clamp(m.RimDarkening, 0f, 1f);
-            SpecularSharpnessSlider.Value = Math.Clamp(m.SpecularSharpness, 1f, 64f);
-            FresnelSlider.Value = Math.Clamp(m.Fresnel, 0f, 2f);
+            SpecularSharpnessSlider.Value = Math.Clamp(m.SpecularSharpness, 14f, 24f);
+            FresnelSlider.Value = Math.Clamp(m.Fresnel, 0f, 1f);
 
             RefractionValueText.Text = $"{m.Refraction:F1}";
             EdgeWidthValueText.Text = $"{m.EdgeWidth:F1} px";
@@ -1569,12 +1570,6 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
     }
 
-    private static int EstimateLiquidFrostPercent(float blur)
-    {
-        float t = Math.Clamp((blur - 1.2f) / 8.8f, 0f, 1f);
-        return Math.Clamp((int)MathF.Round(t * 100f), 0, 100);
-    }
-
     private static void SelectComboByTag(ComboBox combo, uint targetTag)
     {
         string targetStr = targetTag.ToString(CultureInfo.InvariantCulture);
@@ -1771,14 +1766,13 @@ public sealed partial class AppearancePage : Page, IDisposable
         int pct = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
         MaterialDensityValueText.Text = $"{pct}%";
         float opacity = pct / 100.0f;
-        float blur = 6.0f + opacity * 18.0f;
 
         AppStateService.Current.UpdateConfig(cfg =>
         {
             GlassMaterialParams oldMat = cfg.BaseMaterial;
             LayoutGeometryParams oldLay = cfg.BaseLayout;
             DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
-            GlassMaterialParams nextMat = cfg.BaseMaterial;
+            GlassMaterialParams nextMat = MaterialDensityMath.Apply(in cfg.BaseMaterial, opacity);
 
             if (!d.AdaptiveWallpaperColor && d.Variant != PresetCodec.VariantCustom)
             {
@@ -1797,14 +1791,10 @@ public sealed partial class AppearancePage : Page, IDisposable
                 }
             }
 
-            nextMat.TintOpacity = opacity;
-            nextMat.Blur = blur;
             nextMat.AeroReflections &= ~1u;
             cfg.BaseMaterial = nextMat;
-            if (!d.AdaptiveWallpaperColor)
-            {
-                MarkCustomVariant(ref cfg);
-            }
+            // Density is manual opacity even when adaptive wallpaper hue is enabled.
+            MarkCustomVariant(ref cfg);
             AppStateService.SyncUntouchedStateRules(ref cfg, in oldMat, in oldLay);
             return cfg;
         }, debouncePush: true);

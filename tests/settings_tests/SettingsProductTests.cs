@@ -591,6 +591,75 @@ internal static partial class Program
             };
             ResolvedMaterialAppearance lightAcrylicAd = AppearanceResolver.ResolveMaterialAppearance(in acrylic, in hueAnalysis, true, true, false);
             Check(lightAcrylicAd.TintOpacity >= 0.0799f, "Light Acrylic adaptive tintOpacity floor >= 0.08 violated");
+
+            foreach (byte level in new byte[] { 0, 49, 50, 51, 100 })
+            {
+                GlassMaterialParams preset = PresetCatalog.MakeLiquidGlassMaterial(level);
+                Check(LiquidFrostCurve.EstimatePercent(preset.Blur, preset.TintOpacity) == level,
+                    $"Frost inverse mismatch at {level}%");
+            }
+            string appearanceXaml = File.ReadAllText(Path.Combine(repoRoot, "src", "settings", "Pages", "AppearancePage.xaml"));
+            foreach (string range in new[]
+            {
+                "x:Name=\"RefractionSlider\" Minimum=\"0\" Maximum=\"1\"",
+                "x:Name=\"EdgeWidthSlider\" Minimum=\"8\" Maximum=\"12\"",
+                "x:Name=\"DispersionSlider\" Minimum=\"0\" Maximum=\"0.55\"",
+                "x:Name=\"SpecularSharpnessSlider\" Minimum=\"14\" Maximum=\"24\"",
+                "x:Name=\"FresnelSlider\" Minimum=\"0\" Maximum=\"1\""
+            })
+            {
+                Check(appearanceXaml.Contains(range, StringComparison.Ordinal), $"Optics slider range missing: {range}");
+            }
+            GlassMaterialParams densityAcrylic = PresetCatalog.MakeMaterial(MaterialId.Acrylic);
+            GlassMaterialParams densityBlur = PresetCatalog.MakeMaterial(MaterialId.Blur);
+            Check(MaterialDensityMath.Apply(in densityAcrylic, 0.73f).Blur == densityAcrylic.Blur,
+                "Acrylic density must not change blur");
+            Check(MaterialDensityMath.Apply(in densityBlur, 0.73f).Blur == densityBlur.Blur,
+                "Blur density must not change blur");
+
+            foreach (MaterialId densityId in new[] { MaterialId.Acrylic, MaterialId.Blur })
+            {
+                GlassMaterialParams manual = PresetCatalog.MakeMaterial(densityId);
+                manual.TintOpacity = 0.0f;
+                ResolvedMaterialAppearance adaptiveOn = AppearanceResolver.ResolveMaterialAppearance(
+                    in manual, in hueAnalysis, true, true, true);
+                ResolvedMaterialAppearance adaptiveOff = AppearanceResolver.ResolveMaterialAppearance(
+                    in manual, in hueAnalysis, true, false, true);
+                Check(MathF.Abs(adaptiveOn.TintOpacity) < 1e-6f && MathF.Abs(adaptiveOff.TintOpacity) < 1e-6f,
+                    $"{densityId} manual zero opacity must survive adaptive on/off");
+                manual.TintOpacity = 0.37f;
+                adaptiveOn = AppearanceResolver.ResolveMaterialAppearance(in manual, in hueAnalysis, true, true, true);
+                adaptiveOff = AppearanceResolver.ResolveMaterialAppearance(in manual, in hueAnalysis, true, false, true);
+                Check(MathF.Abs(adaptiveOn.TintOpacity - 0.37f) < 1e-6f &&
+                      MathF.Abs(adaptiveOff.TintOpacity - 0.37f) < 1e-6f,
+                    $"{densityId} manual opacity must be independent of adaptive hue");
+            }
+
+            // Paired with the C3 vectors in contracts_tests.cpp.
+            foreach (var vector in new[]
+            {
+                (P10: 0.0f, P50: 0.05f, P90: 0.10f, Stroke: 0.25336f, Flags: AppearanceFlags.LumaAdapted | AppearanceFlags.LumaDarkBg),
+                (P10: 0.75f, P50: 0.90f, P90: 1.00f, Stroke: 0.13135f, Flags: AppearanceFlags.LumaAdapted | AppearanceFlags.LumaLightBg),
+                (P10: 0.45f, P50: 0.50f, P90: 0.55f, Stroke: 0.18052f, Flags: AppearanceFlags.LumaAdapted)
+            })
+            {
+                var lumaAnalysis = new RoundlyWallpaperAnalysisPayload
+                {
+                    Version = 1u, SizeBytes = 72u,
+                    Flags = WallpaperAnalysisFlags.Valid | WallpaperAnalysisFlags.HasLuma,
+                    StripLumaP10 = vector.P10, StripLumaP50 = vector.P50, StripLumaP90 = vector.P90
+                };
+                ResolvedMaterialAppearance resolved = AppearanceResolver.ResolveMaterialAppearance(
+                    in darkLiquid, in lumaAnalysis, false, false, false);
+                Check(MathF.Abs(resolved.StrokeOpacity - vector.Stroke) < 1e-4f,
+                    $"C# luma vector {vector.P50}: stroke {resolved.StrokeOpacity}");
+                Check((resolved.Flags & AppearanceFlags.LumaAdapted) == (vector.Flags & AppearanceFlags.LumaAdapted) &&
+                      (resolved.Flags & AppearanceFlags.LumaLightBg) == (vector.Flags & AppearanceFlags.LumaLightBg) &&
+                      (resolved.Flags & AppearanceFlags.LumaDarkBg) == (vector.Flags & AppearanceFlags.LumaDarkBg),
+                    $"C# luma vector {vector.P50}: flags {resolved.Flags:X}");
+                Check(MathF.Abs(resolved.NoiseOpacity - (1f / 255f)) < 1e-6f,
+                    $"C# luma vector {vector.P50}: dither opacity");
+            }
         }
     }
 

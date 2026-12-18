@@ -834,12 +834,17 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
     res.stroke = r.stroke;
     res.strokeOpacity = r.strokeOpacity;
 
-    if (context.customOverride && !context.adaptiveWallpaperColor) {
-        res.tint = { std::clamp(material.tintR, 0.0f, 1.0f),
-                     std::clamp(material.tintG, 0.0f, 1.0f),
-                     std::clamp(material.tintB, 0.0f, 1.0f) };
+    if (context.customOverride) {
+        if (!context.adaptiveWallpaperColor) {
+            res.tint = { std::clamp(material.tintR, 0.0f, 1.0f),
+                         std::clamp(material.tintG, 0.0f, 1.0f),
+                         std::clamp(material.tintB, 0.0f, 1.0f) };
+        }
         res.tintOpacity = std::clamp(material.tintOpacity, 0.0f, 1.0f);
-    } else if (context.adaptiveWallpaperColor && r.supportsAdaptive) {
+    }
+
+    // Adaptive wallpaper selection owns tint hue only. Manual opacity remains independent in both modes.
+    if (context.adaptiveWallpaperColor && r.supportsAdaptive) {
         if ((analysis.flags & kAnalysisHasHue) != 0u) {
             const OklchColor src = oklab_to_oklch(analysis.dominantOklab);
             const float conf = std::clamp(analysis.confidence, 0.0f, 1.0f);
@@ -849,10 +854,10 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
                 ? (std::clamp(0.85f * src.C, 0.018f, 0.050f) * conf)
                 : ((std::min)(r.cMax, 0.65f * src.C) * conf);
             res.tint = gamut_map_oklch({ r.targetL, C, src.h });
-            if (kind == MaterialKind::Acrylic && isLight) {
+            flags |= kAppearanceTintApplied;
+            if (kind == MaterialKind::Acrylic && isLight && !context.customOverride) {
                 res.tintOpacity = (std::max)(res.tintOpacity, 0.08f);
             }
-            flags |= kAppearanceTintApplied;
         } else {
             // Neutral wallpaper: strictly zero chroma (<= 0.008 OKLCH).
             res.tint = gamut_map_oklch({ r.targetL, 0.0f, 0.0f });

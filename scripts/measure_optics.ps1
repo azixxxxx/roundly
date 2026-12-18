@@ -4,6 +4,9 @@ param(
     [string]$OutDir = '',
     [string]$ImagePath = '',
     [string]$ReferenceImage = '',
+    [string]$TestContractsExe = '',
+    [string]$TestRenderExe = '',
+    [string]$TestRenderBin = '',
     [int]$ProfileY = 827,
     $ProfileX = '5,6,7,10,12,24',
     [switch]$SkipTests
@@ -19,6 +22,9 @@ $buildDir = Join-Path $root ("build\{0}-release" -f $Arch)
 $contractsExe = Join-Path $buildDir 'tests\contracts_tests\roundly_contracts_tests.exe'
 $renderExe = Join-Path $buildDir 'tests\render_tests\roundly_render_tests.exe'
 $renderBin = Join-Path $buildDir 'bin\roundly_render.exe'
+if ($TestContractsExe) { $contractsExe = $TestContractsExe }
+if ($TestRenderExe) { $renderExe = $TestRenderExe }
+if ($TestRenderBin) { $renderBin = $TestRenderBin }
 if (-not $OutDir) {
     $OutDir = Join-Path ([System.IO.Path]::GetTempPath()) 'roundly-measure-optics'
 }
@@ -93,6 +99,24 @@ if (-not $SkipTests) {
     $bench3 = ($lines | Where-Object { $_ -match 'bench3=([0-9.]+)\s*ms' } | Select-Object -First 1)
     if ($bench3 -and $bench3 -match 'bench3=([0-9.]+)\s*ms') {
         $result.metrics['bench3Ms'] = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    $requiredMetrics = @(
+        'bench24AvgMs', 'bench24P95Ms',
+        'bench64AvgMs', 'bench64P95Ms',
+        'crossfadeAvgMs', 'crossfadeP95Ms',
+        'bench3Ms'
+    )
+    $missingMetrics = @($requiredMetrics | Where-Object { -not $result.metrics.Contains($_) })
+    if ($missingMetrics.Count -gt 0) {
+        $result.ok = $false
+        $result['missingMetrics'] = $missingMetrics
+        throw "Missing required optics metrics: $($missingMetrics -join ', ')"
+    }
+    foreach ($requiredFrost in 0, 50, 100) {
+        if (@($liquidMetrics | Where-Object { $_.frost -eq $requiredFrost }).Count -eq 0) {
+            $result.ok = $false
+            throw "Missing required optics metric: Liquid($requiredFrost% neutral)"
+        }
     }
     Write-Host ("render: exit={0} bench24={1}/{2}ms bench64={3}/{4}ms crossfade={5}/{6}ms" -f `
         $r.ExitCode, $result.metrics['bench24AvgMs'], $result.metrics['bench24P95Ms'], `

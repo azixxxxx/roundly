@@ -91,6 +91,29 @@ inline GlassMaterialParams make_liquid_glass_material(
     return normalize_liquid_render_optics(m);
 }
 
+inline uint8_t compute_liquid_frost_level(float blur, float tintOpacity) noexcept {
+    const float targets[2] = { blur, tintOpacity };
+    const float starts[2] = { 1.2f, 0.08f };
+    const float mids[2] = { 4.5f, 0.18f };
+    const float ends[2] = { 10.0f, 0.38f };
+    float bestT = 0.0f;
+    for (size_t i = 0; i < 2; ++i) {
+        if (!std::isfinite(targets[i])) {
+            continue;
+        }
+        float lo = 0.0f;
+        float hi = 1.0f;
+        for (int iter = 0; iter < 24; ++iter) {
+            const float mid = 0.5f * (lo + hi);
+            const float value = detail::eval_quad(starts[i], mids[i], ends[i], mid);
+            if (value < targets[i]) lo = mid;
+            else hi = mid;
+        }
+        bestT = (std::max)(bestT, 0.5f * (lo + hi));
+    }
+    return static_cast<uint8_t>(std::lround(bestT * 100.0f));
+}
+
 inline GlassMaterialParams make_material_ios26() noexcept {
     return make_liquid_glass_material(0u, static_cast<uint32_t>(RenderTier::Auto));
 }

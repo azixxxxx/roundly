@@ -188,14 +188,17 @@ float evalSceneSdf(
             int sFlagBits = int(s.flags + 0.5f);
             int curFlagBits = int(curGroupFlags + 0.5f);
             float effK = (((sFlagBits & 2) != 0) || ((curFlagBits & 2) != 0)) ? 0.0f : gSmoothK;
-            if (d < curGroupD) {
-                curGroupFlags = s.flags;
-                curGroupLocalUv = localUv;
-                curGroupMinSide = s.minSide;
-                curGroupRectSize = s.rect.zw;
-            }
+            bool useShapeFlags = d < curGroupD;
             float h = 1.0f;
             curGroupD = sminBlend(curGroupD, d, effK, h);
+            // All dome coordinates must follow the same smooth-min weight as distance. Selecting
+            // a local shape by d< creates a visible normal/UV jump at the ownership seam.
+            curGroupLocalUv = lerp(localUv, curGroupLocalUv, h);
+            curGroupMinSide = lerp(s.minSide, curGroupMinSide, h);
+            curGroupRectSize = lerp(s.rect.zw, curGroupRectSize, h);
+            if (useShapeFlags) {
+                curGroupFlags = s.flags;
+            }
             float2 mixN = lerp(nrm, curGroupNrm, h);
             float lenN = length(mixN);
             curGroupNrm = (lenN > 1e-4f) ? (mixN / lenN) : curGroupNrm;
@@ -675,11 +678,12 @@ float4 PSMain(VSOut inp) : SV_Target {
         float edgeLightEnergy = saturate(gResolvedStroke.a);
 
         // Dielectric Fresnel (F0 = 0.037) attenuated by bright-surface headroom + frosted ambient scatter
+        float fresnelGain = saturate(gFresnel);
         float ndotv = saturate(domeN.z);
         float fresnelDielectric = 0.037f + (1.0f - 0.037f) * pow(max(1.0f - ndotv, 0.0f), 5.0f);
         float envY = (isLightTheme > 0.5f) ? 0.16f : 0.08f;
         float frostScatter = (isLightTheme > 0.5f) ? 0.0f : (0.013f * frostT);
-        colLin += fresnelDielectric * envY * saturate(gFresnel) * whiteHeadroom + frostScatter;
+        colLin += fresnelDielectric * envY * fresnelGain * whiteHeadroom + frostScatter;
 
         // C2/C4: single shared-normal glint lobe; gSpecularSharpness normalized to [14..24].
         float glintBand = smoothstep(0.72f, 0.92f, uLens);
@@ -688,7 +692,7 @@ float4 PSMain(VSOut inp) : SV_Target {
         float specSharpDev = clamp((gSpecularSharpness - 19.0f) / 5.0f, -1.0f, 1.0f);
         float specExp = 19.0f + 5.0f * specSharpDev;
         float spec1 = pow(saturate(dot(domeN, half1)), specExp);
-        float specMod = saturate(gSpecularIntensity) * (0.4f + 0.6f * saturate(gFresnel));
+        float specMod = saturate(gSpecularIntensity) * (0.4f + 0.6f * fresnelGain);
         float glintMag = spec1 * 0.14f * specMod * glintBand * spanGain * whiteHeadroom;
 
         // Narrow opposite-edge internal caustic tied to the same shared normal
@@ -700,11 +704,11 @@ float4 PSMain(VSOut inp) : SV_Target {
             ? (normalize(max(tintLin, float3(0.001f, 0.001f, 0.001f))) * 1.732f)
             : float3(1.0f, 1.0f, 1.0f);
         float3 causticColor = lerp(float3(1.0f, 1.0f, 1.0f), normTintDir, (isLightTheme > 0.5f) ? 0.30f : 0.18f);
-        float3 caustic = causticColor * (causticBand * opposite * causticGain * spanGain * (0.4f + 0.6f * gFresnel));
+        float3 caustic = causticColor * (causticBand * opposite * causticGain * spanGain * (0.4f + 0.6f * fresnelGain));
 
         // Subtle inner meniscus band (~0.25..0.75) using existing pyramid sample
         float meniscusMask = smoothstep(0.20f, 0.45f, uLens) * (1.0f - smoothstep(0.65f, 0.85f, uLens));
-        float meniscusGain = ((isLightTheme > 0.5f) ? 0.006f : 0.012f) * meniscusMask * (0.5f + 0.5f * gFresnel) * whiteHeadroom;
+        float meniscusGain = ((isLightTheme > 0.5f) ? 0.006f : 0.012f) * meniscusMask * (0.5f + 0.5f * fresnelGain) * whiteHeadroom;
         float3 meniscusCol = lerp(float3(1.0f, 1.0f, 1.0f), saturate(sampledBg), 0.35f) * meniscusGain;
 
         // C2: soft reflected light 2-4 DIP on the light side, opposite inner shadow 3-6% with smooth falloff.
