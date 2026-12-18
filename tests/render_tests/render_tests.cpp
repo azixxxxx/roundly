@@ -1410,9 +1410,9 @@ bool test_phase3_t2_and_preview_gates() {
     using namespace roundly::render;
     const char* kName = "Phase3T2AndPreviewGates";
 
-    // 1. D3DReflect cbuffer size == 272 B (zero HLSL warnings) and t3..t6 bindings present
+    // 1. D3DReflect cbuffer size == 288 B (zero HLSL warnings) and t3..t6 bindings present
     {
-        static_assert(sizeof(GlassParamsGpu) == 272, "GPU cbuffer size must be 272 B");
+        static_assert(sizeof(GlassParamsGpu) == 288, "GPU cbuffer size must be 288 B");
         static_assert(sizeof(GlassShapeGpu) == 64, "GPU shape size must be 64 B");
         const std::filesystem::path hlslPath =
             std::filesystem::path(ROUNDLY_SOURCE_DIR) / L"src" / L"render" / L"shaders" / L"roundly_glass.hlsl";
@@ -1432,7 +1432,13 @@ bool test_phase3_t2_and_preview_gates() {
         CHECK(kName, cb != nullptr, "GlassParams cbuffer missing in HLSL");
         D3D11_SHADER_BUFFER_DESC cbDesc{};
         CHECK(kName, SUCCEEDED(cb->GetDesc(&cbDesc)), "GetDesc failed for GlassParams");
-        CHECK(kName, cbDesc.Size == 272u, "D3DReflect GlassParams size mismatch (expected 272 B)");
+        CHECK(kName, cbDesc.Size == 288u, "D3DReflect GlassParams size mismatch (expected 288 B)");
+        D3D11_SHADER_VARIABLE_DESC motionVar{};
+        ID3D11ShaderReflectionVariable* motionVarRefl = refl->GetVariableByName("gMotionOptics");
+        CHECK(kName, motionVarRefl != nullptr && SUCCEEDED(motionVarRefl->GetDesc(&motionVar)),
+            "gMotionOptics variable missing in GlassParams cbuffer");
+        CHECK(kName, motionVar.StartOffset == 272u && motionVar.Size == 16u,
+            "gMotionOptics must be at cbuffer offset 272 (16 B)");
 
         const struct { const char* name; UINT slot; } kBindings[] = {
             { "gBlurredBackdrop",     3u },
@@ -2446,7 +2452,7 @@ bool test_phase3_t2_and_preview_gates() {
         winuiMock->Release();
     }
 
-    std::printf("[PASS] %s (D3DReflect 272B, worker blurredSrv/micaSrv, 4-mip pyramid, T1<->T2, worker IPC 17/18, 4-edge preview, 100-cycle async cancel stress)\n", kName);
+    std::printf("[PASS] %s (D3DReflect 288B, worker blurredSrv/micaSrv, 4-mip pyramid, T1<->T2, worker IPC 17/18, 4-edge preview, 100-cycle async cancel stress)\n", kName);
     return true;
 }
 
@@ -3930,6 +3936,257 @@ bool test_v12_fix5_worker_flows() {
     return true;
 }
 
+class FakeDaemonPipe {
+public:
+    ~FakeDaemonPipe() { Stop(); }
+
+    bool Start() {
+        name = L"\\\\.\\pipe\\RoundlyFakeDaemon_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        stop.store(false);
+        thread = std::thread([this]() { Loop(); });
+        return thread.joinable();
+    }
+
+    void Stop() {
+        if (!thread.joinable()) return;
+        stop.store(true);
+        HANDLE dummy = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (dummy != INVALID_HANDLE_VALUE) CloseHandle(dummy);
+        thread.join();
+    }
+
+    bool WaitForState(uint32_t state, uint32_t transitionId, uint32_t timeoutMs) {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for (const auto& st : states) {
+                    if (st.state == state && st.transitionId == transitionId) return true;
+                }
+            }
+            Sleep(10);
+        }
+        return false;
+    }
+
+    std::wstring name;
+
+private:
+    void Loop() {
+        while (!stop.load()) {
+            HANDLE p = CreateNamedPipeW(
+                name.c_str(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65536, 65536, 0, nullptr);
+            if (p == INVALID_HANDLE_VALUE) {
+                Sleep(5);
+                continue;
+            }
+            BOOL ok = ConnectNamedPipe(p, nullptr);
+            if (!ok && GetLastError() == ERROR_PIPE_CONNECTED) ok = TRUE;
+            if (!ok) {
+                CloseHandle(p);
+                continue;
+            }
+            if (stop.load()) {
+                DisconnectNamedPipe(p);
+                CloseHandle(p);
+                break;
+            }
+            roundly::RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            if (roundly::ipc_recv_message(p, hdr, payload)) {
+                if (hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::SurfaceState) &&
+                    payload.size() == sizeof(roundly::RoundlySurfaceStatePayload)) {
+                    roundly::RoundlySurfaceStatePayload st{};
+                    std::memcpy(&st, payload.data(), sizeof(st));
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        states.push_back(st);
+                    }
+                }
+                roundly::ipc_send_message(p, roundly::RoundlyIpcMsgType::Ack, nullptr, 0);
+            }
+            DisconnectNamedPipe(p);
+            CloseHandle(p);
+        }
+    }
+
+    std::atomic<bool> stop{ false };
+    std::thread thread;
+    std::mutex mtx;
+    std::vector<roundly::RoundlySurfaceStatePayload> states;
+};
+
+bool test_v12_motion_render_contracts() {
+    using namespace roundly::render;
+    const char* kName = "V12MotionRenderContracts";
+    static_assert(sizeof(GlassParamsGpu) == 288, "GlassParamsGpu must be 288 B with motionOptics");
+
+    // C4 motionOptics defaults and external WUC glint exclusivity.
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(320u, 96u, false)), "Motion optics renderer init failed");
+        for (int i = 0; i < 4; ++i) CHECK(kName, r.MotionOptics()[i] == 0.0f, "Default motionOptics must be zero");
+        r.SetExternalGlintActive(true);
+        r.SetMotionPointer(true, false);
+        for (int i = 0; i < 4; ++i) CHECK(kName, r.MotionOptics()[i] == 0.0f, "External WUC glint must keep motionOptics zero");
+        r.SetExternalGlintActive(false);
+        r.SetMotionPointer(true, false);
+        CHECK(kName, near_eq(r.MotionOptics()[0], 1.0f) && near_eq(r.MotionOptics()[1], 0.0f),
+            "Hover motionOptics must report hover=1 press=0");
+        CHECK(kName, r.MotionOptics()[2] >= 0.4f && r.MotionOptics()[2] <= 0.8f,
+            "Hover parallax must stay in 0.4-0.8 DIP");
+        CHECK(kName, near_eq(r.MotionOptics()[3], 1.0f), "Shader glint must be enabled without external WUC glint");
+        r.SetMotionPointer(true, true);
+        CHECK(kName, near_eq(r.MotionOptics()[1], 1.0f), "Press motionOptics must report press=1");
+        r.SetMotionOptics(0.5f, 0.6f, 0.7f, true);
+        CHECK(kName, near_eq(r.MotionOptics()[0], 0.5f) && near_eq(r.MotionOptics()[1], 0.6f) &&
+                     near_eq(r.MotionOptics()[2], 0.7f) && near_eq(r.MotionOptics()[3], 1.0f),
+            "Direct SetMotionOptics values must be uploaded as-is");
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Render with motionOptics failed");
+        r.Shutdown();
+    }
+
+    if (GetFileAttributesW(ROUNDLY_RENDER_EXE_PATH) == INVALID_FILE_ATTRIBUTES) {
+        std::printf("[SKIP] %s worker IPC (render exe missing)\n", kName);
+        return true;
+    }
+
+    FakeDaemonPipe fake;
+    CHECK(kName, fake.Start(), "Fake daemon pipe start failed");
+    Fix5TestWorker w;
+    const std::wstring extra = L"--tier t2 --monitor 0 --width 640 --height 48 --daemon-pipe \"" + fake.name + L"\"";
+    CHECK(kName, w.Start(extra), "Motion worker start failed");
+    roundly::RoundlyIpcHeader hdr{};
+    std::vector<uint8_t> payload;
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::Ping) && w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        "Motion worker Ping failed");
+
+    roundly::RoundlyLayoutFrame frame{};
+    frame.protocolVersion = roundly::kProtocolVersion;
+    frame.edge = static_cast<uint32_t>(roundly::TaskbarEdge::Bottom);
+    frame.dpi = 96;
+    frame.widthPx = 640;
+    frame.heightPx = 48;
+    frame.shapeCount = 1;
+    frame.shapes[0] = { 100.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1, 1 };
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(frame)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        "Motion worker LayoutUpdate failed");
+
+    // MotionCaps negotiation on render side.
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionCaps) && w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack) &&
+                 payload.size() == sizeof(roundly::RoundlyMotionCapsPayload),
+        "Render MotionCaps must answer Ack + 8 B caps");
+    roundly::RoundlyMotionCapsPayload caps{};
+    std::memcpy(&caps, payload.data(), sizeof(caps));
+    CHECK(kName, roundly::is_valid_motion_caps_payload(caps) &&
+                 (caps.flags & (roundly::kMotionCapsFlagPlan | roundly::kMotionCapsFlagPointer |
+                                roundly::kMotionCapsFlagSurface)) ==
+                 (roundly::kMotionCapsFlagPlan | roundly::kMotionCapsFlagPointer |
+                  roundly::kMotionCapsFlagSurface),
+        "Render caps must advertise plan/pointer/surface");
+    uint8_t badCaps[4]{};
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionCaps, badCaps, sizeof(badCaps)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error),
+        "Malformed MotionCaps must be rejected");
+
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    roundly::RoundlyMotionPlanHeader ph{};
+    ph.monitorKey = 1u;
+    ph.epoch = 1u;
+    ph.generation = 1u;
+    ph.durationMs = 160u;
+    ph.count = 1u;
+    ph.transitionId = 500u;
+    ph.startQpc = static_cast<uint64_t>(qpc.QuadPart);
+    roundly::RoundlyMotionPlanRecord rec{};
+    rec.token = 9u;
+    rec.role = static_cast<uint32_t>(roundly::MotionRole::AppButton);
+    rec.action = static_cast<uint32_t>(roundly::MotionAction::Move);
+    rec.from = roundly::RoundlyShapeRect{ 100.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 2u, 0u };
+    rec.to = roundly::RoundlyShapeRect{ 120.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 2u, 0u };
+    const std::vector<uint8_t> planBytes = roundly::motion_encode_plan(ph, &rec);
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPlan, planBytes.data(),
+                         static_cast<uint32_t>(planBytes.size())) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        "Valid MotionPlan must be accepted by render worker");
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPlan, planBytes.data(),
+                         static_cast<uint32_t>(planBytes.size())) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error),
+        "Duplicate MotionPlan must be rejected");
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPlan, planBytes.data(),
+                         static_cast<uint32_t>(planBytes.size() - 1u)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error),
+        "Truncated MotionPlan must be rejected");
+
+    roundly::RoundlySurfaceStatePayload prep{};
+    prep.monitorKey = 1u;
+    prep.epoch = 1u;
+    prep.generation = 1u;
+    prep.state = static_cast<uint32_t>(roundly::SurfaceStateKind::Prepare);
+    prep.transitionId = 500u;
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::SurfaceState, &prep, sizeof(prep)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        "SurfaceState Prepare must be accepted");
+    CHECK(kName, fake.WaitForState(static_cast<uint32_t>(roundly::SurfaceStateKind::Ready), 500u, 2500u),
+        "Render worker must report SurfaceState Ready after first correct frame");
+
+    // Pointer phases and validation.
+    roundly::RoundlyMotionPointerPayload ptr{};
+    ptr.monitorKey = 1u;
+    ptr.epoch = 1u;
+    ptr.generation = 1u;
+    ptr.xPx = 120.0f;
+    ptr.yPx = 24.0f;
+    ptr.qpc = 77u;
+    for (uint32_t phase : {
+             static_cast<uint32_t>(roundly::MotionPointerPhase::Move),
+             static_cast<uint32_t>(roundly::MotionPointerPhase::Down),
+             static_cast<uint32_t>(roundly::MotionPointerPhase::Up),
+             static_cast<uint32_t>(roundly::MotionPointerPhase::Cancel),
+             static_cast<uint32_t>(roundly::MotionPointerPhase::CaptureLost),
+             static_cast<uint32_t>(roundly::MotionPointerPhase::Leave) }) {
+        ptr.phase = phase;
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr)) &&
+                     w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "Valid MotionPointer phase must be accepted");
+    }
+    ptr.phase = static_cast<uint32_t>(roundly::MotionPointerPhase::None);
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error),
+        "Invalid MotionPointer phase must be rejected");
+
+    roundly::RoundlySurfaceStatePayload rel = prep;
+    rel.state = static_cast<uint32_t>(roundly::SurfaceStateKind::Released);
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::SurfaceState, &rel, sizeof(rel)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        "SurfaceState Released must be accepted and clear motion plan");
+
+    CloseHandle(w.pipe);
+    w.pipe = INVALID_HANDLE_VALUE;
+    TerminateProcess(w.pi.hProcess, 0);
+    WaitForSingleObject(w.pi.hProcess, 2000);
+    fake.Stop();
+    std::printf("[PASS] %s (288 B motionOptics, WUC glint exclusivity, caps/plan/pointer/surface IPC, Ready after first frame)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3958,6 +4215,7 @@ int main(int argc, char** argv) {
     test_v12_fix5_core_contracts();
     test_v12_fix5_renderer_lifecycle();
     test_v12_fix5_worker_flows();
+    test_v12_motion_render_contracts();
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");

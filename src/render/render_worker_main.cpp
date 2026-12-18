@@ -812,6 +812,22 @@ struct MonitorPipeline {
     bool crossfading = false;
     roundly::render::WallpaperBaker::CrossfadeTiming crossfadeTiming{};
     roundly::render::BakedWallpaper prevWallpaper{};
+
+    // v1.2 D: T2 motion plan sampling, cadence scheduler and surface lifecycle.
+    roundly::RoundlyLayoutFrame layoutFrame{};
+    bool hasLayoutFrame = false;
+    roundly::MotionSampler motionSampler;
+    bool motionPlanActive = false;
+    bool motionPrepared = false;
+    bool motionPendingReady = false;
+    bool motionReadySent = false;
+    bool motionFailedSent = false;
+    uint32_t motionEpoch = 0;
+    uint32_t motionGeneration = 0;
+    uint64_t motionTransitionId = 0;
+    uint64_t motionNextDeadlineQpc = 0;
+    float motionHover = 0.0f;
+    float motionPress = 0.0f;
 };
 
 // Serialized CPU wallpaper preparation worker: one active WIC decode, latest pending request per
@@ -927,6 +943,21 @@ private:
     HANDLE m_completionEvent = nullptr;
 };
 
+uint64_t worker_qpc_frequency() noexcept {
+    static const uint64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 10000000ull;
+    }();
+    return freq;
+}
+
+uint64_t worker_qpc_now() noexcept {
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<uint64_t>(c.QuadPart);
+}
+
 double worker_qpc_ms() noexcept {
     static const double freq = [] {
         LARGE_INTEGER f{};
@@ -949,8 +980,9 @@ public:
     DaemonNotifier() = default;
     ~DaemonNotifier() { Stop(); }
 
-    void Start(bool enabled) {
+    void Start(bool enabled, const std::wstring& daemonPipeName = roundly::kDaemonPipeName) {
         Stop();
+        m_pipeName = daemonPipeName.empty() ? std::wstring(roundly::kDaemonPipeName) : daemonPipeName;
         m_enabled = enabled;
         if (!m_enabled) {
             return;
@@ -981,7 +1013,33 @@ public:
         m_wakeEvent.reset();
         std::lock_guard<std::mutex> lock(m_mutex);
         m_queue.clear();
+        m_surfaceQueue.clear();
         m_enabled = false;
+    }
+
+    void EnqueueSurfaceState(const roundly::RoundlySurfaceStatePayload& state) {
+        if (!m_enabled || m_stopRequested.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& existing : m_surfaceQueue) {
+                if (existing.monitorKey == state.monitorKey &&
+                    existing.transitionId == state.transitionId &&
+                    existing.state == state.state) {
+                    existing = state;
+                    SetEvent(m_wakeEvent.h);
+                    return;
+                }
+            }
+            if (m_surfaceQueue.size() >= 64u) {
+                m_surfaceQueue.pop_front();
+            }
+            m_surfaceQueue.push_back(state);
+        }
+        if (m_wakeEvent.valid()) {
+            SetEvent(m_wakeEvent.h);
+        }
     }
 
     void Enqueue(const roundly::RoundlyWallpaperAnalysisChangedPayload& evt) {
@@ -1022,9 +1080,11 @@ private:
                 break;
             }
             std::deque<roundly::RoundlyWallpaperAnalysisChangedPayload> batch;
+            std::deque<roundly::RoundlySurfaceStatePayload> surfaceBatch;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 batch.swap(m_queue);
+                surfaceBatch.swap(m_surfaceQueue);
             }
             for (const auto& evt : batch) {
                 if (m_stopRequested.load(std::memory_order_acquire)) {
@@ -1032,15 +1092,52 @@ private:
                 }
                 SendOneEvent(evt, ioEvent.h);
             }
+            for (const auto& st : surfaceBatch) {
+                if (m_stopRequested.load(std::memory_order_acquire)) {
+                    break;
+                }
+                SendSurfaceState(st, ioEvent.h);
+            }
         }
     }
 
-    void SendOneEvent(const roundly::RoundlyWallpaperAnalysisChangedPayload& evt, HANDLE ioEvent) {
-        if (!WaitNamedPipeW(roundly::kDaemonPipeName, 100u)) {
+    void SendSurfaceState(const roundly::RoundlySurfaceStatePayload& state, HANDLE ioEvent) {
+        if (!WaitNamedPipeW(m_pipeName.c_str(), 100u)) {
             return;
         }
         ScopedHandle pipe(CreateFileW(
-            roundly::kDaemonPipeName,
+            m_pipeName.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr));
+        if (!pipe.valid()) {
+            return;
+        }
+        DWORD mode = PIPE_READMODE_BYTE;
+        SetNamedPipeHandleState(pipe.h, &mode, nullptr, nullptr);
+        if (!ov_send_message(
+                pipe.h,
+                roundly::RoundlyIpcMsgType::SurfaceState,
+                &state,
+                static_cast<uint32_t>(sizeof(state)),
+                ioEvent,
+                m_stopEvent.h)) {
+            return;
+        }
+        roundly::RoundlyIpcHeader ackHdr{};
+        std::vector<uint8_t> ackPayload;
+        ov_recv_message(pipe.h, ackHdr, ackPayload, ioEvent, m_stopEvent.h);
+    }
+
+    void SendOneEvent(const roundly::RoundlyWallpaperAnalysisChangedPayload& evt, HANDLE ioEvent) {
+        if (!WaitNamedPipeW(m_pipeName.c_str(), 100u)) {
+            return;
+        }
+        ScopedHandle pipe(CreateFileW(
+            m_pipeName.c_str(),
             GENERIC_READ | GENERIC_WRITE,
             0,
             nullptr,
@@ -1073,7 +1170,9 @@ private:
     ScopedHandle m_wakeEvent;
     roundly::render::StoppableThread m_thread;
     std::mutex m_mutex;
+    std::wstring m_pipeName = roundly::kDaemonPipeName;
     std::deque<roundly::RoundlyWallpaperAnalysisChangedPayload> m_queue;
+    std::deque<roundly::RoundlySurfaceStatePayload> m_surfaceQueue;
 };
 
 bool query_live_taskbar_appbar(uint32_t& outW, uint32_t& outH, roundly::TaskbarEdge& outEdge) {
@@ -1110,6 +1209,8 @@ struct RenderWorkerOptions {
     bool testPresentFailure = false;
     bool testForceReload = false;
     bool allowTestSurfaceTarget = false;
+    std::wstring daemonPipeName = roundly::kDaemonPipeName;
+    bool daemonPipeExplicit = false;
 };
 
 class RenderWorker {
@@ -1173,6 +1274,7 @@ public:
             }
         }
         m_lastActivityTick = GetTickCount64();
+        m_qpcHz = worker_qpc_frequency();
         m_prep.Start();
         return S_OK;
     }
@@ -1227,7 +1329,9 @@ public:
         g_stopEvent.store(stopEvent.h, std::memory_order_release);
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
         m_wpWatcher.Start();
-        m_daemonNotifier.Start(!m_opt.selfTest && (m_opt.pipeName == roundly::kRenderPipeName));
+        m_daemonNotifier.Start(
+            !m_opt.selfTest && (m_opt.pipeName == roundly::kRenderPipeName || m_opt.daemonPipeExplicit),
+            m_opt.daemonPipeName);
 
         // Heap-allocate OVERLAPPED inside PipeListenSlot so the kernel's OVERLAPPED*
         // address stays invariant across nextSlot -> curSlot swap/handoff.
@@ -1969,6 +2073,22 @@ private:
                     (deadline > now) ? static_cast<DWORD>(deadline - now) : 0u);
             }
         }
+        if (m_qpcHz != 0u) {
+            const uint64_t nowQpc = worker_qpc_now();
+            for (const auto& [k, pipe] : m_pipelines) {
+                (void)k;
+                if (!pipe || !pipe->motionSampler.has_plan()) continue;
+                if (!pipe->motionSampler.active(nowQpc)) continue;
+                const uint64_t deadline = pipe->motionNextDeadlineQpc != 0u
+                    ? pipe->motionNextDeadlineQpc
+                    : nowQpc;
+                const uint32_t waitMs = roundly::motion_scheduler_timeout_ms(
+                    nowQpc, deadline, true, m_qpcHz);
+                if (waitMs != roundly::kMotionSchedulerInfiniteTimeoutMs) {
+                    timeout = std::min<DWORD>(timeout, waitMs);
+                }
+            }
+        }
         return timeout;
     }
 
@@ -2545,6 +2665,115 @@ private:
         }
     }
 
+    static uint32_t MotionGroupIdForRole(uint32_t role) noexcept {
+        switch (static_cast<roundly::MotionRole>(role)) {
+            case roundly::MotionRole::Background: return 0u;
+            case roundly::MotionRole::StartButton:
+            case roundly::MotionRole::SearchButton: return 1u;
+            case roundly::MotionRole::AppButton:
+            case roundly::MotionRole::RunningIndicator: return 2u;
+            case roundly::MotionRole::SystemTray:
+            case roundly::MotionRole::Clock: return 3u;
+            default: return 0u;
+        }
+    }
+
+    void ApplyMotionSampleShapes(MonitorPipeline& pipe, uint64_t nowQpc) noexcept {
+        if (!pipe.motionSampler.has_plan()) return;
+        const roundly::MotionSample sample = pipe.motionSampler.sample(nowQpc);
+        if (sample.count == 0u) return;
+        roundly::RoundlyShapeRect shapes[roundly::kMotionMaxPlanRecords]{};
+        uint32_t count = 0u;
+        for (uint32_t i = 0; i < sample.count && i < roundly::kMotionMaxPlanRecords; ++i) {
+            const auto& s = sample.shapes[i];
+            if (!roundly::motion_shape_is_valid(s.shape)) continue;
+            roundly::RoundlyShapeRect r = s.shape;
+            r.groupId = MotionGroupIdForRole(s.role);
+            r.flags = 0u;
+            shapes[count++] = r;
+        }
+        if (count > 0u) {
+            pipe.renderer.SetShapes(shapes, count);
+        }
+    }
+
+    void RestoreLayoutShapes(MonitorPipeline& pipe) noexcept {
+        if (pipe.hasLayoutFrame) {
+            pipe.renderer.SetShapes(pipe.layoutFrame.shapes, pipe.layoutFrame.shapeCount);
+        }
+    }
+
+    void EnqueueSurfaceState(MonitorPipeline& pipe, roundly::SurfaceStateKind kind) {
+        if (pipe.motionEpoch == 0u || pipe.motionGeneration == 0u || pipe.motionTransitionId == 0u) {
+            return;
+        }
+        roundly::RoundlySurfaceStatePayload st{};
+        st.monitorKey = pipe.monitorKey;
+        st.epoch = pipe.motionEpoch;
+        st.generation = pipe.motionGeneration;
+        st.state = static_cast<uint32_t>(kind);
+        st.transitionId = pipe.motionTransitionId;
+        if (!roundly::is_valid_surface_state(st)) return;
+        m_daemonNotifier.EnqueueSurfaceState(st);
+    }
+
+    void ProcessMotionPlans() {
+        if (m_pipelines.empty() || m_qpcHz == 0u) return;
+        const uint64_t nowQpc = worker_qpc_now();
+        for (auto& [key, pipePtr] : m_pipelines) {
+            (void)key;
+            if (!pipePtr) continue;
+            MonitorPipeline& pipe = *pipePtr;
+            if (!pipe.motionSampler.has_plan()) {
+                pipe.motionPlanActive = false;
+                pipe.motionNextDeadlineQpc = 0u;
+                continue;
+            }
+            const bool active = pipe.motionSampler.active(nowQpc);
+            pipe.motionPlanActive = active;
+            const bool due = pipe.motionNextDeadlineQpc != 0u && nowQpc >= pipe.motionNextDeadlineQpc;
+            const bool finalFrame = !active && pipe.motionNextDeadlineQpc != 0u;
+            if (!pipe.motionPendingReady && !(active && due) && !finalFrame) {
+                continue;
+            }
+            pipe.effectiveTier = EffectiveRenderTierForPipeline(pipe);
+            const bool t2 = (pipe.effectiveTier == roundly::RenderTier::T2_BakedExact ||
+                             pipe.effectiveTier == roundly::RenderTier::T3_LiveExact);
+            if (!t2) {
+                if (pipe.motionPendingReady) {
+                    pipe.motionPendingReady = false;
+                    pipe.motionFailedSent = true;
+                    EnqueueSurfaceState(pipe, roundly::SurfaceStateKind::Failed);
+                }
+                pipe.motionNextDeadlineQpc = 0u;
+                continue;
+            }
+            ApplyMotionSampleShapes(pipe, nowQpc);
+            float gpuMs = 0.0f;
+            const HRESULT hr = pipe.renderer.RenderFrame(&gpuMs, true);
+            HandleDeviceLostIfNeeded(pipe.renderer, hr);
+            if (SUCCEEDED(hr) && !m_deviceLostExit) {
+                if (pipe.motionPendingReady && pipe.motionPrepared) {
+                    pipe.motionPendingReady = false;
+                    pipe.motionReadySent = true;
+                    EnqueueSurfaceState(pipe, roundly::SurfaceStateKind::Ready);
+                }
+            } else if (FAILED(hr) && !m_deviceLostExit) {
+                if (pipe.motionPendingReady) {
+                    pipe.motionPendingReady = false;
+                    pipe.motionFailedSent = true;
+                    EnqueueSurfaceState(pipe, roundly::SurfaceStateKind::Failed);
+                }
+            }
+            if (active) {
+                pipe.motionNextDeadlineQpc = roundly::motion_scheduler_next_deadline(
+                    nowQpc, pipe.motionNextDeadlineQpc, true, m_qpcHz, 8u);
+            } else {
+                pipe.motionNextDeadlineQpc = 0u;
+            }
+        }
+    }
+
     void ProcessPendingTimersAndCrossfades() {
         if (m_wallpaperDebouncePending && GetTickCount64() >= m_wallpaperDebounceDeadline) {
             m_wallpaperDebouncePending = false;
@@ -2555,6 +2784,7 @@ private:
         }
         ProcessCompletedPreps();
         StepCrossfades();
+        ProcessMotionPlans();
         ProcessIdleGpuRelease();
     }
 
@@ -2702,6 +2932,192 @@ private:
             const ULONGLONG msgDeadline = GetTickCount64() + roundly::kIpcServerClientTimeoutMs;
             const auto msgType = static_cast<roundly::RoundlyIpcMsgType>(hdr.type);
             switch (msgType) {
+                case roundly::RoundlyIpcMsgType::MotionCaps: {
+                    bool ok = true;
+                    if (!payload.empty()) {
+                        if (payload.size() == sizeof(roundly::RoundlyMotionCapsPayload)) {
+                            roundly::RoundlyMotionCapsPayload peerCaps{};
+                            std::memcpy(&peerCaps, payload.data(), sizeof(peerCaps));
+                            ok = roundly::is_valid_motion_caps_payload(peerCaps);
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if (ok) {
+                        roundly::RoundlyMotionCapsPayload caps{};
+                        caps.version = roundly::kMotionCapsVersion;
+                        caps.flags = roundly::kMotionCapsFlagPlan |
+                                     roundly::kMotionCapsFlagPointer |
+                                     roundly::kMotionCapsFlagSurface;
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, &caps, sizeof(caps), ioEvent, stopEvent, msgDeadline);
+                    } else {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                    }
+                    break;
+                }
+
+                case roundly::RoundlyIpcMsgType::MotionPlan: {
+                    bool ok = false;
+                    if (payload.size() >= sizeof(roundly::RoundlyMotionPlanHeader) &&
+                        payload.size() <= roundly::kMaxIpcPayloadBytes) {
+                        roundly::RoundlyMotionPlanHeader header{};
+                        std::memcpy(&header, payload.data(), sizeof(header));
+                        if (header.count <= roundly::kMotionMaxPlanRecords) {
+                            const uint32_t expected = roundly::motion_plan_wire_size(header.count);
+                            if (expected != 0u && payload.size() == expected) {
+                                std::vector<roundly::RoundlyMotionPlanRecord> records(header.count);
+                                if (header.count > 0u) {
+                                    std::memcpy(
+                                        records.data(),
+                                        payload.data() + sizeof(header),
+                                        static_cast<size_t>(header.count) * sizeof(roundly::RoundlyMotionPlanRecord));
+                                }
+                                if (roundly::is_valid_motion_plan(
+                                        header,
+                                        records.empty() ? nullptr : records.data(),
+                                        payload.size())) {
+                                    uint32_t normKey = 0u;
+                                    if (TryNormalizeMonitorKey(header.monitorKey, normKey)) {
+                                        auto pit = m_pipelines.find(normKey);
+                                        if (pit != m_pipelines.end() && pit->second) {
+                                            MonitorPipeline& pipe = *pit->second;
+                                            const uint64_t nowQpc = worker_qpc_now();
+                                            roundly::RoundlyMotionPlanHeader routedHeader = header;
+                                            routedHeader.monitorKey = normKey;
+                                            if (pipe.motionSampler.submit(
+                                                    routedHeader,
+                                                    records.empty() ? nullptr : records.data(),
+                                                    nowQpc,
+                                                    m_qpcHz)) {
+                                                pipe.motionEpoch = routedHeader.epoch;
+                                                pipe.motionGeneration = routedHeader.generation;
+                                                pipe.motionTransitionId = routedHeader.transitionId;
+                                                pipe.motionPrepared = false;
+                                                pipe.motionPendingReady = false;
+                                                pipe.motionReadySent = false;
+                                                pipe.motionFailedSent = false;
+                                                pipe.motionNextDeadlineQpc = nowQpc;
+                                                pipe.motionPlanActive = true;
+                                                ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ov_send_message(hPipe, ok ? roundly::RoundlyIpcMsgType::Ack : roundly::RoundlyIpcMsgType::Error,
+                        nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                    if (ok) ProcessMotionPlans();
+                    break;
+                }
+
+                case roundly::RoundlyIpcMsgType::MotionPointer: {
+                    bool ok = false;
+                    if (payload.size() == sizeof(roundly::RoundlyMotionPointerPayload)) {
+                        roundly::RoundlyMotionPointerPayload pointer{};
+                        std::memcpy(&pointer, payload.data(), sizeof(pointer));
+                        if (roundly::is_valid_motion_pointer(pointer)) {
+                            uint32_t normKey = 0u;
+                            if (TryNormalizeMonitorKey(pointer.monitorKey, normKey)) {
+                                auto pit = m_pipelines.find(normKey);
+                                if (pit != m_pipelines.end() && pit->second) {
+                                    MonitorPipeline& pipe = *pit->second;
+                                    const auto phase = static_cast<roundly::MotionPointerPhase>(pointer.phase);
+                                    const bool inside = pointer.xPx >= 0.0f && pointer.yPx >= 0.0f &&
+                                        pointer.xPx <= static_cast<float>(pipe.renderer.Width()) &&
+                                        pointer.yPx <= static_cast<float>(pipe.renderer.Height());
+                                    bool hovered = inside;
+                                    bool pressed = (phase == roundly::MotionPointerPhase::Down);
+                                    if (phase == roundly::MotionPointerPhase::Leave ||
+                                        phase == roundly::MotionPointerPhase::Cancel ||
+                                        phase == roundly::MotionPointerPhase::CaptureLost) {
+                                        hovered = false;
+                                        pressed = false;
+                                    } else if (phase == roundly::MotionPointerPhase::Up) {
+                                        pressed = false;
+                                    }
+                                    pipe.motionHover = hovered ? 1.0f : 0.0f;
+                                    pipe.motionPress = pressed ? 1.0f : 0.0f;
+                                    pipe.renderer.SetMotionPointer(hovered, pressed);
+                                    ok = true;
+                                }
+                            }
+                        }
+                    }
+                    ov_send_message(hPipe, ok ? roundly::RoundlyIpcMsgType::Ack : roundly::RoundlyIpcMsgType::Error,
+                        nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                    break;
+                }
+
+                case roundly::RoundlyIpcMsgType::SurfaceState: {
+                    bool ok = false;
+                    if (payload.size() == sizeof(roundly::RoundlySurfaceStatePayload)) {
+                        roundly::RoundlySurfaceStatePayload st{};
+                        std::memcpy(&st, payload.data(), sizeof(st));
+                        if (roundly::is_valid_surface_state(st)) {
+                            uint32_t normKey = 0u;
+                            if (TryNormalizeMonitorKey(st.monitorKey, normKey)) {
+                                auto pit = m_pipelines.find(normKey);
+                                if (pit != m_pipelines.end() && pit->second) {
+                                    MonitorPipeline& pipe = *pit->second;
+                                    const auto kind = static_cast<roundly::SurfaceStateKind>(st.state);
+                                    if (kind == roundly::SurfaceStateKind::Prepare) {
+                                        if (pipe.motionSampler.has_plan() &&
+                                            pipe.motionEpoch == st.epoch &&
+                                            pipe.motionGeneration == st.generation &&
+                                            pipe.motionTransitionId == st.transitionId) {
+                                            pipe.motionPrepared = true;
+                                            pipe.motionPendingReady = true;
+                                            pipe.motionReadySent = false;
+                                            pipe.motionFailedSent = false;
+                                            ok = true;
+                                        }
+                                    } else if (kind == roundly::SurfaceStateKind::Released) {
+                                        if (pipe.motionTransitionId == 0u || pipe.motionTransitionId == st.transitionId) {
+                                            pipe.motionSampler.clear();
+                                            pipe.motionPlanActive = false;
+                                            pipe.motionPrepared = false;
+                                            pipe.motionPendingReady = false;
+                                            pipe.motionReadySent = false;
+                                            pipe.motionNextDeadlineQpc = 0u;
+                                            pipe.motionEpoch = 0u;
+                                            pipe.motionGeneration = 0u;
+                                            pipe.motionTransitionId = 0u;
+                                            RestoreLayoutShapes(pipe);
+                                            float gpuMs = 0.0f;
+                                            HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.RenderFrame(&gpuMs, true));
+                                            ok = true;
+                                        } else {
+                                            ok = true; // stale release for an older transition: ignore
+                                        }
+                                    } else if (kind == roundly::SurfaceStateKind::Failed) {
+                                        if (pipe.motionTransitionId == 0u || pipe.motionTransitionId == st.transitionId) {
+                                            pipe.motionSampler.clear();
+                                            pipe.motionPlanActive = false;
+                                            pipe.motionPrepared = false;
+                                            pipe.motionPendingReady = false;
+                                            pipe.motionReadySent = false;
+                                            pipe.motionNextDeadlineQpc = 0u;
+                                            pipe.motionEpoch = 0u;
+                                            pipe.motionGeneration = 0u;
+                                            pipe.motionTransitionId = 0u;
+                                            RestoreLayoutShapes(pipe);
+                                        }
+                                        ok = true;
+                                    } else if (kind == roundly::SurfaceStateKind::Ready) {
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ov_send_message(hPipe, ok ? roundly::RoundlyIpcMsgType::Ack : roundly::RoundlyIpcMsgType::Error,
+                        nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                    if (ok) ProcessMotionPlans();
+                    break;
+                }
+
                 case roundly::RoundlyIpcMsgType::Ping: {
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
@@ -2800,6 +3216,8 @@ private:
                     }
 
                     pipe->hasExplicitLayout = true;
+                    pipe->layoutFrame = frame;
+                    pipe->hasLayoutFrame = true;
                     pipe->renderer.SetMaterial(pipe->hasAppearance ? pipe->appearance.material : m_config.baseMaterial);
                     if (pipe->hasAppearance) {
                         pipe->renderer.SetAppearance(pipe->appearance);
@@ -3041,6 +3459,16 @@ private:
                         pipePtr->prevWallpaper = {};
                         pipePtr->prepPending = false;
                         pipePtr->hasAppearance = false;
+                        pipePtr->motionSampler.clear();
+                        pipePtr->motionPlanActive = false;
+                        pipePtr->motionPrepared = false;
+                        pipePtr->motionPendingReady = false;
+                        pipePtr->motionReadySent = false;
+                        pipePtr->motionNextDeadlineQpc = 0u;
+                        pipePtr->motionEpoch = 0u;
+                        pipePtr->motionGeneration = 0u;
+                        pipePtr->motionTransitionId = 0u;
+                        pipePtr->renderer.SetMotionOptics(0.0f, 0.0f, 0.0f, false);
                         pipePtr->renderer.ClearAppearance();
                         pipePtr->renderer.ClearCrossfade();
                         pipePtr->wgc.Stop();
@@ -3101,6 +3529,7 @@ private:
     double m_startupBenchAvgMs = 0.0;
     bool m_liveWallpaperDetected = false;
     bool m_deviceLostExit = false;
+    uint64_t m_qpcHz = 10000000ull;
 };
 
 RenderWorkerOptions parse_args(int argc, wchar_t** argv) {
@@ -3136,6 +3565,9 @@ RenderWorkerOptions parse_args(int argc, wchar_t** argv) {
             opt.testForceReload = true;
         } else if (arg == L"--test-surface-target") {
             opt.allowTestSurfaceTarget = true;
+        } else if (arg == L"--daemon-pipe" && i + 1 < argc) {
+            opt.daemonPipeName = argv[++i];
+            opt.daemonPipeExplicit = true;
         }
     }
     return opt;

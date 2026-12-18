@@ -1,6 +1,6 @@
 // Unified single-draw-call 64-SDF HLSL shader (SM 5.0) for Roundly
 // Supports Material-First Liquid Glass, Mica, Mica Alt, Acrylic, Blur, Solid, and Clear
-// over a 272 B float4-aligned cbuffer with 48 B precomputed SDF shapes, 4-level blur mip pyramid,
+// over a 288 B float4-aligned cbuffer with 48 B precomputed SDF shapes, 4-level blur mip pyramid,
 // full-monitor Mica microtexture, physical Snell rim refraction (0.15 / 0.85), twin-pole Fresnel,
 // ITU-R BT.709 Luminosity + Tint with linear contrast bounds, and exact 1-phys-px AA outline.
 
@@ -47,6 +47,7 @@ cbuffer GlassParams : register(b0) {
     float4 gAppearanceFlags;    // x = flags bitmask, y = systemLight (0/1), z = hasMicaTex (0/1), w = prevBits (1:mica, 2:blur)
     float4 gMicaUvRect;         // u0, v0, u1, v1 inside full-monitor Mica texture
     float4 gPrevMicaUvRect;     // u0, v0, u1, v1 for previous Mica texture during crossfade
+    float4 gMotionOptics;       // x = hover, y = press, z = parallaxDip, w = shaderGlintEnabled (0 when WUC owns glint)
 };
 
 StructuredBuffer<GlassShape> gShapes : register(t0);
@@ -597,6 +598,7 @@ float4 PSMain(VSOut inp) : SV_Target {
         float hDip = wDip * (0.15f + 0.85f * rLens);
         float slopeBevel = 0.85f * uLens * uLens / (rLens * rLens);
         float2 slopeVec = grad * slopeBevel + domeDir * (domeSlopeMax * domeProfile);
+        slopeVec *= (1.0f - 0.55f * saturate(gMotionOptics.y));
         domeN = normalize(float3(slopeVec, 1.0f));
         float slopeLen = length(slopeVec);
 
@@ -610,6 +612,11 @@ float4 PSMain(VSOut inp) : SV_Target {
             shiftPx = lensDir * (shiftDip * dpiScale);
             // NEVER saturate primaryUv before gBackdropUvRect mapping so 48px blur margin is preserved.
             primaryUv = inp.uv + shiftPx * invVp;
+        }
+        float motionParallaxPx = saturate(gMotionOptics.z) * dpiScale * saturate(gMotionOptics.x);
+        if (motionParallaxPx > 0.001f) {
+            float2 parDir = (length(domeDir) > 1e-4f) ? domeDir : float2(0.0f, -1.0f);
+            primaryUv += parDir * (motionParallaxPx * invVp);
         }
 
         float midBell = smoothstep(0.08f, 0.25f, frostT) * (1.0f - smoothstep(0.55f, 0.85f, frostT));
@@ -722,7 +729,7 @@ float4 PSMain(VSOut inp) : SV_Target {
         float shadowMask = exp(-edgeDistDip / 3.0f) * saturate(dot(nLat, -light2));
 
         float cursorDist = length(px - gCursorPos);
-        float cursorGlint = exp(-cursorDist / (42.0f * dpiScale)) * (0.20f + 0.80f * uLens) * gSpecularIntensity * 0.06f * glintBand;
+        float cursorGlint = exp(-cursorDist / (42.0f * dpiScale)) * (0.20f + 0.80f * uLens) * gSpecularIntensity * 0.06f * glintBand * saturate(gMotionOptics.w);
         // C4: never sum two strong highlights; keep a single glint source at any moment.
         float glintTotal = max(glintMag, cursorGlint);
         colLin = colLin * (1.0f - shadowAmt * shadowMask) + caustic + meniscusCol + glintTotal + softCol;

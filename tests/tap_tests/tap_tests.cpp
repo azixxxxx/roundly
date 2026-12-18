@@ -34,6 +34,7 @@
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
 #include "fitcheck_settle.h"
+#include "motion_adapter.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
 #include "roundly_transition_trace.h"
@@ -4215,6 +4216,213 @@ void test_anim_sync_contracts() {
 // =============================================================================
 // v1.2 FIX-8: VD08, VD09, VD11 composition tree motion regressions
 // =============================================================================
+void test_v12_motion_adapter() {
+    std::printf("--- v1.2 D TAP motion adapter (plan build, epoch/gen, caps fallback, T1 visual) ---\n");
+    // Role mapping for all TaskbarElementKind values.
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::StartButton) == static_cast<uint32_t>(MotionRole::StartButton));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::SearchOrSystem) == static_cast<uint32_t>(MotionRole::SearchButton));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::AppButton) == static_cast<uint32_t>(MotionRole::AppButton));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::Widgets) == static_cast<uint32_t>(MotionRole::AppButton));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::ShowDesktop) == static_cast<uint32_t>(MotionRole::AppButton));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::TrayArea) == static_cast<uint32_t>(MotionRole::SystemTray));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::NotificationArea) == static_cast<uint32_t>(MotionRole::SystemTray));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::TrayIcon) == static_cast<uint32_t>(MotionRole::SystemTray));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::InputIndicator) == static_cast<uint32_t>(MotionRole::SystemTray));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::TrayChevron) == static_cast<uint32_t>(MotionRole::SystemTray));
+    CHECK(motion_role_for_element_kind(TaskbarElementKind::Clock) == static_cast<uint32_t>(MotionRole::Clock));
+
+    // Plan record building: Move, Appear (0.94 scale), Remove, invalid entries skipped, 64 cap.
+    {
+        std::vector<TapMotionElement> els;
+        TapMotionElement move{};
+        move.token = 1u;
+        move.role = static_cast<uint32_t>(MotionRole::AppButton);
+        move.from = anim_sync::RectF{ 10.0f, 4.0f, 40.0f, 40.0f };
+        move.to = anim_sync::RectF{ 50.0f, 4.0f, 40.0f, 40.0f };
+        move.hasFrom = true;
+        move.action = MotionAction::Move;
+        move.cornerRadius = 12.0f;
+        move.squircleExp = 4.2f;
+        els.push_back(move);
+        TapMotionElement appear{};
+        appear.token = 2u;
+        appear.role = static_cast<uint32_t>(MotionRole::StartButton);
+        appear.to = anim_sync::RectF{ 100.0f, 0.0f, 40.0f, 40.0f };
+        appear.hasFrom = false;
+        appear.action = MotionAction::Appear;
+        appear.cornerRadius = 20.0f;
+        appear.squircleExp = 2.0f;
+        els.push_back(appear);
+        TapMotionElement remove{};
+        remove.token = 3u;
+        remove.role = static_cast<uint32_t>(MotionRole::SystemTray);
+        remove.to = anim_sync::RectF{ 200.0f, 0.0f, 20.0f, 40.0f };
+        remove.from = remove.to;
+        remove.hasFrom = false;
+        remove.action = MotionAction::Remove;
+        els.push_back(remove);
+        TapMotionElement bad{};
+        bad.token = 0u;
+        bad.role = static_cast<uint32_t>(MotionRole::AppButton);
+        bad.to = anim_sync::RectF{ 0.0f, 0.0f, 10.0f, 10.0f };
+        els.push_back(bad);
+        TapMotionElement badRole{};
+        badRole.token = 4u;
+        badRole.role = 0u;
+        badRole.to = anim_sync::RectF{ 0.0f, 0.0f, 10.0f, 10.0f };
+        els.push_back(badRole);
+        TapMotionElement badRect{};
+        badRect.token = 5u;
+        badRect.role = static_cast<uint32_t>(MotionRole::AppButton);
+        badRect.to = anim_sync::RectF{ 0.0f, 0.0f, 0.0f, 0.0f };
+        els.push_back(badRect);
+
+        const auto recs = build_tap_motion_plan_records(els);
+        CHECK(recs.size() == 3u);
+        CHECK(recs[0].token == 1u && recs[0].action == static_cast<uint32_t>(MotionAction::Move));
+        CHECK(std::fabs(recs[0].from.x - 10.0f) < 1e-4f && std::fabs(recs[0].to.x - 50.0f) < 1e-4f);
+        CHECK(std::fabs(recs[0].from.cornerRadius - 12.0f) < 1e-4f && std::fabs(recs[0].from.squircleExp - 4.2f) < 1e-4f);
+        CHECK(recs[1].token == 2u && recs[1].action == static_cast<uint32_t>(MotionAction::Appear));
+        // Appear starts at 0.94 scale around center: width 37.6, x shifted by 1.2
+        CHECK(std::fabs(recs[1].from.w - 37.6f) < 1e-3f && std::fabs(recs[1].from.x - 101.2f) < 1e-3f);
+        CHECK(recs[2].token == 3u && recs[2].action == static_cast<uint32_t>(MotionAction::Remove));
+        for (const auto& r : recs) {
+            CHECK(is_valid_motion_plan_record(r));
+        }
+
+        std::vector<TapMotionElement> many;
+        for (uint32_t i = 0; i < 80u; ++i) {
+            TapMotionElement e{};
+            e.token = 100u + i;
+            e.role = static_cast<uint32_t>(MotionRole::AppButton);
+            e.to = anim_sync::RectF{ static_cast<float>(i * 10u), 0.0f, 10.0f, 10.0f };
+            e.action = MotionAction::Appear;
+            many.push_back(e);
+        }
+        CHECK(build_tap_motion_plan_records(many).size() == kMotionMaxPlanRecords);
+    }
+
+    // Epoch/generation/transition ordering and duplicate suppression.
+    {
+        TapMotionPlanState state(3u);
+        CHECK(state.epoch() == 3u);
+        const std::vector<RoundlyMotionPlanRecord> recs = build_tap_motion_plan_records({ [] {
+            TapMotionElement e{};
+            e.token = 7u;
+            e.role = static_cast<uint32_t>(MotionRole::AppButton);
+            e.to = anim_sync::RectF{ 0.0f, 0.0f, 48.0f, 48.0f };
+            e.action = MotionAction::Appear;
+            return e;
+        }() });
+        CHECK(recs.size() == 1u);
+        RoundlyMotionPlanHeader h1{};
+        std::vector<RoundlyMotionPlanRecord> out;
+        CHECK(state.build_plan(1001u, 50u, 160u, 1000u, recs, h1, out));
+        CHECK(h1.epoch == 3u && h1.generation == 1u && h1.transitionId == 50u && h1.durationMs == 160u);
+        CHECK(out.size() == 1u && is_valid_motion_plan(h1, out.data(), motion_plan_wire_size(h1.count)));
+        // Duplicate transition id rejected, no generation bump.
+        RoundlyMotionPlanHeader hDup{};
+        CHECK(!state.build_plan(1001u, 50u, 160u, 1000u, recs, hDup, out));
+        CHECK(state.generation_for(1001u) == 1u);
+        // New transition same records accepted with next generation.
+        RoundlyMotionPlanHeader h2{};
+        CHECK(state.build_plan(1001u, 51u, 140u, 2000u, recs, h2, out));
+        CHECK(h2.generation == 2u && h2.transitionId == 51u && h2.durationMs == 140u);
+        // Invalid inputs rejected.
+        RoundlyMotionPlanHeader hBad{};
+        CHECK(!state.build_plan(0u, 52u, 160u, 0u, recs, hBad, out));
+        CHECK(!state.build_plan(1001u, 0u, 160u, 0u, recs, hBad, out));
+        CHECK(!state.build_plan(1001u, 52u, 160u, 0u, {}, hBad, out));
+        // New epoch resets generation and allows previously used transition id.
+        state.new_epoch();
+        CHECK(state.epoch() == 4u && state.generation_for(1001u) == 0u);
+        RoundlyMotionPlanHeader h3{};
+        CHECK(state.build_plan(1001u, 50u, 160u, 3000u, recs, h3, out));
+        CHECK(h3.epoch == 4u && h3.generation == 1u);
+        state.reset(9u);
+        CHECK(state.epoch() == 9u && state.generation_for(1001u) == 0u);
+    }
+
+    // Capability channel: failure disables until reconnect, never retries per frame.
+    {
+        TapMotionChannel ch;
+        CHECK(!ch.can_send_plan());
+        CHECK(ch.begin_negotiation());
+        CHECK(ch.negotiation_pending());
+        CHECK(!ch.begin_negotiation()); // no parallel negotiation
+        RoundlyMotionCapsPayload caps{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        ch.on_caps_response(true, true, caps);
+        CHECK(ch.enabled() && ch.can_send_plan() && ch.can_send_pointer() && ch.can_send_surface());
+        CHECK(!ch.begin_negotiation()); // already enabled
+        ch.on_send_failure();
+        CHECK(!ch.enabled() && ch.failed());
+        CHECK(!ch.can_send_plan() && !ch.can_send_pointer() && !ch.can_send_surface());
+        CHECK(ch.can_retry() && ch.attempts() == 1u);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(ch.begin_negotiation());
+            ch.on_caps_response(false, false, {});
+        }
+        CHECK(ch.attempts() == TapMotionChannel::kMaxNegotiationAttempts);
+        CHECK(!ch.can_retry() && !ch.begin_negotiation()); // bounded retries exhausted until reconnect
+        ch.reset_for_reconnect();
+        CHECK(!ch.failed() && !ch.enabled());
+        CHECK(ch.begin_negotiation());
+        RoundlyMotionCapsPayload partial{ kMotionCapsVersion, kMotionCapsFlagPlan };
+        ch.on_caps_response(true, true, partial);
+        CHECK(ch.can_send_plan() && !ch.can_send_pointer() && !ch.can_send_surface());
+        ch.reset_for_reconnect();
+        CHECK(ch.begin_negotiation());
+        RoundlyMotionCapsPayload badVersion{ 2u, kMotionCapsFlagPlan };
+        ch.on_caps_response(true, true, badVersion);
+        CHECK(ch.failed() && !ch.enabled());
+        ch.reset_for_reconnect();
+        CHECK(ch.begin_negotiation());
+        ch.on_caps_response(false, false, {});
+        CHECK(ch.failed() && !ch.enabled());
+        ch.reset_for_reconnect();
+        CHECK(ch.begin_negotiation());
+        RoundlyMotionCapsPayload zeroFlags{ kMotionCapsVersion, 0u };
+        ch.on_caps_response(true, true, zeroFlags);
+        CHECK(ch.failed() && !ch.enabled());
+    }
+
+    // T1 visual mapping: background move maps offset/scale; non-background move stays neutral;
+    // appear/remove drive opacity; completed sample returns neutral.
+    {
+        MotionSample sample{};
+        sample.count = 1u;
+        sample.progress = 0.5f;
+        sample.active = true;
+        sample.shapes[0].role = static_cast<uint32_t>(MotionRole::Background);
+        sample.shapes[0].action = static_cast<uint32_t>(MotionAction::Move);
+        sample.shapes[0].shape = RoundlyShapeRect{ 5.0f, 0.0f, 100.0f, 40.0f, 0.0f, 2.0f, 0, 0 };
+        sample.shapes[0].to = RoundlyShapeRect{ 0.0f, 0.0f, 100.0f, 40.0f, 0.0f, 2.0f, 0, 0 };
+        TapVisualMotion vm = motion_sample_to_t1_visual(sample);
+        CHECK(std::fabs(vm.offsetX - 5.0f) < 1e-4f && std::fabs(vm.scale - 1.0f) < 1e-4f && std::fabs(vm.opacity - 1.0f) < 1e-4f);
+
+        sample.shapes[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+        vm = motion_sample_to_t1_visual(sample);
+        CHECK(std::fabs(vm.offsetX) < 1e-5f && std::fabs(vm.scale - 1.0f) < 1e-5f && std::fabs(vm.opacity - 1.0f) < 1e-5f);
+
+        sample.shapes[0].role = static_cast<uint32_t>(MotionRole::Background);
+        sample.shapes[0].action = static_cast<uint32_t>(MotionAction::Appear);
+        sample.shapes[0].shape = sample.shapes[0].to;
+        sample.progress = 0.5f;
+        vm = motion_sample_to_t1_visual(sample);
+        CHECK(vm.opacity > 0.5f && vm.opacity <= 1.0f && vm.scale >= 0.94f && vm.scale <= 1.0f);
+
+        sample.shapes[0].action = static_cast<uint32_t>(MotionAction::Remove);
+        sample.progress = 0.5f;
+        vm = motion_sample_to_t1_visual(sample);
+        CHECK(vm.opacity > 0.0f && vm.opacity < 1.0f);
+
+        sample.progress = 1.0f;
+        vm = motion_sample_to_t1_visual(sample);
+        CHECK(vm.opacity == 1.0f && vm.scale == 1.0f && vm.offsetX == 0.0f);
+    }
+}
+
 void test_v12_motion_composition_tree() {
     std::printf("--- v1.2 FIX-8 composition tree motion (VD08/VD09/VD11) ---\n");
 
@@ -4367,6 +4575,7 @@ int wmain() {
     test_fix4_appearance_epoch_cache();
     test_anim_sync_contracts();
 
+    test_v12_motion_adapter();
     test_v12_motion_composition_tree();
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);

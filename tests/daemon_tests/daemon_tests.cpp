@@ -571,6 +571,12 @@ void test_ipc_named_pipe() {
     RoundlyMonitorAppearancePayload mockStoredAppearance{};
     bool hasMockMonitor = false;
     bool hasMockAnalysis = false;
+    RoundlyMotionPlanHeader lastMotionPlan{};
+    bool gotMotionPlan = false;
+    RoundlyMotionPointerPayload lastMotionPointer{};
+    bool gotMotionPointer = false;
+    RoundlySurfaceStatePayload lastSurfaceState{};
+    bool gotSurfaceState = false;
 
     DaemonIpcHandlers handlers{};
     handlers.onGetConfig = [&]() {
@@ -649,6 +655,24 @@ void test_ipc_named_pipe() {
         std::lock_guard<std::mutex> lock(mtx);
         lastAnalysisChanged = changed;
         gotAnalysisChanged = true;
+        return true;
+    };
+    handlers.onMotionPlan = [&](const RoundlyMotionPlanHeader& header, const std::vector<RoundlyMotionPlanRecord>& records) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastMotionPlan = header;
+        gotMotionPlan = !records.empty() && records[0].token == 11u;
+        return gotMotionPlan;
+    };
+    handlers.onMotionPointer = [&](const RoundlyMotionPointerPayload& pointer) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastMotionPointer = pointer;
+        gotMotionPointer = true;
+        return true;
+    };
+    handlers.onSurfaceState = [&](const RoundlySurfaceStatePayload& state) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastSurfaceState = state;
+        gotSurfaceState = true;
         return true;
     };
     handlers.onGetMonitorAppearance = [&](
@@ -918,6 +942,77 @@ void test_ipc_named_pipe() {
         std::memcpy(&gotApp, payload.data(), sizeof(gotApp));
         CHECK(gotApp.serial == 9u);
         CHECK(gotApp.analysis.monitorKey == 1001u);
+    }
+
+    // v1.2 motion IPC 25..28 round-trip and exact-length rejection
+    {
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionCaps, nullptr, 0, hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        CHECK(payload.size() == sizeof(RoundlyMotionCapsPayload));
+        RoundlyMotionCapsPayload caps{};
+        std::memcpy(&caps, payload.data(), sizeof(caps));
+        CHECK(is_valid_motion_caps_payload(caps));
+        CHECK((caps.flags & (kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface)) ==
+              (kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface));
+
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 77u;
+        ph.startQpc = 1000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 11u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 20.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const std::vector<uint8_t> planBytes = motion_encode_plan(ph, &rec);
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPlan, planBytes.data(),
+              static_cast<uint32_t>(planBytes.size()), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotMotionPlan && lastMotionPlan.transitionId == 77u);
+        }
+        // Truncated/oversized plan must be rejected before handler.
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPlan, planBytes.data(),
+              static_cast<uint32_t>(planBytes.size() - 1u), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+        RoundlyMotionPointerPayload ptr{};
+        ptr.monitorKey = 1001u;
+        ptr.epoch = 1u;
+        ptr.generation = 1u;
+        ptr.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+        ptr.xPx = 12.0f;
+        ptr.yPx = 24.0f;
+        ptr.qpc = 55u;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotMotionPointer && lastMotionPointer.qpc == 55u);
+        }
+        RoundlyMotionPointerPayload badPtr = ptr;
+        badPtr.phase = static_cast<uint32_t>(MotionPointerPhase::None);
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::MotionPointer, &badPtr, sizeof(badPtr), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+        RoundlySurfaceStatePayload st{};
+        st.monitorKey = 1001u;
+        st.epoch = 1u;
+        st.generation = 1u;
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        st.transitionId = 77u;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::SurfaceState, &st, sizeof(st), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotSurfaceState && lastSurfaceState.state == static_cast<uint32_t>(SurfaceStateKind::Ready));
+        }
     }
 
     // D6: Version-agnostic control message (Ping with version=999 must succeed; SetConfig with version=999 must fail)
@@ -3081,6 +3176,7 @@ void test_v12_motion_contracts() {
     static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::MotionPlan) == 26u);
     static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::MotionPointer) == 27u);
     static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::SurfaceState) == 28u);
+    CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::MotionCaps));
     CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::MotionPlan));
     CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::MotionPointer));
     CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::SurfaceState));

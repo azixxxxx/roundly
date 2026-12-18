@@ -38,6 +38,7 @@
 #include "composition_tree.h"
 #include "appearance_epoch_cache.h"
 #include "fitcheck_settle.h"
+#include "motion_adapter.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
 #include "roundly_chrome_fit.h"
@@ -87,6 +88,17 @@ uint64_t tap_qpc_now() noexcept {
     LARGE_INTEGER li{};
     QueryPerformanceCounter(&li);
     return static_cast<uint64_t>(li.QuadPart);
+}
+
+uint64_t tap_qpc_frequency() noexcept {
+    static const uint64_t freq = []() -> uint64_t {
+        LARGE_INTEGER li{};
+        if (QueryPerformanceFrequency(&li) && li.QuadPart > 0) {
+            return static_cast<uint64_t>(li.QuadPart);
+        }
+        return kMotionQpcHzDefault;
+    }();
+    return freq;
 }
 
 uint64_t next_anim_transition_id() noexcept {
@@ -460,6 +472,23 @@ public:
             {
                 std::lock_guard<std::mutex> olock(m_outboundMutex);
                 m_sendHeartbeat = true;
+                m_motionChannel.reset_for_reconnect();
+                m_needMotionCaps = true;
+                m_pointerMailbox.reset();
+                m_pointerMonitors.clear();
+                m_pendingMotionPlans.clear();
+                m_pendingSurfaceStates.clear();
+            }
+            {
+                std::lock_guard<std::mutex> mlock(m_motionMutex);
+                m_motionSamplers.clear();
+                m_sourceSwitchByMonitor.clear();
+                m_readySurfaceByMonitor.clear();
+            }
+            m_lastMotionSigByMonitor.clear();
+            {
+                std::lock_guard<std::mutex> mlock(m_motionMutex);
+                m_motionPlanState.new_epoch();
             }
             if (m_sendEvent) SetEvent(m_sendEvent);
             start_daemon_watcher(parsedDaemonPid);
@@ -952,6 +981,7 @@ private:
 
     void perform_ui_teardown_on_current_thread() noexcept {
         flush_transition_trace_log();
+        release_all_motion_and_clear(true);
         m_compactController.reset_all(m_rollback);
         reset_anim_sync_state();
         remove_all_subclasses_and_restore_rgn();
@@ -1037,6 +1067,247 @@ private:
                 m_logQueue.push_back(line);
             }
             if (m_sendEvent) SetEvent(m_sendEvent);
+        } catch (...) {
+        }
+    }
+
+    bool motion_plan_enabled() noexcept {
+        std::lock_guard<std::mutex> lock(m_outboundMutex);
+        return m_motionChannel.can_send_plan();
+    }
+
+    bool motion_surface_enabled() noexcept {
+        std::lock_guard<std::mutex> lock(m_outboundMutex);
+        return m_motionChannel.can_send_surface();
+    }
+
+    void queue_motion_plan(const RoundlyMotionPlanHeader& header,
+                           const std::vector<RoundlyMotionPlanRecord>& records) noexcept {
+        try {
+            const std::vector<uint8_t> bytes = motion_encode_plan(
+                header, records.empty() ? nullptr : records.data());
+            if (bytes.empty()) return;
+            std::lock_guard<std::mutex> lock(m_outboundMutex);
+            if (!m_motionChannel.can_send_plan()) return;
+            PendingMotionPlan pending{};
+            pending.header = header;
+            pending.bytes = bytes;
+            m_pendingMotionPlans[header.monitorKey] = std::move(pending);
+            if (m_sendEvent) SetEvent(m_sendEvent);
+        } catch (...) {
+        }
+    }
+
+    void queue_surface_state(const RoundlySurfaceStatePayload& st) noexcept {
+        try {
+            if (!is_valid_surface_state(st)) return;
+            std::lock_guard<std::mutex> lock(m_outboundMutex);
+            if (!m_motionChannel.can_send_surface()) return;
+            m_pendingSurfaceStates[st.monitorKey] = st;
+            if (m_sendEvent) SetEvent(m_sendEvent);
+        } catch (...) {
+        }
+    }
+
+    void queue_released_for_monitor(uint32_t monitorKey) noexcept {
+        RoundlySurfaceStatePayload released{};
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            auto it = m_readySurfaceByMonitor.find(monitorKey);
+            if (it != m_readySurfaceByMonitor.end()) {
+                released = it->second;
+                released.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+                m_readySurfaceByMonitor.erase(it);
+                have = true;
+            }
+        }
+        if (have) queue_surface_state(released);
+    }
+
+    void clear_local_motion_state() noexcept {
+        std::lock_guard<std::mutex> lock(m_motionMutex);
+        m_motionSamplers.clear();
+        m_sourceSwitchByMonitor.clear();
+    }
+
+    void release_all_motion_and_clear(bool resetEpoch) noexcept {
+        std::vector<RoundlySurfaceStatePayload> toRelease;
+        {
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            for (auto& [mon, ready] : m_readySurfaceByMonitor) {
+                (void)mon;
+                RoundlySurfaceStatePayload released = ready;
+                released.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+                toRelease.push_back(released);
+            }
+            m_readySurfaceByMonitor.clear();
+            m_motionSamplers.clear();
+            m_sourceSwitchByMonitor.clear();
+        }
+        for (const auto& st : toRelease) {
+            queue_surface_state(st);
+        }
+        m_lastMotionSigByMonitor.clear();
+        if (resetEpoch) {
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            m_motionPlanState.new_epoch();
+        }
+    }
+
+    void queue_pointer_event(uint32_t monitorKey, MotionPointerPhase phase, float xPx, float yPx) noexcept {
+        try {
+            if (monitorKey == 0u) return;
+            uint32_t epoch = 1u;
+            uint32_t generation = 1u;
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                epoch = m_motionPlanState.epoch();
+                const uint32_t gen = m_motionPlanState.generation_for(monitorKey);
+                generation = (gen == 0u) ? 1u : gen;
+            }
+            RoundlyMotionPointerPayload p{};
+            p.monitorKey = monitorKey;
+            p.epoch = epoch;
+            p.generation = generation;
+            p.phase = static_cast<uint32_t>(phase);
+            p.xPx = xPx;
+            p.yPx = yPx;
+            p.qpc = tap_qpc_now();
+            if (!is_valid_motion_pointer(p)) return;
+            bool wake = false;
+            {
+                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                if (!m_motionChannel.can_send_pointer()) return;
+                wake = m_pointerMailbox.post(p);
+                if (wake) m_pointerMonitors.insert(monitorKey);
+            }
+            if (wake && m_sendEvent) SetEvent(m_sendEvent);
+        } catch (...) {
+        }
+    }
+
+    void maybe_emit_motion_plan(
+        uint32_t monitorKey,
+        uint64_t rootH,
+        float bgOriginX,
+        float bgOriginY,
+        uint64_t animTid,
+        bool animNewTransition,
+        const RoundlyLayoutFrame& layoutFrame,
+        const std::vector<MeasuredElement>& elements,
+        uint64_t animNowMs) noexcept {
+        try {
+            if (m_motionPlanResync.exchange(false, std::memory_order_acq_rel)) {
+                m_lastMotionSigByMonitor.clear();
+            }
+            if (!motion_plan_enabled()) {
+                m_lastMotionSigByMonitor.erase(monitorKey);
+                bool requestRetry = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_outboundMutex);
+                    if (m_motionChannel.can_retry()) {
+                        m_needMotionCaps = true;
+                        requestRetry = true;
+                    }
+                }
+                if (requestRetry && m_sendEvent) SetEvent(m_sendEvent);
+                return;
+            }
+            std::vector<TapMotionElement> candidates;
+            candidates.reserve(elements.size() + 8);
+            auto find_shape_style = [&](const anim_sync::RectF& r, float& outRadius, float& outExp) {
+                outRadius = std::min(r.w, r.h) * 0.25f;
+                outExp = 2.0f;
+                float bestOverlap = 0.0f;
+                for (uint32_t i = 0; i < layoutFrame.shapeCount; ++i) {
+                    const auto& sh = layoutFrame.shapes[i];
+                    const float x0 = std::max(r.x, sh.x);
+                    const float y0 = std::max(r.y, sh.y);
+                    const float x1 = std::min(r.x + r.w, sh.x + sh.w);
+                    const float y1 = std::min(r.y + r.h, sh.y + sh.h);
+                    if (x1 <= x0 || y1 <= y0) continue;
+                    const float overlap = (x1 - x0) * (y1 - y0);
+                    if (overlap > bestOverlap) {
+                        bestOverlap = overlap;
+                        outRadius = sh.cornerRadius;
+                        outExp = sh.squircleExp;
+                    }
+                }
+            };
+            for (const auto& me : elements) {
+                if (me.handle == 0) continue;
+                const auto* rec = m_animGeometry.find(rootH, me.handle);
+                if (!rec || !rec->present) continue;
+                const uint32_t role = motion_role_for_element_kind(me.kind);
+                if (role == 0u || role >= static_cast<uint32_t>(MotionRole::Count)) continue;
+                const anim_sync::RectF to{ me.x, me.y, me.w, me.h };
+                if (!motion_rect_valid_for_plan(to)) continue;
+                anim_sync::RectF from{ rec->previous.x - bgOriginX, rec->previous.y - bgOriginY,
+                                       rec->previous.w, rec->previous.h };
+                const bool hasFrom = rec->hasPrevious && motion_rect_valid_for_plan(from);
+                TapMotionElement el{};
+                el.token = rec->token;
+                el.role = role;
+                el.to = to;
+                el.from = hasFrom ? from : to;
+                el.hasFrom = hasFrom;
+                el.action = hasFrom ? MotionAction::Move : MotionAction::Appear;
+                find_shape_style(to, el.cornerRadius, el.squircleExp);
+                candidates.push_back(el);
+            }
+            const auto outlines = m_animGeometry.removal_outlines(animNowMs);
+            for (const auto& o : outlines) {
+                if (o.rootH != rootH) continue;
+                const auto* rec = m_animGeometry.find_by_token(o.token);
+                uint32_t role = 0u;
+                if (rec) {
+                    role = motion_role_for_element_kind(static_cast<TaskbarElementKind>(rec->role));
+                }
+                if (role == 0u || role >= static_cast<uint32_t>(MotionRole::Count)) continue;
+                const anim_sync::RectF to{ o.rect.x - bgOriginX, o.rect.y - bgOriginY, o.rect.w, o.rect.h };
+                if (!motion_rect_valid_for_plan(to)) continue;
+                TapMotionElement el{};
+                el.token = o.token;
+                el.role = role;
+                el.to = to;
+                el.from = to;
+                el.hasFrom = false;
+                el.action = MotionAction::Remove;
+                find_shape_style(to, el.cornerRadius, el.squircleExp);
+                candidates.push_back(el);
+            }
+            const std::vector<RoundlyMotionPlanRecord> records = build_tap_motion_plan_records(candidates);
+            if (records.empty()) return;
+            const uint64_t sig = motion_plan_records_signature(records);
+            auto lastSigIt = m_lastMotionSigByMonitor.find(monitorKey);
+            const bool sigChanged = (lastSigIt == m_lastMotionSigByMonitor.end()) || (lastSigIt->second != sig);
+            if (!animNewTransition && !sigChanged) return;
+            uint64_t transitionId = animNewTransition ? animTid : 0ull;
+            uint64_t lastTid = 0ull;
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                lastTid = m_motionPlanState.last_transition_for(monitorKey);
+            }
+            if (transitionId == 0ull || transitionId == lastTid) {
+                transitionId = next_anim_transition_id();
+            }
+            const uint64_t startQpc = tap_qpc_now();
+            RoundlyMotionPlanHeader header{};
+            std::vector<RoundlyMotionPlanRecord> built;
+            bool builtOk = false;
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                builtOk = m_motionPlanState.build_plan(
+                    monitorKey, transitionId, kMotionAppearDurationMs, startQpc, records, header, built);
+                if (builtOk) {
+                    m_motionSamplers[monitorKey].submit(
+                        header, built.data(), startQpc, tap_qpc_frequency());
+                }
+            }
+            if (!builtOk) return;
+            m_lastMotionSigByMonitor[monitorKey] = sig;
+            queue_motion_plan(header, built);
         } catch (...) {
         }
     }
@@ -1290,6 +1561,10 @@ private:
         try {
             auto it = m_persistentTrees.find(h);
             if (it != m_persistentTrees.end()) {
+                if (it->second.monitorKey != 0u) {
+                    queue_pointer_event(it->second.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                }
+                it->second.tree.reset_interaction(false);
                 it->second.detach_hover_events();
                 it->second.tree.reset();
                 m_persistentTrees.erase(it);
@@ -1297,6 +1572,10 @@ private:
             for (auto& [k, slot] : m_persistentTrees) {
                 (void)k;
                 if (slot.hoverHostHandle == h) {
+                    if (slot.monitorKey != 0u) {
+                        queue_pointer_event(slot.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                    }
+                    slot.tree.reset_interaction(false);
                     slot.tree.set_hover_active(false, nullptr, 0.0f, false);
                     slot.detach_hover_events();
                     slot.hoverHostHandle = 0;
@@ -1312,6 +1591,10 @@ private:
         try {
             for (auto& [k, slot] : m_persistentTrees) {
                 (void)k;
+                if (slot.monitorKey != 0u) {
+                    queue_pointer_event(slot.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                }
+                slot.tree.reset_interaction(false);
                 slot.detach_hover_events();
                 slot.tree.reset();
             }
@@ -1323,6 +1606,7 @@ private:
     void apply_reset_on_ui_thread() noexcept {
         try {
             flush_transition_trace_log();
+            release_all_motion_and_clear(true);
             m_compactController.reset_all(m_rollback);
             reset_anim_sync_state();
             cleanup_all_persistent_trees();
@@ -2578,6 +2862,9 @@ private:
                     roundly::TransitionStage::GeometryCommitted,
                     monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
                     static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
+                maybe_emit_motion_plan(
+                    monitorKey, rootH, bgOriginX, bgOriginY, animTid, animNewTransition,
+                    layoutFrame, bgCalcInput.elements, animNowMs);
 
                 // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication
                 if (tbHwnd && IsWindow(tbHwnd)) {
@@ -2793,6 +3080,8 @@ private:
                         slot.lastSpecular = effMaterial.specularIntensity;
                         slot.lastAnimEnabled = animEnabled;
                         slot.hoverEligible = hoverEligible;
+                        slot.monitorKey = monitorKey;
+                        slot.dpiScale = dpiScale;
 
                         vp.rimDarkening = effMaterial.rimDarkening;
                         vp.specularIntensity = effMaterial.specularIntensity;
@@ -2806,8 +3095,36 @@ private:
                         vp.hoverEligible = hoverEligible;
                         vp.isDocked = (mode == LayoutMode::Docked);
                         vp.blurDips = effMaterial.blur;
+                        vp.motionClipTransition = false;
+                        TapVisualMotion tapVm{};
+                        bool tapMotionActive = false;
+                        {
+                            std::lock_guard<std::mutex> mlock(m_motionMutex);
+                            auto smpIt = m_motionSamplers.find(monitorKey);
+                            if (smpIt != m_motionSamplers.end() && smpIt->second.has_plan()) {
+                                const uint64_t nowQpc = tap_qpc_now();
+                                const MotionSample sample = smpIt->second.sample(nowQpc);
+                                tapMotionActive = smpIt->second.active(nowQpc);
+                                if (!useExternalSurface) {
+                                    tapVm = motion_sample_to_t1_visual(sample);
+                                }
+                            }
+                        }
+                        if (!useExternalSurface) {
+                            vp.motionOffsetX = tapVm.offsetX;
+                            vp.motionOffsetY = tapVm.offsetY;
+                            vp.motionScale = tapVm.scale;
+                            vp.motionOpacity = tapVm.opacity;
+                            vp.motionClipTransition = tapMotionActive;
+                        }
+                        if (!animEnabled || batterySaverActive || isOpaqueFlag) {
+                            slot.tree.reset_interaction(animEnabled);
+                        }
 
                         slot.tree.update(vp);
+                        if (tapMotionActive && !useExternalSurface) {
+                            schedule_layout_refresh(8);
+                        }
                         nativeMicaActive = slot.tree.native_mica_active();
                         if (!m_loggedT1Caps.exchange(true, std::memory_order_acq_rel)) {
                             queue_tap_log("T1 capabilities mask=" + std::to_string(slot.tree.capabilities_mask()));
@@ -2869,13 +3186,27 @@ private:
                                     slot.usingFallbackPointer = true;
                                 }
 
+                                auto pointer_px = [](const PersistentTreeSlot& st, wf::IInspectable const& sender, const wux::Input::PointerRoutedEventArgs& args, float& outX, float& outY) {
+                                    outX = 0.0f;
+                                    outY = 0.0f;
+                                    try {
+                                        if (auto rel = sender.try_as<wux::UIElement>()) {
+                                            const auto pt = args.GetCurrentPoint(rel).Position();
+                                            outX = static_cast<float>(pt.X) * st.dpiScale;
+                                            outY = static_cast<float>(pt.Y) * st.dpiScale;
+                                        }
+                                    } catch (...) {
+                                    }
+                                };
                                 slot.enteredToken = hostUi.PointerEntered(wux::Input::PointerEventHandler(
-                                    [this, bgHandle](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
                                         s.isHovered = true;
+                                        float xPx = 0.0f, yPx = 0.0f;
+                                        pointer_px(s, sender, args, xPx, yPx);
                                         if (s.usingFallbackPointer && s.pointerPropSet) {
                                             if (auto rel = sender.try_as<wux::UIElement>()) {
                                                 auto pt = args.GetCurrentPoint(rel).Position();
@@ -2885,6 +3216,7 @@ private:
                                         if (s.hoverEligible) {
                                             s.tree.set_hover_active(true, s.pointerPropSet, s.lastSpecular, s.lastAnimEnabled);
                                         }
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Move, xPx, yPx);
                                     }));
 
                                 slot.exitedToken = hostUi.PointerExited(wux::Input::PointerEventHandler(
@@ -2894,7 +3226,11 @@ private:
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
                                         s.isHovered = false;
+                                        if (s.hoverEligible) {
+                                            s.tree.set_press_active(false, s.lastAnimEnabled);
+                                        }
                                         s.tree.set_hover_active(false, s.pointerPropSet, 0.0f, s.lastAnimEnabled);
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Leave, 0.0f, 0.0f);
                                     }));
                                 slot.canceledToken = hostUi.PointerCanceled(wux::Input::PointerEventHandler(
                                     [this, bgHandle](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
@@ -2903,23 +3239,63 @@ private:
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
                                         s.isHovered = false;
-                                        s.tree.set_hover_active(false, s.pointerPropSet, 0.0f, s.lastAnimEnabled);
+                                        s.tree.reset_interaction(s.lastAnimEnabled);
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
                                     }));
-
-                                if (slot.usingFallbackPointer) {
-                                    slot.movedToken = hostUi.PointerMoved(wux::Input::PointerEventHandler(
-                                        [this, bgHandle](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
-                                            if (m_stopping.load(std::memory_order_acquire)) return;
-                                            auto it = m_persistentTrees.find(bgHandle);
-                                            if (it == m_persistentTrees.end()) return;
-                                            PersistentTreeSlot& s = it->second;
-                                            if (!s.isHovered || !s.hoverEligible || !s.pointerPropSet) return;
+                                slot.pressedToken = hostUi.PointerPressed(wux::Input::PointerEventHandler(
+                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                        if (m_stopping.load(std::memory_order_acquire)) return;
+                                        auto it = m_persistentTrees.find(bgHandle);
+                                        if (it == m_persistentTrees.end()) return;
+                                        PersistentTreeSlot& s = it->second;
+                                        float xPx = 0.0f, yPx = 0.0f;
+                                        pointer_px(s, sender, args, xPx, yPx);
+                                        if (s.hoverEligible) {
+                                            s.tree.set_press_active(true, s.lastAnimEnabled);
+                                        }
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Down, xPx, yPx);
+                                    }));
+                                slot.releasedToken = hostUi.PointerReleased(wux::Input::PointerEventHandler(
+                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                        if (m_stopping.load(std::memory_order_acquire)) return;
+                                        auto it = m_persistentTrees.find(bgHandle);
+                                        if (it == m_persistentTrees.end()) return;
+                                        PersistentTreeSlot& s = it->second;
+                                        float xPx = 0.0f, yPx = 0.0f;
+                                        pointer_px(s, sender, args, xPx, yPx);
+                                        if (s.hoverEligible) {
+                                            s.tree.set_press_active(false, s.lastAnimEnabled);
+                                        }
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Up, xPx, yPx);
+                                    }));
+                                slot.captureLostToken = hostUi.PointerCaptureLost(wux::Input::PointerEventHandler(
+                                    [this, bgHandle](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
+                                        if (m_stopping.load(std::memory_order_acquire)) return;
+                                        auto it = m_persistentTrees.find(bgHandle);
+                                        if (it == m_persistentTrees.end()) return;
+                                        PersistentTreeSlot& s = it->second;
+                                        s.isHovered = false;
+                                        s.tree.reset_interaction(s.lastAnimEnabled);
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::CaptureLost, 0.0f, 0.0f);
+                                    }));
+                                slot.movedToken = hostUi.PointerMoved(wux::Input::PointerEventHandler(
+                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                        if (m_stopping.load(std::memory_order_acquire)) return;
+                                        auto it = m_persistentTrees.find(bgHandle);
+                                        if (it == m_persistentTrees.end()) return;
+                                        PersistentTreeSlot& s = it->second;
+                                        float xPx = 0.0f, yPx = 0.0f;
+                                        pointer_px(s, sender, args, xPx, yPx);
+                                        if (s.usingFallbackPointer && s.isHovered && s.hoverEligible && s.pointerPropSet) {
                                             if (auto rel = sender.try_as<wux::UIElement>()) {
                                                 auto pt = args.GetCurrentPoint(rel).Position();
                                                 s.pointerPropSet.InsertVector3(L"Position", wfn::float3{ static_cast<float>(pt.X), static_cast<float>(pt.Y), 0.0f });
                                             }
-                                        }));
-                                }
+                                        }
+                                        if (s.isHovered) {
+                                            queue_pointer_event(s.monitorKey, MotionPointerPhase::Move, xPx, yPx);
+                                        }
+                                    }));
                             }
                         }
                     }
@@ -4194,7 +4570,7 @@ private:
         TransportError
     };
 
-    TapSendOutcome send_one_daemon_request(const std::wstring& pipeName, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize, std::vector<uint8_t>* outError = nullptr) noexcept {
+    TapSendOutcome send_one_daemon_request(const std::wstring& pipeName, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize, std::vector<uint8_t>* outError = nullptr, std::vector<uint8_t>* outPayload = nullptr) noexcept {
         DWORD expectedDaemonPid = 0;
         {
             std::lock_guard<std::mutex> lock(m_daemonMutex);
@@ -4242,6 +4618,7 @@ private:
             return TapSendOutcome::TransportError;
         }
         if (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+            if (outPayload) *outPayload = respPayload;
             return TapSendOutcome::Ack;
         }
         if (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
@@ -4255,11 +4632,68 @@ private:
         try {
             HANDLE waitHandles[2] = { m_stopEvent, m_sendEvent };
             while (!m_stopping.load(std::memory_order_acquire)) {
+                std::wstring pipeName;
+                {
+                    std::lock_guard<std::mutex> lock(m_comMutex);
+                    pipeName = m_daemonPipeName;
+                }
+                DWORD daemonPid = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m_daemonMutex);
+                    daemonPid = m_daemonPid;
+                }
+
+                bool negotiateCaps = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_outboundMutex);
+                    if (m_needMotionCaps) {
+                        if (daemonPid == 0) {
+                            // Daemon PID not known yet; keep request pending without per-frame retries.
+                        } else if (m_motionChannel.begin_negotiation()) {
+                            negotiateCaps = true;
+                            m_needMotionCaps = false;
+                        } else {
+                            m_needMotionCaps = false;
+                        }
+                    }
+                }
+                if (negotiateCaps) {
+                    std::vector<uint8_t> capsPayload;
+                    const TapSendOutcome outcome = send_one_daemon_request(
+                        pipeName, RoundlyIpcMsgType::MotionCaps, nullptr, 0, nullptr, &capsPayload);
+                    RoundlyMotionCapsPayload caps{};
+                    bool validCaps = false;
+                    if (outcome == TapSendOutcome::Ack && capsPayload.size() == sizeof(caps)) {
+                        std::memcpy(&caps, capsPayload.data(), sizeof(caps));
+                        validCaps = is_valid_motion_caps_payload(caps);
+                    }
+                    bool failed = false;
+                    {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        m_motionChannel.on_caps_response(
+                            outcome != TapSendOutcome::TransportError, validCaps, caps);
+                        failed = !m_motionChannel.enabled();
+                        m_motionPlanResync.store(true, std::memory_order_release);
+                        if (failed) {
+                            m_pendingMotionPlans.clear();
+                            m_pendingSurfaceStates.clear();
+                            m_pointerMailbox.reset();
+                            m_pointerMonitors.clear();
+                        }
+                    }
+                    if (failed) {
+                        clear_local_motion_state();
+                    }
+                }
+
                 bool sendHb = false;
                 std::vector<RoundlyLayoutFrame> toSendLayouts;
                 std::vector<RoundlyMonitorAppearancePayload> toSendApplied;
                 std::optional<RoundlyRoleHealthPayload> toSendHealth;
                 std::vector<std::string> logChunks;
+                std::vector<PendingMotionPlan> toSendPlans;
+                std::vector<RoundlySurfaceStatePayload> toSendSurfaceStates;
+                std::vector<RoundlyMotionPointerPayload> toSendPointers;
                 DWORD waitTimeoutMs = INFINITE;
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
@@ -4310,6 +4744,36 @@ private:
                         toSendHealth = m_pendingRoleHealth;
                         m_hasPendingRoleHealth = false;
                     }
+                    if (m_motionChannel.can_send_plan()) {
+                        for (auto& [mon, plan] : m_pendingMotionPlans) {
+                            (void)mon;
+                            toSendPlans.push_back(std::move(plan));
+                        }
+                    }
+                    m_pendingMotionPlans.clear();
+                    if (m_motionChannel.can_send_surface()) {
+                        for (const auto& [mon, st] : m_pendingSurfaceStates) {
+                            (void)mon;
+                            toSendSurfaceStates.push_back(st);
+                        }
+                    }
+                    m_pendingSurfaceStates.clear();
+                    if (m_motionChannel.can_send_pointer()) {
+                        for (auto it = m_pointerMonitors.begin(); it != m_pointerMonitors.end();) {
+                            RoundlyMotionPointerPayload ptr{};
+                            if (m_pointerMailbox.take_latest(*it, ptr)) {
+                                toSendPointers.push_back(ptr);
+                            }
+                            if (!m_pointerMailbox.has_pending(*it)) {
+                                it = m_pointerMonitors.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    } else {
+                        m_pointerMailbox.reset();
+                        m_pointerMonitors.clear();
+                    }
                     if (!m_logQueue.empty()) {
                         std::string cur;
                         for (const auto& entry : m_logQueue) {
@@ -4327,16 +4791,11 @@ private:
                     }
                 }
 
-                if (!sendHb && toSendLayouts.empty() && toSendApplied.empty() && !toSendHealth.has_value() && logChunks.empty()) {
+                if (!sendHb && toSendLayouts.empty() && toSendApplied.empty() && !toSendHealth.has_value() &&
+                    logChunks.empty() && toSendPlans.empty() && toSendSurfaceStates.empty() && toSendPointers.empty()) {
                     DWORD wr = WaitForMultipleObjects(2, waitHandles, FALSE, waitTimeoutMs);
                     if (wr == WAIT_OBJECT_0) break;
                     continue;
-                }
-
-                std::wstring pipeName;
-                {
-                    std::lock_guard<std::mutex> lock(m_comMutex);
-                    pipeName = m_daemonPipeName;
                 }
 
                 if (sendHb) {
@@ -4380,6 +4839,71 @@ private:
                         m_outboundRetryAfterTick = GetTickCount64() + 250ull;
                     }
                 }
+
+                bool motionFailed = false;
+                for (const auto& plan : toSendPlans) {
+                    if (motionFailed) break;
+                    const auto outcome = send_one_daemon_request(
+                        pipeName,
+                        RoundlyIpcMsgType::MotionPlan,
+                        plan.bytes.data(),
+                        static_cast<uint32_t>(plan.bytes.size()));
+                    if (outcome != TapSendOutcome::Ack) {
+                        motionFailed = true;
+                        break;
+                    }
+                    if (motion_surface_enabled()) {
+                        RoundlySurfaceStatePayload prepare{};
+                        prepare.monitorKey = plan.header.monitorKey;
+                        prepare.epoch = plan.header.epoch;
+                        prepare.generation = plan.header.generation;
+                        prepare.state = static_cast<uint32_t>(SurfaceStateKind::Prepare);
+                        prepare.transitionId = plan.header.transitionId;
+                        const auto prepOutcome = send_one_daemon_request(
+                            pipeName, RoundlyIpcMsgType::SurfaceState, &prepare, sizeof(prepare));
+                        if (prepOutcome != TapSendOutcome::Ack) {
+                            motionFailed = true;
+                            break;
+                        }
+                    }
+                }
+                for (const auto& st : toSendSurfaceStates) {
+                    if (motionFailed) break;
+                    const auto outcome = send_one_daemon_request(
+                        pipeName, RoundlyIpcMsgType::SurfaceState, &st, sizeof(st));
+                    if (outcome == TapSendOutcome::TransportError) {
+                        motionFailed = true;
+                        break;
+                    }
+                    // Rejected Released for an already-finished transition is benign; other states are not.
+                    if (outcome != TapSendOutcome::Ack &&
+                        st.state != static_cast<uint32_t>(SurfaceStateKind::Released)) {
+                        motionFailed = true;
+                        break;
+                    }
+                }
+                for (const auto& ptr : toSendPointers) {
+                    if (motionFailed) break;
+                    const auto outcome = send_one_daemon_request(
+                        pipeName, RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr));
+                    if (outcome != TapSendOutcome::Ack) {
+                        motionFailed = true;
+                        break;
+                    }
+                }
+                if (motionFailed) {
+                    {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        m_motionChannel.on_send_failure();
+                        m_motionPlanResync.store(true, std::memory_order_release);
+                        m_pendingMotionPlans.clear();
+                        m_pendingSurfaceStates.clear();
+                        m_pointerMailbox.reset();
+                        m_pointerMonitors.clear();
+                    }
+                    clear_local_motion_state();
+                }
+
                 for (const auto& logBatch : logChunks) {
                     if (!logBatch.empty() && logBatch.size() <= kMaxLogBatchPayloadBytes) {
                         send_one_daemon_request(
@@ -4407,6 +4931,108 @@ private:
         try {
             const auto msgType = static_cast<RoundlyIpcMsgType>(hdr.type);
             switch (msgType) {
+                case RoundlyIpcMsgType::MotionCaps: {
+                    bool ok = is_authorized_daemon_pid(clientPid);
+                    if (ok && !payload.empty()) {
+                        if (payload.size() == sizeof(RoundlyMotionCapsPayload)) {
+                            RoundlyMotionCapsPayload peerCaps{};
+                            std::memcpy(&peerCaps, payload.data(), sizeof(peerCaps));
+                            ok = is_valid_motion_caps_payload(peerCaps);
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if (ok) {
+                        RoundlyMotionCapsPayload caps{};
+                        caps.version = kMotionCapsVersion;
+                        caps.flags = kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface;
+                        ov_send_msg(pipe, RoundlyIpcMsgType::Ack, &caps, sizeof(caps), m_stopEvent, ioEvent);
+                    } else {
+                        ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                    }
+                    break;
+                }
+
+                case RoundlyIpcMsgType::SurfaceState: {
+                    bool ok = false;
+                    bool releaseAfterFailed = false;
+                    RoundlySurfaceStatePayload releasedAfterFailed{};
+                    if (is_authorized_daemon_pid(clientPid) &&
+                        payload.size() == sizeof(RoundlySurfaceStatePayload)) {
+                        RoundlySurfaceStatePayload st{};
+                        std::memcpy(&st, payload.data(), sizeof(st));
+                        if (is_valid_surface_state(st)) {
+                            const auto kind = static_cast<SurfaceStateKind>(st.state);
+                            ok = true;
+                            if (kind == SurfaceStateKind::Ready) {
+                                bool acceptedReady = false;
+                                {
+                                    std::lock_guard<std::mutex> lock(m_motionMutex);
+                                    const uint64_t lastTid = m_motionPlanState.last_transition_for(st.monitorKey);
+                                    if (lastTid == 0ull || lastTid == st.transitionId) {
+                                        auto& sw = m_sourceSwitchByMonitor[st.monitorKey];
+                                        if (sw.transitionId != st.transitionId ||
+                                            sw.phase == SourceSwitchPhase::Idle ||
+                                            sw.phase == SourceSwitchPhase::Failed) {
+                                            source_switch_begin(sw, st.monitorKey, st.epoch, st.generation,
+                                                st.transitionId, tap_qpc_now());
+                                        }
+                                        if (source_switch_on_ready(sw, st.epoch, st.generation,
+                                                st.transitionId, true, tap_qpc_now())) {
+                                            RoundlySurfaceStatePayload ready = st;
+                                            m_readySurfaceByMonitor[st.monitorKey] = ready;
+                                            acceptedReady = true;
+                                        }
+                                    }
+                                }
+                                roundly::transition_trace().record(
+                                    roundly::TransitionStage::SurfaceReady,
+                                    st.monitorKey, st.generation, st.transitionId, tap_qpc_now(),
+                                    acceptedReady ? 1.0f : 0.0f, roundly::kTraceFlagLocal);
+                            } else if (kind == SurfaceStateKind::Failed) {
+                                {
+                                    std::lock_guard<std::mutex> lock(m_motionMutex);
+                                    auto sit = m_sourceSwitchByMonitor.find(st.monitorKey);
+                                    if (sit != m_sourceSwitchByMonitor.end()) {
+                                        source_switch_on_failed(sit->second, st.transitionId);
+                                    }
+                                    auto rit = m_readySurfaceByMonitor.find(st.monitorKey);
+                                    if (rit != m_readySurfaceByMonitor.end() &&
+                                        rit->second.transitionId == st.transitionId) {
+                                        releasedAfterFailed = rit->second;
+                                        releasedAfterFailed.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+                                        m_readySurfaceByMonitor.erase(rit);
+                                        releaseAfterFailed = true;
+                                    }
+                                    m_motionSamplers.erase(st.monitorKey);
+                                }
+                            } else if (kind == SurfaceStateKind::Released) {
+                                std::lock_guard<std::mutex> lock(m_motionMutex);
+                                auto rit = m_readySurfaceByMonitor.find(st.monitorKey);
+                                if (rit != m_readySurfaceByMonitor.end() &&
+                                    rit->second.transitionId == st.transitionId) {
+                                    m_readySurfaceByMonitor.erase(rit);
+                                }
+                                auto sit = m_sourceSwitchByMonitor.find(st.monitorKey);
+                                if (sit != m_sourceSwitchByMonitor.end() &&
+                                    sit->second.transitionId == st.transitionId) {
+                                    m_sourceSwitchByMonitor.erase(sit);
+                                }
+                                auto smp = m_motionSamplers.find(st.monitorKey);
+                                if (smp != m_motionSamplers.end()) {
+                                    smp->second.clear();
+                                }
+                            }
+                        }
+                    }
+                    ov_send_msg(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error,
+                        nullptr, 0, m_stopEvent, ioEvent);
+                    if (releaseAfterFailed) {
+                        queue_surface_state(releasedAfterFailed);
+                    }
+                    break;
+                }
+
                 case RoundlyIpcMsgType::Ping:
                     ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
                     break;
@@ -4849,6 +5475,8 @@ private:
         bool hoverEligible = false;
         bool lastAnimEnabled = true;
         float lastSpecular = 0.0f;
+        uint32_t monitorKey = 0;
+        float dpiScale = 1.0f;
         uint64_t hoverHostHandle = 0;
         wuc::CompositionPropertySet pointerPropSet{ nullptr };
         winrt::weak_ref<wux::UIElement> hoverHost;
@@ -4856,6 +5484,9 @@ private:
         winrt::event_token exitedToken{};
         winrt::event_token canceledToken{};
         winrt::event_token movedToken{};
+        winrt::event_token pressedToken{};
+        winrt::event_token releasedToken{};
+        winrt::event_token captureLostToken{};
 
         void detach_hover_events() noexcept {
             try {
@@ -4864,6 +5495,9 @@ private:
                     if (exitedToken.value != 0) el.PointerExited(exitedToken);
                     if (canceledToken.value != 0) el.PointerCanceled(canceledToken);
                     if (movedToken.value != 0) el.PointerMoved(movedToken);
+                    if (pressedToken.value != 0) el.PointerPressed(pressedToken);
+                    if (releasedToken.value != 0) el.PointerReleased(releasedToken);
+                    if (captureLostToken.value != 0) el.PointerCaptureLost(captureLostToken);
                 }
             } catch (...) {
             }
@@ -4871,6 +5505,9 @@ private:
             exitedToken = {};
             canceledToken = {};
             movedToken = {};
+            pressedToken = {};
+            releasedToken = {};
+            captureLostToken = {};
             hoverHost = nullptr;
             pointerPropSet = nullptr;
             usingFallbackPointer = false;
@@ -4913,6 +5550,26 @@ private:
     uint32_t m_lastReportedStylingAllowed = 0;
     char m_lastReportedProfileId[32]{};
     std::deque<std::string> m_logQueue;
+
+    // v1.2 D motion channel (TAP -> daemon). Plan state/samplers are UI-thread owned;
+    // outbound queues are guarded by m_outboundMutex, shared sampler/source state by m_motionMutex.
+    std::mutex m_motionMutex;
+    TapMotionPlanState m_motionPlanState{ 1u };
+    std::unordered_map<uint32_t, MotionSampler> m_motionSamplers;
+    std::unordered_map<uint32_t, SourceSwitchState> m_sourceSwitchByMonitor;
+    std::unordered_map<uint32_t, RoundlySurfaceStatePayload> m_readySurfaceByMonitor;
+    std::unordered_map<uint32_t, uint64_t> m_lastMotionSigByMonitor;
+    TapMotionChannel m_motionChannel;
+    bool m_needMotionCaps = false;
+    std::atomic<bool> m_motionPlanResync{ false };
+    struct PendingMotionPlan {
+        RoundlyMotionPlanHeader header{};
+        std::vector<uint8_t> bytes;
+    };
+    std::unordered_map<uint32_t, PendingMotionPlan> m_pendingMotionPlans;
+    std::unordered_map<uint32_t, RoundlySurfaceStatePayload> m_pendingSurfaceStates;
+    MotionPointerMailbox m_pointerMailbox;
+    std::unordered_set<uint32_t> m_pointerMonitors;
 
     std::mutex m_daemonMutex;
     DWORD m_daemonPid = 0;

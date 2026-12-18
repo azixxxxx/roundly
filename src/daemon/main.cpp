@@ -1347,20 +1347,29 @@ private:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) {
                             break;
                         }
+                        const SurfaceStateKind kind =
+                            static_cast<SurfaceStateKind>(item.surfaceState.state);
+                        const bool toRender = (kind == SurfaceStateKind::Prepare ||
+                                               kind == SurfaceStateKind::Released);
+                        const wchar_t* targetPipe = toRender ? kRenderPipeName : kTapPipeName;
+                        const IpcExpectedServer targetServer = toRender
+                            ? IpcExpectedServer::Render
+                            : IpcExpectedServer::Tap;
                         const bool sent = ipc_client_request(
-                            kTapPipeName,
+                            targetPipe,
                             RoundlyIpcMsgType::SurfaceState,
                             &item.surfaceState,
                             sizeof(item.surfaceState),
                             respHdr,
                             respPayload,
                             150,
-                            IpcExpectedServer::Tap);
+                            targetServer);
                         const bool delivered = sent &&
                             respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
                         if (!delivered) {
                             std::lock_guard<std::mutex> lock(stateMutex_);
-                            motionRouter_.note_delivery_failure(MotionPeer::Tap);
+                            motionRouter_.note_delivery_failure(
+                                toRender ? MotionPeer::Render : MotionPeer::Tap);
                         }
                         break;
                     }
@@ -2787,6 +2796,10 @@ private:
         tray_.destroy();
         ipcServer_.stop();
         stop_dispatch_worker();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            pointerMailbox_.stop();
+        }
         cleanup_all_pending_surface_ownership();
         clear_explorer_watch();
         clear_render_watch(true);

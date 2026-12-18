@@ -919,6 +919,7 @@ inline bool ipc_role_allowed_for_message(IpcPeerRole role, RoundlyIpcMsgType typ
                 case RoundlyIpcMsgType::RoleHealth:
                 case RoundlyIpcMsgType::LayoutUpdate:
                 case RoundlyIpcMsgType::SetMonitorAppearance:
+                case RoundlyIpcMsgType::MotionCaps:
                 case RoundlyIpcMsgType::MotionPlan:
                 case RoundlyIpcMsgType::MotionPointer:
                 case RoundlyIpcMsgType::SurfaceState:

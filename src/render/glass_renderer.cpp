@@ -1568,6 +1568,26 @@ void GlassRenderer::ClearAppearance() noexcept {
     RecomputeLocalAppearance();
 }
 
+void GlassRenderer::SetMotionOptics(float hover, float press, float parallaxDip, bool shaderGlintEnabled) noexcept {
+    m_motionOptics[0] = std::clamp(hover, 0.0f, 1.0f);
+    m_motionOptics[1] = std::clamp(press, 0.0f, 1.0f);
+    m_motionOptics[2] = std::max(0.0f, std::isfinite(parallaxDip) ? parallaxDip : 0.0f);
+    m_motionOptics[3] = shaderGlintEnabled ? 1.0f : 0.0f;
+}
+
+void GlassRenderer::SetMotionPointer(bool hovered, bool pressed) noexcept {
+    m_motionHover = hovered ? 1.0f : 0.0f;
+    m_motionPress = pressed ? 1.0f : 0.0f;
+    const LiquidMotionOptics optics = compute_liquid_motion_optics(
+        m_motionHover, m_motionPress, m_externalGlintActive);
+    SetMotionOptics(optics.hover, optics.press, optics.parallaxDip, optics.shaderGlintEnabled > 0.5f);
+}
+
+void GlassRenderer::SetExternalGlintActive(bool active) noexcept {
+    m_externalGlintActive = active;
+    SetMotionPointer(m_motionHover > 0.5f, m_motionPress > 0.5f);
+}
+
 void GlassRenderer::BuildPreviewShapes(
     const RoundlyConfigSnapshot& cfg,
     uint32_t widthPx,
@@ -2223,6 +2243,11 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->prevMicaUvRect[1] = m_prevMicaUvRect.v0;
         p->prevMicaUvRect[2] = m_prevMicaUvRect.u1;
         p->prevMicaUvRect[3] = m_prevMicaUvRect.v1;
+
+        p->motionOptics[0] = m_motionOptics[0];
+        p->motionOptics[1] = m_motionOptics[1];
+        p->motionOptics[2] = m_motionOptics[2];
+        p->motionOptics[3] = m_motionOptics[3];
 
         m_context->Unmap(m_constantBuffer.get(), 0);
     }

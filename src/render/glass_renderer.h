@@ -72,8 +72,9 @@ struct alignas(16) GlassParamsGpu {
     float appearanceFlags[4];
     float micaUvRect[4];
     float prevMicaUvRect[4];
+    float motionOptics[4]; // v1.2 C4: hover, press, parallaxDip, shaderGlintEnabled (default 0,0,0,0 with external WUC glint)
 };
-static_assert(sizeof(GlassParamsGpu) == 272, "GlassParamsGpu size mismatch");
+static_assert(sizeof(GlassParamsGpu) == 288, "GlassParamsGpu size mismatch");
 
 enum class RenderTargetMode : uint32_t {
     None = 0,
@@ -169,6 +170,11 @@ public:
     void SetPreviewSystemLight(bool light) noexcept;
     void SetAppearance(const RoundlyMonitorAppearancePayload& appearance) noexcept;
     void ClearAppearance() noexcept;
+    // v1.2 C4 motion optics (288 B cbuffer): hover/press/parallax/shader glint source.
+    void SetMotionOptics(float hover, float press, float parallaxDip, bool shaderGlintEnabled) noexcept;
+    void SetMotionPointer(bool hovered, bool pressed) noexcept;
+    void SetExternalGlintActive(bool active) noexcept;
+    const float* MotionOptics() const noexcept { return m_motionOptics; }
 
     // Backdrop management
     HRESULT LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge);
@@ -372,6 +378,10 @@ private:
     HRESULT m_deviceRemovedReason = S_OK;
     bool m_isSoftwareAdapter = false;
     bool m_idleGpuReleased = false;
+    float m_motionOptics[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+    float m_motionHover = 0.0f;
+    float m_motionPress = 0.0f;
+    bool m_externalGlintActive = true;
     bool m_statsPipelineCounted = false;
     bool m_statsSurfaceCounted = false;
     bool m_statsBackdropCounted = false;
