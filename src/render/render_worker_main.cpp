@@ -2748,7 +2748,13 @@ private:
                 pipe.motionNextDeadlineQpc = 0u;
                 continue;
             }
-            ApplyMotionSampleShapes(pipe, nowQpc);
+            if (active) {
+                ApplyMotionSampleShapes(pipe, nowQpc);
+            } else if (finalFrame) {
+                // Motion transition ended: restore settled layout shapes (Docked full-width strip,
+                // islands, circles) instead of leaving the last per-element motion sample on screen.
+                RestoreLayoutShapes(pipe);
+            }
             float gpuMs = 0.0f;
             const HRESULT hr = pipe.renderer.RenderFrame(&gpuMs, true);
             HandleDeviceLostIfNeeded(pipe.renderer, hr);

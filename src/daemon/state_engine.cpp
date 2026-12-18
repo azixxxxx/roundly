@@ -114,6 +114,13 @@ bool is_window_fullscreen(HWND hwnd) {
     traits.noActivate = (exStyle & WS_EX_NOACTIVATE) != 0;
     HWND owner = GetWindow(hwnd, GW_OWNER);
     traits.hasOwnerWithoutAppWindow = (owner != nullptr && (exStyle & WS_EX_APPWINDOW) == 0);
+    if (owner != nullptr && traits.hasOwnerWithoutAppWindow) {
+        DWORD pid = 0;
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        GetWindowThreadProcessId(owner, &ownerPid);
+        traits.ownerSameProcess = (pid != 0 && pid == ownerPid);
+    }
 
     HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (!hMon) return false;
@@ -1309,7 +1316,10 @@ RenderPeerAction decide_render_peer_action(const RenderPeerFacts& facts) noexcep
 bool is_fullscreen_window_candidate(const FullscreenWindowTraits& traits) noexcept {
     if (!traits.visible || traits.iconic) return false;
     if (traits.cloaked || traits.shellDesktopClass) return false;
-    if (traits.toolWindow || traits.noActivate || traits.hasOwnerWithoutAppWindow) return false;
+    if (traits.toolWindow || traits.noActivate) return false;
+    // Same-process owned popups (Chrome/Electron fullscreen windows) are real fullscreen apps;
+    // only cross-process owned windows are shell popups/tooltips and must be ignored.
+    if (traits.hasOwnerWithoutAppWindow && !traits.ownerSameProcess) return false;
     if (!traits.coversMonitor) return false;
     return !traits.hasCaption || !traits.hasBorder;
 }

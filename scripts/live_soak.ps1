@@ -1435,7 +1435,16 @@ try {
         $_.Message -match 'explorer\.exe|roundlyd\.exe|roundly_render\.exe|Roundly\.Settings\.exe|RoundlyTAP'
     })
 } catch {
-    throw "Application Event Log audit failed: $($_.Exception.Message)"
+    $errId = [string]$_.FullyQualifiedErrorId
+    $errMsg = [string]$_.Exception.Message
+    # Empty filtered result is a valid "0 crash events" outcome on localized Windows:
+    # Get-WinEvent throws NoMatchingEventsFound ("No events were found..."/"Не найдены события...").
+    $noMatchingEvents = ($errId -like 'NoMatchingEventsFound*') -or
+        ($errMsg -match 'No events were found|No events found|Не найдены события')
+    if (-not $noMatchingEvents) {
+        throw "Application Event Log audit failed: $errMsg"
+    }
+    $crashEvents = @()
 }
 
 Write-Host ("Post-flight explorer PID={0} (unchanged), Event ID 1000 crashes={1}" -f $explorerAfter.Id, $crashEvents.Count)

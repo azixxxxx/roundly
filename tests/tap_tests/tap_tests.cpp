@@ -644,6 +644,23 @@ void test_rgn_calculator_all_4_edges() {
         RgnResult rDocked = RgnCalculator::compute_window_rgn(docked, fDocked);
         CHECK(!rDocked.useCustomRgn);
 
+        // Full Width (Docked) must be one continuous full-edge strip on all 4 edges.
+        const TaskbarEdge dockedEdges[4] = {
+            TaskbarEdge::Left, TaskbarEdge::Top, TaskbarEdge::Right, TaskbarEdge::Bottom
+        };
+        for (TaskbarEdge de : dockedEdges) {
+            LayoutCalcInput dockedEdge = make_edge_input(de, LayoutMode::Docked);
+            const RoundlyLayoutFrame fEdge = RgnCalculator::compute_layout_frame(dockedEdge);
+            CHECK(fEdge.shapeCount == 1);
+            CHECK(fEdge.shapes[0].x == 0.0f && fEdge.shapes[0].y == 0.0f);
+            CHECK(fEdge.shapes[0].w == static_cast<float>(dockedEdge.widthPx));
+            CHECK(fEdge.shapes[0].h == static_cast<float>(dockedEdge.heightPx));
+            CHECK(fEdge.shapes[0].cornerRadius == 0.0f);
+            CHECK((fEdge.shapes[0].flags & kShapeFlagIsland) != 0);
+            const RgnResult rEdge = RgnCalculator::compute_window_rgn(dockedEdge, fEdge);
+            CHECK(!rEdge.useCustomRgn);
+        }
+
         LayoutCalcInput pill = make_edge_input(TaskbarEdge::Bottom, LayoutMode::ChromebookPill);
         pill.elements = {
             { TaskbarElementKind::StartButton, 600.0f, 0.0f, 48.0f, 48.0f, true, false, false },

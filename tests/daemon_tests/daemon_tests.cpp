@@ -3180,6 +3180,20 @@ void test_fix4_daemon_state() {
         owned.hasOwnerWithoutAppWindow = true;
         CHECK(!is_fullscreen_window_candidate(owned));
 
+        FullscreenWindowTraits sameProcessOwned = borderlessGame;
+        sameProcessOwned.hasOwnerWithoutAppWindow = true;
+        sameProcessOwned.ownerSameProcess = true;
+        CHECK(is_fullscreen_window_candidate(sameProcessOwned));
+
+        FullscreenWindowTraits sameProcessToolWindow = sameProcessOwned;
+        sameProcessToolWindow.toolWindow = true;
+        CHECK(!is_fullscreen_window_candidate(sameProcessToolWindow));
+
+        FullscreenWindowTraits crossProcessOwned = borderlessGame;
+        crossProcessOwned.hasOwnerWithoutAppWindow = true;
+        crossProcessOwned.ownerSameProcess = false;
+        CHECK(!is_fullscreen_window_candidate(crossProcessOwned));
+
         FullscreenWindowTraits notCovering = borderlessGame;
         notCovering.coversMonitor = false;
         CHECK(!is_fullscreen_window_candidate(notCovering));

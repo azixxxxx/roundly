@@ -430,6 +430,7 @@ struct FullscreenWindowTraits {
     bool toolWindow = false;
     bool noActivate = false;
     bool hasOwnerWithoutAppWindow = false;
+    bool ownerSameProcess = false;
 };
 
 bool is_fullscreen_window_candidate(const FullscreenWindowTraits& traits) noexcept;
