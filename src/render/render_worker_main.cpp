@@ -2732,7 +2732,8 @@ private:
             const bool active = pipe.motionSampler.active(nowQpc);
             pipe.motionPlanActive = active;
             const bool due = pipe.motionNextDeadlineQpc != 0u && nowQpc >= pipe.motionNextDeadlineQpc;
-            const bool finalFrame = !active && pipe.motionNextDeadlineQpc != 0u;
+            const bool finalFrame = roundly::motion_plan_should_clear_after_frame(
+                active, pipe.motionSampler.has_plan(), pipe.motionNextDeadlineQpc);
             if (!pipe.motionPendingReady && !(active && due) && !finalFrame) {
                 continue;
             }
@@ -2776,6 +2777,19 @@ private:
                     nowQpc, pipe.motionNextDeadlineQpc, true, m_qpcHz, 8u);
             } else {
                 pipe.motionNextDeadlineQpc = 0u;
+                if (finalFrame) {
+                    // Settled transition: release the plan and per-transition state so idle waits INFINITE
+                    // and no stale motion plan or short timer survives after the final presented frame.
+                    pipe.motionSampler.clear();
+                    pipe.motionPlanActive = false;
+                    pipe.motionPrepared = false;
+                    pipe.motionPendingReady = false;
+                    pipe.motionReadySent = false;
+                    pipe.motionFailedSent = false;
+                    pipe.motionEpoch = 0u;
+                    pipe.motionGeneration = 0u;
+                    pipe.motionTransitionId = 0u;
+                }
             }
         }
     }
@@ -3081,6 +3095,9 @@ private:
                                         }
                                     } else if (kind == roundly::SurfaceStateKind::Released) {
                                         if (pipe.motionTransitionId == 0u || pipe.motionTransitionId == st.transitionId) {
+                                            const bool hadPendingMotion =
+                                                pipe.motionSampler.has_plan() || pipe.motionPendingReady ||
+                                                pipe.motionTransitionId != 0u;
                                             pipe.motionSampler.clear();
                                             pipe.motionPlanActive = false;
                                             pipe.motionPrepared = false;
@@ -3090,9 +3107,11 @@ private:
                                             pipe.motionEpoch = 0u;
                                             pipe.motionGeneration = 0u;
                                             pipe.motionTransitionId = 0u;
-                                            RestoreLayoutShapes(pipe);
-                                            float gpuMs = 0.0f;
-                                            HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.RenderFrame(&gpuMs, true));
+                                            if (hadPendingMotion) {
+                                                RestoreLayoutShapes(pipe);
+                                                float gpuMs = 0.0f;
+                                                HandleDeviceLostIfNeeded(pipe.renderer, pipe.renderer.RenderFrame(&gpuMs, true));
+                                            }
                                             ok = true;
                                         } else {
                                             ok = true; // stale release for an older transition: ignore

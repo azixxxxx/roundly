@@ -276,21 +276,84 @@ public static class LiveSoakNative
         }
     }
 
-    private static List<Tuple<int, int>> MeasureIslands(Bitmap bmp, uint edge)
+    private static void GetStripOrigin(uint edge, Rectangle screen, int bmpW, int bmpH, out int originX, out int originY)
+    {
+        originX = edge == 2u ? screen.Right - bmpW : screen.Left;
+        originY = edge == 3u ? screen.Bottom - bmpH : screen.Top;
+    }
+
+    private static void GetTaskbarBand(Bitmap bmp, uint edge, Rectangle screen, RECT rc, out int bandStart, out int bandEnd)
     {
         bool vertical = edge == 0u || edge == 2u;
-        int mainLen = vertical ? bmp.Height : bmp.Width;
-        int crossLen = vertical ? bmp.Width : bmp.Height;
-        var luma = new double[mainLen * crossLen];
+        int originX, originY;
+        GetStripOrigin(edge, screen, bmp.Width, bmp.Height, out originX, out originY);
+        if (vertical)
+        {
+            bandStart = Math.Max(0, Math.Min(bmp.Width, rc.Left - originX));
+            bandEnd = Math.Max(bandStart, Math.Min(bmp.Width, rc.Right - originX));
+        }
+        else
+        {
+            bandStart = Math.Max(0, Math.Min(bmp.Height, rc.Top - originY));
+            bandEnd = Math.Max(bandStart, Math.Min(bmp.Height, rc.Bottom - originY));
+        }
+    }
+
+    private static bool IsBackgroundNeutral(Bitmap bmp, uint edge, int bandStart, int bandEnd, out double spread, out double range)
+    {
+        bool vertical = edge == 0u || edge == 2u;
+        double sum = 0.0, sumSq = 0.0, minL = 255.0, maxL = 0.0;
+        int n = 0;
         for (int y = 0; y < bmp.Height; y++)
         {
             for (int x = 0; x < bmp.Width; x++)
             {
+                int cross = vertical ? x : y;
+                if (cross >= bandStart && cross < bandEnd) continue;
                 Color c = bmp.GetPixel(x, y);
-                luma[y * bmp.Width + x] = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+                double l = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+                if (l < minL) minL = l;
+                if (l > maxL) maxL = l;
+                sum += l;
+                sumSq += l * l;
+                n++;
             }
         }
-        var sorted = (double[])luma.Clone();
+        if (n < 32)
+        {
+            spread = 0.0;
+            range = 0.0;
+            return true;
+        }
+        double mean = sum / n;
+        spread = Math.Sqrt(Math.Max(0.0, (sumSq / n) - (mean * mean)));
+        range = maxL - minL;
+        return spread <= 8.0 && range <= 24.0;
+    }
+
+    private static List<Tuple<int, int>> MeasureIslands(Bitmap bmp, uint edge, int bandStart, int bandEnd)
+    {
+        bool vertical = edge == 0u || edge == 2u;
+        int mainLen = vertical ? bmp.Height : bmp.Width;
+        var bandLuma = new List<double>();
+        var rows = new double[mainLen][];
+        for (int main = 0; main < mainLen; main++)
+        {
+            var row = new double[Math.Max(1, bandEnd - bandStart)];
+            int k = 0;
+            for (int cross = bandStart; cross < bandEnd; cross++)
+            {
+                int x = vertical ? cross : main;
+                int y = vertical ? main : cross;
+                Color c = bmp.GetPixel(x, y);
+                double l = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+                row[k++] = l;
+                bandLuma.Add(l);
+            }
+            rows[main] = row;
+        }
+        if (bandLuma.Count == 0) return new List<Tuple<int, int>>();
+        var sorted = bandLuma.ToArray();
         Array.Sort(sorted);
         double baseline = sorted[sorted.Length / 2];
         var islands = new List<Tuple<int, int>>();
@@ -299,11 +362,10 @@ public static class LiveSoakNative
         for (int main = 0; main < mainLen; main++)
         {
             bool active = false;
-            for (int cross = 0; cross < crossLen && !active; cross++)
+            var row = rows[main];
+            for (int i = 0; i < row.Length; i++)
             {
-                int x = vertical ? cross : main;
-                int y = vertical ? main : cross;
-                active = Math.Abs(luma[y * bmp.Width + x] - baseline) >= 12.0;
+                if (Math.Abs(row[i] - baseline) >= 12.0) { active = true; break; }
             }
             if (active && !inIsland) { inIsland = true; islandStart = main; }
             else if (!active && inIsland)
@@ -316,7 +378,80 @@ public static class LiveSoakNative
         return islands;
     }
 
-    public static void ValidateIslandsGapAndHover(string pngPath, out int hoverX, out int hoverY)
+    public static string QueryWindowRgnMainAxisSpans(string className, uint edge, out int spanCount, out int minGap)
+    {
+        spanCount = 0;
+        minGap = 0;
+        IntPtr hwnd = FindWindowW(className, null);
+        if (hwnd == IntPtr.Zero) return "missing";
+        IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+        int rgnType = GetWindowRgn(hwnd, rgn);
+        if (rgnType == 0)
+        {
+            DeleteObject(rgn);
+            return "rgnType=0";
+        }
+        var spans = new List<Tuple<int, int>>();
+        uint bytes = GetRegionData(rgn, 0, IntPtr.Zero);
+        if (bytes >= 32)
+        {
+            IntPtr buf = Marshal.AllocHGlobal((int)bytes);
+            try
+            {
+                if (GetRegionData(rgn, bytes, buf) == bytes)
+                {
+                    int count = Marshal.ReadInt32(buf, 8);
+                    bool vertical = edge == 0u || edge == 2u;
+                    for (int i = 0; i < count; i++)
+                    {
+                        int off = 32 + i * 16;
+                        int left = Marshal.ReadInt32(buf, off);
+                        int top = Marshal.ReadInt32(buf, off + 4);
+                        int right = Marshal.ReadInt32(buf, off + 8);
+                        int bottom = Marshal.ReadInt32(buf, off + 12);
+                        if (right <= left || bottom <= top) continue;
+                        int s = vertical ? top : left;
+                        int e = vertical ? bottom : right;
+                        spans.Add(Tuple.Create(s, e));
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        DeleteObject(rgn);
+        spans.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+        var merged = new List<Tuple<int, int>>();
+        foreach (var sp in spans)
+        {
+            if (merged.Count == 0 || sp.Item1 > merged[merged.Count - 1].Item2)
+            {
+                merged.Add(sp);
+            }
+            else if (sp.Item2 > merged[merged.Count - 1].Item2)
+            {
+                merged[merged.Count - 1] = Tuple.Create(merged[merged.Count - 1].Item1, sp.Item2);
+            }
+        }
+        var major = new List<Tuple<int, int>>();
+        foreach (var sp in merged)
+        {
+            if (sp.Item2 - sp.Item1 >= 24) major.Add(sp);
+        }
+        spanCount = major.Count;
+        int gap = 0;
+        for (int i = 1; i < major.Count; i++)
+        {
+            int g = major[i].Item1 - major[i - 1].Item2;
+            if (i == 1 || g < gap) gap = g;
+        }
+        minGap = gap;
+        return string.Format("rgnSpans={0} rgnMinGap={1}px rgnRects={2}", spanCount, minGap, spans.Count);
+    }
+
+    public static string ValidateIslandsGapAndHover(string pngPath, out int hoverX, out int hoverY)
     {
         IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
         RECT rc = RequireWindowRect(hwnd);
@@ -324,33 +459,137 @@ public static class LiveSoakNative
         uint edge = DetectTaskbarEdge(rc, screen);
         using (var bmp = new Bitmap(pngPath))
         {
-            ValidateIslandsGapAndHover(bmp, edge, screen, rc, out hoverX, out hoverY);
+            return ValidateIslandsGapAndHover(bmp, edge, screen, rc, out hoverX, out hoverY, true);
         }
     }
 
-    public static void ValidateIslandsGapAndHover(Bitmap bmp, uint edge, Rectangle screen, RECT rc, out int hoverX, out int hoverY)
+    public static string ValidateIslandsGapAndHover(Bitmap bmp, uint edge, Rectangle screen, RECT rc, out int hoverX, out int hoverY)
+    {
+        return ValidateIslandsGapAndHover(bmp, edge, screen, rc, out hoverX, out hoverY, false);
+    }
+
+    private static string ValidateIslandsGapAndHover(Bitmap bmp, uint edge, Rectangle screen, RECT rc, out int hoverX, out int hoverY, bool validateWindowRgn)
     {
         hoverX = -1;
         hoverY = -1;
         bool vertical = edge == 0u || edge == 2u;
-        var islands = MeasureIslands(bmp, edge);
-        if (islands.Count < 3)
+        int bandStart, bandEnd;
+        GetTaskbarBand(bmp, edge, screen, rc, out bandStart, out bandEnd);
+        if (bandEnd - bandStart < 8)
         {
             throw new InvalidOperationException(string.Format(
-                "Invariant L5 failed: expected 3 separated islands on edge {0}, found {1}",
-                edge, islands.Count));
+                "Invariant L5 failed: taskbar band is empty on edge {0} (band={1}..{2})", edge, bandStart, bandEnd));
         }
-        int gap01 = islands[1].Item1 - islands[0].Item2;
-        int gap12 = islands[2].Item1 - islands[1].Item2;
-        if (gap01 < 6 || gap12 < 6)
+
+        int rgnSpans = 0, rgnMinGap = 0;
+        string rgnInfo = "n/a";
+        if (validateWindowRgn)
         {
-            throw new InvalidOperationException(string.Format(
-                "Invariant L5 failed: island gaps collapsed on edge {0} (gap01={1}px, gap12={2}px)",
-                edge, gap01, gap12));
+            rgnInfo = QueryWindowRgnMainAxisSpans("Shell_TrayWnd", edge, out rgnSpans, out rgnMinGap);
+            if (rgnSpans < 3)
+            {
+                throw new InvalidOperationException(string.Format(
+                    "Invariant L5 failed: expected 3 separated islands in window region on edge {0} ({1})", edge, rgnInfo));
+            }
+            if (rgnMinGap < 6)
+            {
+                throw new InvalidOperationException(string.Format(
+                    "Invariant L5 failed: window region island gaps collapsed on edge {0} ({1})", edge, rgnInfo));
+            }
         }
-        int mainCenter = (islands[1].Item1 + islands[1].Item2) / 2;
-        int originX = edge == 2u ? screen.Right - bmp.Width : screen.Left;
-        int originY = edge == 3u ? screen.Bottom - bmp.Height : screen.Top;
+
+        double spread, range;
+        bool neutral = IsBackgroundNeutral(bmp, edge, bandStart, bandEnd, out spread, out range);
+        List<Tuple<int, int>> islands;
+        string source;
+        if (neutral)
+        {
+            islands = MeasureIslands(bmp, edge, bandStart, bandEnd);
+            if (islands.Count < 3)
+            {
+                throw new InvalidOperationException(string.Format(
+                    "Invariant L5 failed: expected 3 separated islands on edge {0}, found {1} (band={2}..{3})",
+                    edge, islands.Count, bandStart, bandEnd));
+            }
+            int gap01 = islands[1].Item1 - islands[0].Item2;
+            int gap12 = islands[2].Item1 - islands[1].Item2;
+            if (gap01 < 6 || gap12 < 6)
+            {
+                throw new InvalidOperationException(string.Format(
+                    "Invariant L5 failed: island gaps collapsed on edge {0} (gap01={1}px, gap12={2}px)",
+                    edge, gap01, gap12));
+            }
+            source = string.Format("pixel islands=3 gaps={0}/{1}px", gap01, gap12);
+        }
+        else
+        {
+            if (!validateWindowRgn)
+            {
+                throw new InvalidOperationException(string.Format(
+                    "Invariant L5 failed: patterned background (std={0:F1}, range={1:F1}) without window region fallback", spread, range));
+            }
+            // Busy wallpaper breaks luma segmentation; gaps are validated from the real window region above.
+            int spanStart = -1, spanEnd = -1;
+            int seen = 0;
+            var rgn = QueryWindowRgnMainAxisSpans("Shell_TrayWnd", edge, out rgnSpans, out rgnMinGap);
+            // Recompute the middle major span for the hover target from the region data.
+            IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
+            IntPtr region = CreateRectRgn(0, 0, 0, 0);
+            try
+            {
+                if (GetWindowRgn(hwnd, region) != 0)
+                {
+                    var spans = new List<Tuple<int, int>>();
+                    uint bytes = GetRegionData(region, 0, IntPtr.Zero);
+                    if (bytes >= 32)
+                    {
+                        IntPtr buf = Marshal.AllocHGlobal((int)bytes);
+                        try
+                        {
+                            if (GetRegionData(region, bytes, buf) == bytes)
+                            {
+                                int count = Marshal.ReadInt32(buf, 8);
+                                for (int i = 0; i < count; i++)
+                                {
+                                    int off = 32 + i * 16;
+                                    int left = Marshal.ReadInt32(buf, off), top = Marshal.ReadInt32(buf, off + 4);
+                                    int right = Marshal.ReadInt32(buf, off + 8), bottom = Marshal.ReadInt32(buf, off + 12);
+                                    if (right <= left || bottom <= top) continue;
+                                    spans.Add(Tuple.Create(vertical ? top : left, vertical ? bottom : right));
+                                }
+                            }
+                        }
+                        finally { Marshal.FreeHGlobal(buf); }
+                    }
+                    spans.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+                    var merged = new List<Tuple<int, int>>();
+                    foreach (var sp in spans)
+                    {
+                        if (merged.Count == 0 || sp.Item1 > merged[merged.Count - 1].Item2) merged.Add(sp);
+                        else if (sp.Item2 > merged[merged.Count - 1].Item2) merged[merged.Count - 1] = Tuple.Create(merged[merged.Count - 1].Item1, sp.Item2);
+                    }
+                    foreach (var sp in merged)
+                    {
+                        if (sp.Item2 - sp.Item1 < 24) continue;
+                        if (seen == 1) { spanStart = sp.Item1; spanEnd = sp.Item2; break; }
+                        seen++;
+                    }
+                }
+            }
+            finally { DeleteObject(region); }
+            if (spanStart < 0)
+            {
+                throw new InvalidOperationException("Invariant L5 failed: could not resolve middle island span from window region");
+            }
+            islands = new List<Tuple<int, int>> { Tuple.Create(spanStart, spanEnd) };
+            source = string.Format("pixel island segmentation skipped: patterned background (std={0:F1}, range={1:F1}); {2}", spread, range, rgnInfo);
+        }
+
+        int mainCenter = neutral
+            ? (islands[1].Item1 + islands[1].Item2) / 2
+            : (islands[0].Item1 + islands[0].Item2) / 2;
+        int originX, originY;
+        GetStripOrigin(edge, screen, bmp.Width, bmp.Height, out originX, out originY);
         int crossCenter = vertical
             ? Math.Max(0, Math.Min(bmp.Width - 1, (rc.Left + rc.Right) / 2 - originX))
             : Math.Max(0, Math.Min(bmp.Height - 1, (rc.Top + rc.Bottom) / 2 - originY));
@@ -358,6 +597,7 @@ public static class LiveSoakNative
         int imageY = vertical ? mainCenter : crossCenter;
         hoverX = originX + imageX;
         hoverY = originY + imageY;
+        return source;
     }
 
     public static bool IsDesktopMeasurement(LiveStatus status, byte[] cfg, uint materialId)
@@ -394,8 +634,8 @@ public static class LiveSoakNative
                 {
                     int start = 10 + i * 60;
                     var rect = vertical
-                        ? new Rectangle(8, start, 48, 40)
-                        : new Rectangle(start, 8, 40, 48);
+                        ? new Rectangle(edge == 2u ? 38 : 6, start, 20, 40)
+                        : new Rectangle(start, edge == 3u ? 38 : 6, 40, 20);
                     using (var brush = new SolidBrush(Color.White)) g.FillRectangle(brush, rect);
                 }
                 var rc = new RECT {
@@ -403,7 +643,8 @@ public static class LiveSoakNative
                     Top = edge == 3u ? 160 : 0, Bottom = edge == 3u ? 192 : 32
                 };
                 int hx, hy;
-                ValidateIslandsGapAndHover(bmp, edge, new Rectangle(0, 0, 192, 192), rc, out hx, out hy);
+                string l5 = ValidateIslandsGapAndHover(bmp, edge, new Rectangle(0, 0, 192, 192), rc, out hx, out hy);
+                if (!l5.StartsWith("pixel islands=3")) throw new InvalidOperationException("SelfTest: expected neutral pixel path, got: " + l5);
                 int expectedX = vertical ? (edge == 2u ? 176 : 16) : 90;
                 int expectedY = vertical ? 90 : (edge == 3u ? 176 : 16);
                 if (hx != expectedX || hy != expectedY)
@@ -1174,7 +1415,12 @@ try {
             }
             if ($sc.Mode -eq 2 -and $sc.Mat -eq 0 -and $shotPath -and $shapeSuitable) {
                 $hx = -1; $hy = -1
-                [LiveSoakNative]::ValidateIslandsGapAndHover($shotPath, [ref]$hx, [ref]$hy)
+                $l5Info = [LiveSoakNative]::ValidateIslandsGapAndHover($shotPath, [ref]$hx, [ref]$hy)
+                if ($l5Info -like 'pixel island segmentation skipped*') {
+                    Write-Warning ("Islands L5: {0}" -f $l5Info)
+                } else {
+                    Write-Host ("  Islands L5: {0} ({1})" -f $l5Info, (Split-Path -Leaf $shotPath))
+                }
                 if ($hx -gt 0 -and $hy -gt 0) {
                     [void][LiveSoakNative]::SetCursorPos($hx, $hy)
                     Start-Sleep -Milliseconds 350

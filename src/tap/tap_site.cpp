@@ -1198,6 +1198,41 @@ private:
         }
     }
 
+    // Completes the motion surface lifecycle once a submitted plan has settled:
+    // clears the local sampler and queues one SurfaceState Released so render drops its
+    // plan and daemon releases the in-use surface guard. No periodic timer remains after settle.
+    void release_finished_motion_plans() noexcept {
+        try {
+            const uint64_t nowQpc = tap_qpc_now();
+            std::vector<uint32_t> finished;
+            bool anyActive = false;
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                for (auto& [mon, smp] : m_motionSamplers) {
+                    if (!smp.has_plan()) continue;
+                    if (smp.active(nowQpc)) {
+                        anyActive = true;
+                    } else {
+                        finished.push_back(mon);
+                    }
+                }
+            }
+            for (uint32_t mon : finished) {
+                queue_released_for_monitor(mon);
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                auto it = m_motionSamplers.find(mon);
+                if (it != m_motionSamplers.end() && it->second.has_plan() && !it->second.active(nowQpc)) {
+                    it->second.clear();
+                    m_sourceSwitchByMonitor.erase(mon);
+                }
+            }
+            if (anyActive) {
+                schedule_layout_refresh(kMotionAppearDurationMs + 48u);
+            }
+        } catch (...) {
+        }
+    }
+
     void queue_released_for_monitor(uint32_t monitorKey) noexcept {
         RoundlySurfaceStatePayload released{};
         bool have = false;
@@ -1397,6 +1432,7 @@ private:
             if (!builtOk) return;
             m_lastMotionSigByMonitor[monitorKey] = sig;
             queue_motion_plan(header, built);
+            schedule_layout_refresh(kMotionAppearDurationMs + 48u);
         } catch (...) {
         }
     }
@@ -1925,6 +1961,8 @@ private:
                 apply_reset_on_ui_thread();
                 return;
             }
+
+            release_finished_motion_plans();
 
             {
                 std::lock_guard<std::mutex> lock(m_treeMutex);

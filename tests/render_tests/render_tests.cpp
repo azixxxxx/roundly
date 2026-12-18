@@ -6,6 +6,7 @@
 #include "roundly_types.h"
 #include "glass_renderer.h"
 #include "wallpaper_baker.h"
+#include "motion_scheduler.h"
 
 #include <Unknwn.h>
 #include <Windows.h>
@@ -4020,6 +4021,42 @@ private:
     std::vector<roundly::RoundlySurfaceStatePayload> states;
 };
 
+bool test_v12_motion_settle_releases_plan() {
+    const char* kName = "v1.2 FIX-SOAK motion settle releases plan and returns INFINITE wait";
+    roundly::MotionSampler sampler;
+    roundly::RoundlyMotionPlanHeader ph{};
+    ph.monitorKey = 1u;
+    ph.epoch = 1u;
+    ph.generation = 1u;
+    ph.durationMs = 160u;
+    ph.count = 1u;
+    ph.transitionId = 77u;
+    ph.startQpc = 1000u;
+    roundly::RoundlyMotionPlanRecord rec{};
+    rec.token = 5u;
+    rec.role = static_cast<uint32_t>(roundly::MotionRole::AppButton);
+    rec.action = static_cast<uint32_t>(roundly::MotionAction::Move);
+    rec.from = roundly::RoundlyShapeRect{ 0.0f, 0.0f, 20.0f, 20.0f, 4.0f, 2.0f, 0u, 0u };
+    rec.to = roundly::RoundlyShapeRect{ 10.0f, 0.0f, 20.0f, 20.0f, 4.0f, 2.0f, 0u, 0u };
+    CHECK(kName, sampler.submit(ph, &rec, 1000u, 10000000ull), "plan submit must succeed");
+    const uint64_t endQpc = 1000u + 160u * 10000ull;
+    CHECK(kName, sampler.active(1000u + 800000ull), "plan must be active mid-transition");
+    CHECK(kName, roundly::motion_scheduler_timeout_ms(1000u + 800000ull, endQpc, true, 10000000ull) == 80u,
+        "active scheduler wait must be bounded to remaining deadline");
+    CHECK(kName, !sampler.active(endQpc), "plan must be inactive at its end deadline");
+    CHECK(kName, roundly::motion_scheduler_timeout_ms(endQpc, endQpc, false, 10000000ull) ==
+                     roundly::kMotionSchedulerInfiniteTimeoutMs,
+        "settled scheduler must wait INFINITE");
+    CHECK(kName, roundly::motion_plan_should_clear_after_frame(false, sampler.has_plan(), endQpc),
+        "settled plan with pending deadline must request one final clear frame");
+    sampler.clear();
+    CHECK(kName, !sampler.has_plan(), "plan must be cleared after final frame");
+    CHECK(kName, !roundly::motion_plan_should_clear_after_frame(false, sampler.has_plan(), 0u),
+        "cleared plan must not request another frame");
+    std::printf("[PASS] %s\n", kName);
+    return true;
+}
+
 bool test_v12_motion_render_contracts() {
     using namespace roundly::render;
     const char* kName = "V12MotionRenderContracts";
@@ -4215,6 +4252,7 @@ int main(int argc, char** argv) {
     test_v12_fix5_core_contracts();
     test_v12_fix5_renderer_lifecycle();
     test_v12_fix5_worker_flows();
+    test_v12_motion_settle_releases_plan();
     test_v12_motion_render_contracts();
 
     if (g_failures == 0) {

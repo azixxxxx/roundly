@@ -17,6 +17,16 @@ namespace roundly {
 inline constexpr uint32_t kMotionSchedulerInfiniteTimeoutMs = 0xFFFFFFFFu;
 inline constexpr uint32_t kMotionSchedulerDefaultRefreshMs = 8u; // 120 Hz step 8.33 ms rounded down for wait
 
+// True when a submitted plan has settled and still needs its final settled frame:
+// the deadline was not yet consumed (final frame not presented) and the plan is inactive.
+// Once the final frame clears the plan and deadline, this returns false and the loop waits INFINITE.
+inline bool motion_plan_should_clear_after_frame(
+    bool active,
+    bool hasPlan,
+    uint64_t deadlineQpc) noexcept {
+    return hasPlan && !active && deadlineQpc != 0u;
+}
+
 // Returns the wait timeout in ms for the render loop:
 // - inactive: INFINITE (no periodic timer, no Present)
 // - due or overdue: 0 (serve now, skip missed ticks)
