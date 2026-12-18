@@ -135,7 +135,8 @@ public:
 
     // Load persisted Safe Mode state and crash history; if a stale injection marker
     // is still present on startup, records a crash at nowSec.
-    // Returns true if Safe Mode is active after initialization.
+    // Returns true when persisted recovery state was initialized successfully.
+    // Query active Safe Mode via is_safe_mode().
     bool initialize(int64_t nowSec = current_unix_seconds());
 
     // Called right before calling InitializeXamlDiagnosticsEx.

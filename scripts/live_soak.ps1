@@ -64,6 +64,9 @@ $binDir = Join-Path $root 'build\x64-release\bin'
 $daemonExe = Join-Path $binDir 'roundlyd.exe'
 $settingsExe = Join-Path $root 'src\settings\bin\x64\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe'
 
+. (Join-Path $PSScriptRoot 'roundly_ipc_peer.ps1')
+$ipcPeerExe = New-RoundlyIpcPeerClient
+
 # Resolve .NET 10 runtime location for framework-dependent Roundly.Settings.exe
 $localDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
 $globalDotnet = 'C:\Program Files\dotnet\dotnet.exe'
@@ -82,8 +85,10 @@ if ($dotnetExe) {
 $helperSource = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -576,33 +581,39 @@ public static class LiveSoakNative
 
     public static byte[] SendIpc(uint msgType, byte[] payload, out uint respType)
     {
+        if (string.IsNullOrEmpty(IpcClientPath))
+            throw new InvalidOperationException("IPC peer client path is not configured");
         byte[] body = payload ?? new byte[0];
-        DateTime deadline = DateTime.UtcNow.AddSeconds(7);
-        using (var client = new NamedPipeClientStream(".", "RoundlyDaemonIpc", PipeDirection.InOut))
+        var psi = new ProcessStartInfo();
+        psi.FileName = IpcClientPath;
+        psi.Arguments = msgType.ToString(CultureInfo.InvariantCulture) + " " + Convert.ToBase64String(body);
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
+        using (var proc = Process.Start(psi))
         {
-            client.Connect(2000);
-            byte[] hdr = new byte[16];
-            Array.Copy(BitConverter.GetBytes(Magic), 0, hdr, 0, 4);
-            Array.Copy(BitConverter.GetBytes(ProtocolVersion), 0, hdr, 4, 4);
-            Array.Copy(BitConverter.GetBytes(msgType), 0, hdr, 8, 4);
-            Array.Copy(BitConverter.GetBytes((uint)body.Length), 0, hdr, 12, 4);
-            client.Write(hdr, 0, 16);
-            if (body.Length > 0) client.Write(body, 0, body.Length);
-            client.Flush();
-
-            byte[] rHdr = new byte[16];
-            ReadExact(client, rHdr, deadline);
-            uint rMagic = BitConverter.ToUInt32(rHdr, 0);
-            if (rMagic != Magic || BitConverter.ToUInt32(rHdr, 4) != ProtocolVersion)
-                throw new InvalidDataException("Invalid IPC response header");
-            respType = BitConverter.ToUInt32(rHdr, 8);
-            uint rSize = BitConverter.ToUInt32(rHdr, 12);
-            if (rSize > 1048576) throw new InvalidDataException("IPC response payload too large");
-            byte[] rBody = new byte[rSize];
-            if (rSize > 0) ReadExact(client, rBody, deadline);
-            return rBody;
+            if (proc == null) throw new InvalidOperationException("Failed to start IPC peer client");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            if (!proc.WaitForExit(9000))
+            {
+                try { proc.Kill(); } catch { }
+                throw new TimeoutException("IPC peer client timed out");
+            }
+            if (proc.ExitCode != 0)
+                throw new IOException("IPC peer client failed: " + stderr.Trim());
+            string line = stdout.Trim();
+            string[] parts = line.Split(new char[] { ' ' }, 3);
+            if (parts.Length < 2 || parts[0] != "OK")
+                throw new InvalidDataException("Unexpected IPC peer output");
+            respType = uint.Parse(parts[1], CultureInfo.InvariantCulture);
+            string b64 = parts.Length > 2 ? parts[2] : string.Empty;
+            return b64.Length == 0 ? new byte[0] : Convert.FromBase64String(b64);
         }
     }
+
+    public static string IpcClientPath;
 
     public static LiveStatus GetStatus()
     {
@@ -911,13 +922,19 @@ public static class LiveSoakNative
 }
 '@
 
-Add-Type -ReferencedAssemblies @('System', 'System.Core', 'System.Runtime', 'System.Collections', 'System.Threading', 'System.Threading.Thread', 'System.Drawing', 'System.Drawing.Common', 'System.Drawing.Primitives', 'System.Private.Windows.Core', 'System.Private.Windows.GdiPlus', 'System.Windows.Forms', 'System.IO.Pipes') -TypeDefinition $helperSource
+Add-Type -ReferencedAssemblies @('System', 'System.Core', 'System.Runtime', 'System.Collections', 'System.ComponentModel.Primitives', 'System.Diagnostics.Process', 'System.Threading', 'System.Threading.Thread', 'System.Drawing', 'System.Drawing.Common', 'System.Drawing.Primitives', 'System.Private.Windows.Core', 'System.Private.Windows.GdiPlus', 'System.Windows.Forms', 'System.IO.Pipes') -TypeDefinition $helperSource
+[LiveSoakNative]::IpcClientPath = $ipcPeerExe
 [LiveSoakNative]::InitDpiAwareness()
 
 if ($SelfTest) {
+    $peerIdentity = (& $ipcPeerExe --identity | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $peerIdentity -ne 'Roundly.Settings') {
+        throw "IPC peer client identity check failed: '$peerIdentity' (exit=$LASTEXITCODE)"
+    }
     $selfTestExit = [LiveSoakNative]::SelfTest()
     if ($selfTestExit -ne 0) { exit $selfTestExit }
-    Write-Host 'live_soak.ps1 SelfTest: PASS (four edges, relative luma, MicaAlt, applied-state guard)'
+    Write-Host 'live_soak.ps1 SelfTest: PASS (four edges, relative luma, MicaAlt, applied-state guard, IPC peer=Roundly.Settings.exe)'
+    Remove-RoundlyIpcPeerClient -ExePath $ipcPeerExe
     exit 0
 }
 
@@ -1348,6 +1365,7 @@ finally {
             Write-Warning ("Failed to restore config via IPC: " + $_.Exception.Message)
         }
     }
+    Remove-RoundlyIpcPeerClient -ExePath $ipcPeerExe
     if ($cleanupErrors.Count -gt 0) { throw "Live soak cleanup failed: $($cleanupErrors -join '; ')" }
 
     $daemonLogSrc = Join-Path $env:LOCALAPPDATA 'Roundly\logs\roundlyd.log'

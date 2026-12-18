@@ -440,6 +440,7 @@ public:
                 roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
                     "watchdog initialization failed; recovery state may be unavailable");
             }
+            // initialize() reports recovery-state setup success; Safe Mode state is separate.
             const std::vector<uint32_t> activeMonitorKeys = query_active_monitor_keys();
             if (!activeMonitorKeys.empty()) {
                 coordinator_.set_known_monitor_keys(activeMonitorKeys);

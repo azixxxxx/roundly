@@ -231,10 +231,14 @@ bool ensure_directory_exists(const std::wstring& dirPath) {
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         return true;
     }
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        return false; // path exists but is not a directory
+    }
 
     int res = SHCreateDirectoryExW(nullptr, dirPath.c_str(), nullptr);
-    if (res == ERROR_SUCCESS || res == ERROR_ALREADY_EXISTS || res == ERROR_FILE_EXISTS) {
-        return true;
+    if (res == ERROR_SUCCESS || res == ERROR_ALREADY_EXISTS) {
+        attrs = GetFileAttributesW(dirPath.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
     }
 
     // Fallback manual recursive creation (handles relative or unusual paths)
@@ -962,7 +966,12 @@ std::wstring Watchdog::safe_mode_flag_path() const {
 }
 
 bool Watchdog::initialize(int64_t nowSec) {
-    ensure_directory_exists(stateDir_);
+    // D03: if persisted recovery state cannot be prepared, report initialization failure
+    // and conservatively keep Safe Mode active instead of pretending the state is healthy.
+    if (!ensure_directory_exists(stateDir_)) {
+        safeModeActive_ = true;
+        return false;
+    }
     load_state();
     prune_old_crashes(nowSec);
 
@@ -971,7 +980,7 @@ bool Watchdog::initialize(int64_t nowSec) {
     if (has_injection_marker()) {
         record_crash(nowSec);
     }
-    return safeModeActive_;
+    return true;
 }
 
 bool Watchdog::mark_injection_started(DWORD explorerPid, int64_t nowSec) {

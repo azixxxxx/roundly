@@ -264,7 +264,7 @@ void test_watchdog() {
     {
         ScopedTempDir dir(L"wd_crash_fast");
         Watchdog wd(dir.path.wstring());
-        CHECK(!wd.initialize(1000));
+        CHECK(wd.initialize(1000));
         CHECK(!wd.is_safe_mode());
 
         // Injection 1 -> explorer crashes at t=1010 before heartbeat
@@ -293,7 +293,7 @@ void test_watchdog() {
 
         // Fresh reload after reset -> normal mode
         Watchdog wdAfterReset(dir.path.wstring());
-        CHECK(!wdAfterReset.initialize(1060));
+        CHECK(wdAfterReset.initialize(1060));
         CHECK(!wdAfterReset.is_safe_mode());
     }
 
@@ -301,7 +301,8 @@ void test_watchdog() {
     {
         ScopedTempDir dir(L"wd_crash_slow");
         Watchdog wd(dir.path.wstring());
-        CHECK(!wd.initialize(2000));
+        CHECK(wd.initialize(2000));
+        CHECK(!wd.is_safe_mode());
 
         CHECK(wd.mark_injection_started(2001, 2000));
         CHECK(!wd.on_explorer_exited(2010));
@@ -318,7 +319,8 @@ void test_watchdog() {
     {
         ScopedTempDir dir(L"wd_heartbeat");
         Watchdog wd(dir.path.wstring());
-        CHECK(!wd.initialize(3000));
+        CHECK(wd.initialize(3000));
+        CHECK(!wd.is_safe_mode());
 
         for (int i = 0; i < 4; ++i) {
             int64_t t = 3000 + i * 5;
@@ -337,13 +339,15 @@ void test_watchdog() {
         ScopedTempDir dir(L"wd_stale_marker");
         {
             Watchdog wd1(dir.path.wstring());
-            CHECK(!wd1.initialize(4000));
+            CHECK(wd1.initialize(4000));
+            CHECK(!wd1.is_safe_mode());
             CHECK(wd1.mark_injection_started(4100, 4001));
             // Simulate abrupt crash without clearing marker
         }
         {
             Watchdog wd2(dir.path.wstring());
-            CHECK(!wd2.initialize(4010)); // 1st crash recorded
+            CHECK(wd2.initialize(4010)); // 1st crash recorded
+            CHECK(!wd2.is_safe_mode());
             CHECK(wd2.recent_crash_count(4010) == 1);
             CHECK(wd2.mark_injection_started(4101, 4015));
         }
@@ -354,7 +358,25 @@ void test_watchdog() {
         }
     }
 
-    // 2e. Conflict detector (pure module list, zero live explorer touch)
+    // 2e. Initialization failure keeps Safe Mode active conservatively (D03).
+    {
+        ScopedTempDir dir(L"wd_init_fail");
+        const fs::path blockedStateDir = dir.path / L"state_is_a_file";
+        {
+            std::ofstream f(blockedStateDir, std::ios::binary);
+            f << "not a directory";
+        }
+        Watchdog wd(blockedStateDir.wstring());
+        CHECK(!wd.initialize(5000));
+        CHECK(wd.is_safe_mode());
+
+        // A clean directory still reports successful initialization and normal mode.
+        Watchdog clean(dir.path.wstring());
+        CHECK(clean.initialize(5001));
+        CHECK(!clean.is_safe_mode());
+    }
+
+    // 2f. Conflict detector (pure module list, zero live explorer touch)
     {
         std::vector<std::wstring> cleanMods = {
             L"C:\\Windows\\explorer.exe",
@@ -385,7 +407,7 @@ void test_watchdog() {
         CHECK(cStyler.conflictName.find("Taskbar Styler") != std::string::npos);
     }
 
-    // 2f. Versioned DLL staging & cleanup in isolated %TEMP%
+    // 2g. Versioned DLL staging & cleanup in isolated %TEMP%
     {
         ScopedTempDir dir(L"wd_stage");
         fs::path dummySrc = dir.path / L"RoundlyTAP.dll";
@@ -1388,7 +1410,8 @@ void test_m2_compatibility_and_profiles() {
         fs::remove_all(wdDir, ec);
 
         Watchdog wd(wdDir.wstring());
-        CHECK(!wd.initialize(10000));
+        CHECK(wd.initialize(10000));
+        CHECK(!wd.is_safe_mode());
 
         // Non-Roundly crash twice even with stale injection marker must NOT trigger Safe Mode
         wd.mark_injection_started(8340u, 10005);
@@ -2920,7 +2943,8 @@ void test_fix4_daemon_state() {
     {
         ScopedTempDir dir(L"wd_fix4_disk_fail");
         Watchdog wd(dir.path.wstring());
-        CHECK(!wd.initialize(1000));
+        CHECK(wd.initialize(1000));
+        CHECK(!wd.is_safe_mode());
         CHECK(wd.mark_injection_started(4242u, 1001));
         CHECK(wd.has_injection_marker());
         const std::wstring markerPath = wd.marker_path();
@@ -2945,7 +2969,8 @@ void test_fix4_daemon_state() {
         // Flag write failure keeps Safe Mode active in memory (conservative uncertainty).
         ScopedTempDir dir2(L"wd_fix4_write_fail");
         Watchdog wd2(dir2.path.wstring());
-        CHECK(!wd2.initialize(2000));
+        CHECK(wd2.initialize(2000));
+        CHECK(!wd2.is_safe_mode());
         std::error_code ec;
         fs::create_directories(wd2.safe_mode_flag_path(), ec);
         CHECK(fs::exists(wd2.safe_mode_flag_path()));
@@ -2960,7 +2985,8 @@ void test_fix4_daemon_state() {
         // Marker creation failure is reported to the caller.
         ScopedTempDir dir3(L"wd_fix4_marker_fail");
         Watchdog wd3(dir3.path.wstring());
-        CHECK(!wd3.initialize(3000));
+        CHECK(wd3.initialize(3000));
+        CHECK(!wd3.is_safe_mode());
         fs::create_directories(wd3.marker_path(), ec);
         CHECK(!wd3.mark_injection_started(4243u, 3001));
         fs::remove(wd3.marker_path(), ec);
@@ -4279,6 +4305,86 @@ void test_v12_fix8_regressions() {
 
 } // namespace
 
+void test_ipc_peer_role_offline() {
+    std::printf("[TEST] IPC peer role offline classification...\n");
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    CHECK(sysLen > 0 && sysLen < MAX_PATH);
+    if (sysLen == 0 || sysLen >= MAX_PATH) return;
+    const fs::path pingSrc = fs::path(sysDir) / L"PING.EXE";
+    CHECK(fs::exists(pingSrc));
+    if (!fs::exists(pingSrc)) return;
+
+    ScopedTempDir dir(L"ipc_peer_roles");
+    const fs::path settingsExe = dir.path / L"Roundly.Settings.exe";
+    const fs::path daemonExe = dir.path / L"roundlyd.exe";
+    const fs::path unknownExe = dir.path / L"not_a_roundly_peer.exe";
+    CHECK(CopyFileW(pingSrc.c_str(), settingsExe.c_str(), FALSE) != FALSE);
+    CHECK(CopyFileW(pingSrc.c_str(), daemonExe.c_str(), FALSE) != FALSE);
+    CHECK(CopyFileW(pingSrc.c_str(), unknownExe.c_str(), FALSE) != FALSE);
+
+    auto launch = [](const fs::path& exe) -> HANDLE {
+        std::wstring cmd = L"\"" + exe.wstring() + L"\" -n 30 127.0.0.1";
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return nullptr;
+        }
+        CloseHandle(pi.hThread);
+        return pi.hProcess;
+    };
+
+    HANDLE hSettings = launch(settingsExe);
+    HANDLE hDaemon = launch(daemonExe);
+    HANDLE hUnknown = launch(unknownExe);
+    CHECK(hSettings != nullptr && hDaemon != nullptr && hUnknown != nullptr);
+    if (hSettings) {
+        const DWORD settingsPid = GetProcessId(hSettings);
+        const DWORD daemonPid = hDaemon ? GetProcessId(hDaemon) : 0;
+        const DWORD unknownPid = hUnknown ? GetProcessId(hUnknown) : 0;
+        IpcPeerRole settingsRole = IpcPeerRole::Unknown;
+        for (int i = 0; i < 40; ++i) {
+            settingsRole = ipc_classify_peer_role(settingsPid);
+            if (settingsRole == IpcPeerRole::Settings) break;
+            Sleep(50);
+        }
+        CHECK(settingsRole == IpcPeerRole::Settings);
+        CHECK(ipc_role_allowed_for_message(settingsRole, RoundlyIpcMsgType::GetStatus));
+        CHECK(ipc_role_allowed_for_message(settingsRole, RoundlyIpcMsgType::SetConfig));
+        if (daemonPid != 0) {
+            IpcPeerRole daemonRole = IpcPeerRole::Unknown;
+            for (int i = 0; i < 40; ++i) {
+                daemonRole = ipc_classify_peer_role(daemonPid);
+                if (daemonRole == IpcPeerRole::Daemon) break;
+                Sleep(50);
+            }
+            CHECK(daemonRole == IpcPeerRole::Daemon);
+            CHECK(ipc_detach_client_allowed(daemonPid, 12345u));
+            CHECK(ipc_detach_client_allowed(daemonPid, daemonPid));
+        }
+        if (unknownPid != 0) {
+            CHECK(ipc_classify_peer_role(unknownPid) == IpcPeerRole::Unknown);
+        }
+        CHECK(!ipc_detach_client_allowed(settingsPid, 12345u));
+        if (daemonPid != 0) {
+            CHECK(!ipc_detach_client_allowed(settingsPid, daemonPid));
+        }
+        CHECK(!ipc_detach_client_allowed(0, 0));
+    }
+    auto stop = [](HANDLE h) {
+        if (!h) return;
+        TerminateProcess(h, 0);
+        WaitForSingleObject(h, 2000);
+        CloseHandle(h);
+    };
+    stop(hSettings);
+    stop(hDaemon);
+    stop(hUnknown);
+}
+
 int main() {
     test_state_engine();
     test_watchdog();
@@ -4304,6 +4410,7 @@ int main() {
     test_v12_motion_state_and_router();
     test_v12_motion_scheduler_and_cadence();
     test_v12_fix8_regressions();
+    test_ipc_peer_role_offline();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

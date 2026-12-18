@@ -895,6 +895,16 @@ inline IpcPeerRole ipc_classify_peer_role(DWORD pid) noexcept {
     return IpcPeerRole::Unknown;
 }
 
+// Version-agnostic TAP Detach must work across a daemon restart where the new daemon
+// has a different PID. Allow either the currently watched daemon PID or any same-user
+// process running the daemon image name (roundlyd.exe); all other callers stay rejected.
+inline bool ipc_detach_client_allowed(DWORD clientPid, DWORD expectedDaemonPid) noexcept {
+    if (clientPid == 0) return false;
+    if (expectedDaemonPid != 0 && clientPid == expectedDaemonPid) return true;
+    if (!ipc_process_same_user_and_session(clientPid)) return false;
+    return ipc_image_name_equals(ipc_process_image_name(clientPid), L"roundlyd.exe");
+}
+
 inline bool ipc_role_allowed_for_message(IpcPeerRole role, RoundlyIpcMsgType type) noexcept {
     switch (role) {
         case IpcPeerRole::Settings:

@@ -807,6 +807,192 @@ private:
     std::wstring m_initData;
 };
 
+// Mock TAP host that exposes both IXamlDiagnostics and IVisualTreeService3 and delivers
+// the initial visual-tree snapshot synchronously from AdviseVisualTreeChange, matching
+// real XAML TAP behavior (SetSite -> Advise -> OnVisualTreeChange Add events).
+class MockXamlDiagnosticsWithTree final : public IXamlDiagnostics, public IVisualTreeService3 {
+public:
+    explicit MockXamlDiagnosticsWithTree(std::wstring initData) : m_initData(std::move(initData)) {}
+    ~MockXamlDiagnosticsWithTree() {
+        if (m_callback) {
+            m_callback->Release();
+            m_callback = nullptr;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IXamlDiagnostics)) {
+            *ppv = static_cast<IXamlDiagnostics*>(this);
+        } else if (riid == __uuidof(IVisualTreeService3)) {
+            *ppv = static_cast<IVisualTreeService3*>(this);
+        } else if (riid == __uuidof(IVisualTreeService2)) {
+            *ppv = static_cast<IVisualTreeService2*>(this);
+        } else if (riid == __uuidof(IVisualTreeService)) {
+            *ppv = static_cast<IVisualTreeService*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+        return static_cast<ULONG>(m_ref.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        long c = m_ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+
+    // IXamlDiagnostics
+    HRESULT STDMETHODCALLTYPE GetDispatcher(IInspectable** ppDispatcher) noexcept override {
+        if (ppDispatcher) *ppDispatcher = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE GetUiLayer(IInspectable** ppLayer) noexcept override {
+        if (ppLayer) *ppLayer = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetApplication(IInspectable** ppApplication) noexcept override {
+        if (ppApplication) *ppApplication = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetIInspectableFromHandle(InstanceHandle, IInspectable** ppInstance) noexcept override {
+        if (ppInstance) *ppInstance = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetHandleFromIInspectable(IInspectable*, InstanceHandle*) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE HitTest(RECT, unsigned int* pCount, InstanceHandle**) noexcept override {
+        if (pCount) *pCount = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterInstance(IInspectable*, InstanceHandle*) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetInitializationData(BSTR* pInitializationData) noexcept override {
+        if (!pInitializationData) return E_POINTER;
+        *pInitializationData = SysAllocString(m_initData.c_str());
+        return (*pInitializationData != nullptr) ? S_OK : E_OUTOFMEMORY;
+    }
+
+    // IVisualTreeService
+    HRESULT STDMETHODCALLTYPE AdviseVisualTreeChange(IVisualTreeServiceCallback* pCallback) noexcept override {
+        if (!pCallback) return E_POINTER;
+        if (m_callback) m_callback->Release();
+        m_callback = pCallback;
+        m_callback->AddRef();
+        ++adviseCalls;
+        auto addNode = [&](InstanceHandle parent, InstanceHandle h, const wchar_t* type, const wchar_t* name) {
+            ParentChildRelation rel{ parent, h, 0u };
+            VisualElement ve{};
+            ve.Handle = h;
+            ve.Type = SysAllocString(type);
+            ve.Name = SysAllocString(name);
+            if (m_callback) m_callback->OnVisualTreeChange(rel, ve, Add);
+            SysFreeString(ve.Type);
+            SysFreeString(ve.Name);
+            ++snapshotEvents;
+        };
+        addNode(0, 3001, L"Taskbar.TaskbarFrame", L"TaskbarFrame");
+        addNode(3001, 3002, L"Taskbar.TaskbarBackground", L"BackgroundControl");
+        addNode(3002, 3003, L"Windows.UI.Xaml.Shapes.Rectangle", L"BackgroundFill");
+        addNode(3001, 3004, L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"TaskbarFrameRepeater");
+        addNode(3004, 3005, L"Taskbar.ExperienceToggleButton", L"LaunchListButton");
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnadviseVisualTreeChange(IVisualTreeServiceCallback* pCallback) noexcept override {
+        ++unadviseCalls;
+        if (m_callback && (!pCallback || m_callback == pCallback)) {
+            m_callback->Release();
+            m_callback = nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetEnums(unsigned int* pCount, EnumType**) noexcept override {
+        if (pCount) *pCount = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE CreateInstance(BSTR, BSTR, InstanceHandle*) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetPropertyValuesChain(
+        InstanceHandle, unsigned int* pSourceCount, PropertyChainSource**,
+        unsigned int* pPropertyCount, PropertyChainValue**) noexcept override {
+        if (pSourceCount) *pSourceCount = 0;
+        if (pPropertyCount) *pPropertyCount = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE SetProperty(InstanceHandle, InstanceHandle, unsigned int) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE ClearProperty(InstanceHandle, unsigned int) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetCollectionCount(InstanceHandle, unsigned int* pCollectionSize) noexcept override {
+        if (pCollectionSize) *pCollectionSize = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetCollectionElements(
+        InstanceHandle, unsigned int, unsigned int* pElementCount, CollectionElementValue**) noexcept override {
+        if (pElementCount) *pElementCount = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE AddChild(InstanceHandle, InstanceHandle, unsigned int) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE RemoveChild(InstanceHandle, unsigned int) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE ClearChildren(InstanceHandle) noexcept override {
+        return E_NOTIMPL;
+    }
+
+    // IVisualTreeService2
+    HRESULT STDMETHODCALLTYPE GetPropertyIndex(InstanceHandle, LPCWSTR, unsigned int*) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetProperty(InstanceHandle, unsigned int, InstanceHandle*) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE ReplaceResource(InstanceHandle, InstanceHandle, InstanceHandle) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE RenderTargetBitmap(
+        InstanceHandle, RenderTargetBitmapOptions, unsigned int, unsigned int, IBitmapData**) noexcept override {
+        return E_NOTIMPL;
+    }
+
+    // IVisualTreeService3
+    HRESULT STDMETHODCALLTYPE ResolveResource(InstanceHandle, LPCWSTR, ResourceType, unsigned int) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetDictionaryItem(InstanceHandle, LPCWSTR, BOOL, InstanceHandle*) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE AddDictionaryItem(InstanceHandle, InstanceHandle, InstanceHandle) noexcept override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE RemoveDictionaryItem(InstanceHandle, InstanceHandle) noexcept override {
+        return E_NOTIMPL;
+    }
+
+    std::atomic<int> adviseCalls{ 0 };
+    std::atomic<int> unadviseCalls{ 0 };
+    std::atomic<int> snapshotEvents{ 0 };
+
+private:
+    std::atomic<long> m_ref{ 1 };
+    std::wstring m_initData;
+    IVisualTreeServiceCallback* m_callback = nullptr;
+};
+
 // =============================================================================
 // 5. Autonomous COM & Protocol M1 Contract check for RoundlyTAP.dll (NO explorer.exe!)
 // =============================================================================
@@ -1323,6 +1509,126 @@ void test_tap_dll_com_exports() {
                     Sleep(25);
                 }
                 CHECK(pipeClosed);
+            }
+
+            // FIX-LIVE: re-attaching the same COM site must reset lifecycle flags before
+            // AdviseVisualTreeChange so the synchronous initial snapshot is not dropped;
+            // Detach must close pending surface handles and ignore post-detach tree events.
+            {
+                const std::wstring reattachTapPipe =
+                    L"\\\\.\\pipe\\RoundlyTapReattach_" + std::to_wstring(GetCurrentProcessId());
+                winrt::com_ptr<IClassFactory> rfactory;
+                CHECK(SUCCEEDED(pGetClassObject(CLSID_RoundlyTap, IID_IClassFactory, reinterpret_cast<void**>(rfactory.put()))));
+                winrt::com_ptr<IObjectWithSite> rsite;
+                CHECK(rfactory && SUCCEEDED(rfactory->CreateInstance(nullptr, __uuidof(IObjectWithSite), reinterpret_cast<void**>(rsite.put()))));
+                if (rsite) {
+                    winrt::com_ptr<IVisualTreeServiceCallback2> rcb2;
+                    CHECK(SUCCEEDED(rsite->QueryInterface(__uuidof(IVisualTreeServiceCallback2), reinterpret_cast<void**>(rcb2.put()))));
+                    auto* mockVts = new MockXamlDiagnosticsWithTree(
+                        mockDaemonPipe + L"|pid=" + std::to_wstring(GetCurrentProcessId()) + L"|tappipe=" + reattachTapPipe);
+                    winrt::com_ptr<IXamlDiagnostics> rdiag;
+                    rdiag.attach(mockVts);
+
+                    auto wait_nodes = [&](size_t minNodes) -> bool {
+                        for (int i = 0; i < 100; ++i) {
+                            {
+                                std::lock_guard<std::mutex> hlock(healthMtx);
+                                for (const auto& rh : healthReports) {
+                                    if (rh.totalNodesSeen >= minNodes) return true;
+                                }
+                            }
+                            Sleep(25);
+                        }
+                        return false;
+                    };
+
+                    auto rreq = [&reattachTapPipe](uint32_t version, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize,
+                                      RoundlyIpcHeader& outHdr, std::vector<uint8_t>& outPayload) -> bool {
+                        HANDLE hp = INVALID_HANDLE_VALUE;
+                        for (int i = 0; i < 40; ++i) {
+                            hp = CreateFileW(reattachTapPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                            if (hp != INVALID_HANDLE_VALUE) break;
+                            Sleep(50);
+                        }
+                        if (hp == INVALID_HANDLE_VALUE) return false;
+                        RoundlyIpcHeader req{ kIpcMagic, version, static_cast<uint32_t>(type), payloadSize };
+                        bool ok = ipc_write_exact(hp, &req, sizeof(req)) &&
+                                  (payloadSize == 0 || ipc_write_exact(hp, payload, payloadSize)) &&
+                                  ipc_recv_message(hp, outHdr, outPayload);
+                        CloseHandle(hp);
+                        return ok;
+                    };
+
+                    {
+                        std::lock_guard<std::mutex> hlock(healthMtx);
+                        healthReports.clear();
+                    }
+                    CHECK(rsite->SetSite(rdiag.get()) == S_OK);
+                    CHECK(wait_nodes(5));
+                    CHECK(mockVts->adviseCalls.load() == 1);
+                    CHECK(mockVts->snapshotEvents.load() == 5);
+
+                    HANDLE pendingSurf = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    CHECK(pendingSurf != nullptr);
+                    bool transferAccepted = false;
+                    if (pendingSurf) {
+                        RoundlySurfaceTransferPayload surf{};
+                        surf.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pendingSurf));
+                        surf.widthPx = 1920;
+                        surf.heightPx = 48;
+                        surf.monitorIndex = 777;
+                        surf.reserved = GetCurrentProcessId();
+                        RoundlyIpcHeader rh{};
+                        std::vector<uint8_t> rp;
+                        CHECK(rreq(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceHandle, &surf, sizeof(surf), rh, rp));
+                        transferAccepted = (rh.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                        CHECK(transferAccepted);
+                        if (!transferAccepted) CloseHandle(pendingSurf);
+                    }
+
+                    {
+                        RoundlyIpcHeader rh{};
+                        std::vector<uint8_t> rp;
+                        CHECK(rreq(999u, RoundlyIpcMsgType::Detach, nullptr, 0, rh, rp));
+                        CHECK(rh.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                    }
+                    if (transferAccepted) {
+                        DWORD flags = 0;
+                        CHECK(!GetHandleInformation(pendingSurf, &flags));
+                    }
+
+                    bool rPipeClosed = false;
+                    for (int w = 0; w < 40; ++w) {
+                        if (!WaitNamedPipeW(reattachTapPipe.c_str(), 50) && GetLastError() == ERROR_FILE_NOT_FOUND) {
+                            rPipeClosed = true;
+                            break;
+                        }
+                        Sleep(25);
+                    }
+                    CHECK(rPipeClosed);
+                    CHECK(mockVts->unadviseCalls.load() >= 1);
+
+                    {
+                        ParentChildRelation rel{ 0, 3999, 0u };
+                        VisualElement ve{};
+                        ve.Handle = 3999;
+                        ve.Type = SysAllocString(L"Taskbar.TaskbarFrame");
+                        ve.Name = SysAllocString(L"TaskbarFrame");
+                        if (rcb2) CHECK(rcb2->OnVisualTreeChange(rel, ve, Add) == S_OK);
+                        SysFreeString(ve.Type);
+                        SysFreeString(ve.Name);
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> hlock(healthMtx);
+                        healthReports.clear();
+                    }
+                    CHECK(rsite->SetSite(rdiag.get()) == S_OK);
+                    CHECK(wait_nodes(5));
+                    CHECK(mockVts->adviseCalls.load() == 2);
+                    CHECK(mockVts->snapshotEvents.load() == 10);
+                    CHECK(rsite->SetSite(nullptr) == S_OK);
+                }
             }
 
             stopMock.store(true, std::memory_order_release);

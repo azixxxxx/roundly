@@ -78,6 +78,9 @@ $versionFile = Join-Path $repoRoot 'VERSION'
 $version = if (Test-Path $versionFile) { (Get-Content -Path $versionFile -Raw).Trim() } else { '1.0.0.0' }
 $outDir = Join-Path $repoRoot 'packaging\out'
 
+. (Join-Path $PSScriptRoot 'roundly_ipc_peer.ps1')
+$ipcPeerExe = New-RoundlyIpcPeerClient
+
 $existingDaemon = Get-Process -Name 'roundlyd' -ErrorAction SilentlyContinue
 if ($existingDaemon) {
     throw "Existing roundlyd process is running (PID=$($existingDaemon.Id -join ',')). Stop it before verify_x64_release.ps1."
@@ -170,6 +173,8 @@ foreach ($expectedName in @('Roundly_x64.msix', 'Roundly_x64.appxsym', $zipName)
 Write-Host '=== [verify_x64] 5/5 Real Extracted Portable ZIP E2E (without DOTNET_ROOT) ==='
 $nativeSrc = @'
 using System;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -179,6 +184,7 @@ public static class PortableE2ENative
 {
     public const uint Magic = 0x524E4459u;
     public const uint ProtoVersion = 1u;
+    public static string IpcClientPath;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int left, top, right, bottom; }
@@ -215,80 +221,63 @@ public static class PortableE2ENative
         public uint ActiveState;
     }
 
-    private static bool ReadExact(Stream s, byte[] buf, int count, DateTime deadline)
+    private static byte[] SendIpc(uint msgType, out uint respType)
     {
-        int off = 0;
-        while (off < count)
+        if (string.IsNullOrEmpty(IpcClientPath))
+            throw new InvalidOperationException("IPC peer client path is not configured");
+        var psi = new ProcessStartInfo();
+        psi.FileName = IpcClientPath;
+        psi.Arguments = msgType.ToString(CultureInfo.InvariantCulture);
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
+        using (var proc = Process.Start(psi))
         {
-            double remaining = (deadline - DateTime.UtcNow).TotalMilliseconds;
-            if (remaining <= 0) throw new TimeoutException("IPC read deadline exceeded");
-            int n; if (s is NamedPipeClientStream) { var task = System.Threading.Tasks.Task.Factory.StartNew(() => s.Read(buf, off, buf.Length - off)); if (!task.Wait((int)Math.Max(1, Math.Min(remaining, 250)))) throw new TimeoutException("IPC read deadline exceeded"); n = task.Result; } else { if (s.CanTimeout) s.ReadTimeout = (int)Math.Max(1, Math.Min(remaining, 250)); n = s.Read(buf, off, buf.Length - off); }
-            if (n <= 0) throw new EndOfStreamException("Truncated IPC response");
-            off += n;
+            if (proc == null) throw new InvalidOperationException("Failed to start IPC peer client");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            if (!proc.WaitForExit(9000))
+            {
+                try { proc.Kill(); } catch { }
+                throw new TimeoutException("IPC peer client timed out");
+            }
+            if (proc.ExitCode != 0)
+                throw new IOException("IPC peer client failed: " + stderr.Trim());
+            string line = stdout.Trim();
+            string[] parts = line.Split(new char[] { ' ' }, 3);
+            if (parts.Length < 2 || parts[0] != "OK")
+                throw new InvalidDataException("Unexpected IPC peer output");
+            respType = uint.Parse(parts[1], CultureInfo.InvariantCulture);
+            string b64 = parts.Length > 2 ? parts[2] : string.Empty;
+            return b64.Length == 0 ? new byte[0] : Convert.FromBase64String(b64);
         }
-        return true;
-    }
-
-    private static byte[] ReadResponse(Stream pipe)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        byte[] hdr = new byte[16];
-        if (!ReadExact(pipe, hdr, 16, deadline)) throw new IOException("Truncated IPC header");
-        if (BitConverter.ToUInt32(hdr, 0) != Magic || BitConverter.ToUInt32(hdr, 4) != ProtoVersion)
-            throw new InvalidDataException("Invalid IPC response header");
-        uint type = BitConverter.ToUInt32(hdr, 8);
-        uint len = BitConverter.ToUInt32(hdr, 12);
-        if (len > 1048576) throw new InvalidDataException("IPC payload too large");
-        byte[] payload = new byte[len];
-        if (len > 0 && !ReadExact(pipe, payload, (int)len, deadline)) throw new IOException("Truncated IPC payload");
-        if (type == 101u) throw new InvalidOperationException("Daemon returned Error");
-        return payload;
     }
 
     public static DaemonStatus GetStatus()
     {
-        using (var pipe = new NamedPipeClientStream(".", "RoundlyDaemonIpc", PipeDirection.InOut))
+        uint respType;
+        byte[] payload = SendIpc(4u, out respType);
+        if (respType == 101u) throw new InvalidOperationException("Daemon returned Error");
+        if (payload.Length != 144)
         {
-            pipe.Connect(1500);
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            byte[] req = new byte[16];
-            Array.Copy(BitConverter.GetBytes(Magic), 0, req, 0, 4);
-            Array.Copy(BitConverter.GetBytes(ProtoVersion), 0, req, 4, 4);
-            Array.Copy(BitConverter.GetBytes(4u), 0, req, 8, 4);
-            Array.Copy(BitConverter.GetBytes(0u), 0, req, 12, 4);
-            pipe.Write(req, 0, req.Length);
-            pipe.Flush();
-
-            byte[] payload = ReadResponse(pipe);
-            if (payload.Length != 144)
-            {
-                throw new InvalidOperationException("GetStatus returned invalid payload");
-            }
-            var st = new DaemonStatus();
-            st.DaemonPid = BitConverter.ToUInt32(payload, 4);
-            st.ExplorerPid = BitConverter.ToUInt32(payload, 8);
-            st.TapAttached = BitConverter.ToUInt32(payload, 12);
-            st.SafeModeActive = BitConverter.ToUInt32(payload, 16);
-            st.ActiveState = BitConverter.ToUInt32(payload, 24);
-            return st;
+            throw new InvalidOperationException("GetStatus returned invalid payload");
         }
+        var st = new DaemonStatus();
+        st.DaemonPid = BitConverter.ToUInt32(payload, 4);
+        st.ExplorerPid = BitConverter.ToUInt32(payload, 8);
+        st.TapAttached = BitConverter.ToUInt32(payload, 12);
+        st.SafeModeActive = BitConverter.ToUInt32(payload, 16);
+        st.ActiveState = BitConverter.ToUInt32(payload, 24);
+        return st;
     }
 
     public static void ResetTaskbar()
     {
-        using (var pipe = new NamedPipeClientStream(".", "RoundlyDaemonIpc", PipeDirection.InOut))
-        {
-            pipe.Connect(1500);
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            byte[] req = new byte[16];
-            Array.Copy(BitConverter.GetBytes(Magic), 0, req, 0, 4);
-            Array.Copy(BitConverter.GetBytes(ProtoVersion), 0, req, 4, 4);
-            Array.Copy(BitConverter.GetBytes(5u), 0, req, 8, 4);
-            Array.Copy(BitConverter.GetBytes(0u), 0, req, 12, 4);
-            pipe.Write(req, 0, req.Length);
-            pipe.Flush();
-            if (ReadResponse(pipe).Length != 0) throw new InvalidDataException("Unexpected ResetTaskbar payload");
-        }
+        uint respType;
+        byte[] payload = SendIpc(5u, out respType);
+        if (respType == 101u) throw new InvalidOperationException("Daemon returned Error");
+        if (payload.Length != 0) throw new InvalidDataException("Unexpected ResetTaskbar payload");
     }
 
     public static int QueryShellTrayRgnType()
@@ -327,6 +316,7 @@ public static class PortableE2ENative
 }
 '@
 Add-Type -TypeDefinition $nativeSrc
+[PortableE2ENative]::IpcClientPath = $ipcPeerExe
 
 $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("roundly_portable_e2e_$PID")
 if (Test-Path -LiteralPath $extractDir) { [System.IO.Directory]::Delete($extractDir, $true) }
@@ -490,6 +480,7 @@ try {
         Write-Warning 'Autostart value changed outside this run; preserved the concurrent revision.'
     }
     Restore-ConfigIfUnchanged -Path $userConfigPath -HadOriginal $hadPreExistingConfig -OriginalBytes $preExistingConfigBytes
+    Remove-RoundlyIpcPeerClient -ExePath $ipcPeerExe
     if (Test-Path -LiteralPath $extractDir) {
         try { [System.IO.Directory]::Delete($extractDir, $true) } catch {}
     }

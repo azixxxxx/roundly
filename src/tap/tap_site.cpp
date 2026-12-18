@@ -401,6 +401,105 @@ public:
 
             m_uiThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
+            // Stop any previous session first. After Detach the worker threads are joinable
+            // but finished; a reused COM site must not keep stale callbacks, timers, tree,
+            // motion or pending surface state across re-attach.
+            clear_daemon_watcher();
+            if (m_stopEvent) SetEvent(m_stopEvent);
+            if (m_sendEvent) SetEvent(m_sendEvent);
+            {
+                std::lock_guard<std::mutex> tlock(m_timerMutex);
+                m_stopping.store(true, std::memory_order_release);
+            }
+            cleanup_timer();
+            if (m_inboundServerThread.joinable()) {
+                if (m_inboundServerThread.get_id() != std::this_thread::get_id()) {
+                    m_inboundServerThread.join();
+                } else {
+                    m_inboundServerThread.detach();
+                }
+            }
+            if (m_outboundThread.joinable()) {
+                if (m_outboundThread.get_id() != std::this_thread::get_id()) {
+                    m_outboundThread.join();
+                } else {
+                    m_outboundThread.detach();
+                }
+            }
+
+            winrt::com_ptr<IVisualTreeService3> oldVts;
+            {
+                std::lock_guard<std::mutex> lock(m_comMutex);
+                oldVts = std::move(m_vts);
+                m_vts = nullptr;
+                m_diag = nullptr;
+                m_site = nullptr;
+                m_coreDisp = nullptr;
+                m_dq = nullptr;
+            }
+            if (oldVts && !m_unadvised.exchange(true, std::memory_order_acq_rel)) {
+                oldVts->UnadviseVisualTreeChange(this);
+            }
+
+            // Reset all lifecycle flags and per-session state BEFORE AdviseVisualTreeChange:
+            // XAML delivers the initial visual-tree snapshot synchronously from Advise, and
+            // OnVisualTreeChange rejects Add events while stopping/unadvised.
+            perform_ui_teardown_on_current_thread();
+            {
+                std::lock_guard<std::mutex> lock(m_treeMutex);
+                m_treeIndex.clear();
+                m_rootToHwnd.clear();
+                m_roleHandles.clear();
+                m_handleRole.clear();
+                m_liveObjects.clear();
+                m_profileDepartedHandles.clear();
+                ++m_treeGeneration;
+            }
+            {
+                std::lock_guard<std::mutex> olock(m_outboundMutex);
+                m_sendHeartbeat = true;
+                m_motionChannel.reset_for_reconnect();
+                m_needMotionCaps = true;
+                m_pointerMailbox.reset();
+                m_pointerMonitors.clear();
+                m_pendingMotionPlans.clear();
+                m_pendingSurfaceStates.clear();
+                m_pendingLayoutFrames.clear();
+                m_lastSentLayoutsByMonitor.clear();
+                m_retryLayoutsByMonitor.clear();
+                m_retryAppliedsByMonitor.clear();
+                m_traceMetaByMonitor.clear();
+                m_pendingRoleHealth = RoundlyRoleHealthPayload{};
+                m_hasPendingRoleHealth = false;
+                m_hasReportedRoleHealth = false;
+                m_lastReportedRoleMask = 0;
+                m_lastReportedObservationOnly = 0;
+                m_lastReportedStylingAllowed = 0;
+                std::memset(m_lastReportedProfileId, 0, sizeof(m_lastReportedProfileId));
+                m_logQueue.clear();
+            }
+            {
+                std::lock_guard<std::mutex> mlock(m_motionMutex);
+                m_motionSamplers.clear();
+                m_sourceSwitchByMonitor.clear();
+                m_readySurfaceByMonitor.clear();
+                m_motionPlanState.new_epoch();
+            }
+            m_lastMotionSigByMonitor.clear();
+            m_motionPlanResync.store(false, std::memory_order_release);
+            m_needResyncLiveObjects.store(false, std::memory_order_release);
+            m_needRefreshWallpaperBrush.store(false, std::memory_order_release);
+            m_loggedObserveHold.store(false, std::memory_order_release);
+            if (m_stopEvent) ResetEvent(m_stopEvent);
+            if (m_sendEvent) ResetEvent(m_sendEvent);
+            m_shutdownDone.store(false, std::memory_order_release);
+            m_finalReleaseQueued.store(false, std::memory_order_release);
+            m_unadvised.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> tlock(m_timerMutex);
+                m_stopping.store(false, std::memory_order_release);
+            }
+
             DWORD parsedDaemonPid = 0;
             {
                 std::lock_guard<std::mutex> lock(m_comMutex);
@@ -460,35 +559,6 @@ public:
 
             if (m_vts) {
                 m_vts->AdviseVisualTreeChange(this);
-            }
-
-            if (m_stopEvent) ResetEvent(m_stopEvent);
-            m_shutdownDone.store(false, std::memory_order_release);
-            m_unadvised.store(false, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> tlock(m_timerMutex);
-                m_stopping.store(false, std::memory_order_release);
-            }
-            {
-                std::lock_guard<std::mutex> olock(m_outboundMutex);
-                m_sendHeartbeat = true;
-                m_motionChannel.reset_for_reconnect();
-                m_needMotionCaps = true;
-                m_pointerMailbox.reset();
-                m_pointerMonitors.clear();
-                m_pendingMotionPlans.clear();
-                m_pendingSurfaceStates.clear();
-            }
-            {
-                std::lock_guard<std::mutex> mlock(m_motionMutex);
-                m_motionSamplers.clear();
-                m_sourceSwitchByMonitor.clear();
-                m_readySurfaceByMonitor.clear();
-            }
-            m_lastMotionSigByMonitor.clear();
-            {
-                std::lock_guard<std::mutex> mlock(m_motionMutex);
-                m_motionPlanState.new_epoch();
             }
             if (m_sendEvent) SetEvent(m_sendEvent);
             start_daemon_watcher(parsedDaemonPid);
@@ -996,6 +1066,7 @@ private:
         m_loggedUnconfirmedRoots.clear();
         m_lastStateLogByMonitor.clear();
         m_fitSettleByMonitor.clear();
+        m_lastFitcheckByMonitor.clear();
         {
             std::lock_guard<std::mutex> alock(m_appearanceMutex);
             m_appearanceCache.clear_all();
@@ -1006,8 +1077,25 @@ private:
             m_lastQueuedAppliedByMonitor.clear();
             m_retryAppliedsByMonitor.clear();
             m_retryLayoutsByMonitor.clear();
+            m_pendingLayoutFrames.clear();
+            m_lastSentLayoutsByMonitor.clear();
+            m_pendingSurfaceStates.clear();
+            m_pendingMotionPlans.clear();
+            m_traceMetaByMonitor.clear();
+            m_pointerMailbox.reset();
+            m_pointerMonitors.clear();
         }
         m_xamlBackend.clear_elements();
+        {
+            std::lock_guard<std::mutex> lock(m_treeMutex);
+            m_treeIndex.clear();
+            m_rootToHwnd.clear();
+            m_roleHandles.clear();
+            m_handleRole.clear();
+            m_liveObjects.clear();
+            m_profileDepartedHandles.clear();
+            ++m_treeGeneration;
+        }
         close_external_surface_handle();
     }
 
@@ -4927,6 +5015,15 @@ private:
         return expectedDaemon != 0 && clientPid != 0 && clientPid == expectedDaemon;
     }
 
+    bool is_authorized_detach_client(DWORD clientPid) noexcept {
+        DWORD expectedDaemon = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_daemonMutex);
+            expectedDaemon = m_daemonPid;
+        }
+        return ipc_detach_client_allowed(clientPid, expectedDaemon);
+    }
+
     void handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr, const std::vector<uint8_t>& payload, HANDLE ioEvent, DWORD clientPid) noexcept {
         try {
             const auto msgType = static_cast<RoundlyIpcMsgType>(hdr.type);
@@ -5047,7 +5144,7 @@ private:
                 }
 
                 case RoundlyIpcMsgType::Detach: {
-                    if (!is_authorized_daemon_pid(clientPid)) {
+                    if (!is_authorized_detach_client(clientPid)) {
                         ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
                         break;
                     }
