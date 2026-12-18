@@ -55,6 +55,7 @@ $settingsProj = Join-Path $repoRoot 'src\settings\Roundly.Settings.csproj'
 $shaderHlsl   = Join-Path $repoRoot 'src\render\shaders\roundly_glass.hlsl'
 $profilesJson = Join-Path $repoRoot 'profiles\win11_profiles.json'
 $licenseFile  = Join-Path $repoRoot 'LICENSE'
+$privacyFile  = Join-Path $repoRoot 'PRIVACY.md'
 $readmeFile   = Join-Path $repoRoot 'README.md'
 
 $portableStageDir = Join-Path $OutputDir ("portable_${Arch}")
@@ -73,6 +74,7 @@ $requiredPayloads = @(
     @{ Name = 'shaders\roundly_glass.hlsl';   Source = $shaderHlsl },
     @{ Name = 'profiles\win11_profiles.json'; Source = $profilesJson },
     @{ Name = 'LICENSE';                      Source = $licenseFile },
+    @{ Name = 'PRIVACY.md';                   Source = $privacyFile },
     @{ Name = 'README.md';                    Source = $readmeFile }
 )
 
@@ -128,9 +130,18 @@ Get-ChildItem -Path $effectiveSettingsDir -Recurse -File | ForEach-Object {
     Copy-Item -Force -Path $_.FullName -Destination $dstPath
 }
 
-# WinUI 3 dotnet publish (-o) omits *.xbf and Roundly.Settings.pri when EnableMsixTooling=false; copy from win-<Arch> build output
+# WinUI 3 dotnet publish (-o) omits *.xbf and Roundly.Settings.pri when EnableMsixTooling=false.
+# Supplement only from a build output with the same managed assembly identity.
 $winUiBinDir = Join-Path $repoRoot "src\settings\bin\$dotnetPlatform\Release\net10.0-windows10.0.26100.0\win-$Arch"
-if (Test-Path $winUiBinDir) {
+$settingsAssembly = Join-Path $effectiveSettingsDir 'Roundly.Settings.dll'
+$buildAssembly = Join-Path $winUiBinDir 'Roundly.Settings.dll'
+$uiBuildMatches = (Test-Path $settingsAssembly) -and (Test-Path $buildAssembly) -and
+    ((Get-FileHash -LiteralPath $settingsAssembly -Algorithm SHA256).Hash -eq
+     (Get-FileHash -LiteralPath $buildAssembly -Algorithm SHA256).Hash)
+if (-not $uiBuildMatches) {
+    Write-Warning 'WinUI build output does not match SettingsDir; no XAML/PRI files will be mixed into this package.'
+}
+if ($uiBuildMatches) {
     $winUiNorm = (Resolve-Path $winUiBinDir).Path.TrimEnd('\') + '\'
     Get-ChildItem -Path $winUiBinDir -Recurse -File | Where-Object {
         $_.Extension -ieq '.xbf' -or $_.Name -ieq 'Roundly.Settings.pri'
@@ -211,6 +222,24 @@ try {
     $pdbEntries = @($zipArchive.Entries | Where-Object { $_.FullName -match '(?i)\.pdb$' })
     if ($pdbEntries.Count -gt 0) {
         throw "Portable ZIP must contain 0 PDB entries, found $($pdbEntries.Count)"
+    }
+    foreach ($doc in @(
+        @{ Name = 'LICENSE'; Source = $licenseFile },
+        @{ Name = 'PRIVACY.md'; Source = $privacyFile },
+        @{ Name = 'README.md'; Source = $readmeFile }
+    )) {
+        $entry = $zipArchive.GetEntry($doc.Name)
+        if (-not $entry) { throw "Portable ZIP is missing required document: $($doc.Name)" }
+        $entryStream = $entry.Open()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $entryHash = [Convert]::ToHexString($sha.ComputeHash($entryStream))
+        } finally {
+            $entryStream.Dispose()
+            $sha.Dispose()
+        }
+        $sourceHash = (Get-FileHash -LiteralPath $doc.Source -Algorithm SHA256).Hash
+        if ($entryHash -ne $sourceHash) { throw "Portable ZIP document differs from repository source: $($doc.Name)" }
     }
     $entryCount = $zipArchive.Entries.Count
 } finally {

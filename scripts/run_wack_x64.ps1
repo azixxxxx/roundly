@@ -6,7 +6,7 @@ param(
     [string]$IdentityName = 'Roundly.TaskbarGlass',
     [string]$Publisher = 'CN=Roundly',
     [string]$PublisherDisplayName = 'Roundly',
-    [string]$WinAppRuntimeMinVersion = '2.7.0.0'
+    [string]$WinAppRuntimeMinVersion = '2.7.2.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +75,10 @@ try {
 
     if (-not (Test-Path $MsixPath)) {
         throw "MSIX package not found at $MsixPath"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $MsixPath
+    if ($signature.Status -ne 'Valid') {
+        throw "WACK requires a valid signed MSIX: $($signature.Status) $($signature.StatusMessage)"
     }
 
     $reportDir = Split-Path -Parent $ReportPath

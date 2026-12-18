@@ -8,7 +8,7 @@ param(
     [string]$IdentityName = 'Roundly.TaskbarGlass',
     [string]$Publisher = 'CN=Roundly',
     [string]$PublisherDisplayName = 'Roundly',
-    [string]$WinAppRuntimeMinVersion = '2.7.0.0',
+    [string]$WinAppRuntimeMinVersion = '2.7.2.0',
     [string]$SignCertThumbprint = '',
     [switch]$DryRun
 )
@@ -33,12 +33,22 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 
 $manifestTemplate = Join-Path $PSScriptRoot 'AppxManifest.xml'
 $profilesJson     = Join-Path $repoRoot 'profiles\win11_profiles.json'
+$licenseFile      = Join-Path $repoRoot 'LICENSE'
+$privacyFile      = Join-Path $repoRoot 'PRIVACY.md'
+$readmeFile       = Join-Path $repoRoot 'README.md'
 $shaderHlsl       = Join-Path $repoRoot 'src\render\shaders\roundly_glass.hlsl'
 $settingsProj     = Join-Path $repoRoot 'src\settings\Roundly.Settings.csproj'
 $assetsSrcDir     = Join-Path $repoRoot 'assets'
 
 if (-not (Test-Path $manifestTemplate)) {
     throw "AppxManifest.xml not found at $manifestTemplate"
+}
+[xml]$settingsProjectXml = Get-Content -Path $settingsProj -Raw
+$sdkPackage = $settingsProjectXml.Project.ItemGroup.PackageReference | Where-Object { $_.Include -eq 'Microsoft.WindowsAppSDK' }
+if (-not $sdkPackage) { throw 'Microsoft.WindowsAppSDK PackageReference is missing.' }
+$sdkRuntimeVersion = ([version]$sdkPackage.Version).ToString(3) + '.0'
+if ($WinAppRuntimeMinVersion -ne $sdkRuntimeVersion) {
+    throw "WinAppRuntimeMinVersion must match Microsoft.WindowsAppSDK $($sdkPackage.Version): expected $sdkRuntimeVersion, got $WinAppRuntimeMinVersion"
 }
 
 # Validate AppxManifest.xml structure
@@ -134,7 +144,10 @@ $requiredPayloads = @(
     @{ Name = 'roundly_render.exe';           Source = (Join-Path $BuildDir 'roundly_render.exe') },
     @{ Name = 'roundly_render_core.dll';      Source = (Join-Path $BuildDir 'roundly_render_core.dll') },
     @{ Name = 'shaders\roundly_glass.hlsl';   Source = $shaderHlsl },
-    @{ Name = 'profiles\win11_profiles.json'; Source = $profilesJson }
+    @{ Name = 'profiles\win11_profiles.json'; Source = $profilesJson },
+    @{ Name = 'LICENSE';                      Source = $licenseFile },
+    @{ Name = 'PRIVACY.md';                   Source = $privacyFile },
+    @{ Name = 'README.md';                    Source = $readmeFile }
 )
 
 $requiredAssets = @(
@@ -246,11 +259,22 @@ Get-ChildItem -Path $effectiveSettingsDir -Recurse -File | ForEach-Object {
     Copy-Item -Force -Path $_.FullName -Destination $dstPath
 }
 
-# WinUI 3 dotnet publish (-o) omits *.xbf when EnableMsixTooling=false; copy compiled XAML views from win-<Arch> output
+# WinUI 3 dotnet publish (-o) omits *.xbf when EnableMsixTooling=false; supplement only
+# from the build output whose managed assembly is byte-identical to this publish set.
 $winUiBinDir = Join-Path $repoRoot "src\settings\bin\$dotnetPlatform\Release\net10.0-windows10.0.26100.0\win-$Arch"
-if (Test-Path $winUiBinDir) {
+$settingsAssembly = Join-Path $effectiveSettingsDir 'Roundly.Settings.dll'
+$buildAssembly = Join-Path $winUiBinDir 'Roundly.Settings.dll'
+$uiBuildMatches = (Test-Path $settingsAssembly) -and (Test-Path $buildAssembly) -and
+    ((Get-FileHash -LiteralPath $settingsAssembly -Algorithm SHA256).Hash -eq
+     (Get-FileHash -LiteralPath $buildAssembly -Algorithm SHA256).Hash)
+if (-not $uiBuildMatches) {
+    Write-Warning 'WinUI build output does not match SettingsDir; no XAML/PRI files will be mixed into this package.'
+}
+if ($uiBuildMatches) {
     $winUiNorm = (Resolve-Path $winUiBinDir).Path.TrimEnd('\') + '\'
-    Get-ChildItem -Path $winUiBinDir -Recurse -File -Filter '*.xbf' | ForEach-Object {
+    Get-ChildItem -Path $winUiBinDir -Recurse -File | Where-Object {
+        $_.Extension -ieq '.xbf' -or $_.Name -ieq 'Roundly.Settings.pri'
+    } | ForEach-Object {
         $rel = $_.FullName.Substring($winUiNorm.Length)
         $dst = Join-Path $stageDir $rel
         $dstParent = Split-Path -Parent $dst
@@ -313,7 +337,7 @@ foreach ($lang in @('en-US', 'ru-RU')) {
 }
 $staleSettingsPri = Join-Path $stageDir 'Roundly.Settings.pri'
 if (Test-Path $staleSettingsPri) {
-    Remove-Item -Force $staleSettingsPri
+    Remove-Item -LiteralPath $staleSettingsPri -Force
 }
 
 # Write parameterized AppxManifest.xml
@@ -377,6 +401,44 @@ if (-not (Test-Path $msixPath) -or ((Get-Item $msixPath).Length -le 0)) {
     throw "MSIX output file missing or empty: $msixPath"
 }
 
+# Verify shipped legal documents byte-for-byte and the release runtime dependency.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$msixCheck = [System.IO.Compression.ZipFile]::OpenRead($msixPath)
+try {
+    foreach ($doc in @(
+        @{ Name = 'LICENSE'; Source = $licenseFile },
+        @{ Name = 'PRIVACY.md'; Source = $privacyFile },
+        @{ Name = 'README.md'; Source = $readmeFile }
+    )) {
+        $entry = $msixCheck.GetEntry($doc.Name)
+        if (-not $entry) { throw "MSIX is missing required document: $($doc.Name)" }
+        $entryStream = $entry.Open()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $entryHash = [Convert]::ToHexString($sha.ComputeHash($entryStream))
+        } finally {
+            $entryStream.Dispose()
+            $sha.Dispose()
+        }
+        $sourceHash = (Get-FileHash -LiteralPath $doc.Source -Algorithm SHA256).Hash
+        if ($entryHash -ne $sourceHash) { throw "MSIX document differs from repository source: $($doc.Name)" }
+    }
+    $manifestEntry = $msixCheck.GetEntry('AppxManifest.xml')
+    if (-not $manifestEntry) { throw 'MSIX is missing AppxManifest.xml' }
+    $manifestReader = [System.IO.StreamReader]::new($manifestEntry.Open())
+    try { $packedManifestText = $manifestReader.ReadToEnd() } finally { $manifestReader.Dispose() }
+    [xml]$packedManifest = $packedManifestText
+    $packedNs = New-Object System.Xml.XmlNamespaceManager($packedManifest.NameTable)
+    $packedNs.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+    $packedDependency = $packedManifest.SelectSingleNode('//m:PackageDependency[@Name="Microsoft.WindowsAppRuntime.2"]', $packedNs)
+    if (-not $packedDependency -or $packedDependency.GetAttribute('MinVersion') -ne $WinAppRuntimeMinVersion) {
+        throw "Packed MSIX WindowsAppRuntime.2 dependency must be $WinAppRuntimeMinVersion"
+    }
+} finally {
+    $msixCheck.Dispose()
+}
+Write-Host 'Verified MSIX documents, manifest dependency, and payload completeness'
+
 # Package PDB symbols separately into .appxsym (for Partner Center upload) without touching MSIX layout
 if (Test-Path $symbolsDir) {
     Remove-Item -Path $symbolsDir -Recurse -Force
@@ -415,6 +477,13 @@ if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
     if ($LASTEXITCODE -ne 0) {
         throw "signtool.exe failed with exit code $LASTEXITCODE"
     }
+    $signature = Get-AuthenticodeSignature -LiteralPath $msixPath
+    if ($signature.Status -ne 'Valid') {
+        throw "MSIX signature is not valid: $($signature.Status) $($signature.StatusMessage)"
+    }
+    Write-Host 'Verified MSIX Authenticode signature'
+} else {
+    Write-Warning 'MSIX is unsigned. It is a build artifact, not an installable release package.'
 }
 
 $msixSize = (Get-Item $msixPath).Length

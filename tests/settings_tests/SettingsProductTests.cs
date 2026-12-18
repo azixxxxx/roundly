@@ -1111,8 +1111,14 @@ internal static partial class Program
 
         try
         {
-            File.WriteAllText(Path.Combine(dataDir, "config.json"), "{\"revision\":7}");
+            File.WriteAllText(Path.Combine(dataDir, "config.json"),
+                "{\"revision\":7,\"path\":\"C:\\\\Users\\\\SecretDevUser\\\\Documents\\\\config.json\"}");
             string liveLogPath = Path.Combine(logsDir, "roundlyd.log");
+            string privateLogPath = Path.Combine(logsDir, "SecretDevUser.log.1");
+            string deniedLogPath = Path.Combine(logsDir, "denied.log");
+            File.WriteAllText(privateLogPath,
+                "2026-12-13 INFO path=C:\\Users\\SecretDevUser\\Documents\\private.docx user=SecretDevUser\n");
+            File.WriteAllText(deniedLogPath, "denied log fixture\n");
             File.WriteAllText(Path.Combine(dumpsDir, "crash_sample.dmp"), "MINIDUMP_TEST_PAYLOAD");
 
             string profilesPath = Path.Combine(repoRoot, "profiles", "win11_profiles.json");
@@ -1153,11 +1159,17 @@ internal static partial class Program
 
             string zipDefault = Path.Combine(tempRoot, "out_default.zip");
             StringsService.CultureOverride = "en-US";
-            DiagnosticsExportResult defRes = DiagnosticsExportService.ExportAsync(
-                zipDefault, cfg, status, daemonOnline: true,
-                new DiagnosticsExportOptions { IncludeCrashDumps = false }, paths).GetAwaiter().GetResult();
+            DiagnosticsExportResult defRes;
+            using (var deniedLogStream = new FileStream(deniedLogPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                defRes = DiagnosticsExportService.ExportAsync(
+                    zipDefault, cfg, status, daemonOnline: true,
+                    new DiagnosticsExportOptions { IncludeCrashDumps = false }, paths).GetAwaiter().GetResult();
+            }
 
             Check(defRes.Success, $"Default export failed: {defRes.Message}");
+            Check(defRes.Warnings.Count == 1 && defRes.Warnings[0].StartsWith("logs/redacted_", StringComparison.Ordinal),
+                "Skipped locked log must be reported");
             Check(!defRes.IncludedCrashDumps, "Default export must not mark IncludedCrashDumps=true");
             Check(File.Exists(zipDefault), "Default ZIP was not created");
 
@@ -1167,6 +1179,10 @@ internal static partial class Program
                 Check(names.Contains("diagnostics_summary.json"), "Missing diagnostics_summary.json");
                 Check(names.Contains("config.json"), "Missing config.json");
                 Check(names.Contains("logs/roundlyd.log"), "Missing open-locked logs/roundlyd.log");
+                Check(names.Any(n => n.StartsWith("logs/redacted_", StringComparison.Ordinal) && n.EndsWith(".log.1", StringComparison.Ordinal)),
+                    "Private log filename was not replaced with a stable redacted name");
+                Check(!names.Any(n => n.Contains("SecretDevUser", StringComparison.OrdinalIgnoreCase)),
+                    "Private username leaked in ZIP entry name");
                 Check(names.Contains("profiles/win11_profiles.json"), "Missing profiles/win11_profiles.json");
                 Check(!names.Any(n => n.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase)),
                     "Default diagnostics ZIP MUST NOT include *.dmp unless opt-in is enabled");
@@ -1179,7 +1195,26 @@ internal static partial class Program
                 string conflictOut = doc.RootElement.GetProperty("status").GetProperty("conflictName").GetString() ?? string.Empty;
                 Check(!conflictOut.Contains("SecretDevUser", StringComparison.OrdinalIgnoreCase), "PII username leaked in conflictName");
                 Check(!summaryJson.Contains(Environment.UserName, StringComparison.OrdinalIgnoreCase), "Host username leaked in diagnostics_summary.json");
+                Check(doc.RootElement.GetProperty("skippedEntries").GetArrayLength() == 1, "Skipped entries missing from summary");
+                foreach (var entry in zip.Entries)
+                {
+                    if (entry.FullName.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase)) continue;
+                    using var entryReader = new StreamReader(entry.Open(), Encoding.UTF8);
+                    string entryText = entryReader.ReadToEnd();
+                    Check(!entryText.Contains("SecretDevUser", StringComparison.OrdinalIgnoreCase),
+                        $"Private username leaked in {entry.FullName}");
+                    Check(!entryText.Contains(@"C:\Users\", StringComparison.OrdinalIgnoreCase),
+                        $"Private profile path leaked in {entry.FullName}");
+                    if (entry.FullName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        using var parsed = JsonDocument.Parse(entryText);
+                        Check(parsed.RootElement.ValueKind == JsonValueKind.Object, $"Invalid JSON after sanitizing {entry.FullName}");
+                    }
+                }
             }
+
+            // P17: excluding dumps from export must not delete local crash files.
+            Check(File.Exists(Path.Combine(dumpsDir, "crash_sample.dmp")), "Export changed local dump storage");
 
             string zipOptIn = Path.Combine(tempRoot, "out_optin.zip");
             DiagnosticsExportResult optRes = DiagnosticsExportService.ExportAsync(
@@ -1192,11 +1227,22 @@ internal static partial class Program
             using (var zip = ZipFile.OpenRead(zipOptIn))
             {
                 var names = zip.Entries.Select(e => e.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                Check(names.Contains("dumps/crash_sample.dmp"), "Opt-in export MUST include dumps/crash_sample.dmp");
+                Check(names.Any(n => n.StartsWith("dumps/redacted_", StringComparison.Ordinal) && n.EndsWith(".dmp", StringComparison.Ordinal)),
+                    "Opt-in export MUST include the crash dump under a redacted name");
                 using var reader = new StreamReader(zip.GetEntry("diagnostics_summary.json")!.Open(), Encoding.UTF8);
                 using JsonDocument doc = JsonDocument.Parse(reader.ReadToEnd());
                 Check(doc.RootElement.GetProperty("includeCrashDumps").GetBoolean(), "Summary JSON includeCrashDumps should be true");
             }
+
+            byte[] previousArchive = File.ReadAllBytes(zipOptIn);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            DiagnosticsExportResult cancelled = DiagnosticsExportService.ExportAsync(
+                zipOptIn, cfg, status, daemonOnline: true,
+                new DiagnosticsExportOptions { IncludeCrashDumps = true }, paths, cancellation.Token).GetAwaiter().GetResult();
+            Check(!cancelled.Success, "Cancelled export must fail");
+            Check(File.ReadAllBytes(zipOptIn).SequenceEqual(previousArchive), "Cancelled export replaced the previous archive");
+            Check(!Directory.GetFiles(tempRoot, "*.tmp").Any(), "Cancelled export left a temporary archive");
         }
         finally
         {
@@ -1206,6 +1252,47 @@ internal static partial class Program
                 Directory.Delete(tempRoot, recursive: true);
             }
         }
+    }
+
+    private static void TestFix7PackagingContracts(string repoRoot)
+    {
+        Console.WriteLine("[TEST] FIX-7 packaging, release, and privacy contracts...");
+        string msix = File.ReadAllText(Path.Combine(repoRoot, "packaging", "build_msix.ps1"));
+        string portable = File.ReadAllText(Path.Combine(repoRoot, "packaging", "build_portable_zip.ps1"));
+        string manifest = File.ReadAllText(Path.Combine(repoRoot, "packaging", "AppxManifest.xml"));
+        string project = File.ReadAllText(Path.Combine(repoRoot, "src", "settings", "Roundly.Settings.csproj"));
+        string ci = File.ReadAllText(Path.Combine(repoRoot, ".github", "workflows", "ci.yml"));
+        string privacy = File.ReadAllText(Path.Combine(repoRoot, "PRIVACY.md"));
+
+        foreach (string script in new[] { msix, portable })
+        {
+            foreach (string doc in new[] { "LICENSE", "PRIVACY.md", "README.md" })
+            {
+                Check(script.Contains($"Name = '{doc}'", StringComparison.Ordinal), $"Packaging contract missing {doc}");
+                Check(script.Contains($"@{{ Name = '{doc}'", StringComparison.Ordinal), $"Packaging verification missing {doc}");
+            }
+            Check(script.Contains("Roundly.Settings.dll", StringComparison.Ordinal) &&
+                script.Contains("Get-FileHash", StringComparison.Ordinal) &&
+                script.Contains("$uiBuildMatches", StringComparison.Ordinal),
+                "Packaging must bind XBF/PRI supplementation to the Settings assembly hash");
+        }
+
+        Check(manifest.Contains("MinVersion=\"2.7.2.0\"", StringComparison.Ordinal), "Manifest runtime minimum is stale");
+        Check(project.Contains("Microsoft.WindowsAppSDK\" Version=\"2.7.2\"", StringComparison.Ordinal), "SDK package version changed");
+        Check(msix.Contains("$WinAppRuntimeMinVersion = '2.7.2.0'", StringComparison.Ordinal), "MSIX default runtime minimum is stale");
+        Check(!msix.Contains("2.7.0.0", StringComparison.Ordinal) && !manifest.Contains("2.7.0.0", StringComparison.Ordinal),
+            "Release packaging still contains the 2.7.0.0 runtime minimum");
+
+        int signatureCheck = ci.IndexOf("Require valid MSIX signatures before publication", StringComparison.Ordinal);
+        int releaseCreate = ci.IndexOf("Create GitHub Release", StringComparison.Ordinal);
+        Check(signatureCheck >= 0 && releaseCreate > signatureCheck, "Release must reject invalid signatures before publication");
+        Check(ci.Contains("Get-AuthenticodeSignature", StringComparison.Ordinal), "Release signature verification is missing");
+        Check(ci.Contains("does not match VERSION", StringComparison.Ordinal), "Release tag/VERSION validation is missing");
+        Check(ci.Contains("Roundly_${version}_${{ matrix.arch }}_portable.zip", StringComparison.Ordinal),
+            "Release archive name must be checked against VERSION");
+        Check(privacy.Contains("automatically register crash handlers", StringComparison.Ordinal) &&
+            privacy.Contains("separate from diagnostics export", StringComparison.Ordinal),
+            "Privacy policy must distinguish local dumps from manual export");
     }
 
     private static void TestConfigSerializationRoundTrip()
@@ -1836,6 +1923,7 @@ internal static partial class Program
         TestLocalConfigCacheSchema4();
         TestUiHelpersPriorityAndBrandAssets(repoRoot);
         TestDiagnosticsExportDefaultAndOptInAndPrivacy(repoRoot);
+        TestFix7PackagingContracts(repoRoot);
         TestConfigSerializationRoundTrip();
         TestRenderPreviewBridgeSafeExports(repoRoot);
         TestFix1StateRuleInheritance();

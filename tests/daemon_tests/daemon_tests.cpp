@@ -1006,6 +1006,40 @@ void test_m1_packaged_path_and_logging() {
         CHECK(!fs::exists(logDir / L"m1test.log.3"));
     }
 
+    // P18: short writes and failed flushes must be reported, never acknowledged.
+    {
+        class FaultLogger final : public roundly::log::FileLogger {
+        public:
+            std::atomic<bool> failWrites{ false };
+            std::atomic<bool> failFlush{ false };
+        protected:
+            bool write_bytes(const char*, DWORD size, DWORD& written) noexcept override {
+                if (failWrites.load()) {
+                    written = size / 2;
+                    return true;
+                }
+                written = size;
+                return true;
+            }
+            bool flush_bytes() noexcept override {
+                return !failFlush.load();
+            }
+        };
+        FaultLogger logger;
+        CHECK(logger.start(logDir.wstring(), L"p18test", 4096, 2));
+        logger.failWrites.store(true);
+        logger.log(roundly::log::LogLevel::Info, "test", "short write");
+        CHECK(!logger.flush());
+        logger.failWrites.store(false);
+        logger.failFlush.store(true);
+        logger.log(roundly::log::LogLevel::Info, "test", "flush failure");
+        CHECK(!logger.flush());
+        logger.failFlush.store(false);
+        logger.log(roundly::log::LogLevel::Info, "test", "recovered write");
+        CHECK(logger.flush());
+        logger.stop();
+    }
+
     fs::remove_all(tempRoot, ec);
 }
 

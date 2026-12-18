@@ -43,6 +43,7 @@
 #include "selector_engine.h"
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
+#include "tap_debug_privacy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1363,13 +1364,14 @@ private:
                     auto m = fe.Margin();
                     int ha = static_cast<int>(fe.HorizontalAlignment());
                     int va = static_cast<int>(fe.VerticalAlignment());
-                    auto aid = narrow(std::wstring(wux::Automation::AutomationProperties::GetAutomationId(fe)));
-                    auto name = narrow(std::wstring(fe.Name()));
+                    std::string nameId = roundly::tap::debug_identifier(std::wstring(fe.Name()));
+                    std::string aidId = roundly::tap::debug_identifier(
+                        std::wstring(wux::Automation::AutomationProperties::GetAutomationId(fe)));
                     char buf[256]{};
                     snprintf(buf, sizeof(buf),
-                        "vis=%s op=%.2f aw=%.1f ah=%.1f W=%.1f H=%.1f M=(%.1f,%.1f,%.1f,%.1f) A=(%d,%d) name='%s' aid='%s'",
+                        "vis=%s op=%.2f aw=%.1f ah=%.1f W=%.1f H=%.1f M=(%.1f,%.1f,%.1f,%.1f) A=(%d,%d) name=%s aid=%s",
                         vis, op, aw, ah, std::isnan(w) ? -1.0 : w, std::isnan(h) ? -1.0 : h,
-                        m.Left, m.Top, m.Right, m.Bottom, ha, va, name.c_str(), aid.c_str());
+                        m.Left, m.Top, m.Right, m.Bottom, ha, va, nameId.c_str(), aidId.c_str());
                     return std::string(buf);
                 } catch (...) {
                     return "propErr";

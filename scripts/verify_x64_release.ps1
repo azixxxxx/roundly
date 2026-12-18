@@ -55,6 +55,24 @@ function Restore-ConfigIfUnchanged {
 }
 
 
+function Test-ArchiveDocuments {
+    param([string]$ArchivePath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        foreach ($name in @('LICENSE', 'PRIVACY.md', 'README.md')) {
+            $entry = $archive.GetEntry($name)
+            if (-not $entry) { throw "Missing required document $name in $ArchivePath" }
+            $sourceHash = (Get-FileHash -LiteralPath (Join-Path $repoRoot $name) -Algorithm SHA256).Hash
+            $stream = $entry.Open()
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $entryHash = [Convert]::ToHexString($sha.ComputeHash($stream)) }
+            finally { $stream.Dispose(); $sha.Dispose() }
+            if ($entryHash -ne $sourceHash) { throw "Document $name differs from repository source in $ArchivePath" }
+        }
+    } finally { $archive.Dispose() }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $versionFile = Join-Path $repoRoot 'VERSION'
 $version = if (Test-Path $versionFile) { (Get-Content -Path $versionFile -Raw).Trim() } else { '1.0.0.0' }
@@ -93,6 +111,24 @@ foreach ($artifact in @($msixPath, $symPath, $zipPath, $sumsPath)) {
         throw "Missing expected release artifact: $artifact"
     }
 }
+
+Test-ArchiveDocuments -ArchivePath $msixPath
+Test-ArchiveDocuments -ArchivePath $zipPath
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$msixManifestArchive = [System.IO.Compression.ZipFile]::OpenRead($msixPath)
+try {
+    $manifestEntry = $msixManifestArchive.GetEntry('AppxManifest.xml')
+    if (-not $manifestEntry) { throw 'MSIX is missing AppxManifest.xml' }
+    $manifestReader = [System.IO.StreamReader]::new($manifestEntry.Open())
+    try { [xml]$releaseManifest = $manifestReader.ReadToEnd() } finally { $manifestReader.Dispose() }
+    $manifestNs = New-Object System.Xml.XmlNamespaceManager($releaseManifest.NameTable)
+    $manifestNs.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+    $runtimeDependency = $releaseManifest.SelectSingleNode('//m:PackageDependency[@Name="Microsoft.WindowsAppRuntime.2"]', $manifestNs)
+    if (-not $runtimeDependency -or $runtimeDependency.GetAttribute('MinVersion') -ne '2.7.2.0') {
+        throw 'MSIX WindowsAppRuntime.2 MinVersion must be 2.7.2.0'
+    }
+} finally { $msixManifestArchive.Dispose() }
 
 $layoutPdbs = @(Get-ChildItem -Path (Join-Path $outDir 'layout') -Recurse -Filter '*.pdb' -ErrorAction SilentlyContinue)
 if ($layoutPdbs.Count -ne 0) {

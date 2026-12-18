@@ -23,10 +23,10 @@
       Name="Windows.Desktop"
       MinVersion="10.0.26100.0"
       MaxVersionTested="10.0.26100.0" />
-    <!-- NuGet Microsoft.WindowsAppSDK 2.7.2 requires 2.7.2.0 in Store release; build_msix.ps1 overrides via -WinAppRuntimeMinVersion -->
+    <!-- Must match the Microsoft.WindowsAppSDK PackageReference in Roundly.Settings.csproj. -->
     <PackageDependency
       Name="Microsoft.WindowsAppRuntime.2"
-      MinVersion="2.7.0.0"
+      MinVersion="2.7.2.0"
       Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
   </Dependencies>
 

@@ -38,6 +38,7 @@
 #include "selector_engine.h"
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
+#include "tap_debug_privacy.h"
 
 #include <cstring>
 #include <limits>
@@ -3547,10 +3548,29 @@ void test_fix4_appearance_epoch_cache() {
     CHECK(resetCache.offer(makePayload(2001u, 3000ull, 1ull)) == TapAppearanceEpochCache::OfferResult::AcceptedNewEpoch);
 }
 
+void test_fix7_tapdump_identifier_privacy() {
+    std::printf("--- test_fix7_tapdump_identifier_privacy ---\n");
+    const std::wstring privateName = L"C:\\Users\\SecretDevUser\\Documents\\contract.docx";
+    const std::wstring cyrillic = L"Личный документ";
+    const std::wstring spaced = L"Quarterly report final";
+    const std::string nameId = roundly::tap::debug_identifier(privateName);
+    CHECK(nameId.rfind("id=", 0) == 0 && nameId.size() == 19);
+    CHECK(nameId.find("SecretDevUser") == std::string::npos);
+    CHECK(nameId.find("contract") == std::string::npos);
+    CHECK(nameId.find('\\') == std::string::npos);
+    CHECK(nameId == roundly::tap::debug_identifier(privateName));
+    CHECK(nameId != roundly::tap::debug_identifier(cyrillic));
+    CHECK(roundly::tap::debug_identifier(cyrillic).find('?') == std::string::npos);
+    CHECK(roundly::tap::debug_identifier(spaced).find("Quarterly") == std::string::npos);
+    CHECK(roundly::tap::debug_identifier(L"") == "<empty>");
+}
+
 } // namespace
 
 int wmain() {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+
+    test_fix7_tapdump_identifier_privacy();
 
     test_selector_engine_build_26300();
     test_rgn_calculator_all_4_edges();

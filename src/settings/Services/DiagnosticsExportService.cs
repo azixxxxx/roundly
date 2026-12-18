@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Roundly.Settings.Interop;
@@ -26,11 +27,14 @@ public sealed record DiagnosticsExportResult(
     int FileCount,
     long TotalBytes,
     bool IncludedCrashDumps,
-    string Message);
+    string Message)
+{
+    public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
+}
 
 public static partial class DiagnosticsExportService
 {
-    [GeneratedRegex(@"[A-Za-z]:\\Users\\[^\\""\s]+", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n""']+", RegexOptions.IgnoreCase)]
     private static partial Regex WindowsUserProfileRegex();
 
     public static string GetDefaultDownloadsDirectory()
@@ -83,8 +87,41 @@ public static partial class DiagnosticsExportService
         }
 
         sanitized = WindowsUserProfileRegex().Replace(sanitized, "%USERPROFILE%");
+        sanitized = Regex.Replace(
+            sanitized,
+            @"(?i)\b(user(?:name)?|account(?:name)?)\s*[=:]\s*[^\s,;]+",
+            "$1=<redacted>");
+        if (Environment.UserName.Length >= 3)
+        {
+            sanitized = Regex.Replace(
+                sanitized,
+                $@"(?i)(?<![A-Za-z0-9_.-]){Regex.Escape(Environment.UserName)}(?![A-Za-z0-9_.-])",
+                "<user>");
+        }
+        if (Environment.MachineName.Length >= 3)
+        {
+            sanitized = Regex.Replace(
+                sanitized,
+                $@"(?i)(?<![A-Za-z0-9_.-]){Regex.Escape(Environment.MachineName)}(?![A-Za-z0-9_.-])",
+                "<machine>");
+        }
         return sanitized;
     }
+
+    internal static string SanitizeArchiveEntryName(string fileName)
+    {
+        string safeName = SanitizeForTelemetry(Path.GetFileName(fileName));
+        if (Regex.IsMatch(safeName, @"^(?:roundlyd|roundly_render)\.log(?:\.[0-9]+)?$", RegexOptions.IgnoreCase))
+        {
+            return safeName;
+        }
+        string suffix = Regex.Match(safeName, @"(?:\.log(?:\.[0-9]+)?|\.dmp)$", RegexOptions.IgnoreCase).Value;
+        string digest = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(fileName)))[..12];
+        return "redacted_" + digest + suffix;
+    }
+
+    internal static string SanitizeArchiveText(string text) => SanitizeForTelemetry(text);
 
     public static async Task<DiagnosticsExportResult> ExportAsync(
         string outputZipPath,
@@ -130,31 +167,25 @@ public static partial class DiagnosticsExportService
         DiagnosticsExportPaths paths,
         CancellationToken cancellationToken)
     {
-        string? parentDir = Path.GetDirectoryName(outputZipPath);
+        string fullOutputPath = Path.GetFullPath(outputZipPath);
+        string? parentDir = Path.GetDirectoryName(fullOutputPath);
         if (!string.IsNullOrEmpty(parentDir))
         {
             Directory.CreateDirectory(parentDir);
         }
 
-        if (File.Exists(outputZipPath))
-        {
-            File.Delete(outputZipPath);
-        }
-
         var includedEntries = new List<string>();
-        string tempZipPath = outputZipPath + ".tmp";
-        if (File.Exists(tempZipPath))
-        {
-            File.Delete(tempZipPath);
-        }
+        var warnings = new List<string>();
+        string tempZipPath = fullOutputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
         try
         {
-            using (var zipStream = new FileStream(tempZipPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            cancellationToken.ThrowIfCancellationRequested();
+            using (var zipStream = new FileStream(tempZipPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: false))
             {
                 string configPath = Path.Combine(paths.RoundlyDataDir, "config.json");
-                TryAddFile(archive, configPath, "config.json", includedEntries);
+                TryAddFile(archive, configPath, "config.json", includedEntries, warnings, cancellationToken);
 
                 string logsDir = Path.Combine(paths.RoundlyDataDir, "logs");
                 if (Directory.Exists(logsDir))
@@ -162,15 +193,15 @@ public static partial class DiagnosticsExportService
                     foreach (string logFile in Directory.EnumerateFiles(logsDir, "*.log*", SearchOption.TopDirectoryOnly))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        string entryName = "logs/" + Path.GetFileName(logFile);
-                        TryAddFile(archive, logFile, entryName, includedEntries);
+                        string entryName = "logs/" + SanitizeArchiveEntryName(Path.GetFileName(logFile));
+                        TryAddFile(archive, logFile, entryName, includedEntries, warnings, cancellationToken);
                     }
                 }
 
                 string? profilesPath = ResolveProfilesPath(paths.ProfilesFilePath);
                 if (!string.IsNullOrEmpty(profilesPath))
                 {
-                    TryAddFile(archive, profilesPath, "profiles/win11_profiles.json", includedEntries);
+                    TryAddFile(archive, profilesPath, "profiles/win11_profiles.json", includedEntries, warnings, cancellationToken);
                 }
 
                 if (options.IncludeCrashDumps)
@@ -181,25 +212,29 @@ public static partial class DiagnosticsExportService
                         foreach (string dumpFile in Directory.EnumerateFiles(dumpsDir, "*.dmp", SearchOption.TopDirectoryOnly))
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            string entryName = "dumps/" + Path.GetFileName(dumpFile);
-                            TryAddFile(archive, dumpFile, entryName, includedEntries);
+                            string entryName = "dumps/" + SanitizeArchiveEntryName(Path.GetFileName(dumpFile));
+                            TryAddFile(archive, dumpFile, entryName, includedEntries, warnings, cancellationToken, sanitizeText: false);
                         }
                     }
                 }
 
                 includedEntries.Add("diagnostics_summary.json");
-                WriteSummaryEntry(archive, config, status, daemonOnline, options.IncludeCrashDumps, includedEntries);
+                WriteSummaryEntry(archive, config, status, daemonOnline, options.IncludeCrashDumps, includedEntries, warnings);
             }
 
-            File.Move(tempZipPath, outputZipPath, overwrite: true);
-            var info = new FileInfo(outputZipPath);
+            // Replace the previous export only after the new archive is complete.
+            File.Move(tempZipPath, fullOutputPath, overwrite: true);
+            var info = new FileInfo(fullOutputPath);
             return new DiagnosticsExportResult(
                 true,
-                outputZipPath,
+                fullOutputPath,
                 includedEntries.Count,
                 info.Length,
                 options.IncludeCrashDumps,
-                outputZipPath);
+                fullOutputPath)
+            {
+                Warnings = warnings.ToArray()
+            };
         }
         catch
         {
@@ -217,8 +252,16 @@ public static partial class DiagnosticsExportService
         }
     }
 
-    private static void TryAddFile(ZipArchive archive, string sourcePath, string entryName, List<string> includedEntries)
+    private static void TryAddFile(
+        ZipArchive archive,
+        string sourcePath,
+        string entryName,
+        List<string> includedEntries,
+        List<string> warnings,
+        CancellationToken cancellationToken,
+        bool sanitizeText = true)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!File.Exists(sourcePath))
         {
             return;
@@ -227,13 +270,31 @@ public static partial class DiagnosticsExportService
         try
         {
             using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            byte[]? textBytes = null;
+            if (sanitizeText)
+            {
+                using var reader = new StreamReader(src, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                textBytes = Encoding.UTF8.GetBytes(SanitizeArchiveText(reader.ReadToEnd()));
+            }
             var entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
             using Stream dst = entry.Open();
-            src.CopyTo(dst);
+            if (textBytes is not null)
+            {
+                dst.Write(textBytes, 0, textBytes.Length);
+            }
+            else
+            {
+                src.CopyTo(dst);
+            }
             includedEntries.Add(entryName);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
         {
+            if (ex is OperationCanceledException)
+            {
+                throw;
+            }
+            warnings.Add(entryName + ": " + SanitizeForTelemetry(ex.Message));
         }
     }
 
@@ -243,7 +304,8 @@ public static partial class DiagnosticsExportService
         RoundlyStatusSnapshot? status,
         bool daemonOnline,
         bool includeCrashDumps,
-        IReadOnlyList<string> includedEntries)
+        IReadOnlyList<string> includedEntries,
+        IReadOnlyList<string> warnings)
     {
         var entry = archive.CreateEntry("diagnostics_summary.json", CompressionLevel.Optimal);
         using Stream stream = entry.Open();
@@ -303,6 +365,13 @@ public static partial class DiagnosticsExportService
         foreach (string item in includedEntries)
         {
             writer.WriteStringValue(item);
+        }
+        writer.WriteEndArray();
+
+        writer.WriteStartArray("skippedEntries");
+        foreach (string warning in warnings)
+        {
+            writer.WriteStringValue(SanitizeForTelemetry(warning));
         }
         writer.WriteEndArray();
 

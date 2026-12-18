@@ -25,6 +25,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Validate release tag against VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Path VERSION -Raw).Trim()
+          $tag = $env:GITHUB_REF_NAME
+          $normalizedTag = $tag -replace '^[vV]', ''
+          if ($normalizedTag -ne $version) {
+            throw "Release tag '$tag' does not match VERSION '$version'."
+          }
+          Write-Host "Release tag matches VERSION $version"
+
       - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
@@ -50,8 +62,13 @@ jobs:
       - name: Package MSIX & Portable ZIP (${{ matrix.arch }})
         shell: pwsh
         run: |
-          ./packaging/build_msix.ps1 -Arch ${{ matrix.arch }}
+          ./packaging/build_msix.ps1 -Arch ${{ matrix.arch }} -WinAppRuntimeMinVersion 2.7.2.0
           ./packaging/build_portable_zip.ps1 -Arch ${{ matrix.arch }}
+          $version = (Get-Content -Path VERSION -Raw).Trim()
+          $expectedZip = "Roundly_${version}_${{ matrix.arch }}_portable.zip"
+          if (-not (Test-Path -LiteralPath (Join-Path 'packaging/out' $expectedZip))) {
+            throw "Expected release archive was not produced: $expectedZip"
+          }
 
       - name: Upload Build Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
@@ -73,10 +90,36 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository for VERSION validation
+        uses: actions/checkout@v4
+
+      - name: Validate release tag against VERSION
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Path VERSION -Raw).Trim()
+          $tag = $env:GITHUB_REF_NAME
+          $normalizedTag = $tag -replace '^[vV]', ''
+          if ($normalizedTag -ne $version) {
+            throw "Release tag '$tag' does not match VERSION '$version'."
+          }
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
+
+      - name: Require valid MSIX signatures before publication
+        shell: pwsh
+        run: |
+          $msixFiles = @(Get-ChildItem -Path 'release-artifacts' -Recurse -File -Filter '*.msix')
+          if ($msixFiles.Count -eq 0) { throw 'No MSIX artifact found.' }
+          foreach ($msix in $msixFiles) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $msix.FullName
+            if ($signature.Status -ne 'Valid') {
+              throw "Refusing to publish unsigned or untrusted MSIX $($msix.Name): $($signature.Status)"
+            }
+            Write-Host "Verified signature: $($msix.Name)"
+          }
 
       - name: Collect release assets & generate unified SHA256SUMS.txt
         shell: pwsh

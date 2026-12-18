@@ -348,14 +348,16 @@ void FileLogger::log_raw_batch(const char* component, const std::string& utf8Mul
     }
 }
 
-void FileLogger::flush() {
-    if (!running_.load(std::memory_order_acquire)) return;
+bool FileLogger::flush() {
+    if (!running_.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> lock(queueMutex_);
     const uint64_t target = queuedSeq_;
+    if (target == 0) return true;
     queueCv_.notify_all();
     flushCv_.wait(lock, [this, target]() {
-        return stop_.load(std::memory_order_acquire) || writtenSeq_ >= target;
+        return stop_.load(std::memory_order_acquire) || writtenSeq_ >= target || failedSeq_ >= target;
     });
+    return !stop_.load(std::memory_order_acquire) && writtenSeq_ >= target;
 }
 
 void FileLogger::enqueue_line(std::string&& line) {
@@ -397,10 +399,18 @@ bool FileLogger::open_active_file() {
 
 void FileLogger::close_active_file() {
     if (fileHandle_ != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(fileHandle_);
+        (void)flush_bytes();
         CloseHandle(fileHandle_);
         fileHandle_ = INVALID_HANDLE_VALUE;
     }
+}
+
+bool FileLogger::write_bytes(const char* data, DWORD size, DWORD& written) noexcept {
+    return WriteFile(fileHandle_, data, size, &written, nullptr) != FALSE;
+}
+
+bool FileLogger::flush_bytes() noexcept {
+    return FlushFileBuffers(fileHandle_) != FALSE;
 }
 
 void FileLogger::rotate_if_needed(size_t nextBytes) {
@@ -451,28 +461,31 @@ void FileLogger::writer_main() {
             batchEndSeq = queuedSeq_;
         }
 
+        bool batchFailed = false;
         for (const std::string& line : batch) {
             rotate_if_needed(line.size());
             if (fileHandle_ != INVALID_HANDLE_VALUE) {
                 DWORD written = 0;
-                if (WriteFile(
-                        fileHandle_,
-                        line.data(),
-                        static_cast<DWORD>(line.size()),
-                        &written,
-                        nullptr)) {
+                if (write_bytes(line.data(), static_cast<DWORD>(line.size()), written) && written == line.size()) {
                     currentBytes_ += written;
+                } else {
+                    batchFailed = true;
                 }
+            } else {
+                batchFailed = true;
             }
         }
-        if (fileHandle_ != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(fileHandle_);
+        if (fileHandle_ != INVALID_HANDLE_VALUE && !flush_bytes()) {
+            batchFailed = true;
         }
 
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
-            if (batchEndSeq > writtenSeq_) {
-                writtenSeq_ = batchEndSeq;
+            processedSeq_ = batchEndSeq;
+            if (batchFailed) {
+                failedSeq_ = (std::max)(failedSeq_, batchEndSeq);
+            } else {
+                writtenSeq_ = (std::max)(writtenSeq_, batchEndSeq);
             }
         }
         flushCv_.notify_all();

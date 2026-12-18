@@ -48,7 +48,7 @@ public:
 
     void log(LogLevel level, const char* component, const std::string& utf8Msg);
     void log_raw_batch(const char* component, const std::string& utf8MultiLine);
-    void flush();
+    bool flush();
 
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     std::wstring current_log_path() const;
@@ -59,6 +59,11 @@ private:
     void rotate_if_needed(size_t nextBytes);
     bool open_active_file();
     void close_active_file();
+
+protected:
+    // Isolated I/O seams let offline tests exercise short writes and disk failures.
+    virtual bool write_bytes(const char* data, DWORD size, DWORD& written) noexcept;
+    virtual bool flush_bytes() noexcept;
 
     std::wstring dir_;
     std::wstring baseName_;
@@ -73,7 +78,9 @@ private:
     std::condition_variable flushCv_;
     std::deque<std::string> queue_;
     uint64_t queuedSeq_ = 0;
+    uint64_t processedSeq_ = 0;
     uint64_t writtenSeq_ = 0;
+    uint64_t failedSeq_ = 0;
 
     std::atomic<bool> stop_{ false };
     std::atomic<bool> running_{ false };
