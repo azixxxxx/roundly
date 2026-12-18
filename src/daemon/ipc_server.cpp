@@ -6,20 +6,13 @@ namespace roundly::daemon {
 
 namespace {
 
-bool wait_overlapped(HANDLE pipe, OVERLAPPED& ov, HANDLE stopEvent, DWORD& outBytes, DWORD timeoutMs = 5000) {
-    HANDLE waits[2] = { stopEvent, ov.hEvent };
-    DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
-    if (waitRes == WAIT_OBJECT_0 + 1) {
-        return GetOverlappedResult(pipe, &ov, &outBytes, FALSE) != FALSE;
-    }
-    CancelIoEx(pipe, &ov);
-    DWORD dummy = 0;
-    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
-    outBytes = 0;
-    return false;
-}
-
-bool read_exact_ov(HANDLE pipe, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent) {
+bool read_exact_ov(
+    HANDLE pipe,
+    void* dst,
+    uint32_t bytes,
+    HANDLE stopEvent,
+    HANDLE ioEvent,
+    ULONGLONG deadline) {
     auto* out = static_cast<uint8_t*>(dst);
     uint32_t total = 0;
     while (total < bytes) {
@@ -33,7 +26,7 @@ bool read_exact_ov(HANDLE pipe, void* dst, uint32_t bytes, HANDLE stopEvent, HAN
             if (err != ERROR_IO_PENDING) {
                 return false;
             }
-            if (!wait_overlapped(pipe, ov, stopEvent, rd)) {
+            if (!ipc_wait_overlapped_io(pipe, ov, deadline, stopEvent, rd)) {
                 return false;
             }
         }
@@ -43,7 +36,13 @@ bool read_exact_ov(HANDLE pipe, void* dst, uint32_t bytes, HANDLE stopEvent, HAN
     return true;
 }
 
-bool write_exact_ov(HANDLE pipe, const void* src, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent) {
+bool write_exact_ov(
+    HANDLE pipe,
+    const void* src,
+    uint32_t bytes,
+    HANDLE stopEvent,
+    HANDLE ioEvent,
+    ULONGLONG deadline) {
     const auto* in = static_cast<const uint8_t*>(src);
     uint32_t total = 0;
     while (total < bytes) {
@@ -57,7 +56,7 @@ bool write_exact_ov(HANDLE pipe, const void* src, uint32_t bytes, HANDLE stopEve
             if (err != ERROR_IO_PENDING) {
                 return false;
             }
-            if (!wait_overlapped(pipe, ov, stopEvent, wr)) {
+            if (!ipc_wait_overlapped_io(pipe, ov, deadline, stopEvent, wr)) {
                 return false;
             }
         }
@@ -67,27 +66,45 @@ bool write_exact_ov(HANDLE pipe, const void* src, uint32_t bytes, HANDLE stopEve
     return true;
 }
 
-bool recv_msg_ov(HANDLE pipe, RoundlyIpcHeader& outHdr, std::vector<uint8_t>& outPayload, HANDLE stopEvent, HANDLE ioEvent) {
-    if (!read_exact_ov(pipe, &outHdr, sizeof(outHdr), stopEvent, ioEvent)) return false;
+bool recv_msg_ov(
+    HANDLE pipe,
+    RoundlyIpcHeader& outHdr,
+    std::vector<uint8_t>& outPayload,
+    HANDLE stopEvent,
+    HANDLE ioEvent,
+    ULONGLONG deadline) {
+    if (!read_exact_ov(pipe, &outHdr, sizeof(outHdr), stopEvent, ioEvent, deadline)) return false;
     const bool allowAnyVersion = is_version_agnostic_control_msg(outHdr.type);
     if (outHdr.magic != kIpcMagic ||
         (!allowAnyVersion && outHdr.version != kProtocolVersion) ||
         outHdr.payloadSize > kMaxIpcPayloadBytes) {
         return false;
     }
-    outPayload.resize(outHdr.payloadSize);
-    if (outHdr.payloadSize > 0 && !read_exact_ov(pipe, outPayload.data(), outHdr.payloadSize, stopEvent, ioEvent)) {
+    try {
+        outPayload.resize(outHdr.payloadSize);
+    } catch (...) {
+        return false;
+    }
+    if (outHdr.payloadSize > 0 &&
+        !read_exact_ov(pipe, outPayload.data(), outHdr.payloadSize, stopEvent, ioEvent, deadline)) {
         return false;
     }
     return true;
 }
 
-bool send_msg_ov(HANDLE pipe, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize, HANDLE stopEvent, HANDLE ioEvent) {
+bool send_msg_ov(
+    HANDLE pipe,
+    RoundlyIpcMsgType type,
+    const void* payload,
+    uint32_t payloadSize,
+    HANDLE stopEvent,
+    HANDLE ioEvent,
+    ULONGLONG deadline) {
     if (payloadSize > kMaxIpcPayloadBytes) return false;
     if (payloadSize > 0 && !payload) return false;
     RoundlyIpcHeader hdr{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(type), payloadSize };
-    if (!write_exact_ov(pipe, &hdr, sizeof(hdr), stopEvent, ioEvent)) return false;
-    if (payloadSize > 0 && !write_exact_ov(pipe, payload, payloadSize, stopEvent, ioEvent)) return false;
+    if (!write_exact_ov(pipe, &hdr, sizeof(hdr), stopEvent, ioEvent, deadline)) return false;
+    if (payloadSize > 0 && !write_exact_ov(pipe, payload, payloadSize, stopEvent, ioEvent, deadline)) return false;
     return true;
 }
 
@@ -209,7 +226,7 @@ void DaemonIpcServer::server_loop() {
             // so the pipe name never drops to 0 instances (preventing ERROR_FILE_NOT_FOUND races).
             HANDLE nextPipe = create_pipe_instance();
             handle_client(pipe);
-            FlushFileBuffers(pipe);
+            ipc_flush_pipe_bounded(pipe, stopEvent_, kIpcFlushTimeoutMs);
             DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             pipe = nextPipe;
@@ -229,21 +246,33 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
     HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ioEvent) return;
 
+    const ULONGLONG deadline = GetTickCount64() + kIpcServerClientTimeoutMs;
     RoundlyIpcHeader reqHdr{};
     std::vector<uint8_t> reqPayload;
-    if (recv_msg_ov(pipe, reqHdr, reqPayload, stopEvent_, ioEvent)) {
+    if (recv_msg_ov(pipe, reqHdr, reqPayload, stopEvent_, ioEvent, deadline)) {
+        DWORD clientPid = 0;
+        const bool sameUserAndSession = ipc_verify_client_same_user_and_session(pipe, &clientPid);
+        bool authorized = sameUserAndSession;
+        if (authorized && handlers_.authorizeClient) {
+            authorized = handlers_.authorizeClient(clientPid, reqHdr.type);
+        }
+        if (!authorized) {
+            send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
+            CloseHandle(ioEvent);
+            return;
+        }
         const auto msgType = static_cast<RoundlyIpcMsgType>(reqHdr.type);
         switch (msgType) {
             case RoundlyIpcMsgType::Ping: {
-                send_msg_ov(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::GetConfig: {
                 if (handlers_.onGetConfig) {
                     RoundlyConfigSnapshot cfg = handlers_.onGetConfig();
-                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &cfg, sizeof(cfg), stopEvent_, ioEvent);
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &cfg, sizeof(cfg), stopEvent_, ioEvent, deadline);
                 } else {
-                    send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 }
                 break;
             }
@@ -256,21 +285,21 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                         ok = handlers_.onSetConfig(cfg);
                     }
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::GetStatus: {
                 if (handlers_.onGetStatus) {
                     RoundlyStatusSnapshot st = handlers_.onGetStatus();
-                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &st, sizeof(st), stopEvent_, ioEvent);
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &st, sizeof(st), stopEvent_, ioEvent, deadline);
                 } else {
-                    send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 }
                 break;
             }
             case RoundlyIpcMsgType::ResetTaskbar: {
                 bool ok = handlers_.onResetTaskbar ? handlers_.onResetTaskbar() : false;
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::ApplyPreset: {
@@ -280,7 +309,7 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                     std::memcpy(&presetIdx, reqPayload.data(), sizeof(uint32_t));
                     ok = handlers_.onApplyPreset(presetIdx);
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::LayoutUpdate: {
@@ -288,11 +317,11 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                 if (handlers_.onLayoutUpdate && reqPayload.size() == sizeof(RoundlyLayoutFrame)) {
                     RoundlyLayoutFrame frame{};
                     std::memcpy(&frame, reqPayload.data(), sizeof(frame));
-                    if (frame.protocolVersion == kProtocolVersion) {
+                    if (frame.protocolVersion == kProtocolVersion && is_valid_layout_frame_shapes(frame)) {
                         ok = handlers_.onLayoutUpdate(frame);
                     }
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::TransferSurfaceHandle: {
@@ -302,7 +331,7 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                     std::memcpy(&payload, reqPayload.data(), sizeof(payload));
                     ok = handlers_.onTransferSurfaceHandle(payload);
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::TapHeartbeat: {
@@ -311,24 +340,24 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                     std::memcpy(&explorerPid, reqPayload.data(), sizeof(uint32_t));
                 }
                 bool ok = handlers_.onTapHeartbeat ? handlers_.onTapHeartbeat(explorerPid) : false;
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::ExitSafeMode: {
                 bool ok = handlers_.onExitSafeMode ? handlers_.onExitSafeMode() : false;
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::LogBatch: {
                 bool ok = false;
-                if (handlers_.onLogBatch && reqPayload.size() <= 32768u) {
+                if (handlers_.onLogBatch && reqPayload.size() <= kMaxLogBatchPayloadBytes) {
                     std::string batch(
                         reinterpret_cast<const char*>(reqPayload.data()),
                         reqPayload.size());
                     handlers_.onLogBatch(batch);
                     ok = true;
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::RoleHealth: {
@@ -336,11 +365,11 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                 if (handlers_.onRoleHealth && reqPayload.size() == sizeof(RoundlyRoleHealthPayload)) {
                     RoundlyRoleHealthPayload health{};
                     std::memcpy(&health, reqPayload.data(), sizeof(health));
-                    if (health.protocolVersion == kProtocolVersion) {
+                    if (is_valid_role_health_payload(health)) {
                         ok = handlers_.onRoleHealth(health);
                     }
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::SetMonitorAppearance: {
@@ -352,7 +381,7 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                         ok = handlers_.onSetMonitorAppearance(appearance);
                     }
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::WallpaperAnalysisChanged: {
@@ -365,7 +394,7 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                         ok = handlers_.onWallpaperAnalysisChanged(changed);
                     }
                 }
-                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
             case RoundlyIpcMsgType::GetMonitorAppearance: {
@@ -385,7 +414,7 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                     }
                 }
                 if (ok) {
-                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &resp, sizeof(resp), stopEvent_, ioEvent);
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &resp, sizeof(resp), stopEvent_, ioEvent, deadline);
                 } else {
                     send_msg_ov(
                         pipe,
@@ -393,12 +422,13 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                         errCode.empty() ? nullptr : errCode.data(),
                         static_cast<uint32_t>(errCode.size()),
                         stopEvent_,
-                        ioEvent);
+                        ioEvent,
+                        deadline);
                 }
                 break;
             }
             default: {
-                send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent, deadline);
                 break;
             }
         }
@@ -414,38 +444,60 @@ bool ipc_client_request(
     uint32_t payloadSize,
     RoundlyIpcHeader& outHdr,
     std::vector<uint8_t>& outPayload,
-    DWORD waitTimeoutMs) {
+    DWORD waitTimeoutMs,
+    IpcExpectedServer expectedServer,
+    DWORD expectedServerPid,
+    HANDLE stopEvent) {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     const ULONGLONG deadline = GetTickCount64() + waitTimeoutMs;
 
     while (true) {
+        if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+            return false;
+        }
         pipe = CreateFileW(
             pipeName.c_str(),
             GENERIC_READ | GENERIC_WRITE,
             0,
             nullptr,
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED,
             nullptr);
         if (pipe != INVALID_HANDLE_VALUE) {
             break;
         }
-        DWORD err = GetLastError();
+        const DWORD err = GetLastError();
         if (err != ERROR_PIPE_BUSY) {
             return false;
         }
-        ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = GetTickCount64();
         if (now >= deadline) {
             return false;
         }
         DWORD rem = static_cast<DWORD>(deadline - now);
+        if (rem > 100u) rem = 100u;
         if (!WaitNamedPipeW(pipeName.c_str(), rem)) {
-            return false;
+            const DWORD waitErr = GetLastError();
+            if (waitErr != ERROR_SEM_TIMEOUT) {
+                return false;
+            }
         }
     }
 
-    bool ok = ipc_send_message(pipe, type, payload, payloadSize) &&
-              ipc_recv_message(pipe, outHdr, outPayload);
+    if (!ipc_verify_server_identity(pipe, expectedServer, expectedServerPid)) {
+        CloseHandle(pipe);
+        return false;
+    }
+
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) {
+        CloseHandle(pipe);
+        return false;
+    }
+    const bool ok =
+        ipc_send_message_overlapped(pipe, type, payload, payloadSize, ioEvent, deadline, stopEvent) &&
+        ipc_recv_message_overlapped(pipe, outHdr, outPayload, ioEvent, deadline, stopEvent);
+    CloseHandle(ioEvent);
     CloseHandle(pipe);
     return ok;
 }

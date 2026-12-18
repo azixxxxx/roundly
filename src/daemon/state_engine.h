@@ -6,11 +6,13 @@
 #include <Windows.h>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -196,6 +198,58 @@ struct AppliedAppearanceAction {
 // Query canonical FNV-1a key of the primary monitor (or 0 if unavailable).
 uint32_t query_primary_monitor_key() noexcept;
 
+// Enumerate active monitor topology keys (FNV-1a of monitor rect) and validate keys against it.
+std::vector<uint32_t> query_active_monitor_keys() noexcept;
+bool is_active_monitor_key(uint32_t monitorKey) noexcept;
+
+enum class DispatchKind {
+    PushConfig,
+    PushSelectorProfile,
+    ForwardLayout,
+    ForwardSurface,
+    RequestAndForwardSurface,
+    NotifyWallpaperChanged,
+    SyncMonitorAnalysis,
+    PushMonitorAppearance,
+    RemoveMonitorAppearance,
+    ResetAll
+};
+
+struct DispatchItem {
+    DispatchKind kind = DispatchKind::PushConfig;
+    RoundlyConfigSnapshot config{};
+    RoundlySelectorProfile selectorProfile{};
+    RoundlyLayoutFrame layout{};
+    RoundlySurfaceTransferPayload surface{};
+    uint32_t targetPid = 0;
+    uint32_t monitorKey = 0;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    uint32_t retryAttempt = 0;
+};
+
+// Bounded coalescing dispatch queue: replaceable per-kind/per-key jobs are merged,
+// control commands are never evicted by capacity pressure.
+class DaemonDispatchQueue {
+public:
+    static constexpr size_t kMaxItems = 64u;
+
+    void clear() noexcept { items_.clear(); }
+    bool empty() const noexcept { return items_.empty(); }
+    size_t size() const noexcept { return items_.size(); }
+    bool contains(DispatchKind kind, uint32_t monitorKey) const noexcept;
+    void push_front(const DispatchItem& item);
+    void enqueue(const DispatchItem& item);
+    bool pop_front(DispatchItem& out);
+
+    static bool is_replaceable(DispatchKind kind) noexcept;
+    static bool is_control(DispatchKind kind) noexcept;
+
+private:
+    static uint32_t item_key(const DispatchItem& item) noexcept;
+    std::deque<DispatchItem> items_;
+};
+
 // Per-monitor Astra Material-First routing matrix, epoch/serial tracking, and appearance cache.
 class MonitorAppearanceCoordinator {
 public:
@@ -213,6 +267,11 @@ public:
 
     // Track known monitor layout dimensions; returns true if dimensions changed on a previously transferred monitor.
     bool note_layout_frame(uint32_t monitorKey, uint32_t widthPx, uint32_t heightPx) noexcept;
+    void set_known_monitor_keys(const std::vector<uint32_t>& keys) noexcept;
+    bool is_known_monitor_key(uint32_t monitorKey) const noexcept;
+    void prune_unknown_monitors() noexcept;
+    size_t entry_count() const noexcept { return entries_.size(); }
+    static constexpr size_t kMaxMonitoredKeys = 32u;
     void mark_surface_transferred(uint32_t monitorKey, bool transferred) noexcept;
     void remove_monitor(uint32_t monitorKey) noexcept;
 
@@ -243,6 +302,8 @@ private:
     uint64_t nextSerial_ = 0;
     uint32_t primaryMonitorKey_ = 0;
     bool sessionMicaBrushUnavailable_ = false;
+    bool topologyFilterEnabled_ = false;
+    std::unordered_set<uint32_t> knownMonitorKeys_;
     std::unordered_map<uint32_t, MonitorAppearanceEntry> entries_;
 };
 

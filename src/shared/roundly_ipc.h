@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -15,6 +17,12 @@ namespace roundly {
 
 inline constexpr uint32_t kIpcMagic = 0x524E4459u; // "RNDY"
 inline constexpr uint32_t kMaxIpcPayloadBytes = 1024u * 1024u;
+inline constexpr uint32_t kMaxLogBatchPayloadBytes = 32768u;
+inline constexpr uint32_t kMaxLayoutDimensionPx = 16384u;
+inline constexpr uint32_t kMinLayoutDpi = 48u;
+inline constexpr uint32_t kMaxLayoutDpi = 960u;
+inline constexpr DWORD kIpcServerClientTimeoutMs = 1000;
+inline constexpr DWORD kIpcFlushTimeoutMs = 500;
 
 inline constexpr const wchar_t* kDaemonPipeName = L"\\\\.\\pipe\\RoundlyDaemonIpc";
 inline constexpr const wchar_t* kTapPipeName    = L"\\\\.\\pipe\\RoundlyTapIpc";
@@ -46,6 +54,7 @@ enum class RoundlyIpcMsgType : uint32_t {
     SetMonitorAppearance = 18,     // daemon -> render/TAP AND TAP -> daemon (phase=Applied): 244 B req, Ack + 0 B
     WallpaperAnalysisChanged = 19, // render -> daemon: 32 B req, Ack + 0 B
     GetMonitorAppearance = 20,     // Settings -> daemon: 12 B req, Ack + 244 B resp
+    TransferSurfaceCancel = 21,    // daemon -> TAP: 24 B req, Ack (released) / Error (not owned)
     Ack = 100,
     Error = 101
 };
@@ -294,9 +303,59 @@ struct RoundlyWallpaperAnalysisChangedPayload {
 static_assert(sizeof(RoundlyWallpaperAnalysisChangedPayload) == 32, "RoundlyWallpaperAnalysisChangedPayload size mismatch");
 #pragma pack(pop)
 
+inline constexpr uint32_t kAnalysisAllFlags = 0xFFu;
+inline constexpr uint32_t kAppearanceAllFlags = 0x7FFu;
+inline constexpr uint32_t kProfileAllFlags =
+    kProfileFlagObservationOnly | kProfileFlagAllowStyleOnHealthy;
+inline constexpr uint32_t kSelectorRuleAllFlags =
+    kSelectorRuleFlagAutoIdPrefix | kSelectorRuleFlagTypeOrName |
+    kSelectorRuleFlagNameOrAutoId | kSelectorRuleFlagAutoIdOrAncestor;
+
+template <size_t N>
+inline std::string ipc_fixed_string(const char (&field)[N]) {
+    size_t len = 0;
+    while (len < N && field[len] != '\0') {
+        ++len;
+    }
+    return std::string(field, len);
+}
+
+template <size_t N>
+inline bool ipc_fixed_string_terminated(const char (&field)[N]) noexcept {
+    return std::memchr(field, '\0', N) != nullptr;
+}
+
+inline std::string ipc_fixed_string_n(const char* field, size_t maxLen) {
+    if (!field) return {};
+    size_t len = 0;
+    while (len < maxLen && field[len] != '\0') {
+        ++len;
+    }
+    return std::string(field, len);
+}
+
+inline bool ipc_fixed_string_terminated_n(const char* field, size_t maxLen) noexcept {
+    return field != nullptr && std::memchr(field, '\0', maxLen) != nullptr;
+}
+
+inline bool is_valid_material_params_ipc(const GlassMaterialParams& m) noexcept {
+    if (m.material > static_cast<uint32_t>(MaterialKind::Aero7) ||
+        m.preferredTier > static_cast<uint32_t>(RenderTier::T3_LiveExact) ||
+        m.aeroReflections > 1u) {
+        return false;
+    }
+    return std::isfinite(m.refraction) && std::isfinite(m.edgeWidth) && std::isfinite(m.dispersion) &&
+           std::isfinite(m.blur) && std::isfinite(m.saturation) && std::isfinite(m.smoothK) &&
+           std::isfinite(m.tintR) && std::isfinite(m.tintG) && std::isfinite(m.tintB) &&
+           std::isfinite(m.tintOpacity) && std::isfinite(m.rimDarkening) &&
+           std::isfinite(m.specularIntensity) && std::isfinite(m.specularSharpness) &&
+           std::isfinite(m.fresnel) && std::isfinite(m.lightDirX) && std::isfinite(m.lightDirY);
+}
+
 inline bool is_valid_wallpaper_analysis_payload(const RoundlyWallpaperAnalysisPayload& p) noexcept {
     if (p.version != kAppearancePayloadVersion ||
         p.sizeBytes != sizeof(RoundlyWallpaperAnalysisPayload) ||
+        (p.flags & ~kAnalysisAllFlags) != 0u ||
         p.colorSource > static_cast<uint32_t>(WallpaperColorSource::NeutralFallback) ||
         p.edge > static_cast<uint32_t>(TaskbarEdge::Bottom)) {
         return false;
@@ -312,6 +371,7 @@ inline bool is_valid_wallpaper_analysis_payload(const RoundlyWallpaperAnalysisPa
         return false;
     }
     if (p.confidence < 0.0f || p.confidence > 1.0f ||
+        p.stripLumaP10 < 0.0f || p.stripLumaP90 > 1.0f ||
         p.stripLumaP10 > p.stripLumaP50 ||
         p.stripLumaP50 > p.stripLumaP90) {
         return false;
@@ -322,16 +382,13 @@ inline bool is_valid_wallpaper_analysis_payload(const RoundlyWallpaperAnalysisPa
 inline bool is_valid_monitor_appearance_payload(const RoundlyMonitorAppearancePayload& p) noexcept {
     if (p.version != kAppearancePayloadVersion ||
         p.sizeBytes != sizeof(RoundlyMonitorAppearancePayload) ||
-        !is_valid_wallpaper_analysis_payload(p.analysis)) {
-        return false;
-    }
-    const GlassMaterialParams& m = p.material;
-    if (!std::isfinite(m.refraction) || !std::isfinite(m.edgeWidth) || !std::isfinite(m.dispersion) ||
-        !std::isfinite(m.blur) || !std::isfinite(m.saturation) || !std::isfinite(m.smoothK) ||
-        !std::isfinite(m.tintR) || !std::isfinite(m.tintG) || !std::isfinite(m.tintB) ||
-        !std::isfinite(m.tintOpacity) || !std::isfinite(m.rimDarkening) ||
-        !std::isfinite(m.specularIntensity) || !std::isfinite(m.specularSharpness) ||
-        !std::isfinite(m.fresnel) || !std::isfinite(m.lightDirX) || !std::isfinite(m.lightDirY)) {
+        (p.flags & ~kAppearanceAllFlags) != 0u ||
+        p.activeState > static_cast<uint32_t>(DynamicStateId::FullscreenApp) ||
+        p.effectiveTier > static_cast<uint32_t>(RenderTier::T3_LiveExact) ||
+        p.fallbackReason > static_cast<uint32_t>(AppearanceFallbackReason::AnalysisUnavailable) ||
+        p.phase > static_cast<uint32_t>(AppearancePhase::Applied) ||
+        !is_valid_wallpaper_analysis_payload(p.analysis) ||
+        !is_valid_material_params_ipc(p.material)) {
         return false;
     }
     if (!std::isfinite(p.tintR) || !std::isfinite(p.tintG) || !std::isfinite(p.tintB) ||
@@ -340,9 +397,89 @@ inline bool is_valid_monitor_appearance_payload(const RoundlyMonitorAppearancePa
         !std::isfinite(p.strokeOpacity) || !std::isfinite(p.minBackgroundY) || !std::isfinite(p.maxBackgroundY)) {
         return false;
     }
+    if (p.tintR < 0.0f || p.tintR > 1.0f || p.tintG < 0.0f || p.tintG > 1.0f ||
+        p.tintB < 0.0f || p.tintB > 1.0f || p.tintOpacity < 0.0f || p.tintOpacity > 1.0f ||
+        p.luminosityOpacity < 0.0f || p.luminosityOpacity > 1.0f ||
+        p.noiseOpacity < 0.0f || p.noiseOpacity > 1.0f ||
+        p.strokeR < 0.0f || p.strokeR > 1.0f || p.strokeG < 0.0f || p.strokeG > 1.0f ||
+        p.strokeB < 0.0f || p.strokeB > 1.0f || p.strokeOpacity < 0.0f || p.strokeOpacity > 1.0f ||
+        p.minBackgroundY < 0.0f || p.maxBackgroundY > 1.0f) {
+        return false;
+    }
     if (p.minBackgroundY > p.maxBackgroundY) {
         return false;
     }
+    return true;
+}
+
+inline bool is_valid_layout_frame_geometry(const RoundlyLayoutFrame& f) noexcept {
+    if (f.protocolVersion != 0u && f.protocolVersion != kProtocolVersion) return false;
+    if (f.edge > static_cast<uint32_t>(TaskbarEdge::Bottom)) return false;
+    if (f.dpi < kMinLayoutDpi || f.dpi > kMaxLayoutDpi) return false;
+    if (f.widthPx == 0u || f.widthPx > kMaxLayoutDimensionPx) return false;
+    if (f.heightPx == 0u || f.heightPx > kMaxLayoutDimensionPx) return false;
+    if (f.shapeCount > kMaxShapes) return false;
+    if (!std::isfinite(f.cursorX) || !std::isfinite(f.cursorY)) return false;
+    for (uint32_t i = 0; i < f.shapeCount; ++i) {
+        const RoundlyShapeRect& s = f.shapes[i];
+        if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.w) || !std::isfinite(s.h) ||
+            !std::isfinite(s.cornerRadius) || !std::isfinite(s.squircleExp)) {
+            return false;
+        }
+        if (s.w <= 0.0f || s.h <= 0.0f ||
+            s.w > static_cast<float>(kMaxLayoutDimensionPx) ||
+            s.h > static_cast<float>(kMaxLayoutDimensionPx) ||
+            s.x < -1000000.0f || s.x > 1000000.0f ||
+            s.y < -1000000.0f || s.y > 1000000.0f ||
+            s.cornerRadius < 0.0f || s.cornerRadius > static_cast<float>(kMaxLayoutDimensionPx) ||
+            s.squircleExp < 0.0f || s.squircleExp > 64.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_valid_layout_frame_shapes(const RoundlyLayoutFrame& f) noexcept {
+    if (f.shapeCount > kMaxShapes) return false;
+    for (uint32_t i = 0; i < f.shapeCount; ++i) {
+        const RoundlyShapeRect& s = f.shapes[i];
+        if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.w) || !std::isfinite(s.h) ||
+            !std::isfinite(s.cornerRadius) || !std::isfinite(s.squircleExp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_valid_selector_rule_payload(const RoundlySelectorRule& r) noexcept {
+    if (r.role > static_cast<uint32_t>(TaskbarNodeRole::TextContent)) return false;
+    if ((r.flags & ~kSelectorRuleAllFlags) != 0u) return false;
+    return ipc_fixed_string_terminated(r.typePattern) &&
+           ipc_fixed_string_terminated(r.namePattern) &&
+           ipc_fixed_string_terminated(r.automationId) &&
+           ipc_fixed_string_terminated(r.ancestorType) &&
+           ipc_fixed_string_terminated(r.ancestorName);
+}
+
+inline bool is_valid_selector_profile_payload(const RoundlySelectorProfile& p) noexcept {
+    if (p.protocolVersion != kProtocolVersion) return false;
+    if (p.ruleCount > kMaxProfileSelectorRules) return false;
+    if ((p.flags & ~kProfileAllFlags) != 0u) return false;
+    if (p.maxDiagConnection > 64u) return false;
+    if (!ipc_fixed_string_terminated(p.profileId) ||
+        !ipc_fixed_string_terminated(p.displayName)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < p.ruleCount; ++i) {
+        if (!is_valid_selector_rule_payload(p.rules[i])) return false;
+    }
+    return true;
+}
+
+inline bool is_valid_role_health_payload(const RoundlyRoleHealthPayload& p) noexcept {
+    if (p.protocolVersion != kProtocolVersion) return false;
+    if (p.observationOnly > 1u || p.stylingAllowed > 1u) return false;
+    if (!ipc_fixed_string_terminated(p.profileId)) return false;
     return true;
 }
 
@@ -466,6 +603,366 @@ inline bool ipc_recv_message(HANDLE pipe, RoundlyIpcHeader& outHdr, std::vector<
     if (outHdr.payloadSize > 0 && !ipc_read_exact(pipe, outPayload.data(), outHdr.payloadSize)) {
         return false;
     }
+    return true;
+}
+
+inline bool ipc_wait_overlapped_io(
+    HANDLE pipe,
+    OVERLAPPED& ov,
+    ULONGLONG deadline,
+    HANDLE stopEvent,
+    DWORD& outBytes) noexcept {
+    outBytes = 0;
+    const ULONGLONG now = GetTickCount64();
+    DWORD waitMs = 0;
+    if (deadline <= now) {
+        CancelIoEx(pipe, &ov);
+        DWORD dummy = 0;
+        GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+        return false;
+    }
+    const ULONGLONG remaining = deadline - now;
+    waitMs = (remaining > 0xFFFFFFFFull) ? INFINITE : static_cast<DWORD>(remaining);
+    HANDLE waits[2] = { ov.hEvent, stopEvent };
+    const DWORD count = stopEvent ? 2u : 1u;
+    const DWORD w = WaitForMultipleObjects(count, waits, FALSE, waitMs);
+    if (w == WAIT_OBJECT_0) {
+        return GetOverlappedResult(pipe, &ov, &outBytes, FALSE) != FALSE;
+    }
+    CancelIoEx(pipe, &ov);
+    DWORD dummy = 0;
+    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+    return false;
+}
+
+inline bool ipc_read_exact_overlapped(
+    HANDLE pipe,
+    void* dst,
+    uint32_t bytes,
+    HANDLE ioEvent,
+    ULONGLONG deadline,
+    HANDLE stopEvent = nullptr) noexcept {
+    auto* out = static_cast<uint8_t*>(dst);
+    uint32_t total = 0;
+    while (total < bytes) {
+        ResetEvent(ioEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = ioEvent;
+        DWORD rd = 0;
+        const BOOL ok = ReadFile(pipe, out + total, bytes - total, &rd, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                return false;
+            }
+            if (!ipc_wait_overlapped_io(pipe, ov, deadline, stopEvent, rd)) {
+                return false;
+            }
+        }
+        if (rd == 0) {
+            return false;
+        }
+        total += rd;
+    }
+    return true;
+}
+
+inline bool ipc_write_exact_overlapped(
+    HANDLE pipe,
+    const void* src,
+    uint32_t bytes,
+    HANDLE ioEvent,
+    ULONGLONG deadline,
+    HANDLE stopEvent = nullptr) noexcept {
+    const auto* in = static_cast<const uint8_t*>(src);
+    uint32_t total = 0;
+    while (total < bytes) {
+        ResetEvent(ioEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = ioEvent;
+        DWORD wr = 0;
+        const BOOL ok = WriteFile(pipe, in + total, bytes - total, &wr, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                return false;
+            }
+            if (!ipc_wait_overlapped_io(pipe, ov, deadline, stopEvent, wr)) {
+                return false;
+            }
+        }
+        if (wr == 0) {
+            return false;
+        }
+        total += wr;
+    }
+    return true;
+}
+
+inline bool ipc_send_message_overlapped(
+    HANDLE pipe,
+    RoundlyIpcMsgType type,
+    const void* payload,
+    uint32_t payloadSize,
+    HANDLE ioEvent,
+    ULONGLONG deadline,
+    HANDLE stopEvent = nullptr) noexcept {
+    if (payloadSize > kMaxIpcPayloadBytes) return false;
+    if (payloadSize > 0 && !payload) return false;
+    const RoundlyIpcHeader hdr{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(type), payloadSize };
+    if (!ipc_write_exact_overlapped(pipe, &hdr, sizeof(hdr), ioEvent, deadline, stopEvent)) return false;
+    if (payloadSize > 0 && !ipc_write_exact_overlapped(pipe, payload, payloadSize, ioEvent, deadline, stopEvent)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool ipc_recv_message_overlapped(
+    HANDLE pipe,
+    RoundlyIpcHeader& outHdr,
+    std::vector<uint8_t>& outPayload,
+    HANDLE ioEvent,
+    ULONGLONG deadline,
+    HANDLE stopEvent = nullptr,
+    uint32_t maxPayloadBytes = kMaxIpcPayloadBytes) noexcept {
+    if (!ipc_read_exact_overlapped(pipe, &outHdr, sizeof(outHdr), ioEvent, deadline, stopEvent)) return false;
+    const bool allowAnyVersion = is_version_agnostic_control_msg(outHdr.type);
+    if (outHdr.magic != kIpcMagic ||
+        (!allowAnyVersion && outHdr.version != kProtocolVersion) ||
+        outHdr.payloadSize > maxPayloadBytes ||
+        outHdr.payloadSize > kMaxIpcPayloadBytes) {
+        return false;
+    }
+    try {
+        outPayload.resize(outHdr.payloadSize);
+    } catch (...) {
+        return false;
+    }
+    if (outHdr.payloadSize > 0 &&
+        !ipc_read_exact_overlapped(pipe, outPayload.data(), outHdr.payloadSize, ioEvent, deadline, stopEvent)) {
+        return false;
+    }
+    return true;
+}
+
+struct IpcFlushThreadCtx {
+    HANDLE pipe = nullptr;
+};
+
+inline DWORD WINAPI ipc_flush_thread_proc(LPVOID param) noexcept {
+    IpcFlushThreadCtx* ctx = static_cast<IpcFlushThreadCtx*>(param);
+    if (ctx) {
+        if (ctx->pipe) {
+            FlushFileBuffers(ctx->pipe);
+        }
+        delete ctx;
+    }
+    return 0;
+}
+
+inline bool ipc_flush_pipe_bounded(HANDLE pipe, HANDLE stopEvent, DWORD timeoutMs) noexcept {
+    if (!pipe || pipe == INVALID_HANDLE_VALUE) return false;
+    IpcFlushThreadCtx* ctx = new (std::nothrow) IpcFlushThreadCtx{ pipe };
+    if (!ctx) return false;
+    HANDLE th = CreateThread(nullptr, 0, &ipc_flush_thread_proc, ctx, 0, nullptr);
+    if (!th) {
+        delete ctx;
+        return false;
+    }
+    HANDLE waits[2] = { th, stopEvent };
+    const DWORD count = stopEvent ? 2u : 1u;
+    const DWORD w = WaitForMultipleObjects(count, waits, FALSE, timeoutMs);
+    bool flushed = (w == WAIT_OBJECT_0);
+    if (!flushed) {
+        CancelSynchronousIo(th);
+        if (WaitForSingleObject(th, 200) == WAIT_TIMEOUT) {
+            DisconnectNamedPipe(pipe);
+            WaitForSingleObject(th, 1000);
+        }
+    }
+    CloseHandle(th);
+    return flushed;
+}
+
+inline bool ipc_get_named_pipe_client_pid(HANDLE pipe, DWORD& outPid) noexcept {
+    outPid = 0;
+    if (!pipe || pipe == INVALID_HANDLE_VALUE) return false;
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pid) || pid == 0) return false;
+    outPid = static_cast<DWORD>(pid);
+    return true;
+}
+
+inline bool ipc_get_named_pipe_server_pid(HANDLE pipe, DWORD& outPid) noexcept {
+    outPid = 0;
+    if (!pipe || pipe == INVALID_HANDLE_VALUE) return false;
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || pid == 0) return false;
+    outPid = static_cast<DWORD>(pid);
+    return true;
+}
+
+inline bool ipc_token_user_sid(HANDLE process, std::vector<uint8_t>& buf, PSID& outSid) noexcept {
+    outSid = nullptr;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    if (len == 0) {
+        CloseHandle(token);
+        return false;
+    }
+    try {
+        buf.resize(len);
+    } catch (...) {
+        CloseHandle(token);
+        return false;
+    }
+    const BOOL ok = GetTokenInformation(token, TokenUser, buf.data(), len, &len);
+    CloseHandle(token);
+    if (!ok) return false;
+    outSid = reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid;
+    return outSid != nullptr;
+}
+
+inline bool ipc_process_same_user_and_session(DWORD pid) noexcept {
+    if (pid == 0) return false;
+    DWORD currentSession = 0;
+    DWORD targetSession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &currentSession)) return false;
+    if (!ProcessIdToSessionId(pid, &targetSession) || targetSession != currentSession) return false;
+
+    HANDLE target = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!target) return false;
+    std::vector<uint8_t> curBuf;
+    std::vector<uint8_t> targetBuf;
+    PSID curSid = nullptr;
+    PSID targetSid = nullptr;
+    const bool ok = ipc_token_user_sid(GetCurrentProcess(), curBuf, curSid) &&
+                    ipc_token_user_sid(target, targetBuf, targetSid) &&
+                    curSid != nullptr && targetSid != nullptr &&
+                    EqualSid(curSid, targetSid) != FALSE;
+    CloseHandle(target);
+    return ok;
+}
+
+inline std::wstring ipc_process_image_name(DWORD pid) noexcept {
+    if (pid == 0) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t buf[1024]{};
+    DWORD len = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    const BOOL ok = QueryFullProcessImageNameW(h, 0, buf, &len);
+    CloseHandle(h);
+    if (!ok || len == 0) return {};
+    std::wstring full(buf, len);
+    const size_t pos = full.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? full : full.substr(pos + 1);
+}
+
+inline bool ipc_image_name_equals(const std::wstring& name, const wchar_t* expected) noexcept {
+    return !name.empty() && expected != nullptr && _wcsicmp(name.c_str(), expected) == 0;
+}
+
+enum class IpcPeerRole : uint32_t {
+    Unknown = 0,
+    Settings = 1,
+    Tap = 2,
+    Render = 3,
+    Daemon = 4
+};
+
+enum class IpcExpectedServer : uint32_t {
+    Any = 0,
+    Daemon = 1,
+    Tap = 2,
+    Render = 3
+};
+
+inline IpcPeerRole ipc_classify_peer_role(DWORD pid) noexcept {
+    if (!ipc_process_same_user_and_session(pid)) return IpcPeerRole::Unknown;
+    const std::wstring name = ipc_process_image_name(pid);
+    if (ipc_image_name_equals(name, L"Roundly.Settings.exe")) return IpcPeerRole::Settings;
+    if (ipc_image_name_equals(name, L"explorer.exe")) return IpcPeerRole::Tap;
+    if (ipc_image_name_equals(name, L"roundly_render.exe")) return IpcPeerRole::Render;
+    if (ipc_image_name_equals(name, L"roundlyd.exe")) return IpcPeerRole::Daemon;
+    return IpcPeerRole::Unknown;
+}
+
+inline bool ipc_role_allowed_for_message(IpcPeerRole role, RoundlyIpcMsgType type) noexcept {
+    switch (role) {
+        case IpcPeerRole::Settings:
+            switch (type) {
+                case RoundlyIpcMsgType::Ping:
+                case RoundlyIpcMsgType::GetConfig:
+                case RoundlyIpcMsgType::SetConfig:
+                case RoundlyIpcMsgType::GetStatus:
+                case RoundlyIpcMsgType::ResetTaskbar:
+                case RoundlyIpcMsgType::ApplyPreset:
+                case RoundlyIpcMsgType::ExitSafeMode:
+                case RoundlyIpcMsgType::GetMonitorAppearance:
+                    return true;
+                default:
+                    return false;
+            }
+        case IpcPeerRole::Tap:
+            switch (type) {
+                case RoundlyIpcMsgType::Ping:
+                case RoundlyIpcMsgType::TapHeartbeat:
+                case RoundlyIpcMsgType::LogBatch:
+                case RoundlyIpcMsgType::RoleHealth:
+                case RoundlyIpcMsgType::LayoutUpdate:
+                case RoundlyIpcMsgType::SetMonitorAppearance:
+                    return true;
+                default:
+                    return false;
+            }
+        case IpcPeerRole::Render:
+            return type == RoundlyIpcMsgType::Ping ||
+                   type == RoundlyIpcMsgType::WallpaperAnalysisChanged;
+        case IpcPeerRole::Daemon:
+            return type == RoundlyIpcMsgType::Ping;
+        case IpcPeerRole::Unknown:
+        default:
+            return false;
+    }
+}
+
+inline bool ipc_verify_server_identity(
+    HANDLE pipe,
+    IpcExpectedServer expected,
+    DWORD expectedPid = 0) noexcept {
+    DWORD serverPid = 0;
+    if (!ipc_get_named_pipe_server_pid(pipe, serverPid)) return false;
+    if (expectedPid != 0 && serverPid != expectedPid) return false;
+    if (!ipc_process_same_user_and_session(serverPid)) return false;
+    if (expected == IpcExpectedServer::Any) return true;
+    const std::wstring name = ipc_process_image_name(serverPid);
+    switch (expected) {
+        case IpcExpectedServer::Daemon:
+            return ipc_image_name_equals(name, L"roundlyd.exe");
+        case IpcExpectedServer::Tap:
+            return ipc_image_name_equals(name, L"explorer.exe");
+        case IpcExpectedServer::Render:
+            return ipc_image_name_equals(name, L"roundly_render.exe");
+        default:
+            return false;
+    }
+}
+
+inline bool ipc_verify_peer_pid(HANDLE pipe, DWORD expectedPid) noexcept {
+    if (expectedPid == 0) return false;
+    DWORD clientPid = 0;
+    if (!ipc_get_named_pipe_client_pid(pipe, clientPid)) return false;
+    if (clientPid != expectedPid) return false;
+    return ipc_process_same_user_and_session(clientPid);
+}
+
+inline bool ipc_verify_client_same_user_and_session(HANDLE pipe, DWORD* outPid = nullptr) noexcept {
+    DWORD clientPid = 0;
+    if (!ipc_get_named_pipe_client_pid(pipe, clientPid)) return false;
+    if (!ipc_process_same_user_and_session(clientPid)) return false;
+    if (outPid) *outPid = clientPid;
     return true;
 }
 

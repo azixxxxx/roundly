@@ -1649,6 +1649,179 @@ internal static partial class Program
         }
     }
 
+    private static void TestFix2IpcValidation()
+    {
+        Console.WriteLine("[TEST] FIX-2 IPC response validation and C++/C# appearance parity...");
+
+        static RoundlyMonitorAppearancePayload MakeValidAppearance()
+        {
+            var ap = new RoundlyMonitorAppearancePayload
+            {
+                Version = RoundlyProtocol.AppearancePayloadVersion,
+                SizeBytes = (uint)Unsafe.SizeOf<RoundlyMonitorAppearancePayload>(),
+                DaemonEpoch = 1000UL,
+                Serial = 1UL,
+                ConfigRevision = 1u,
+                ActiveState = 0u,
+                EffectiveTier = (uint)RenderTier.T1_CompositionLive,
+                Flags = AppearanceFlags.Adaptive,
+                FallbackReason = (uint)AppearanceFallbackReason.None,
+                Phase = (uint)AppearancePhase.ApplyTap,
+                Analysis = new RoundlyWallpaperAnalysisPayload
+                {
+                    Version = RoundlyProtocol.AppearancePayloadVersion,
+                    SizeBytes = (uint)Unsafe.SizeOf<RoundlyWallpaperAnalysisPayload>(),
+                    MonitorKey = 1001u,
+                    Flags = WallpaperAnalysisFlags.Valid | WallpaperAnalysisFlags.HasLuma,
+                    ColorSource = (uint)WallpaperColorSource.StaticWallpaper,
+                    Edge = (uint)TaskbarEdge.Left,
+                    Confidence = 0.8f,
+                    StripLumaP10 = 0.1f,
+                    StripLumaP50 = 0.2f,
+                    StripLumaP90 = 0.4f
+                },
+                Material = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.MicaEmulated,
+                    PreferredTier = (uint)RenderTier.Auto,
+                    Refraction = 14.0f,
+                    EdgeWidth = 14.0f,
+                    Dispersion = 1.0f,
+                    Blur = 4.0f,
+                    Saturation = 1.25f,
+                    SmoothK = 4.0f,
+                    TintR = 0.9f,
+                    TintG = 0.93f,
+                    TintB = 0.98f,
+                    TintOpacity = 0.24f,
+                    RimDarkening = 0.28f,
+                    SpecularIntensity = 0.85f,
+                    SpecularSharpness = 32.0f,
+                    Fresnel = 0.85f,
+                    LightDirX = -0.6f,
+                    LightDirY = -0.8f
+                },
+                TintR = 0.13f,
+                TintG = 0.14f,
+                TintB = 0.16f,
+                TintOpacity = 0.80f,
+                LuminosityOpacity = 1.0f,
+                NoiseOpacity = 0.0f,
+                StrokeR = 1.0f,
+                StrokeG = 1.0f,
+                StrokeB = 1.0f,
+                StrokeOpacity = 0.08f,
+                MinBackgroundY = 0.0f,
+                MaxBackgroundY = 0.183f
+            };
+            return ap;
+        }
+
+        var valid = MakeValidAppearance();
+        Check(AppearancePayloadValidator.IsValidMonitorAppearancePayload(in valid), "Valid appearance payload must pass");
+
+        var bad = valid;
+        bad.TintR = float.NaN;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "NaN tint must fail");
+
+        bad = valid;
+        bad.Analysis.DominantL = float.NaN;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "NaN nested analysis must fail");
+
+        bad = valid;
+        bad.Analysis.Edge = 4u;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Unknown analysis edge must fail");
+
+        bad = valid;
+        bad.Analysis.Flags |= 1u << 20;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Unknown analysis flag must fail");
+
+        bad = valid;
+        bad.Flags |= 1u << 20;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Unknown appearance flag must fail");
+
+        bad = valid;
+        bad.ActiveState = 7u;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Invalid activeState must fail");
+
+        bad = valid;
+        bad.EffectiveTier = 5u;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Invalid tier must fail");
+
+        bad = valid;
+        bad.FallbackReason = 14u;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Invalid fallback reason must fail");
+
+        bad = valid;
+        bad.Phase = 3u;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Invalid phase must fail");
+
+        bad = valid;
+        bad.Material.Blur = float.NaN;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "NaN material must fail");
+
+        bad = valid;
+        bad.TintR = 1.5f;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Out-of-range tint must fail");
+
+        bad = valid;
+        bad.MinBackgroundY = 0.5f;
+        bad.MaxBackgroundY = 0.2f;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "minBackgroundY > maxBackgroundY must fail");
+
+        bad = valid;
+        bad.Analysis.StripLumaP10 = 0.5f;
+        bad.Analysis.StripLumaP50 = 0.2f;
+        Check(!AppearancePayloadValidator.IsValidMonitorAppearancePayload(in bad), "Luma ordering must fail");
+
+        // I13: explicit response header/type/version matrix.
+        var ackHdr = new RoundlyIpcHeader
+        {
+            Magic = RoundlyProtocol.IpcMagic,
+            Version = RoundlyProtocol.ProtocolVersion,
+            Type = (uint)RoundlyIpcMsgType.Ack,
+            PayloadSize = 0
+        };
+        Check(IpcProtocolValidator.IsExpectedResponseHeader(in ackHdr, RoundlyIpcMsgType.Ack), "Ack header must pass");
+        Check(!IpcProtocolValidator.IsExpectedResponseHeader(in ackHdr, RoundlyIpcMsgType.GetConfig), "Wrong expected opcode must fail");
+        var wrongType = ackHdr;
+        wrongType.Type = (uint)RoundlyIpcMsgType.GetConfig;
+        Check(!IpcProtocolValidator.IsExpectedResponseHeader(in wrongType, RoundlyIpcMsgType.Ack), "Non-Ack response type must fail");
+        var wrongVersion = ackHdr;
+        wrongVersion.Version = RoundlyProtocol.ProtocolVersion + 1u;
+        Check(!IpcProtocolValidator.IsExpectedResponseHeader(in wrongVersion, RoundlyIpcMsgType.Ack), "Wrong header version must fail");
+
+        var cfg = PresetCatalog.MakeDefaultConfig();
+        byte[] cfgBytes = NativeStructs.ToBytes(in cfg);
+        Check(IpcProtocolValidator.TryParseConfig(cfgBytes, out var parsedCfg) && parsedCfg.ProtocolVersion == RoundlyProtocol.ProtocolVersion,
+            "Valid config payload must parse");
+        byte[] shortCfg = new byte[cfgBytes.Length - 4];
+        Check(!IpcProtocolValidator.TryParseConfig(shortCfg, out _), "Wrong config length must fail");
+        cfg.ProtocolVersion = RoundlyProtocol.ProtocolVersion + 1u;
+        byte[] wrongProtoCfg = NativeStructs.ToBytes(in cfg);
+        Check(!IpcProtocolValidator.TryParseConfig(wrongProtoCfg, out _), "Wrong inner config protocolVersion must fail");
+
+        var status = new RoundlyStatusSnapshot { ProtocolVersion = RoundlyProtocol.ProtocolVersion };
+        byte[] statusBytes = NativeStructs.ToBytes(in status);
+        Check(IpcProtocolValidator.TryParseStatus(statusBytes, out var parsedStatus) && parsedStatus.ProtocolVersion == RoundlyProtocol.ProtocolVersion,
+            "Valid status payload must parse");
+        status.ProtocolVersion = RoundlyProtocol.ProtocolVersion + 1u;
+        byte[] wrongStatus = NativeStructs.ToBytes(in status);
+        Check(!IpcProtocolValidator.TryParseStatus(wrongStatus, out _), "Wrong inner status protocolVersion must fail");
+
+        byte[] apBytes = NativeStructs.ToBytes(in valid);
+        Check(IpcProtocolValidator.TryParseAppearance(apBytes, out _), "Valid appearance bytes must parse");
+        bad = valid;
+        bad.Analysis.Edge = 4u;
+        byte[] badApBytes = NativeStructs.ToBytes(in bad);
+        Check(!IpcProtocolValidator.TryParseAppearance(badApBytes, out _), "Invalid appearance bytes must fail");
+        Check(IpcProtocolValidator.TryParseOptionalPresetConfig(ReadOnlySpan<byte>.Empty, out var none) && none is null,
+            "Empty ApplyPreset payload must be accepted");
+        Check(IpcProtocolValidator.TryParseOptionalPresetConfig(cfgBytes, out var optCfg) && optCfg is not null,
+            "Config ApplyPreset payload must parse");
+        Check(!IpcProtocolValidator.TryParseOptionalPresetConfig(shortCfg, out _), "Wrong ApplyPreset payload length must fail");
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -1668,6 +1841,7 @@ internal static partial class Program
         TestFix1StateRuleInheritance();
         TestFix1PartialStatesAndValidation();
         TestFix1AppStatePersistence();
+        TestFix2IpcValidation();
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -1592,6 +1593,69 @@ bool test_phase3_t2_and_preview_gates() {
             std::printf("[INFO] %s: layoutOk=%d\n", kName, layoutOk ? 1 : 0);
             CHECK(kName, layoutOk, "Isolated roundly_render LayoutUpdate failed");
 
+            // FIX-2 I07: invalid geometry/edge/DPI/shapeCount/NaN and unknown monitor keys are rejected.
+            {
+                auto sendLayoutExpectError = [&](const roundly::RoundlyLayoutFrame& badFrame, const char* label) -> bool {
+                    const bool sent = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::LayoutUpdate, &badFrame, sizeof(badFrame)) &&
+                        roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                        hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error);
+                    CHECK(kName, sent, label);
+                    return true;
+                };
+                roundly::RoundlyLayoutFrame badFrame = frame;
+                badFrame.edge = 4u;
+                sendLayoutExpectError(badFrame, "LayoutUpdate unknown edge must be rejected");
+                badFrame = frame;
+                badFrame.dpi = 0u;
+                sendLayoutExpectError(badFrame, "LayoutUpdate dpi=0 must be rejected");
+                badFrame = frame;
+                badFrame.widthPx = 0u;
+                sendLayoutExpectError(badFrame, "LayoutUpdate width=0 must be rejected");
+                badFrame = frame;
+                badFrame.widthPx = 20000u;
+                sendLayoutExpectError(badFrame, "LayoutUpdate oversized width must be rejected");
+                badFrame = frame;
+                badFrame.shapeCount = 65u;
+                sendLayoutExpectError(badFrame, "LayoutUpdate shapeCount>64 must be rejected");
+                badFrame = frame;
+                badFrame.shapes[0].x = std::numeric_limits<float>::quiet_NaN();
+                sendLayoutExpectError(badFrame, "LayoutUpdate NaN coordinate must be rejected");
+                badFrame = frame;
+                badFrame.monitorIndex = 0xDEAD0001u;
+                sendLayoutExpectError(badFrame, "LayoutUpdate unknown monitor key must be rejected");
+
+                // FIX-2 I04: surface transfer to a non-explorer target must be rejected.
+                roundly::RoundlySurfaceRequestPayload badReq{};
+                badReq.targetPid = GetCurrentProcessId();
+                badReq.monitorKey = 0u;
+                badReq.widthPx = 1200u;
+                badReq.heightPx = 48u;
+                const bool surfRejected = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &badReq, sizeof(badReq)) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error);
+                CHECK(kName, surfRejected, "TransferSurfaceHandle for non-explorer target must be rejected");
+
+                // FIX-2 I04/K06: invalid config payload must be rejected without changing revision.
+                roundly::RoundlyConfigSnapshot badCfg = roundly::make_default_config();
+                badCfg.revision = 999u;
+                badCfg.baseMaterial.blur = std::numeric_limits<float>::quiet_NaN();
+                const bool badCfgRejected = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::SetConfig, &badCfg, sizeof(badCfg)) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error);
+                CHECK(kName, badCfgRejected, "SetConfig NaN must be rejected");
+                const bool cfgStill777 =
+                    roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::GetConfig, nullptr, 0) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::GetConfig) &&
+                    payload.size() == sizeof(roundly::RoundlyConfigSnapshot);
+                CHECK(kName, cfgStill777, "GetConfig after rejected SetConfig failed");
+                if (cfgStill777) {
+                    roundly::RoundlyConfigSnapshot cur{};
+                    std::memcpy(&cur, payload.data(), sizeof(cur));
+                    CHECK(kName, cur.revision == 777u, "Rejected SetConfig must not change revision");
+                }
+            }
+
             const bool statusRecvOk = roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::GetStatus, nullptr, 0) &&
                     roundly::ipc_recv_message(hPipe, hdr, payload) &&
                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::GetStatus) &&
@@ -1643,6 +1707,24 @@ bool test_phase3_t2_and_preview_gates() {
                 roundly::ipc_recv_message(hPipe, hdr, payload) &&
                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
             CHECK(kName, setApOk, "Isolated roundly_render SetMonitorAppearance failed");
+
+            // FIX-2 I06/I14: appearance with unknown monitor key or invalid nested fields is rejected.
+            {
+                roundly::RoundlyMonitorAppearancePayload badAp = ap;
+                badAp.analysis.monitorKey = 0xDEAD0001u;
+                const bool badApRejected =
+                    roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::SetMonitorAppearance, &badAp, sizeof(badAp)) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error);
+                CHECK(kName, badApRejected, "SetMonitorAppearance unknown monitor key must be rejected");
+                badAp = ap;
+                badAp.analysis.dominantL = std::numeric_limits<float>::quiet_NaN();
+                const bool badApNested =
+                    roundly::ipc_send_message(hPipe, roundly::RoundlyIpcMsgType::SetMonitorAppearance, &badAp, sizeof(badAp)) &&
+                    roundly::ipc_recv_message(hPipe, hdr, payload) &&
+                    hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error);
+                CHECK(kName, badApNested, "SetMonitorAppearance NaN nested analysis must be rejected");
+            }
 
             // Verify Schema v4 ApplyPreset (0x04043200 = Liquid 50% Adaptive)
             const uint32_t v4Code = roundly::encode_preset_schema4(roundly::MaterialId::LiquidGlass, 50u, roundly::CompactDockPref::ThemeDefault, true);

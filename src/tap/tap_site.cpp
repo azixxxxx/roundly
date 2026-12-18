@@ -108,20 +108,16 @@ const void* com_identity(const wux::DependencyObject& obj) noexcept {
     }
 }
 
-bool ov_wait_io(HANDLE h, OVERLAPPED& ov, HANDLE stopEvent, DWORD& outBytes, DWORD timeoutMs = INFINITE) noexcept {
-    HANDLE waits[2] = { stopEvent, ov.hEvent };
-    DWORD res = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
-    if (res == WAIT_OBJECT_0 + 1) {
-        return GetOverlappedResult(h, &ov, &outBytes, FALSE) != FALSE;
+bool ov_wait_io(HANDLE h, OVERLAPPED& ov, HANDLE stopEvent, DWORD& outBytes, DWORD timeoutMs = INFINITE, ULONGLONG deadline = 0) noexcept {
+    if (deadline == 0) {
+        const ULONGLONG now = GetTickCount64();
+        deadline = (timeoutMs == INFINITE) ? (now + 5000ull) : (now + timeoutMs);
     }
-    CancelIoEx(h, &ov);
-    DWORD dummy = 0;
-    GetOverlappedResult(h, &ov, &dummy, TRUE);
-    outBytes = 0;
-    return false;
+    return ipc_wait_overlapped_io(h, ov, deadline, stopEvent, outBytes);
 }
 
-bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent) noexcept {
+bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0) noexcept {
+    if (deadline == 0) deadline = GetTickCount64() + 5000ull;
     auto* out = static_cast<uint8_t*>(dst);
     uint32_t total = 0;
     while (total < bytes) {
@@ -132,7 +128,7 @@ bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE
         BOOL ok = ReadFile(h, out + total, bytes - total, &rd, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) return false;
-            if (!ov_wait_io(h, ov, stopEvent, rd, 5000)) return false;
+            if (!ov_wait_io(h, ov, stopEvent, rd, 5000, deadline)) return false;
         }
         if (rd == 0) return false;
         total += rd;
@@ -140,7 +136,8 @@ bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE
     return true;
 }
 
-bool ov_write_exact(HANDLE h, const void* src, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent) noexcept {
+bool ov_write_exact(HANDLE h, const void* src, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0) noexcept {
+    if (deadline == 0) deadline = GetTickCount64() + 5000ull;
     const auto* in = static_cast<const uint8_t*>(src);
     uint32_t total = 0;
     while (total < bytes) {
@@ -151,7 +148,7 @@ bool ov_write_exact(HANDLE h, const void* src, uint32_t bytes, HANDLE stopEvent,
         BOOL ok = WriteFile(h, in + total, bytes - total, &wr, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) return false;
-            if (!ov_wait_io(h, ov, stopEvent, wr, 5000)) return false;
+            if (!ov_wait_io(h, ov, stopEvent, wr, 5000, deadline)) return false;
         }
         if (wr == 0) return false;
         total += wr;
@@ -159,8 +156,9 @@ bool ov_write_exact(HANDLE h, const void* src, uint32_t bytes, HANDLE stopEvent,
     return true;
 }
 
-bool ov_recv_msg(HANDLE h, RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload, HANDLE stopEvent, HANDLE ioEvent) noexcept {
-    if (!ov_read_exact(h, &hdr, sizeof(hdr), stopEvent, ioEvent)) return false;
+bool ov_recv_msg(HANDLE h, RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0) noexcept {
+    if (deadline == 0) deadline = GetTickCount64() + 5000ull;
+    if (!ov_read_exact(h, &hdr, sizeof(hdr), stopEvent, ioEvent, deadline)) return false;
     const bool allowAnyVersion = is_version_agnostic_control_msg(hdr.type);
     if (hdr.magic != kIpcMagic ||
         (!allowAnyVersion && hdr.version != kProtocolVersion) ||
@@ -172,18 +170,18 @@ bool ov_recv_msg(HANDLE h, RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload,
     } catch (...) {
         return false;
     }
-    if (hdr.payloadSize > 0 && !ov_read_exact(h, payload.data(), hdr.payloadSize, stopEvent, ioEvent)) {
+    if (hdr.payloadSize > 0 && !ov_read_exact(h, payload.data(), hdr.payloadSize, stopEvent, ioEvent, deadline)) {
         return false;
     }
     return true;
 }
 
-bool ov_send_msg(HANDLE h, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize, HANDLE stopEvent, HANDLE ioEvent) noexcept {
+bool ov_send_msg(HANDLE h, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0) noexcept {
     if (payloadSize > kMaxIpcPayloadBytes) return false;
     if (payloadSize > 0 && !payload) return false;
     RoundlyIpcHeader hdr{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(type), payloadSize };
-    if (!ov_write_exact(h, &hdr, sizeof(hdr), stopEvent, ioEvent)) return false;
-    if (payloadSize > 0 && !ov_write_exact(h, payload, payloadSize, stopEvent, ioEvent)) return false;
+    if (!ov_write_exact(h, &hdr, sizeof(hdr), stopEvent, ioEvent, deadline)) return false;
+    if (payloadSize > 0 && !ov_write_exact(h, payload, payloadSize, stopEvent, ioEvent, deadline)) return false;
     return true;
 }
 
@@ -860,6 +858,7 @@ private:
         }
         m_pendingSurfacesByMonitor.clear();
         m_boundSurfacesByMonitor.clear();
+        m_lastAcceptedSurfaceHandleByMonitor.clear();
     }
 
     void perform_ui_teardown_on_current_thread() noexcept {
@@ -883,6 +882,8 @@ private:
             std::lock_guard<std::mutex> olock(m_outboundMutex);
             m_pendingAppliedAppearances.clear();
             m_lastQueuedAppliedByMonitor.clear();
+            m_retryAppliedsByMonitor.clear();
+            m_retryLayoutsByMonitor.clear();
         }
         m_xamlBackend.clear_elements();
         close_external_surface_handle();
@@ -910,6 +911,7 @@ private:
                     payload.flags,
                     payload.fallbackReason
                 };
+                m_retryAppliedsByMonitor.erase(monKey);
                 bool replaced = false;
                 for (auto& queued : m_pendingAppliedAppearances) {
                     if (queued.analysis.monitorKey == monKey) {
@@ -1084,6 +1086,8 @@ private:
                 std::lock_guard<std::mutex> lock(m_outboundMutex);
                 m_pendingLayoutFrames.clear();
                 m_lastSentLayoutsByMonitor.clear();
+                m_retryLayoutsByMonitor.clear();
+                m_retryAppliedsByMonitor.clear();
             }
 
             winrt::com_ptr<IVisualTreeService3> localVts;
@@ -1245,6 +1249,8 @@ private:
                 std::lock_guard<std::mutex> olock(m_outboundMutex);
                 m_pendingAppliedAppearances.clear();
                 m_lastQueuedAppliedByMonitor.clear();
+                m_retryAppliedsByMonitor.clear();
+                m_retryLayoutsByMonitor.clear();
             }
             restore_all_window_rgns();
         } catch (...) {
@@ -1445,7 +1451,7 @@ private:
                 apply_reset_on_ui_thread();
                 if (!m_loggedObserveHold.exchange(true, std::memory_order_acq_rel)) {
                     queue_tap_log(std::string("Observation mode holding style on profile ") +
-                        health.profileId + " (foundMask=" + std::to_string(health.foundRoleMask) +
+                        ipc_fixed_string(health.profileId) + " (foundMask=" + std::to_string(health.foundRoleMask) +
                         ", criticalMask=" + std::to_string(health.criticalRoleMask) + ")");
                 }
                 return;
@@ -3694,6 +3700,7 @@ private:
                             if (m_pendingLayoutFrames.size() >= 16) m_pendingLayoutFrames.pop_front();
                             m_pendingLayoutFrames.push_back(layoutFrame);
                         }
+                        m_retryLayoutsByMonitor.erase(layoutFrame.monitorIndex);
                         changed = true;
                     }
                 }
@@ -3831,12 +3838,17 @@ private:
                 if (connected) {
                     // Pre-create next listening instance before handling/closing current one
                     HANDLE nextPipe = make_pipe();
+                    DWORD clientPid = 0;
+                    const bool clientOk = ipc_verify_client_same_user_and_session(pipe, &clientPid);
                     RoundlyIpcHeader hdr{};
                     std::vector<uint8_t> payload;
-                    if (ov_recv_msg(pipe, hdr, payload, m_stopEvent, ovEvent)) {
-                        handle_ipc_message(pipe, hdr, payload, ovEvent);
+                    const ULONGLONG recvDeadline = GetTickCount64() + 3000ull;
+                    if (clientOk && ov_recv_msg(pipe, hdr, payload, m_stopEvent, ovEvent, recvDeadline)) {
+                        handle_ipc_message(pipe, hdr, payload, ovEvent, clientPid);
+                    } else if (!clientOk) {
+                        ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ovEvent, GetTickCount64() + 500ull);
                     }
-                    FlushFileBuffers(pipe);
+                    ipc_flush_pipe_bounded(pipe, m_stopEvent, kIpcFlushTimeoutMs);
                     DisconnectNamedPipe(pipe);
                     CloseHandle(pipe);
                     pipe = nextPipe;
@@ -3857,28 +3869,67 @@ private:
     // =========================================================================
     // Outbound Event-Driven Client Thread to kDaemonPipeName (0% CPU idle)
     // =========================================================================
-    bool send_one_daemon_request(const std::wstring& pipeName, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize) noexcept {
-        for (int attempt = 0; attempt < 5 && !m_stopping.load(std::memory_order_acquire); ++attempt) {
-            HANDLE pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (pipe == INVALID_HANDLE_VALUE) {
-                DWORD err = GetLastError();
-                if (err == ERROR_PIPE_BUSY) {
-                    WaitNamedPipeW(pipeName.c_str(), 200);
-                    continue;
-                }
-                if (WaitForSingleObject(m_stopEvent, 150) == WAIT_OBJECT_0) return false;
-                continue;
-            }
-            DWORD mode = PIPE_READMODE_BYTE;
-            SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
-            RoundlyIpcHeader respHdr{};
-            std::vector<uint8_t> respPayload;
-            bool ok = ipc_send_message(pipe, type, payload, payloadSize) &&
-                      ipc_recv_message(pipe, respHdr, respPayload);
-            CloseHandle(pipe);
-            if (ok) return true;
+    enum class TapSendOutcome {
+        Ack,
+        Rejected,
+        TransportError
+    };
+
+    TapSendOutcome send_one_daemon_request(const std::wstring& pipeName, RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize, std::vector<uint8_t>* outError = nullptr) noexcept {
+        DWORD expectedDaemonPid = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_daemonMutex);
+            expectedDaemonPid = m_daemonPid;
         }
-        return false;
+        if (expectedDaemonPid == 0) {
+            return TapSendOutcome::TransportError;
+        }
+        const ULONGLONG deadline = GetTickCount64() + 300ull;
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        while (true) {
+            if (m_stopping.load(std::memory_order_acquire)) return TapSendOutcome::TransportError;
+            if (m_stopEvent && WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) {
+                return TapSendOutcome::TransportError;
+            }
+            pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (pipe != INVALID_HANDLE_VALUE) break;
+            const DWORD err = GetLastError();
+            if (err != ERROR_PIPE_BUSY) return TapSendOutcome::TransportError;
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return TapSendOutcome::TransportError;
+            DWORD rem = static_cast<DWORD>(deadline - now);
+            if (rem > 100u) rem = 100u;
+            WaitNamedPipeW(pipeName.c_str(), rem);
+        }
+        DWORD serverPid = 0;
+        if (!ipc_get_named_pipe_server_pid(pipe, serverPid) ||
+            serverPid != expectedDaemonPid ||
+            !ipc_process_same_user_and_session(serverPid)) {
+            CloseHandle(pipe);
+            return TapSendOutcome::TransportError;
+        }
+        HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ioEvent) {
+            CloseHandle(pipe);
+            return TapSendOutcome::TransportError;
+        }
+        RoundlyIpcHeader respHdr{};
+        std::vector<uint8_t> respPayload;
+        const bool sent = ipc_send_message_overlapped(pipe, type, payload, payloadSize, ioEvent, deadline, m_stopEvent);
+        const bool received = sent && ipc_recv_message_overlapped(pipe, respHdr, respPayload, ioEvent, deadline, m_stopEvent);
+        CloseHandle(ioEvent);
+        CloseHandle(pipe);
+        if (!received) {
+            return TapSendOutcome::TransportError;
+        }
+        if (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+            return TapSendOutcome::Ack;
+        }
+        if (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
+            if (outError) *outError = respPayload;
+            return TapSendOutcome::Rejected;
+        }
+        return TapSendOutcome::Rejected;
     }
 
     void outbound_client_main() noexcept {
@@ -3890,8 +3941,40 @@ private:
                 std::vector<RoundlyMonitorAppearancePayload> toSendApplied;
                 std::optional<RoundlyRoleHealthPayload> toSendHealth;
                 std::vector<std::string> logChunks;
+                DWORD waitTimeoutMs = INFINITE;
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
+                    const ULONGLONG now = GetTickCount64();
+                    if (!m_retryLayoutsByMonitor.empty() || !m_retryAppliedsByMonitor.empty()) {
+                        if (now >= m_outboundRetryAfterTick) {
+                            for (const auto& [mon, frame] : m_retryLayoutsByMonitor) {
+                                bool hasPending = false;
+                                for (const auto& queued : m_pendingLayoutFrames) {
+                                    if (queued.monitorIndex == mon) {
+                                        hasPending = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasPending) m_pendingLayoutFrames.push_back(frame);
+                            }
+                            m_retryLayoutsByMonitor.clear();
+                            for (const auto& [mon, ap] : m_retryAppliedsByMonitor) {
+                                bool hasPending = false;
+                                for (const auto& queued : m_pendingAppliedAppearances) {
+                                    if (queued.analysis.monitorKey == mon) {
+                                        hasPending = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasPending) m_pendingAppliedAppearances.push_back(ap);
+                            }
+                            m_retryAppliedsByMonitor.clear();
+                        } else {
+                            const ULONGLONG remaining = m_outboundRetryAfterTick - now;
+                            waitTimeoutMs = (remaining > 250ull) ? 250u : static_cast<DWORD>(remaining);
+                            if (waitTimeoutMs < 10u) waitTimeoutMs = 10u;
+                        }
+                    }
                     if (m_sendHeartbeat) {
                         sendHb = true;
                         m_sendHeartbeat = false;
@@ -3926,7 +4009,7 @@ private:
                 }
 
                 if (!sendHb && toSendLayouts.empty() && toSendApplied.empty() && !toSendHealth.has_value() && logChunks.empty()) {
-                    DWORD wr = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+                    DWORD wr = WaitForMultipleObjects(2, waitHandles, FALSE, waitTimeoutMs);
                     if (wr == WAIT_OBJECT_0) break;
                     continue;
                 }
@@ -3945,16 +4028,26 @@ private:
                     send_one_daemon_request(pipeName, RoundlyIpcMsgType::RoleHealth, &(*toSendHealth), sizeof(RoundlyRoleHealthPayload));
                 }
                 for (const auto& ap : toSendApplied) {
-                    send_one_daemon_request(pipeName, RoundlyIpcMsgType::SetMonitorAppearance, &ap, sizeof(RoundlyMonitorAppearancePayload));
+                    const auto outcome = send_one_daemon_request(pipeName, RoundlyIpcMsgType::SetMonitorAppearance, &ap, sizeof(RoundlyMonitorAppearancePayload));
+                    if (outcome == TapSendOutcome::TransportError) {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        m_retryAppliedsByMonitor[ap.analysis.monitorKey] = ap;
+                        m_outboundRetryAfterTick = GetTickCount64() + 250ull;
+                    }
                 }
                 for (const auto& frame : toSendLayouts) {
-                    if (send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(RoundlyLayoutFrame))) {
+                    const auto outcome = send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(RoundlyLayoutFrame));
+                    if (outcome == TapSendOutcome::Ack) {
                         std::lock_guard<std::mutex> lock(m_outboundMutex);
                         m_lastSentLayoutsByMonitor[frame.monitorIndex] = frame;
+                    } else if (outcome == TapSendOutcome::TransportError) {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        m_retryLayoutsByMonitor[frame.monitorIndex] = frame;
+                        m_outboundRetryAfterTick = GetTickCount64() + 250ull;
                     }
                 }
                 for (const auto& logBatch : logChunks) {
-                    if (!logBatch.empty() && logBatch.size() <= 32768u) {
+                    if (!logBatch.empty() && logBatch.size() <= kMaxLogBatchPayloadBytes) {
                         send_one_daemon_request(
                             pipeName,
                             RoundlyIpcMsgType::LogBatch,
@@ -3967,7 +4060,16 @@ private:
         }
     }
 
-    void handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr, const std::vector<uint8_t>& payload, HANDLE ioEvent) noexcept {
+    bool is_authorized_daemon_pid(DWORD clientPid) noexcept {
+        DWORD expectedDaemon = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_daemonMutex);
+            expectedDaemon = m_daemonPid;
+        }
+        return expectedDaemon != 0 && clientPid != 0 && clientPid == expectedDaemon;
+    }
+
+    void handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr, const std::vector<uint8_t>& payload, HANDLE ioEvent, DWORD clientPid) noexcept {
         try {
             const auto msgType = static_cast<RoundlyIpcMsgType>(hdr.type);
             switch (msgType) {
@@ -3985,6 +4087,10 @@ private:
                 }
 
                 case RoundlyIpcMsgType::Detach: {
+                    if (!is_authorized_daemon_pid(clientPid)) {
+                        ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                        break;
+                    }
                     {
                         std::lock_guard<std::mutex> lock(m_configMutex);
                         m_config.enabled = 0;
@@ -4022,26 +4128,29 @@ private:
                 }
 
                 case RoundlyIpcMsgType::SetConfig:
-                    if (payload.size() == sizeof(RoundlyConfigSnapshot)) {
+                    if (is_authorized_daemon_pid(clientPid) &&
+                        payload.size() == sizeof(RoundlyConfigSnapshot)) {
                         RoundlyConfigSnapshot incoming{};
                         std::memcpy(&incoming, payload.data(), sizeof(incoming));
                         if (incoming.protocolVersion == kProtocolVersion) {
                             migrate_config_snapshot(incoming);
-                            {
-                                std::lock_guard<std::mutex> lock(m_configMutex);
-                                m_config = incoming;
-                                ++m_configRevision;
+                            if (validate_config_snapshot(incoming)) {
+                                {
+                                    std::lock_guard<std::mutex> lock(m_configMutex);
+                                    m_config = incoming;
+                                    ++m_configRevision;
+                                }
+                                dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
+                                ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                                return;
                             }
-                            dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
-                            ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
-                            return;
                         }
                     }
                     ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
                     break;
 
                 case RoundlyIpcMsgType::ApplyPreset:
-                    if (payload.size() == sizeof(uint32_t)) {
+                    if (is_authorized_daemon_pid(clientPid) && payload.size() == sizeof(uint32_t)) {
                         uint32_t idx = 0;
                         std::memcpy(&idx, payload.data(), sizeof(idx));
                         if (is_valid_apply_preset_code(idx)) {
@@ -4077,15 +4186,7 @@ private:
                         RoundlyMonitorAppearancePayload incoming{};
                         std::memcpy(&incoming, payload.data(), sizeof(incoming));
 
-                        ULONG clientPid = 0;
-                        const bool gotClientPid = (GetNamedPipeClientProcessId(pipe, &clientPid) != FALSE);
-                        DWORD expectedDaemon = 0;
-                        {
-                            std::lock_guard<std::mutex> lock(m_daemonMutex);
-                            expectedDaemon = m_daemonPid;
-                        }
-                        const bool callerAuthorized =
-                            (expectedDaemon == 0) || (gotClientPid && clientPid == expectedDaemon);
+                        const bool callerAuthorized = is_authorized_daemon_pid(clientPid);
 
                         if (callerAuthorized &&
                             is_valid_monitor_appearance_payload(incoming) &&
@@ -4126,6 +4227,10 @@ private:
                     break;
 
                 case RoundlyIpcMsgType::ResetTaskbar:
+                    if (!is_authorized_daemon_pid(clientPid)) {
+                        ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                        break;
+                    }
                     {
                         std::lock_guard<std::mutex> lock(m_configMutex);
                         m_config.enabled = 0;
@@ -4136,26 +4241,38 @@ private:
                     break;
 
                 case RoundlyIpcMsgType::TransferSurfaceHandle:
-                    if (payload.size() == sizeof(RoundlySurfaceTransferPayload)) {
+                    if (is_authorized_daemon_pid(clientPid) &&
+                        payload.size() == sizeof(RoundlySurfaceTransferPayload)) {
                         RoundlySurfaceTransferPayload stp{};
                         std::memcpy(&stp, payload.data(), sizeof(stp));
-
-                        ULONG clientPid = 0;
-                        const bool gotClientPid = (GetNamedPipeClientProcessId(pipe, &clientPid) != FALSE);
-                        DWORD expectedDaemon = 0;
-                        {
-                            std::lock_guard<std::mutex> lock(m_daemonMutex);
-                            expectedDaemon = m_daemonPid;
-                        }
-                        const bool callerAuthorized =
-                            (expectedDaemon == 0) || (gotClientPid && clientPid == expectedDaemon);
-
                         HANDLE candidate = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(stp.surfaceHandleValue));
-                        DWORD handleFlags = 0;
-                        if (callerAuthorized &&
-                            stp.surfaceHandleValue != 0 &&
+                        const bool sizeOk = stp.surfaceHandleValue != 0 &&
                             stp.reserved == GetCurrentProcessId() &&
-                            GetHandleInformation(candidate, &handleFlags) != FALSE) {
+                            (stp.widthPx == 0 || stp.widthPx <= kMaxLayoutDimensionPx) &&
+                            (stp.heightPx == 0 || stp.heightPx <= kMaxLayoutDimensionPx);
+                        bool alreadyAccepted = false;
+                        bool samePending = false;
+                        if (sizeOk) {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            auto pendingIt = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
+                            if (pendingIt != m_pendingSurfacesByMonitor.end() && pendingIt->second == candidate) {
+                                samePending = true;
+                            } else {
+                                auto acceptedIt = m_lastAcceptedSurfaceHandleByMonitor.find(stp.monitorIndex);
+                                if (acceptedIt != m_lastAcceptedSurfaceHandleByMonitor.end() &&
+                                    acceptedIt->second == stp.surfaceHandleValue) {
+                                    alreadyAccepted = true;
+                                }
+                            }
+                        }
+                        DWORD handleFlags = 0;
+                        const bool handleValid = samePending || alreadyAccepted ||
+                            (sizeOk && GetHandleInformation(candidate, &handleFlags) != FALSE);
+                        if (sizeOk && handleValid) {
+                            if (samePending || alreadyAccepted) {
+                                ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                                return;
+                            }
                             {
                                 std::lock_guard<std::mutex> lock(m_surfaceMutex);
                                 auto it = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
@@ -4163,6 +4280,7 @@ private:
                                     CloseHandle(it->second);
                                 }
                                 m_pendingSurfacesByMonitor.insert_or_assign(stp.monitorIndex, candidate);
+                                m_lastAcceptedSurfaceHandleByMonitor[stp.monitorIndex] = stp.surfaceHandleValue;
                             }
                             dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
@@ -4172,12 +4290,48 @@ private:
                     ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
                     break;
 
+                case RoundlyIpcMsgType::TransferSurfaceCancel:
+                    if (is_authorized_daemon_pid(clientPid) &&
+                        payload.size() == sizeof(RoundlySurfaceTransferPayload)) {
+                        RoundlySurfaceTransferPayload stp{};
+                        std::memcpy(&stp, payload.data(), sizeof(stp));
+                        bool ownedAndReleased = false;
+                        bool matchedPending = false;
+                        {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            auto it = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
+                            if (it != m_pendingSurfacesByMonitor.end() &&
+                                reinterpret_cast<uint64_t>(it->second) == stp.surfaceHandleValue) {
+                                if (it->second) CloseHandle(it->second);
+                                m_pendingSurfacesByMonitor.erase(it);
+                                m_lastAcceptedSurfaceHandleByMonitor.erase(stp.monitorIndex);
+                                matchedPending = true;
+                                ownedAndReleased = true;
+                            } else {
+                                auto acceptedIt = m_lastAcceptedSurfaceHandleByMonitor.find(stp.monitorIndex);
+                                if (acceptedIt != m_lastAcceptedSurfaceHandleByMonitor.end() &&
+                                    acceptedIt->second == stp.surfaceHandleValue) {
+                                    m_lastAcceptedSurfaceHandleByMonitor.erase(acceptedIt);
+                                    ownedAndReleased = true;
+                                }
+                            }
+                        }
+                        if (matchedPending || ownedAndReleased) {
+                            ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                        } else {
+                            ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                        }
+                        break;
+                    }
+                    ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                    break;
+
                 case RoundlyIpcMsgType::SetSelectorProfile:
-                    if (payload.size() == sizeof(RoundlySelectorProfile)) {
+                    if (is_authorized_daemon_pid(clientPid) &&
+                        payload.size() == sizeof(RoundlySelectorProfile)) {
                         RoundlySelectorProfile incoming{};
                         std::memcpy(&incoming, payload.data(), sizeof(incoming));
-                        if (incoming.protocolVersion == kProtocolVersion &&
-                            incoming.ruleCount <= kMaxProfileSelectorRules) {
+                        if (is_valid_selector_profile_payload(incoming)) {
                             bool signalHealth = false;
                             RoundlyRoleHealthPayload newHealth{};
                             {
@@ -4199,7 +4353,7 @@ private:
                             }
                             m_loggedObserveHold.store(false, std::memory_order_release);
                             m_needResyncLiveObjects.store(true, std::memory_order_release);
-                            queue_tap_log(std::string("Applied selector profile ") + incoming.profileId +
+                            queue_tap_log(std::string("Applied selector profile ") + ipc_fixed_string(incoming.profileId) +
                                 " (rules=" + std::to_string(incoming.ruleCount) +
                                 ", observe=" + std::to_string(newHealth.observationOnly) +
                                 ", allowStyle=" + std::to_string(newHealth.stylingAllowed) + ")");
@@ -4322,6 +4476,7 @@ private:
     std::mutex m_surfaceMutex;
     std::unordered_map<uint32_t, HANDLE> m_pendingSurfacesByMonitor;
     std::unordered_map<uint32_t, wuc::ICompositionSurface> m_boundSurfacesByMonitor;
+    std::unordered_map<uint32_t, uint64_t> m_lastAcceptedSurfaceHandleByMonitor;
 
     std::mutex m_outboundMutex;
     bool m_sendHeartbeat = false;
@@ -4336,6 +4491,9 @@ private:
     };
     std::unordered_map<uint32_t, SentAppliedKey> m_lastQueuedAppliedByMonitor;
     std::unordered_map<uint32_t, RoundlyLayoutFrame> m_lastSentLayoutsByMonitor;
+    std::unordered_map<uint32_t, RoundlyLayoutFrame> m_retryLayoutsByMonitor;
+    std::unordered_map<uint32_t, RoundlyMonitorAppearancePayload> m_retryAppliedsByMonitor;
+    ULONGLONG m_outboundRetryAfterTick = 0;
     std::unordered_map<uint32_t, FitSettleState> m_fitSettleByMonitor;
     std::unordered_map<uint32_t, std::string> m_lastFitcheckByMonitor;
     std::unordered_map<uint32_t, std::string> m_lastStateLogByMonitor;

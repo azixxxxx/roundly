@@ -28,6 +28,8 @@ struct DaemonIpcHandlers {
     std::function<bool(const RoundlyMonitorAppearancePayload&)> onSetMonitorAppearance;
     std::function<bool(const RoundlyWallpaperAnalysisChangedPayload&)> onWallpaperAnalysisChanged;
     std::function<bool(const RoundlyMonitorQueryPayload& query, RoundlyMonitorAppearancePayload& outAppearance, std::string& outError)> onGetMonitorAppearance;
+    // Optional role/identity gate invoked before any state change; production daemon sets this.
+    std::function<bool(DWORD clientPid, uint32_t msgType)> authorizeClient;
 };
 
 class DaemonIpcServer {
@@ -58,7 +60,7 @@ private:
     std::thread worker_;
 };
 
-// Synchronous client helper using roundly_ipc.h framing.
+// Synchronous client helper using roundly_ipc.h framing with a single overall deadline.
 bool ipc_client_request(
     const std::wstring& pipeName,
     RoundlyIpcMsgType type,
@@ -66,6 +68,9 @@ bool ipc_client_request(
     uint32_t payloadSize,
     RoundlyIpcHeader& outHdr,
     std::vector<uint8_t>& outPayload,
-    DWORD waitTimeoutMs = 1500);
+    DWORD waitTimeoutMs = 1500,
+    IpcExpectedServer expectedServer = IpcExpectedServer::Any,
+    DWORD expectedServerPid = 0,
+    HANDLE stopEvent = nullptr);
 
 } // namespace roundly::daemon

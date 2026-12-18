@@ -37,6 +37,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace wgc = winrt::Windows::Graphics::Capture;
@@ -68,19 +69,19 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
     }
 }
 
-bool ov_wait_io(HANDLE hPipe, OVERLAPPED* ov, HANDLE stopEvent, DWORD* outBytes) {
-    HANDLE handles[2] = { ov->hEvent, stopEvent };
-    const DWORD count = stopEvent ? 2u : 1u;
-    DWORD w = WaitForMultipleObjects(count, handles, FALSE, INFINITE);
-    if (w != WAIT_OBJECT_0) {
-        CancelIoEx(hPipe, ov);
-        GetOverlappedResult(hPipe, ov, outBytes, TRUE);
-        return false;
-    }
-    return GetOverlappedResult(hPipe, ov, outBytes, FALSE) != FALSE;
+bool ov_wait_io(HANDLE hPipe, OVERLAPPED* ov, HANDLE stopEvent, DWORD* outBytes, ULONGLONG deadline) {
+    if (!hPipe || !ov || !outBytes) return false;
+    return roundly::ipc_wait_overlapped_io(hPipe, *ov, deadline, stopEvent, *outBytes);
 }
 
-bool ov_read_exact(HANDLE hPipe, void* dst, uint32_t bytes, HANDLE ioEvent, HANDLE stopEvent) {
+bool ov_read_exact(
+    HANDLE hPipe,
+    void* dst,
+    uint32_t bytes,
+    HANDLE ioEvent,
+    HANDLE stopEvent,
+    ULONGLONG deadline = 0) {
+    if (deadline == 0) deadline = GetTickCount64() + 5000;
     auto* out = static_cast<uint8_t*>(dst);
     uint32_t total = 0;
     while (total < bytes) {
@@ -93,7 +94,7 @@ bool ov_read_exact(HANDLE hPipe, void* dst, uint32_t bytes, HANDLE ioEvent, HAND
             if (GetLastError() != ERROR_IO_PENDING) {
                 return false;
             }
-            if (!ov_wait_io(hPipe, &ov, stopEvent, &rd)) {
+            if (!ov_wait_io(hPipe, &ov, stopEvent, &rd, deadline)) {
                 return false;
             }
         }
@@ -105,7 +106,14 @@ bool ov_read_exact(HANDLE hPipe, void* dst, uint32_t bytes, HANDLE ioEvent, HAND
     return true;
 }
 
-bool ov_write_exact(HANDLE hPipe, const void* src, uint32_t bytes, HANDLE ioEvent, HANDLE stopEvent) {
+bool ov_write_exact(
+    HANDLE hPipe,
+    const void* src,
+    uint32_t bytes,
+    HANDLE ioEvent,
+    HANDLE stopEvent,
+    ULONGLONG deadline = 0) {
+    if (deadline == 0) deadline = GetTickCount64() + 5000;
     const auto* in = static_cast<const uint8_t*>(src);
     uint32_t total = 0;
     while (total < bytes) {
@@ -118,7 +126,7 @@ bool ov_write_exact(HANDLE hPipe, const void* src, uint32_t bytes, HANDLE ioEven
             if (GetLastError() != ERROR_IO_PENDING) {
                 return false;
             }
-            if (!ov_wait_io(hPipe, &ov, stopEvent, &wr)) {
+            if (!ov_wait_io(hPipe, &ov, stopEvent, &wr, deadline)) {
                 return false;
             }
         }
@@ -136,7 +144,8 @@ bool ov_send_message(
     const void* payload,
     uint32_t payloadSize,
     HANDLE ioEvent,
-    HANDLE stopEvent) {
+    HANDLE stopEvent,
+    ULONGLONG deadline = 0) {
     if (payloadSize > roundly::kMaxIpcPayloadBytes) return false;
     if (payloadSize > 0 && !payload) return false;
     roundly::RoundlyIpcHeader hdr{
@@ -145,8 +154,8 @@ bool ov_send_message(
         static_cast<uint32_t>(type),
         payloadSize
     };
-    if (!ov_write_exact(hPipe, &hdr, sizeof(hdr), ioEvent, stopEvent)) return false;
-    if (payloadSize > 0 && !ov_write_exact(hPipe, payload, payloadSize, ioEvent, stopEvent)) return false;
+    if (!ov_write_exact(hPipe, &hdr, sizeof(hdr), ioEvent, stopEvent, deadline)) return false;
+    if (payloadSize > 0 && !ov_write_exact(hPipe, payload, payloadSize, ioEvent, stopEvent, deadline)) return false;
     return true;
 }
 
@@ -155,16 +164,23 @@ bool ov_recv_message(
     roundly::RoundlyIpcHeader& outHdr,
     std::vector<uint8_t>& outPayload,
     HANDLE ioEvent,
-    HANDLE stopEvent) {
-    if (!ov_read_exact(hPipe, &outHdr, sizeof(outHdr), ioEvent, stopEvent)) return false;
+    HANDLE stopEvent,
+    ULONGLONG deadline = 0) {
+    if (deadline == 0) deadline = GetTickCount64() + 5000;
+    if (!ov_read_exact(hPipe, &outHdr, sizeof(outHdr), ioEvent, stopEvent, deadline)) return false;
+    const bool allowAnyVersion = roundly::is_version_agnostic_control_msg(outHdr.type);
     if (outHdr.magic != roundly::kIpcMagic ||
-        outHdr.version != roundly::kProtocolVersion ||
+        (!allowAnyVersion && outHdr.version != roundly::kProtocolVersion) ||
         outHdr.payloadSize > roundly::kMaxIpcPayloadBytes) {
         return false;
     }
-    outPayload.resize(outHdr.payloadSize);
+    try {
+        outPayload.resize(outHdr.payloadSize);
+    } catch (...) {
+        return false;
+    }
     if (outHdr.payloadSize > 0 &&
-        !ov_read_exact(hPipe, outPayload.data(), outHdr.payloadSize, ioEvent, stopEvent)) {
+        !ov_read_exact(hPipe, outPayload.data(), outHdr.payloadSize, ioEvent, stopEvent, deadline)) {
         return false;
     }
     return true;
@@ -888,6 +904,8 @@ struct RenderWorkerOptions {
 
 class RenderWorker {
 public:
+    static constexpr size_t kMaxPipelines = 8u;
+
     explicit RenderWorker(const RenderWorkerOptions& opt)
         : m_opt(opt), m_config(roundly::make_default_config()), m_workerEpoch(current_filetime_u64()) {}
 
@@ -1113,7 +1131,7 @@ public:
             armSlot(nextSlot);
 
             HandleClientConnection(curSlot.pipe, ioEvent.h, stopEvent.h);
-            FlushFileBuffers(curSlot.pipe);
+            roundly::ipc_flush_pipe_bounded(curSlot.pipe, stopEvent.h, roundly::kIpcFlushTimeoutMs);
             DisconnectNamedPipe(curSlot.pipe);
             CloseHandle(curSlot.pipe);
             curSlot.pipe = INVALID_HANDLE_VALUE;
@@ -1248,19 +1266,54 @@ private:
         return S_OK;
     }
 
-    uint32_t NormalizeMonitorKey(uint32_t requestedKey) const {
+    bool TryNormalizeMonitorKey(uint32_t requestedKey, uint32_t& outKey) const {
+        outKey = 0;
         if (requestedKey == 0) {
-            return m_primaryMonitorKey;
+            if (m_primaryMonitorKey == 0) return false;
+            outKey = m_primaryMonitorKey;
+            return true;
+        }
+        if (requestedKey == m_primaryMonitorKey) {
+            outKey = requestedKey;
+            return true;
         }
         if (requestedKey < 64u) {
             const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
             if (!monitors.empty()) {
                 const size_t idx = std::min<size_t>(requestedKey, monitors.size() - 1);
-                return monitors[idx].monitorKey;
+                outKey = monitors[idx].monitorKey;
+                return outKey != 0;
             }
-            return m_primaryMonitorKey;
+            if (m_primaryMonitorKey == 0) return false;
+            outKey = m_primaryMonitorKey;
+            return true;
         }
-        return requestedKey;
+        const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
+        for (const auto& m : monitors) {
+            if (m.monitorKey == requestedKey) {
+                outKey = requestedKey;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void PruneStalePipelines() {
+        const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
+        if (monitors.empty()) return;
+        std::unordered_set<uint32_t> active;
+        active.reserve(monitors.size() + 1);
+        for (const auto& m : monitors) {
+            active.insert(m.monitorKey);
+        }
+        if (m_primaryMonitorKey != 0) active.insert(m_primaryMonitorKey);
+        for (auto it = m_pipelines.begin(); it != m_pipelines.end();) {
+            if (active.find(it->first) == active.end()) {
+                it = m_pipelines.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     RECT ResolveMonitorRectForKey(uint32_t monitorKey, uint32_t fallbackW, uint32_t fallbackH) const {
@@ -1293,8 +1346,15 @@ private:
         uint32_t heightPx,
         roundly::TaskbarEdge edge,
         bool explicitLayout = false) {
-        const uint32_t key = NormalizeMonitorKey(rawMonitorKey);
+        PruneStalePipelines();
+        uint32_t key = 0;
+        if (!TryNormalizeMonitorKey(rawMonitorKey, key)) {
+            return nullptr;
+        }
         auto it = m_pipelines.find(key);
+        if (it == m_pipelines.end() && m_pipelines.size() >= kMaxPipelines) {
+            return nullptr;
+        }
         if (it != m_pipelines.end()) {
             MonitorPipeline* existing = it->second.get();
             const bool sizeChanged = widthPx > 0 && heightPx > 0 &&
@@ -1793,36 +1853,59 @@ private:
         roundly::RoundlyIpcHeader hdr{};
         std::vector<uint8_t> payload;
 
-        while (!g_stopRequested.load(std::memory_order_acquire) &&
-               ov_recv_message(hPipe, hdr, payload, ioEvent, stopEvent)) {
+        DWORD clientPid = 0;
+        const bool sameUserSession = roundly::ipc_verify_client_same_user_and_session(hPipe, &clientPid);
+        const bool strictPipe = (m_opt.pipeName == roundly::kRenderPipeName);
+        const bool clientRoleOk = sameUserSession &&
+            (!strictPipe || roundly::ipc_classify_peer_role(clientPid) == roundly::IpcPeerRole::Daemon);
+        if (!clientRoleOk) {
+            return;
+        }
+
+        while (!g_stopRequested.load(std::memory_order_acquire)) {
+            const ULONGLONG recvDeadline = GetTickCount64() + roundly::kIpcServerClientTimeoutMs;
+            if (!ov_recv_message(hPipe, hdr, payload, ioEvent, stopEvent, recvDeadline)) {
+                break;
+            }
+            const ULONGLONG msgDeadline = GetTickCount64() + roundly::kIpcServerClientTimeoutMs;
             const auto msgType = static_cast<roundly::RoundlyIpcMsgType>(hdr.type);
             switch (msgType) {
                 case roundly::RoundlyIpcMsgType::Ping: {
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::GetConfig: {
                     ov_send_message(
-                        hPipe, roundly::RoundlyIpcMsgType::GetConfig, &m_config, sizeof(m_config), ioEvent, stopEvent);
+                        hPipe, roundly::RoundlyIpcMsgType::GetConfig, &m_config, sizeof(m_config), ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::SetConfig: {
                     if (payload.size() != sizeof(roundly::RoundlyConfigSnapshot)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
-                    std::memcpy(&m_config, payload.data(), sizeof(m_config));
-                    roundly::migrate_config_snapshot(m_config);
+                    roundly::RoundlyConfigSnapshot incoming{};
+                    std::memcpy(&incoming, payload.data(), sizeof(incoming));
+                    if (incoming.protocolVersion != roundly::kProtocolVersion) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    roundly::migrate_config_snapshot(incoming);
+                    if (!roundly::validate_config_snapshot(incoming)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    m_config = incoming;
                     RefreshAllPipelines();
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::ApplyPreset: {
                     if (payload.size() != sizeof(uint32_t)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     uint32_t presetIdx = 0;
@@ -1831,7 +1914,7 @@ private:
                     if (schema == roundly::kPresetSchemaV4) {
                         const roundly::DecodedMaterialCode dm = roundly::decode_material_code(presetIdx);
                         if (!dm.valid || dm.isFutureSchema) {
-                            ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                            ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                             break;
                         }
                         m_config = roundly::make_material_config(
@@ -1842,7 +1925,7 @@ private:
                             dm.adaptiveWallpaperColor);
                     } else {
                         if (!roundly::is_valid_apply_preset_code(presetIdx)) {
-                            ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                            ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                             break;
                         }
                         const roundly::DecodedMaterialCode dm = roundly::decode_material_code(presetIdx);
@@ -1854,26 +1937,26 @@ private:
                             false);
                     }
                     RefreshAllPipelines();
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::LayoutUpdate: {
                     if (payload.size() != sizeof(roundly::RoundlyLayoutFrame)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     roundly::RoundlyLayoutFrame frame{};
                     std::memcpy(&frame, payload.data(), sizeof(frame));
-                    if (frame.protocolVersion != 0 && frame.protocolVersion != roundly::kProtocolVersion) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                    if (!roundly::is_valid_layout_frame_geometry(frame)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
 
                     const auto nextEdge = static_cast<roundly::TaskbarEdge>(frame.edge);
                     MonitorPipeline* pipe = GetOrCreatePipeline(frame.monitorIndex, frame.widthPx, frame.heightPx, nextEdge, /*explicitLayout=*/true);
                     if (!pipe) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
 
@@ -1884,7 +1967,7 @@ private:
                     }
                     pipe->renderer.SetLayoutFrame(frame);
                     RefreshBackdropAndRender(*pipe);
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
@@ -1906,19 +1989,41 @@ private:
                         std::memcpy(&requestedPid, payload.data(), sizeof(requestedPid));
                         targetPid = requestedPid;
                     } else {
-                        GetNamedPipeClientProcessId(hPipe, &targetPid);
+                        roundly::ipc_get_named_pipe_client_pid(hPipe, targetPid);
                     }
-
-                    MonitorPipeline* pipe = GetOrCreatePipeline(reqMonKey, reqW, reqH, roundly::TaskbarEdge::Bottom, /*explicitLayout=*/false);
+                    const bool targetOk = targetPid != 0 &&
+                        roundly::ipc_process_same_user_and_session(targetPid) &&
+                        roundly::ipc_image_name_equals(
+                            roundly::ipc_process_image_name(targetPid), L"explorer.exe");
+                    if (!targetOk) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    if ((reqW != 0 && reqW > roundly::kMaxLayoutDimensionPx) ||
+                        (reqH != 0 && reqH > roundly::kMaxLayoutDimensionPx)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    uint32_t normalizedReqKey = 0;
+                    if (reqMonKey != 0 && !TryNormalizeMonitorKey(reqMonKey, normalizedReqKey)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    MonitorPipeline* pipe = GetOrCreatePipeline(
+                        (reqMonKey != 0) ? normalizedReqKey : 0u,
+                        reqW,
+                        reqH,
+                        roundly::TaskbarEdge::Bottom,
+                        /*explicitLayout=*/false);
                     if (!pipe) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
 
                     uint64_t dupHandleVal = 0;
                     HRESULT hrDup = DuplicateSurfaceForProcess(*pipe, targetPid, dupHandleVal);
                     if (FAILED(hrDup)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
 
@@ -1929,26 +2034,26 @@ private:
                     resp.monitorIndex = (reqMonKey != 0) ? pipe->monitorKey : 0u;
                     resp.reserved = static_cast<uint32_t>(targetPid);
                     ov_send_message(
-                        hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &resp, sizeof(resp), ioEvent, stopEvent);
+                        hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::WallpaperChanged: {
                     ScheduleWallpaperDebounce();
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::GetWallpaperAnalysis: {
                     if (payload.size() != sizeof(roundly::RoundlyMonitorQueryPayload)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     roundly::RoundlyMonitorQueryPayload req{};
                     std::memcpy(&req, payload.data(), sizeof(req));
                     if (req.version != roundly::kAppearancePayloadVersion ||
                         req.sizeBytes != sizeof(roundly::RoundlyMonitorQueryPayload)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     MonitorPipeline* pipe = nullptr;
@@ -1958,71 +2063,57 @@ private:
                             pipe = GetOrCreatePipeline(m_primaryMonitorKey, m_initialW, m_initialH, m_initialEdge);
                         }
                     } else {
-                        const uint32_t normKey = NormalizeMonitorKey(req.monitorKey);
+                        uint32_t normKey = 0;
+                        if (!TryNormalizeMonitorKey(req.monitorKey, normKey)) {
+                            ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                            break;
+                        }
                         auto it = m_pipelines.find(normKey);
                         if (it != m_pipelines.end()) {
                             pipe = it->second.get();
                         } else {
-                            bool knownMon = (req.monitorKey < 64u);
-                            if (!knownMon) {
-                                const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
-                                for (const auto& m : monitors) {
-                                    if (m.monitorKey == normKey) {
-                                        knownMon = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (knownMon) {
-                                pipe = GetOrCreatePipeline(normKey, 0u, 0u, roundly::TaskbarEdge::Bottom);
-                            }
+                            pipe = GetOrCreatePipeline(normKey, 0u, 0u, roundly::TaskbarEdge::Bottom);
                         }
                     }
                     if (!pipe) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     BuildPipelineAnalysis(*pipe);
                     const roundly::RoundlyWallpaperAnalysisPayload resp = roundly::analysis_to_payload(pipe->analysis);
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, &resp, sizeof(resp), ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 case roundly::RoundlyIpcMsgType::SetMonitorAppearance: {
                     if (payload.size() != sizeof(roundly::RoundlyMonitorAppearancePayload)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     roundly::RoundlyMonitorAppearancePayload ap{};
                     std::memcpy(&ap, payload.data(), sizeof(ap));
                     if (!roundly::is_valid_monitor_appearance_payload(ap)) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
                     MonitorPipeline* pipe = nullptr;
                     if (ap.analysis.monitorKey == 0u) {
                         pipe = GetPrimaryPipeline();
                     } else {
-                        const uint32_t normKey = NormalizeMonitorKey(ap.analysis.monitorKey);
+                        uint32_t normKey = 0;
+                        if (!TryNormalizeMonitorKey(ap.analysis.monitorKey, normKey)) {
+                            ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                            break;
+                        }
                         auto it = m_pipelines.find(normKey);
                         if (it != m_pipelines.end()) {
                             pipe = it->second.get();
                         } else {
-                            const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
-                            bool knownMon = false;
-                            for (const auto& m : monitors) {
-                                if (m.monitorKey == normKey) {
-                                    knownMon = true;
-                                    break;
-                                }
-                            }
-                            if (knownMon || ap.analysis.monitorKey < 64u) {
-                                pipe = GetOrCreatePipeline(normKey, 0u, 0u, static_cast<roundly::TaskbarEdge>(ap.analysis.edge));
-                            }
+                            pipe = GetOrCreatePipeline(normKey, 0u, 0u, static_cast<roundly::TaskbarEdge>(ap.analysis.edge));
                         }
                     }
                     if (!pipe) {
-                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
 
@@ -2032,7 +2123,7 @@ private:
                     pipe->renderer.SetAppearance(ap);
                     pipe->effectiveTier = EffectiveRenderTierForPipeline(*pipe);
                     RefreshBackdropAndRender(*pipe);
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
@@ -2047,7 +2138,7 @@ private:
                     st.lastRenderGpuMs = primary ? primary->renderer.LastGpuMs() : 0.0f;
                     st.appliedRevision = m_config.revision;
                     ov_send_message(
-                        hPipe, roundly::RoundlyIpcMsgType::GetStatus, &st, sizeof(st), ioEvent, stopEvent);
+                        hPipe, roundly::RoundlyIpcMsgType::GetStatus, &st, sizeof(st), ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
@@ -2063,12 +2154,12 @@ private:
                         pipePtr->wgc.Stop();
                         pipePtr->renderer.ClearTransparent(true);
                     }
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
 
                 default: {
-                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent);
+                    ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
             }

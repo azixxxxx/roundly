@@ -180,6 +180,7 @@ public enum RoundlyIpcMsgType : uint
     SetMonitorAppearance = 18,
     WallpaperAnalysisChanged = 19,
     GetMonitorAppearance = 20,
+    TransferSurfaceCancel = 21,
     Ack = 100,
     Error = 101
 }
@@ -629,6 +630,89 @@ public sealed record StructVerificationReport(bool AllPassed, IReadOnlyList<Stru
             sb.AppendLine(" B");
         }
         return sb.ToString();
+    }
+}
+
+public static class AppearancePayloadValidator
+{
+    public const uint AnalysisAllFlags = 0xFFu;
+    public const uint AppearanceAllFlags = 0x7FFu;
+
+    public static bool IsValidMaterialParams(in GlassMaterialParams m)
+    {
+        if (m.Material > (uint)MaterialKind.Aero7 ||
+            m.PreferredTier > (uint)RenderTier.T3_LiveExact ||
+            m.AeroReflections > 1u)
+        {
+            return false;
+        }
+        return float.IsFinite(m.Refraction) && float.IsFinite(m.EdgeWidth) && float.IsFinite(m.Dispersion) &&
+               float.IsFinite(m.Blur) && float.IsFinite(m.Saturation) && float.IsFinite(m.SmoothK) &&
+               float.IsFinite(m.TintR) && float.IsFinite(m.TintG) && float.IsFinite(m.TintB) &&
+               float.IsFinite(m.TintOpacity) && float.IsFinite(m.RimDarkening) &&
+               float.IsFinite(m.SpecularIntensity) && float.IsFinite(m.SpecularSharpness) &&
+               float.IsFinite(m.Fresnel) && float.IsFinite(m.LightDirX) && float.IsFinite(m.LightDirY);
+    }
+
+    public static bool IsValidWallpaperAnalysisPayload(in RoundlyWallpaperAnalysisPayload p)
+    {
+        if (p.Version != RoundlyProtocol.AppearancePayloadVersion ||
+            p.SizeBytes != (uint)Unsafe.SizeOf<RoundlyWallpaperAnalysisPayload>() ||
+            (p.Flags & ~AnalysisAllFlags) != 0u ||
+            p.ColorSource > (uint)WallpaperColorSource.NeutralFallback ||
+            p.Edge > (uint)TaskbarEdge.Bottom)
+        {
+            return false;
+        }
+        if (!float.IsFinite(p.DominantL) || !float.IsFinite(p.DominantA) || !float.IsFinite(p.DominantB) ||
+            !float.IsFinite(p.Confidence) || !float.IsFinite(p.StripLumaP10) || !float.IsFinite(p.StripLumaP50) ||
+            !float.IsFinite(p.StripLumaP90) || !float.IsFinite(p.StartupGpuMs))
+        {
+            return false;
+        }
+        if (p.Confidence < 0.0f || p.Confidence > 1.0f ||
+            p.StripLumaP10 < 0.0f || p.StripLumaP90 > 1.0f ||
+            p.StripLumaP10 > p.StripLumaP50 || p.StripLumaP50 > p.StripLumaP90)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    public static bool IsValidMonitorAppearancePayload(in RoundlyMonitorAppearancePayload p)
+    {
+        RoundlyWallpaperAnalysisPayload analysis = p.Analysis;
+        GlassMaterialParams material = p.Material;
+        if (p.Version != RoundlyProtocol.AppearancePayloadVersion ||
+            p.SizeBytes != (uint)Unsafe.SizeOf<RoundlyMonitorAppearancePayload>() ||
+            (p.Flags & ~AppearanceAllFlags) != 0u ||
+            p.ActiveState > (uint)DynamicStateId.FullscreenApp ||
+            p.EffectiveTier > (uint)RenderTier.T3_LiveExact ||
+            p.FallbackReason > (uint)AppearanceFallbackReason.AnalysisUnavailable ||
+            p.Phase > (uint)AppearancePhase.Applied ||
+            !IsValidWallpaperAnalysisPayload(in analysis) ||
+            !IsValidMaterialParams(in material))
+        {
+            return false;
+        }
+        if (!float.IsFinite(p.TintR) || !float.IsFinite(p.TintG) || !float.IsFinite(p.TintB) ||
+            !float.IsFinite(p.TintOpacity) || !float.IsFinite(p.LuminosityOpacity) || !float.IsFinite(p.NoiseOpacity) ||
+            !float.IsFinite(p.StrokeR) || !float.IsFinite(p.StrokeG) || !float.IsFinite(p.StrokeB) ||
+            !float.IsFinite(p.StrokeOpacity) || !float.IsFinite(p.MinBackgroundY) || !float.IsFinite(p.MaxBackgroundY))
+        {
+            return false;
+        }
+        if (p.TintR < 0.0f || p.TintR > 1.0f || p.TintG < 0.0f || p.TintG > 1.0f ||
+            p.TintB < 0.0f || p.TintB > 1.0f || p.TintOpacity < 0.0f || p.TintOpacity > 1.0f ||
+            p.LuminosityOpacity < 0.0f || p.LuminosityOpacity > 1.0f ||
+            p.NoiseOpacity < 0.0f || p.NoiseOpacity > 1.0f ||
+            p.StrokeR < 0.0f || p.StrokeR > 1.0f || p.StrokeG < 0.0f || p.StrokeG > 1.0f ||
+            p.StrokeB < 0.0f || p.StrokeB > 1.0f || p.StrokeOpacity < 0.0f || p.StrokeOpacity > 1.0f ||
+            p.MinBackgroundY < 0.0f || p.MaxBackgroundY > 1.0f)
+        {
+            return false;
+        }
+        return p.MinBackgroundY <= p.MaxBackgroundY;
     }
 }
 

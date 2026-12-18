@@ -26,6 +26,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2342,6 +2343,355 @@ void test_fix1_config_safety() {
     }
 }
 
+void test_fix2_ipc_contract() {
+    std::printf("[TEST] fix2 ipc contract (timeouts, validation, roles, queue, topology)...\n");
+
+    // I03: bounded fixed-field converter and validation.
+    {
+        char full[4] = { 'A', 'B', 'C', 'D' };
+        CHECK(ipc_fixed_string(full) == "ABCD");
+        CHECK(!ipc_fixed_string_terminated(full));
+        char early[6] = { 'A', 'B', '\0', 'C', 'D', '\0' };
+        CHECK(ipc_fixed_string(early) == "AB");
+        CHECK(ipc_fixed_string_terminated(early));
+        char empty[4] = { 0, 0, 0, 0 };
+        CHECK(ipc_fixed_string(empty).empty());
+        CHECK(ipc_fixed_string_terminated(empty));
+
+        RoundlySelectorProfile prof{};
+        prof.protocolVersion = kProtocolVersion;
+        prof.flags = kProfileFlagAllowStyleOnHealthy;
+        prof.maxDiagConnection = 64u;
+        prof.ruleCount = 1u;
+        strncpy_s(prof.profileId, sizeof(prof.profileId), "win11-builtin", _TRUNCATE);
+        strncpy_s(prof.displayName, sizeof(prof.displayName), "Builtin", _TRUNCATE);
+        prof.rules[0].role = static_cast<uint32_t>(TaskbarNodeRole::TaskbarFrame);
+        prof.rules[0].flags = kSelectorRuleFlagTypeOrName;
+        strncpy_s(prof.rules[0].typePattern, sizeof(prof.rules[0].typePattern), "Taskbar.TaskbarFrame", _TRUNCATE);
+        CHECK(is_valid_selector_profile_payload(prof));
+
+        RoundlySelectorProfile bad = prof;
+        std::memset(bad.profileId, 'X', sizeof(bad.profileId));
+        CHECK(!is_valid_selector_profile_payload(bad));
+        bad = prof;
+        std::memset(bad.rules[0].typePattern, 'Y', sizeof(bad.rules[0].typePattern));
+        CHECK(!is_valid_selector_profile_payload(bad));
+
+        RoundlyRoleHealthPayload rh{};
+        rh.protocolVersion = kProtocolVersion;
+        strncpy_s(rh.profileId, sizeof(rh.profileId), "win11-builtin", _TRUNCATE);
+        CHECK(is_valid_role_health_payload(rh));
+        std::memset(rh.profileId, 'Z', sizeof(rh.profileId));
+        CHECK(!is_valid_role_health_payload(rh));
+    }
+
+    // I07/I14: appearance payload validation parity cases.
+    {
+        auto makeValid = []() {
+            RoundlyMonitorAppearancePayload ap{};
+            ap.version = kAppearancePayloadVersion;
+            ap.sizeBytes = sizeof(RoundlyMonitorAppearancePayload);
+            ap.daemonEpoch = 1000u;
+            ap.serial = 1u;
+            ap.configRevision = 1u;
+            ap.activeState = 0u;
+            ap.effectiveTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+            ap.flags = kAppearanceAdaptive;
+            ap.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::None);
+            ap.phase = static_cast<uint32_t>(AppearancePhase::ApplyTap);
+            ap.analysis.version = kAppearancePayloadVersion;
+            ap.analysis.sizeBytes = sizeof(RoundlyWallpaperAnalysisPayload);
+            ap.analysis.monitorKey = 1001u;
+            ap.analysis.flags = kAnalysisValid | kAnalysisHasLuma;
+            ap.analysis.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+            ap.analysis.edge = static_cast<uint32_t>(TaskbarEdge::Left);
+            ap.analysis.confidence = 0.8f;
+            ap.analysis.stripLumaP10 = 0.1f;
+            ap.analysis.stripLumaP50 = 0.2f;
+            ap.analysis.stripLumaP90 = 0.4f;
+            ap.material = make_material(MaterialId::Mica);
+            ap.tintR = 0.13f;
+            ap.tintG = 0.14f;
+            ap.tintB = 0.16f;
+            ap.tintOpacity = 0.80f;
+            ap.luminosityOpacity = 1.0f;
+            ap.noiseOpacity = 0.0f;
+            ap.strokeR = 1.0f;
+            ap.strokeG = 1.0f;
+            ap.strokeB = 1.0f;
+            ap.strokeOpacity = 0.08f;
+            ap.minBackgroundY = 0.0f;
+            ap.maxBackgroundY = 0.183f;
+            return ap;
+        };
+        const RoundlyMonitorAppearancePayload valid = makeValid();
+        CHECK(is_valid_monitor_appearance_payload(valid));
+        RoundlyMonitorAppearancePayload bad = valid;
+        bad.analysis.dominantL = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.analysis.edge = 4u;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.analysis.flags |= (1u << 20);
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.flags |= (1u << 20);
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.activeState = 7u;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.effectiveTier = 5u;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.fallbackReason = 14u;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.phase = 3u;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.material.blur = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.tintR = 1.5f;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.minBackgroundY = 0.5f; bad.maxBackgroundY = 0.2f;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+        bad = valid; bad.analysis.stripLumaP10 = 0.5f; bad.analysis.stripLumaP50 = 0.2f;
+        CHECK(!is_valid_monitor_appearance_payload(bad));
+    }
+
+    // I07: layout geometry validation.
+    {
+        RoundlyLayoutFrame f{};
+        f.protocolVersion = kProtocolVersion;
+        f.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        f.dpi = 96u;
+        f.widthPx = 1200u;
+        f.heightPx = 48u;
+        f.shapeCount = 1u;
+        f.shapes[0] = { 10.0f, 5.0f, 100.0f, 38.0f, 10.0f, 3.8f, 1u, 1u };
+        CHECK(is_valid_layout_frame_geometry(f));
+        RoundlyLayoutFrame bad = f; bad.edge = 4u;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.dpi = 0u;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.dpi = 1000u;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.widthPx = 0u;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.widthPx = 20000u;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.shapeCount = 65u;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.shapes[0].x = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!is_valid_layout_frame_geometry(bad));
+        bad = f; bad.shapes[0].w = -1.0f;
+        CHECK(!is_valid_layout_frame_geometry(bad));
+    }
+
+    // I04: role matrix.
+    {
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::SetConfig));
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::GetStatus));
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::GetMonitorAppearance));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::LayoutUpdate));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::TransferSurfaceHandle));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::RoleHealth));
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::LayoutUpdate));
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::TapHeartbeat));
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::SetMonitorAppearance));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::SetConfig));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::TransferSurfaceHandle));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Tap, RoundlyIpcMsgType::GetMonitorAppearance));
+        CHECK(ipc_role_allowed_for_message(IpcPeerRole::Render, RoundlyIpcMsgType::WallpaperAnalysisChanged));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Render, RoundlyIpcMsgType::SetConfig));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Render, RoundlyIpcMsgType::LayoutUpdate));
+        CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Unknown, RoundlyIpcMsgType::Ping));
+    }
+
+    // I01/I05: overall client deadline against silent peer + expected server identity rejection.
+    {
+        wchar_t pipeBuf[128]{};
+        swprintf_s(pipeBuf, L"\\\\.\\pipe\\RoundlyFix2SilentPeer_%lu_%llu",
+            GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+        const std::wstring silentPipe = pipeBuf;
+        HANDLE readyEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::thread peer([&]() {
+            HANDLE p = CreateNamedPipeW(
+                silentPipe.c_str(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1, 4096, 4096, 0, nullptr);
+            if (p != INVALID_HANDLE_VALUE) {
+                SetEvent(readyEvt);
+                ConnectNamedPipe(p, nullptr);
+                WaitForSingleObject(stopEvt, 5000);
+                CloseHandle(p);
+            }
+        });
+        WaitForSingleObject(readyEvt, 2000);
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const ULONGLONG t0 = GetTickCount64();
+        CHECK(!ipc_client_request(silentPipe, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 200));
+        const ULONGLONG dt = GetTickCount64() - t0;
+        CHECK(dt < 1500);
+        CHECK(!ipc_client_request(silentPipe, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 200, IpcExpectedServer::Render));
+        SetEvent(stopEvt);
+        if (peer.joinable()) peer.join();
+        CloseHandle(readyEvt);
+        CloseHandle(stopEvt);
+    }
+
+    // I04/I02: daemon server rejects unauthorized role without state change and stops with idle client.
+    {
+        wchar_t pipeBuf[128]{};
+        swprintf_s(pipeBuf, L"\\\\.\\pipe\\RoundlyFix2Auth_%lu_%llu",
+            GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+        const std::wstring authPipe = pipeBuf;
+        bool setConfigCalled = false;
+        DaemonIpcHandlers handlers{};
+        handlers.authorizeClient = [](DWORD, uint32_t msgType) {
+            return msgType == static_cast<uint32_t>(RoundlyIpcMsgType::Ping);
+        };
+        handlers.onSetConfig = [&](const RoundlyConfigSnapshot&) {
+            setConfigCalled = true;
+            return true;
+        };
+        DaemonIpcServer server;
+        CHECK(server.start(authPipe, std::move(handlers)));
+        RoundlyConfigSnapshot cfg = make_default_config();
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        CHECK(ipc_client_request(authPipe, RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg), hdr, payload, 1000));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+        CHECK(!setConfigCalled);
+        CHECK(ipc_client_request(authPipe, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 1000));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+        // I02: slow reader must not block the server indefinitely (bounded flush) or a following client.
+        HANDLE slowReader = CreateFileW(authPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(slowReader != INVALID_HANDLE_VALUE);
+        if (slowReader != INVALID_HANDLE_VALUE) {
+            RoundlyIpcHeader pingHdr{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(RoundlyIpcMsgType::Ping), 0u };
+            CHECK(ipc_write_exact(slowReader, &pingHdr, sizeof(pingHdr)));
+            Sleep(700);
+            const ULONGLONG t1 = GetTickCount64();
+            CHECK(ipc_client_request(authPipe, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 1500));
+            CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(GetTickCount64() - t1 < 1500);
+            CloseHandle(slowReader);
+        }
+
+        HANDLE idleClient = CreateFileW(authPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(idleClient != INVALID_HANDLE_VALUE);
+        Sleep(50);
+        const ULONGLONG stopStart = GetTickCount64();
+        server.stop();
+        const ULONGLONG stopDt = GetTickCount64() - stopStart;
+        CHECK(stopDt < 2500);
+        if (idleClient != INVALID_HANDLE_VALUE) CloseHandle(idleClient);
+    }
+
+    // I08: dispatch queue coalescing and control-command protection.
+    {
+        DaemonDispatchQueue q;
+        DispatchItem cfgItem{};
+        cfgItem.kind = DispatchKind::PushConfig;
+        cfgItem.config.revision = 1u;
+        q.enqueue(cfgItem);
+        cfgItem.config.revision = 2u;
+        q.enqueue(cfgItem);
+        CHECK(q.size() == 1);
+        DispatchItem layoutA{};
+        layoutA.kind = DispatchKind::ForwardLayout;
+        layoutA.layout.monitorIndex = 1001u;
+        layoutA.layout.shapeCount = 1u;
+        q.enqueue(layoutA);
+        DispatchItem layoutB = layoutA;
+        layoutB.layout.shapeCount = 7u;
+        q.enqueue(layoutB);
+        CHECK(q.size() == 2);
+        DispatchItem popped{};
+        CHECK(q.pop_front(popped) && popped.kind == DispatchKind::PushConfig && popped.config.revision == 2u);
+        CHECK(q.pop_front(popped) && popped.kind == DispatchKind::ForwardLayout && popped.layout.shapeCount == 7u);
+
+        q.clear();
+        for (uint32_t i = 0; i < 64u; ++i) {
+            DispatchItem l{};
+            l.kind = DispatchKind::ForwardLayout;
+            l.layout.monitorIndex = 1000u + i;
+            q.enqueue(l);
+        }
+        CHECK(q.size() == 64u);
+        DispatchItem reset{};
+        reset.kind = DispatchKind::ResetAll;
+        q.enqueue(reset);
+        CHECK(q.size() == 64u);
+        CHECK(q.contains(DispatchKind::ResetAll, 0u));
+        CHECK(!q.contains(DispatchKind::ForwardLayout, 1000u));
+
+        DaemonDispatchQueue controls;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            DispatchItem c{};
+            c.kind = DispatchKind::ResetAll;
+            controls.enqueue(c);
+        }
+        DispatchItem replaceable{};
+        replaceable.kind = DispatchKind::ForwardLayout;
+        replaceable.layout.monitorIndex = 5u;
+        controls.enqueue(replaceable);
+        CHECK(controls.size() == 64u);
+        CHECK(!controls.contains(DispatchKind::ForwardLayout, 5u));
+        CHECK(controls.contains(DispatchKind::ResetAll, 0u));
+    }
+
+    // I06: active topology check, quota and generation prune.
+    {
+        const uint32_t primary = query_primary_monitor_key();
+        CHECK(primary != 0u);
+        if (primary != 0u) {
+            CHECK(is_active_monitor_key(primary));
+        }
+        CHECK(!is_active_monitor_key(0xDEAD0001u));
+
+        auto makeAnalysis = [](uint32_t key) {
+            RoundlyWallpaperAnalysisPayload p{};
+            p.version = kAppearancePayloadVersion;
+            p.sizeBytes = sizeof(RoundlyWallpaperAnalysisPayload);
+            p.monitorKey = key;
+            p.flags = kAnalysisValid | kAnalysisHasStrip;
+            p.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+            p.workerEpoch = 1u;
+            p.generation = 1u;
+            p.confidence = 0.9f;
+            p.stripLumaP10 = 0.1f;
+            p.stripLumaP50 = 0.2f;
+            p.stripLumaP90 = 0.3f;
+            return p;
+        };
+
+        MonitorAppearanceCoordinator coord(123u);
+        coord.set_known_monitor_keys({ 1001u, 1002u });
+        CHECK(!coord.note_layout_frame(1003u, 1920u, 48u));
+        CHECK(coord.entry_count() == 0u);
+        coord.note_layout_frame(1001u, 1920u, 48u);
+        CHECK(coord.entry_count() == 1u);
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(1001u), true));
+        CHECK(!coord.record_wallpaper_analysis(makeAnalysis(1003u), false));
+        CHECK(coord.entry_count() == 1u);
+
+        std::vector<uint32_t> many;
+        many.reserve(40u);
+        for (uint32_t i = 0; i < 40u; ++i) many.push_back(2000u + i);
+        coord.set_known_monitor_keys(many);
+        CHECK(coord.entry_count() == 0u);
+        for (uint32_t i = 0; i < 40u; ++i) {
+            coord.note_layout_frame(2000u + i, 1920u, 48u);
+        }
+        CHECK(coord.entry_count() <= MonitorAppearanceCoordinator::kMaxMonitoredKeys);
+        coord.set_known_monitor_keys({ 2000u });
+        CHECK(coord.entry_count() <= 1u);
+        coord.note_layout_frame(2000u, 1920u, 48u);
+        coord.note_layout_frame(2001u, 1920u, 48u);
+        CHECK(coord.entry_count() == 1u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2361,6 +2711,7 @@ int main() {
     test_wave3b0_surface_transfer_and_retry();
     test_wave3b1_dirty_refresh_and_prep_retry();
     test_fix1_config_safety();
+    test_fix2_ipc_contract();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

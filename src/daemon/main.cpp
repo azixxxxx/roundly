@@ -32,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -418,6 +419,10 @@ public:
                         activeProfile_.reason);
             }
             watchdog_.initialize();
+            const std::vector<uint32_t> activeMonitorKeys = query_active_monitor_keys();
+            if (!activeMonitorKeys.empty()) {
+                coordinator_.set_known_monitor_keys(activeMonitorKeys);
+            }
             status_.protocolVersion = kProtocolVersion;
             status_.daemonPid = GetCurrentProcessId();
             status_.safeModeActive = watchdog_.is_safe_mode() ? 1u : 0u;
@@ -490,32 +495,6 @@ public:
     }
 
 private:
-    enum class DispatchKind {
-        PushConfig,
-        PushSelectorProfile,
-        ForwardLayout,
-        ForwardSurface,
-        RequestAndForwardSurface,
-        NotifyWallpaperChanged,
-        SyncMonitorAnalysis,
-        PushMonitorAppearance,
-        RemoveMonitorAppearance,
-        ResetAll
-    };
-
-    struct DispatchItem {
-        DispatchKind kind = DispatchKind::PushConfig;
-        RoundlyConfigSnapshot config{};
-        RoundlySelectorProfile selectorProfile{};
-        RoundlyLayoutFrame layout{};
-        RoundlySurfaceTransferPayload surface{};
-        uint32_t targetPid = 0;
-        uint32_t monitorKey = 0;
-        uint32_t widthPx = 0;
-        uint32_t heightPx = 0;
-        uint32_t retryAttempt = 0;
-    };
-
     static LRESULT CALLBACK wnd_proc_static(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         RoundlyDaemonApp* self = nullptr;
         if (msg == WM_NCCREATE) {
@@ -591,6 +570,26 @@ private:
 
     bool start_ipc_server() {
         DaemonIpcHandlers h{};
+        h.authorizeClient = [this](DWORD clientPid, uint32_t msgType) {
+            const IpcPeerRole role = ipc_classify_peer_role(clientPid);
+            if (role == IpcPeerRole::Unknown) {
+                return false;
+            }
+            if (!ipc_role_allowed_for_message(role, static_cast<RoundlyIpcMsgType>(msgType))) {
+                return false;
+            }
+            if (role == IpcPeerRole::Tap) {
+                DWORD expectedExplorerPid = 0;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    expectedExplorerPid = status_.explorerPid;
+                }
+                if (expectedExplorerPid != 0 && clientPid != expectedExplorerPid) {
+                    return false;
+                }
+            }
+            return true;
+        };
         h.onGetConfig = [this]() {
             std::lock_guard<std::mutex> lock(stateMutex_);
             return config_;
@@ -619,33 +618,8 @@ private:
             return true;
         };
         h.onGetStatus = [this]() {
-            RoundlyStatusSnapshot snapshot{};
-            bool canQueryRender = false;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                snapshot = status_;
-                canQueryRender = (status_.safeModeActive == 0 && status_.conflictDetected == 0);
-            }
-            if (canQueryRender) {
-                RoundlyIpcHeader rHdr{};
-                std::vector<uint8_t> rPayload;
-                if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::GetStatus, nullptr, 0, rHdr, rPayload, 120) &&
-                    rHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::GetStatus) &&
-                    rPayload.size() == sizeof(RoundlyStatusSnapshot)) {
-                    RoundlyStatusSnapshot renderSt{};
-                    std::memcpy(&renderSt, rPayload.data(), sizeof(renderSt));
-                    snapshot.lastRenderGpuMs = renderSt.lastRenderGpuMs;
-                    if (snapshot.activeRenderTier == static_cast<uint32_t>(RenderTier::Auto)) {
-                        snapshot.activeRenderTier = renderSt.activeRenderTier;
-                    }
-                    if (renderSt.liveWallpaperDetected != 0) {
-                        snapshot.liveWallpaperDetected = 1;
-                    }
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    status_.lastRenderGpuMs = snapshot.lastRenderGpuMs;
-                }
-            }
-            return snapshot;
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            return status_;
         };
         h.onResetTaskbar = [this]() {
             return reset_taskbar();
@@ -654,6 +628,16 @@ private:
             return apply_preset(presetIdx);
         };
         h.onLayoutUpdate = [this](const RoundlyLayoutFrame& frame) {
+            if (frame.monitorIndex != 0) {
+                const std::vector<uint32_t> activeKeys = query_active_monitor_keys();
+                if (!activeKeys.empty()) {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    coordinator_.set_known_monitor_keys(activeKeys);
+                }
+                if (!is_active_monitor_key(frame.monitorIndex)) {
+                    return false;
+                }
+            }
             DispatchItem item{};
             item.kind = DispatchKind::ForwardLayout;
             item.layout = frame;
@@ -738,7 +722,7 @@ private:
                     ? roundly::log::LogLevel::Warn
                     : roundly::log::LogLevel::Info,
                 "daemon",
-                std::string("TAP RoleHealth profile=") + health.profileId +
+                std::string("TAP RoleHealth profile=") + ipc_fixed_string(health.profileId) +
                     " found=" + std::to_string(health.foundRoleMask) +
                     " critical=" + std::to_string(health.criticalRoleMask) +
                     " nodes=" + std::to_string(health.totalNodesSeen) +
@@ -831,9 +815,7 @@ private:
                                 retryItem.kind = kind;
                                 retryItem.monitorKey = dueKey;
                                 retryItem.retryAttempt = nextAttempt;
-                                if (dispatchQueue_.size() < 64) {
-                                    dispatchQueue_.push_back(retryItem);
-                                }
+                                dispatchQueue_.enqueue(retryItem);
                             }
                         };
                         pushDue(analysisRetryTracker_, DispatchKind::SyncMonitorAnalysis);
@@ -843,8 +825,7 @@ private:
                             break;
                         }
                         if (!dispatchQueue_.empty()) {
-                            item = dispatchQueue_.front();
-                            dispatchQueue_.pop_front();
+                            dispatchQueue_.pop_front(item);
                             gotItem = true;
                             break;
                         }
@@ -871,26 +852,26 @@ private:
                 switch (item.kind) {
                     case DispatchKind::PushConfig: {
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
+                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Render);
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
+                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Tap);
                         break;
                     }
                     case DispatchKind::PushSelectorProfile:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetSelectorProfile, &item.selectorProfile, sizeof(item.selectorProfile), respHdr, respPayload, 500);
+                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetSelectorProfile, &item.selectorProfile, sizeof(item.selectorProfile), respHdr, respPayload, 500, IpcExpectedServer::Tap);
                         break;
                     case DispatchKind::ForwardLayout:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::LayoutUpdate, &item.layout, sizeof(item.layout), respHdr, respPayload, 500);
+                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::LayoutUpdate, &item.layout, sizeof(item.layout), respHdr, respPayload, 500, IpcExpectedServer::Render);
                         break;
                     case DispatchKind::ForwardSurface:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &item.surface, sizeof(item.surface), respHdr, respPayload, 500);
+                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &item.surface, sizeof(item.surface), respHdr, respPayload, 500, IpcExpectedServer::Tap);
                         break;
                     case DispatchKind::NotifyWallpaperChanged: {
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500);
+                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500, IpcExpectedServer::Render);
                         break;
                     }
                     case DispatchKind::SyncMonitorAnalysis: {
@@ -921,7 +902,8 @@ private:
                                 sizeof(query),
                                 respHdr,
                                 respPayload,
-                                500) &&
+                                500,
+                                IpcExpectedServer::Render) &&
                             respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
                             respPayload.size() == sizeof(RoundlyWallpaperAnalysisPayload);
 
@@ -1007,12 +989,100 @@ private:
                         break;
                     }
                     case DispatchKind::ResetAll:
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, respHdr, respPayload, 500);
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, respHdr, respPayload, 500);
+                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, respHdr, respPayload, 500, IpcExpectedServer::Tap);
+                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, respHdr, respPayload, 500, IpcExpectedServer::Render);
                         break;
                 }
             }
         });
+    }
+
+    struct PendingSurfaceOwnership {
+        DWORD targetPid = 0;
+        RoundlySurfaceTransferPayload payload{};
+    };
+
+    bool close_remote_surface_handle(DWORD targetPid, uint64_t handleValue) noexcept {
+        if (targetPid == 0 || handleValue == 0) return false;
+        HANDLE hTarget = OpenProcess(PROCESS_DUP_HANDLE, FALSE, targetPid);
+        if (!hTarget) return false;
+        HANDLE localDup = nullptr;
+        const BOOL ok = DuplicateHandle(
+            hTarget,
+            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handleValue)),
+            GetCurrentProcess(),
+            &localDup,
+            0,
+            FALSE,
+            DUPLICATE_CLOSE_SOURCE);
+        CloseHandle(hTarget);
+        if (ok && localDup) {
+            CloseHandle(localDup);
+            return true;
+        }
+        return false;
+    }
+
+    // Cancel a two-phase transfer: TAP Ack means TAP released the handle; Error/transport failure
+    // means daemon still owns the duplicated handle in targetPid and must close it exactly once.
+    void cancel_surface_transfer(const RoundlySurfaceTransferPayload& transfer, DWORD targetPid) noexcept {
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        bool tapReleased = false;
+        bool tapDenied = false;
+        for (int attempt = 0; attempt < 2 && !tapReleased && !tapDenied; ++attempt) {
+            if (ipc_client_request(
+                    kTapPipeName,
+                    RoundlyIpcMsgType::TransferSurfaceCancel,
+                    &transfer,
+                    sizeof(transfer),
+                    hdr,
+                    payload,
+                    300,
+                    IpcExpectedServer::Tap)) {
+                if (hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                    tapReleased = true;
+                } else if (hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
+                    tapDenied = true;
+                }
+            }
+        }
+        if (!tapReleased) {
+            close_remote_surface_handle(targetPid, transfer.surfaceHandleValue);
+        }
+    }
+
+    void cleanup_pending_surface_for_monitor(uint32_t monitorKey) {
+        PendingSurfaceOwnership pending{};
+        bool had = false;
+        {
+            std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+            auto it = pendingSurfaceOwnership_.find(monitorKey);
+            if (it != pendingSurfaceOwnership_.end()) {
+                pending = it->second;
+                pendingSurfaceOwnership_.erase(it);
+                had = true;
+            }
+        }
+        if (had) {
+            cancel_surface_transfer(pending.payload, pending.targetPid);
+        }
+    }
+
+    void cleanup_all_pending_surface_ownership() {
+        std::vector<PendingSurfaceOwnership> pending;
+        {
+            std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+            pending.reserve(pendingSurfaceOwnership_.size());
+            for (const auto& [key, item] : pendingSurfaceOwnership_) {
+                (void)key;
+                pending.push_back(item);
+            }
+            pendingSurfaceOwnership_.clear();
+        }
+        for (const auto& item : pending) {
+            cancel_surface_transfer(item.payload, item.targetPid);
+        }
     }
 
     bool transfer_surface_for_monitor(const SurfaceTransferArgs& args) {
@@ -1025,6 +1095,7 @@ private:
                     ", serial=" + std::to_string(args.serial) + ")");
             return false;
         }
+        cleanup_pending_surface_for_monitor(args.monitorKey);
 
         const RoundlySurfaceRequestPayload req = build_surface_request_payload(args);
         RoundlyIpcHeader respHdr{};
@@ -1042,7 +1113,8 @@ private:
                     sizeof(req),
                     respHdr,
                     respPayload,
-                    300)) {
+                    300,
+                    IpcExpectedServer::Render)) {
                 gotSurface = true;
                 break;
             }
@@ -1086,44 +1158,97 @@ private:
         }
         if (transfer.reserved == 0) {
             transfer.reserved = args.targetPid;
+        } else if (transfer.reserved != args.targetPid) {
+            close_remote_surface_handle(args.targetPid, transfer.surfaceHandleValue);
+            return false;
         }
         if (transfer.monitorIndex == 0 && args.monitorKey != 0) {
             transfer.monitorIndex = args.monitorKey;
         }
-        if (resetEpoch_.load(std::memory_order_acquire) != args.epoch) {
+        const uint32_t ownershipKey = (args.monitorKey != 0) ? args.monitorKey : transfer.monitorIndex;
+        if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
+            dispatchStop_.load(std::memory_order_acquire)) {
+            close_remote_surface_handle(args.targetPid, transfer.surfaceHandleValue);
             return false;
         }
-
-        RoundlyIpcHeader tapHdr{};
-        std::vector<uint8_t> tapPayload;
-        const bool tapSent = ipc_client_request(
-            kTapPipeName,
-            RoundlyIpcMsgType::TransferSurfaceHandle,
-            &transfer,
-            sizeof(transfer),
-            tapHdr,
-            tapPayload,
-            500);
-        if (!tapSent || tapHdr.type != static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
-            roundly::log::global_logger().log(
-                roundly::log::LogLevel::Error,
-                "daemon",
-                "Surface transfer rejected/failed on TAP (stage=TapSurfaceRejection, monitor=" +
-                    std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
-                    ", rev=" + std::to_string(args.configRevision) + ", serial=" + std::to_string(args.serial) +
-                    ", tapSent=" + std::to_string(tapSent ? 1 : 0) + ", tapRespType=" + std::to_string(tapHdr.type) +
-                    ", handle=" + std::to_string(transfer.surfaceHandleValue) +
-                    ", err=" + format_ipc_error_text(tapPayload) + ")");
-            return false;
-        }
-
         {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            coordinator_.mark_surface_transferred(
-                (args.monitorKey != 0) ? args.monitorKey : transfer.monitorIndex,
-                true);
+            std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+            pendingSurfaceOwnership_[ownershipKey] = PendingSurfaceOwnership{ args.targetPid, transfer };
         }
-        return true;
+
+        bool ack = false;
+        bool rejected = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
+                dispatchStop_.load(std::memory_order_acquire)) {
+                break;
+            }
+            RoundlyIpcHeader tapHdr{};
+            std::vector<uint8_t> tapPayload;
+            const bool tapSent = ipc_client_request(
+                kTapPipeName,
+                RoundlyIpcMsgType::TransferSurfaceHandle,
+                &transfer,
+                sizeof(transfer),
+                tapHdr,
+                tapPayload,
+                500,
+                IpcExpectedServer::Tap);
+            if (tapSent) {
+                if (tapHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                    ack = true;
+                    break;
+                }
+                if (tapHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
+                    rejected = true;
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Error,
+                        "daemon",
+                        "Surface transfer rejected on TAP (stage=TapSurfaceRejection, monitor=" +
+                            std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
+                            ", rev=" + std::to_string(args.configRevision) + ", serial=" + std::to_string(args.serial) +
+                            ", handle=" + std::to_string(transfer.surfaceHandleValue) +
+                            ", err=" + format_ipc_error_text(tapPayload) + ")");
+                    break;
+                }
+            }
+            if (attempt < 2) Sleep(50);
+        }
+        if (ack) {
+            {
+                std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+                pendingSurfaceOwnership_.erase(ownershipKey);
+            }
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                coordinator_.mark_surface_transferred(
+                    (args.monitorKey != 0) ? args.monitorKey : transfer.monitorIndex,
+                    true);
+            }
+            return true;
+        }
+        if (rejected) {
+            {
+                std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+                pendingSurfaceOwnership_.erase(ownershipKey);
+            }
+            close_remote_surface_handle(args.targetPid, transfer.surfaceHandleValue);
+            return false;
+        }
+        if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
+            dispatchStop_.load(std::memory_order_acquire)) {
+            cleanup_pending_surface_for_monitor(ownershipKey);
+            return false;
+        }
+        // Lost Ack is not a rejection: keep ownership pending for idempotent retry/cancel.
+        roundly::log::global_logger().log(
+            roundly::log::LogLevel::Warn,
+            "daemon",
+            "Surface transfer awaiting idempotent confirmation (stage=TapAckLost, monitor=" +
+                std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
+                ", rev=" + std::to_string(args.configRevision) + ", serial=" + std::to_string(args.serial) +
+                ", handle=" + std::to_string(transfer.surfaceHandleValue) + ")");
+        return false;
     }
 
     void execute_push_monitor_appearance(uint32_t monitorKey, uint64_t epochAtDequeue, uint32_t retryAttempt = 0u) {
@@ -1173,7 +1298,8 @@ private:
                 sizeof(dec.payload),
                 respHdr,
                 respPayload,
-                800);
+                800,
+                IpcExpectedServer::Render);
             if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
 
             const bool prepAck = prepSent && (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
@@ -1240,7 +1366,8 @@ private:
                 sizeof(dec.payload),
                 respHdr,
                 respPayload,
-                500);
+                500,
+                IpcExpectedServer::Tap);
         }
     }
 
@@ -1260,10 +1387,7 @@ private:
     void enqueue_dispatch(const DispatchItem& item) {
         {
             std::lock_guard<std::mutex> lock(dispatchMutex_);
-            if (dispatchQueue_.size() >= 64) {
-                dispatchQueue_.pop_front();
-            }
-            dispatchQueue_.push_back(item);
+            dispatchQueue_.enqueue(item);
         }
         dispatchCv_.notify_one();
     }
@@ -1275,20 +1399,14 @@ private:
             if (analysisRetryTracker_.has_pending(monitorKey, curEpoch)) {
                 return;
             }
-            for (const auto& existing : dispatchQueue_) {
-                if (existing.kind == DispatchKind::SyncMonitorAnalysis &&
-                    existing.monitorKey == monitorKey) {
-                    return;
-                }
+            if (dispatchQueue_.contains(DispatchKind::SyncMonitorAnalysis, monitorKey)) {
+                return;
             }
             DispatchItem item{};
             item.kind = DispatchKind::SyncMonitorAnalysis;
             item.monitorKey = monitorKey;
             item.retryAttempt = 0;
-            if (dispatchQueue_.size() >= 64) {
-                dispatchQueue_.pop_front();
-            }
-            dispatchQueue_.push_back(item);
+            dispatchQueue_.enqueue(item);
         }
         dispatchCv_.notify_one();
     }
@@ -1598,9 +1716,10 @@ private:
             coordinator_.reset_all(true);
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
+        cleanup_all_pending_surface_ownership();
         RoundlyIpcHeader tapRespHdr{};
         std::vector<uint8_t> tapRespPayload;
-        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, tapRespHdr, tapRespPayload, 500);
+        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, tapRespHdr, tapRespPayload, 500, IpcExpectedServer::Tap);
         DispatchItem item{};
         item.kind = DispatchKind::ResetAll;
         {
@@ -1625,6 +1744,7 @@ private:
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
+        cleanup_all_pending_surface_ownership();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
             PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
@@ -1712,6 +1832,7 @@ private:
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
+        cleanup_all_pending_surface_ownership();
         roundly::log::global_logger().log(
             safe ? roundly::log::LogLevel::Error : roundly::log::LogLevel::Warn,
             "daemon",
@@ -1744,6 +1865,7 @@ private:
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
+        cleanup_all_pending_surface_ownership();
         if (!canRestart) {
             return;
         }
@@ -1774,7 +1896,7 @@ private:
         // Check if roundly_render.exe is already serving kRenderPipeName
         RoundlyIpcHeader hdr{};
         std::vector<uint8_t> payload;
-        if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 150)) {
+        if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 150, IpcExpectedServer::Render)) {
             return;
         }
 
@@ -1878,7 +2000,7 @@ private:
         {
             RoundlyIpcHeader helloHdr{};
             std::vector<uint8_t> helloPayload;
-            if (ipc_client_request(kTapPipeName, RoundlyIpcMsgType::Hello, nullptr, 0, helloHdr, helloPayload, 150) &&
+            if (ipc_client_request(kTapPipeName, RoundlyIpcMsgType::Hello, nullptr, 0, helloHdr, helloPayload, 150, IpcExpectedServer::Tap) &&
                 helloHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Hello) &&
                 helloPayload.size() == sizeof(RoundlyTapHelloPayload)) {
                 RoundlyTapHelloPayload hello{};
@@ -1906,7 +2028,7 @@ private:
                     "Detected mismatched/old RoundlyTAP; sending version-agnostic Detach");
                 RoundlyIpcHeader detachHdr{};
                 std::vector<uint8_t> detachPayload;
-                ipc_client_request(kTapPipeName, RoundlyIpcMsgType::Detach, nullptr, 0, detachHdr, detachPayload, 300);
+                ipc_client_request(kTapPipeName, RoundlyIpcMsgType::Detach, nullptr, 0, detachHdr, detachPayload, 300, IpcExpectedServer::Tap);
                 for (int w = 0; w < 10; ++w) {
                     if (!WaitNamedPipeW(kTapPipeName, 50) && GetLastError() == ERROR_FILE_NOT_FOUND) {
                         break;
@@ -2002,6 +2124,7 @@ private:
         tray_.destroy();
         ipcServer_.stop();
         stop_dispatch_worker();
+        cleanup_all_pending_surface_ownership();
         clear_explorer_watch();
         clear_render_watch(true);
         roundly::log::global_logger().log(roundly::log::LogLevel::Info, "daemon", "roundlyd shutdown");
@@ -2054,12 +2177,14 @@ private:
 
     std::mutex dispatchMutex_;
     std::condition_variable dispatchCv_;
-    std::deque<DispatchItem> dispatchQueue_;
+    DaemonDispatchQueue dispatchQueue_;
     MonitorAnalysisRetryTracker analysisRetryTracker_;
     MonitorAnalysisRetryTracker prepRetryTracker_{ 1u, std::chrono::milliseconds(50) };
     std::atomic<bool> dispatchStop_{ false };
     std::atomic<uint64_t> resetEpoch_{ 0 };
     std::thread dispatchWorker_;
+    std::mutex surfaceOwnershipMutex_;
+    std::unordered_map<uint32_t, PendingSurfaceOwnership> pendingSurfaceOwnership_;
 };
 
 } // namespace

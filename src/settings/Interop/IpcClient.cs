@@ -11,6 +11,67 @@ public readonly record struct IpcResult(bool Success, bool IsOffline, string Mes
 
 public readonly record struct IpcResult<T>(bool Success, bool IsOffline, T Value, string Message);
 
+public static class IpcProtocolValidator
+{
+    public const int MaxErrorTextChars = 256;
+
+    public static bool IsExpectedResponseHeader(in RoundlyIpcHeader hdr, RoundlyIpcMsgType expectedType)
+    {
+        return hdr.Magic == RoundlyProtocol.IpcMagic &&
+               hdr.Version == RoundlyProtocol.ProtocolVersion &&
+               hdr.PayloadSize <= RoundlyProtocol.MaxIpcPayloadBytes &&
+               (RoundlyIpcMsgType)hdr.Type == expectedType;
+    }
+
+    public static bool TryParseConfig(ReadOnlySpan<byte> payload, out RoundlyConfigSnapshot cfg)
+    {
+        cfg = default;
+        if (payload.Length != Unsafe.SizeOf<RoundlyConfigSnapshot>())
+        {
+            return false;
+        }
+        cfg = NativeStructs.FromBytes<RoundlyConfigSnapshot>(payload);
+        return cfg.ProtocolVersion == RoundlyProtocol.ProtocolVersion;
+    }
+
+    public static bool TryParseStatus(ReadOnlySpan<byte> payload, out RoundlyStatusSnapshot status)
+    {
+        status = default;
+        if (payload.Length != Unsafe.SizeOf<RoundlyStatusSnapshot>())
+        {
+            return false;
+        }
+        status = NativeStructs.FromBytes<RoundlyStatusSnapshot>(payload);
+        return status.ProtocolVersion == RoundlyProtocol.ProtocolVersion;
+    }
+
+    public static bool TryParseAppearance(ReadOnlySpan<byte> payload, out RoundlyMonitorAppearancePayload appearance)
+    {
+        appearance = default;
+        if (payload.Length != Unsafe.SizeOf<RoundlyMonitorAppearancePayload>())
+        {
+            return false;
+        }
+        appearance = NativeStructs.FromBytes<RoundlyMonitorAppearancePayload>(payload);
+        return AppearancePayloadValidator.IsValidMonitorAppearancePayload(in appearance);
+    }
+
+    public static bool TryParseOptionalPresetConfig(ReadOnlySpan<byte> payload, out RoundlyConfigSnapshot? cfg)
+    {
+        cfg = null;
+        if (payload.IsEmpty)
+        {
+            return true;
+        }
+        if (!TryParseConfig(payload, out RoundlyConfigSnapshot parsed))
+        {
+            return false;
+        }
+        cfg = parsed;
+        return true;
+    }
+}
+
 public sealed class IpcClient
 {
     private const int ConnectTimeoutMs = 300;
@@ -40,16 +101,14 @@ public sealed class IpcClient
         }
 
         int expectedSize = Unsafe.SizeOf<RoundlyConfigSnapshot>();
-        if (resp.Payload.Length != expectedSize)
+        if (!IpcProtocolValidator.TryParseConfig(resp.Payload, out var cfg))
         {
-            return new IpcResult<RoundlyConfigSnapshot>(
-                false,
-                false,
-                default,
-                StringsService.Format("Ipc_InvalidConfigSizeFormat", resp.Payload.Length, expectedSize));
+            string msg = resp.Payload.Length != expectedSize
+                ? StringsService.Format("Ipc_InvalidConfigSizeFormat", resp.Payload.Length, expectedSize)
+                : StringsService.Get("Ipc_InvalidHeader");
+            return new IpcResult<RoundlyConfigSnapshot>(false, false, default, msg);
         }
 
-        var cfg = NativeStructs.FromBytes<RoundlyConfigSnapshot>(resp.Payload);
         return new IpcResult<RoundlyConfigSnapshot>(true, false, cfg, StringsService.Get("Ipc_ConfigLoaded"));
     }
 
@@ -70,16 +129,14 @@ public sealed class IpcClient
         }
 
         int expectedSize = Unsafe.SizeOf<RoundlyStatusSnapshot>();
-        if (resp.Payload.Length != expectedSize)
+        if (!IpcProtocolValidator.TryParseStatus(resp.Payload, out var status))
         {
-            return new IpcResult<RoundlyStatusSnapshot>(
-                false,
-                false,
-                default,
-                StringsService.Format("Ipc_InvalidStatusSizeFormat", resp.Payload.Length, expectedSize));
+            string msg = resp.Payload.Length != expectedSize
+                ? StringsService.Format("Ipc_InvalidStatusSizeFormat", resp.Payload.Length, expectedSize)
+                : StringsService.Get("Ipc_InvalidHeader");
+            return new IpcResult<RoundlyStatusSnapshot>(false, false, default, msg);
         }
 
-        var status = NativeStructs.FromBytes<RoundlyStatusSnapshot>(resp.Payload);
         return new IpcResult<RoundlyStatusSnapshot>(true, false, status, StringsService.Get("Ipc_StatusUpdated"));
     }
 
@@ -100,13 +157,16 @@ public sealed class IpcClient
             return new IpcResult<RoundlyConfigSnapshot?>(false, resp.IsOffline, null, resp.Message);
         }
 
-        if (resp.Payload.Length == Unsafe.SizeOf<RoundlyConfigSnapshot>())
+        if (!IpcProtocolValidator.TryParseOptionalPresetConfig(resp.Payload, out var updated))
         {
-            var updated = NativeStructs.FromBytes<RoundlyConfigSnapshot>(resp.Payload);
-            return new IpcResult<RoundlyConfigSnapshot?>(true, false, updated, StringsService.Get("Ipc_PresetApplied"));
+            return new IpcResult<RoundlyConfigSnapshot?>(
+                false,
+                false,
+                null,
+                StringsService.Format("Ipc_InvalidConfigSizeFormat", resp.Payload.Length, Unsafe.SizeOf<RoundlyConfigSnapshot>()));
         }
 
-        return new IpcResult<RoundlyConfigSnapshot?>(true, false, null, StringsService.Get("Ipc_PresetApplied"));
+        return new IpcResult<RoundlyConfigSnapshot?>(true, false, updated, StringsService.Get("Ipc_PresetApplied"));
     }
 
     public async Task<IpcResult> ExitSafeModeAsync(CancellationToken cancellationToken = default)
@@ -134,29 +194,12 @@ public sealed class IpcClient
         }
 
         int expectedSize = Unsafe.SizeOf<RoundlyMonitorAppearancePayload>();
-        if (resp.Payload.Length != expectedSize)
+        if (!IpcProtocolValidator.TryParseAppearance(resp.Payload, out var appearance))
         {
-            return new IpcResult<RoundlyMonitorAppearancePayload>(
-                false,
-                false,
-                default,
-                StringsService.Format("Ipc_InvalidAppearanceSizeFormat", resp.Payload.Length, expectedSize));
-        }
-
-        var appearance = NativeStructs.FromBytes<RoundlyMonitorAppearancePayload>(resp.Payload);
-        if (appearance.Version != RoundlyProtocol.AppearancePayloadVersion ||
-            appearance.SizeBytes != (uint)expectedSize ||
-            !float.IsFinite(appearance.TintR) || !float.IsFinite(appearance.TintG) || !float.IsFinite(appearance.TintB) ||
-            !float.IsFinite(appearance.TintOpacity) || !float.IsFinite(appearance.LuminosityOpacity) ||
-            !float.IsFinite(appearance.NoiseOpacity) || !float.IsFinite(appearance.StrokeR) ||
-            !float.IsFinite(appearance.StrokeG) || !float.IsFinite(appearance.StrokeB) ||
-            !float.IsFinite(appearance.StrokeOpacity) || appearance.MinBackgroundY > appearance.MaxBackgroundY)
-        {
-            return new IpcResult<RoundlyMonitorAppearancePayload>(
-                false,
-                false,
-                default,
-                StringsService.Get("Ipc_InvalidAppearancePayload"));
+            string msg = resp.Payload.Length != expectedSize
+                ? StringsService.Format("Ipc_InvalidAppearanceSizeFormat", resp.Payload.Length, expectedSize)
+                : StringsService.Get("Ipc_InvalidAppearancePayload");
+            return new IpcResult<RoundlyMonitorAppearancePayload>(false, false, default, msg);
         }
 
         return new IpcResult<RoundlyMonitorAppearancePayload>(
@@ -238,6 +281,13 @@ public sealed class IpcClient
             }
 
             var respHeader = NativeStructs.FromBytes<RoundlyIpcHeader>(respHeaderBytes);
+            if (!IpcProtocolValidator.IsExpectedResponseHeader(in respHeader, RoundlyIpcMsgType.Ack) &&
+                (RoundlyIpcMsgType)respHeader.Type != RoundlyIpcMsgType.Error)
+            {
+                IsConnected = false;
+                LastError = StringsService.Get("Ipc_InvalidHeader");
+                return new RawResponse(false, false, RoundlyIpcMsgType.Error, Array.Empty<byte>(), LastError);
+            }
             if (respHeader.Magic != RoundlyProtocol.IpcMagic ||
                 respHeader.Version != RoundlyProtocol.ProtocolVersion ||
                 respHeader.PayloadSize > RoundlyProtocol.MaxIpcPayloadBytes)
@@ -267,8 +317,18 @@ public sealed class IpcClient
                 string errText = respPayload.Length > 0
                     ? Encoding.UTF8.GetString(respPayload).TrimEnd('\0')
                     : StringsService.Get("Ipc_DaemonError");
+                if (errText.Length > IpcProtocolValidator.MaxErrorTextChars)
+                {
+                    errText = errText[..IpcProtocolValidator.MaxErrorTextChars];
+                }
                 LastError = errText;
                 return new RawResponse(false, false, respType, respPayload, errText);
+            }
+            if (respType != RoundlyIpcMsgType.Ack)
+            {
+                IsConnected = false;
+                LastError = StringsService.Get("Ipc_InvalidHeader");
+                return new RawResponse(false, false, respType, Array.Empty<byte>(), LastError);
             }
 
             return new RawResponse(true, false, respType, respPayload, string.Empty);

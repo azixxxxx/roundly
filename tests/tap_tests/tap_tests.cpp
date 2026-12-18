@@ -38,6 +38,9 @@
 #include "squircle_geometry.h"
 #include "tap_clsid.h"
 
+#include <cstring>
+#include <limits>
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -1004,6 +1007,7 @@ void test_tap_dll_com_exports() {
             }
 
             // 5b-ext. M3 Multi-monitor TransferSurfaceHandle with monitorKey and matching PID
+            // FIX-2 I11: idempotent duplicate Ack, cancel releases once, repeated cancel rejected.
             {
                 HANDLE hDummySurface = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                 CHECK(hDummySurface != nullptr);
@@ -1020,6 +1024,22 @@ void test_tap_dll_com_exports() {
                     CHECK(reqOk && respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
                     if (!reqOk || respH.type != static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
                         CloseHandle(hDummySurface);
+                    } else {
+                        CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceHandle, &mmSurf, sizeof(mmSurf), respH, respP) &&
+                              respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                        CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceCancel, &mmSurf, sizeof(mmSurf), respH, respP) &&
+                              respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                        CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceCancel, &mmSurf, sizeof(mmSurf), respH, respP) &&
+                              respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                        HANDLE hDummySurface2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                        CHECK(hDummySurface2 != nullptr);
+                        if (hDummySurface2) {
+                            RoundlySurfaceTransferPayload mmSurf2 = mmSurf;
+                            mmSurf2.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hDummySurface2));
+                            CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::TransferSurfaceHandle, &mmSurf2, sizeof(mmSurf2), respH, respP) &&
+                                  respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                        }
                     }
                 }
             }
@@ -1046,6 +1066,19 @@ void test_tap_dll_com_exports() {
                 std::vector<uint8_t> respP;
                 CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetSelectorProfile, &obsProf, sizeof(obsProf), respH, respP));
                 CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+                // FIX-2 I03: unterminated profileId must be rejected without changing active profile.
+                {
+                    RoundlySelectorProfile badProf = obsProf;
+                    std::memset(badProf.profileId, 'A', sizeof(badProf.profileId));
+                    CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetSelectorProfile, &badProf, sizeof(badProf), respH, respP));
+                    CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+                    // FIX-2 I04/K06: invalid config payload rejected.
+                    RoundlyConfigSnapshot badCfg = make_default_config();
+                    badCfg.baseMaterial.blur = std::numeric_limits<float>::quiet_NaN();
+                    CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetConfig, &badCfg, sizeof(badCfg), respH, respP));
+                    CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+                }
 
                 auto add_mock_node = [&](InstanceHandle parent, InstanceHandle handle, const wchar_t* typeStr, const wchar_t* nameStr) {
                     ParentChildRelation rel{ parent, handle, 0u };
@@ -1184,6 +1217,16 @@ void test_tap_dll_com_exports() {
                 CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &ap2, sizeof(ap2), respH, respP));
                 CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
 
+                // FIX-2 I14: invalid nested/edge/flags payload rejected.
+                auto badEdge = make_apply_tap(mkTest, 1000ull, 3ull);
+                badEdge.analysis.edge = 4u;
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &badEdge, sizeof(badEdge), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+                auto badFlags = make_apply_tap(mkTest, 1000ull, 3ull);
+                badFlags.flags |= (1u << 20);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &badFlags, sizeof(badFlags), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
                 // Newer daemon restart epoch resets serial watermark -> Ack, then older epoch rejected
                 auto newEpoch = make_apply_tap(mkTest, 2000ull, 1ull);
                 CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &newEpoch, sizeof(newEpoch), respH, respP));
@@ -1239,6 +1282,69 @@ void test_tap_dll_com_exports() {
             CHECK(site->SetSite(nullptr) == S_OK);
             ULONGLONG dt = GetTickCount64() - t0;
             CHECK(dt < 500);
+        }
+
+        // FIX-2 I04: unknown daemon pid (0) must be rejected for privileged TAP operations.
+        {
+            winrt::com_ptr<IClassFactory> factory2;
+            CHECK(SUCCEEDED(pGetClassObject(CLSID_RoundlyTap, IID_IClassFactory, reinterpret_cast<void**>(factory2.put()))));
+            if (factory2) {
+                winrt::com_ptr<IObjectWithSite> site2;
+                CHECK(SUCCEEDED(factory2->CreateInstance(nullptr, __uuidof(IObjectWithSite), reinterpret_cast<void**>(site2.put()))));
+                if (site2) {
+                    const std::wstring unknownTapPipe =
+                        L"\\\\.\\pipe\\RoundlyTapUnknownIpc_" + std::to_wstring(GetCurrentProcessId());
+                    winrt::com_ptr<IXamlDiagnostics> mockDiag2;
+                    mockDiag2.attach(new MockXamlDiagnostics(
+                        L"\\\\.\\pipe\\RoundlyTapUnknownDaemon_" + std::to_wstring(GetCurrentProcessId()) +
+                        L"|pid=0|tappipe=" + unknownTapPipe));
+                    CHECK(site2->SetSite(mockDiag2.get()) == S_OK);
+
+                    auto unknown_req = [&unknownTapPipe](RoundlyIpcMsgType type, const void* payload, uint32_t payloadSize,
+                                              RoundlyIpcHeader& outHdr, std::vector<uint8_t>& outPayload) -> bool {
+                        HANDLE hp = INVALID_HANDLE_VALUE;
+                        for (int i = 0; i < 40; ++i) {
+                            hp = CreateFileW(unknownTapPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                            if (hp != INVALID_HANDLE_VALUE) break;
+                            Sleep(50);
+                        }
+                        if (hp == INVALID_HANDLE_VALUE) return false;
+                        RoundlyIpcHeader req{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(type), payloadSize };
+                        bool ok = ipc_write_exact(hp, &req, sizeof(req)) &&
+                                  (payloadSize == 0 || ipc_write_exact(hp, payload, payloadSize)) &&
+                                  ipc_recv_message(hp, outHdr, outPayload);
+                        CloseHandle(hp);
+                        return ok;
+                    };
+
+                    RoundlyIpcHeader respH{};
+                    std::vector<uint8_t> respP;
+                    RoundlyConfigSnapshot cfg = make_default_config();
+                    CHECK(unknown_req(RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg), respH, respP));
+                    CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                    HANDLE hSurf = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    CHECK(hSurf != nullptr);
+                    if (hSurf) {
+                        RoundlySurfaceTransferPayload surf{};
+                        surf.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hSurf));
+                        surf.widthPx = 1920;
+                        surf.heightPx = 48;
+                        surf.monitorIndex = 0;
+                        surf.reserved = GetCurrentProcessId();
+                        CHECK(unknown_req(RoundlyIpcMsgType::TransferSurfaceHandle, &surf, sizeof(surf), respH, respP));
+                        CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+                        CloseHandle(hSurf);
+                    }
+
+                    CHECK(unknown_req(RoundlyIpcMsgType::Detach, nullptr, 0, respH, respP));
+                    CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                    ULONGLONG t1 = GetTickCount64();
+                    CHECK(site2->SetSite(nullptr) == S_OK);
+                    CHECK(GetTickCount64() - t1 < 500);
+                }
+            }
         }
 
         // After releasing all COM references, DllCanUnloadNow must return S_OK

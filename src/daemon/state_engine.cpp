@@ -730,6 +730,127 @@ uint32_t query_primary_monitor_key() noexcept {
     return roundly::compute_monitor_rect_key(mi.rcMonitor);
 }
 
+std::vector<uint32_t> query_active_monitor_keys() noexcept {
+    std::vector<uint32_t> keys;
+    try {
+        EnumDisplayMonitors(
+            nullptr,
+            nullptr,
+            [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+                auto* out = reinterpret_cast<std::vector<uint32_t>*>(lp);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (out && hMon && GetMonitorInfoW(hMon, &mi)) {
+                    out->push_back(roundly::compute_monitor_rect_key(mi.rcMonitor));
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&keys));
+    } catch (...) {
+    }
+    return keys;
+}
+
+bool is_active_monitor_key(uint32_t monitorKey) noexcept {
+    if (monitorKey == 0) return false;
+    if (monitorKey < 64u) return true;
+    try {
+        const std::vector<uint32_t> keys = query_active_monitor_keys();
+        return std::find(keys.begin(), keys.end(), monitorKey) != keys.end();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DaemonDispatchQueue::is_control(DispatchKind kind) noexcept {
+    return kind == DispatchKind::ResetAll || kind == DispatchKind::NotifyWallpaperChanged;
+}
+
+bool DaemonDispatchQueue::is_replaceable(DispatchKind kind) noexcept {
+    switch (kind) {
+        case DispatchKind::PushConfig:
+        case DispatchKind::PushSelectorProfile:
+        case DispatchKind::ForwardLayout:
+        case DispatchKind::ForwardSurface:
+        case DispatchKind::RequestAndForwardSurface:
+        case DispatchKind::SyncMonitorAnalysis:
+        case DispatchKind::PushMonitorAppearance:
+        case DispatchKind::RemoveMonitorAppearance:
+            return true;
+        case DispatchKind::NotifyWallpaperChanged:
+        case DispatchKind::ResetAll:
+        default:
+            return false;
+    }
+}
+
+uint32_t DaemonDispatchQueue::item_key(const DispatchItem& item) noexcept {
+    switch (item.kind) {
+        case DispatchKind::ForwardLayout:
+            return item.layout.monitorIndex;
+        case DispatchKind::ForwardSurface:
+            return item.surface.monitorIndex;
+        case DispatchKind::SyncMonitorAnalysis:
+        case DispatchKind::PushMonitorAppearance:
+        case DispatchKind::RemoveMonitorAppearance:
+        case DispatchKind::RequestAndForwardSurface:
+            return item.monitorKey;
+        case DispatchKind::PushConfig:
+        case DispatchKind::PushSelectorProfile:
+        case DispatchKind::NotifyWallpaperChanged:
+        case DispatchKind::ResetAll:
+        default:
+            return 0u;
+    }
+}
+
+bool DaemonDispatchQueue::contains(DispatchKind kind, uint32_t monitorKey) const noexcept {
+    for (const auto& existing : items_) {
+        if (existing.kind == kind && item_key(existing) == monitorKey) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DaemonDispatchQueue::push_front(const DispatchItem& item) {
+    items_.push_front(item);
+}
+
+bool DaemonDispatchQueue::pop_front(DispatchItem& out) {
+    if (items_.empty()) return false;
+    out = items_.front();
+    items_.pop_front();
+    return true;
+}
+
+void DaemonDispatchQueue::enqueue(const DispatchItem& item) {
+    if (is_replaceable(item.kind)) {
+        const uint32_t key = item_key(item);
+        for (auto it = items_.begin(); it != items_.end(); ++it) {
+            if (it->kind == item.kind && item_key(*it) == key) {
+                items_.erase(it);
+                break;
+            }
+        }
+    }
+    if (items_.size() >= kMaxItems) {
+        bool evicted = false;
+        for (auto it = items_.begin(); it != items_.end(); ++it) {
+            if (!is_control(it->kind)) {
+                items_.erase(it);
+                evicted = true;
+                break;
+            }
+        }
+        if (!evicted) {
+            // All slots hold protected control commands: never evict them; drop the new item.
+            return;
+        }
+    }
+    items_.push_back(item);
+}
+
 MonitorAppearanceCoordinator::MonitorAppearanceCoordinator(uint64_t daemonEpoch) noexcept
     : daemonEpoch_(daemonEpoch != 0 ? daemonEpoch : 1) {}
 
@@ -766,6 +887,35 @@ void MonitorAppearanceCoordinator::on_theme_or_transparency_changed(
     }
 }
 
+void MonitorAppearanceCoordinator::set_known_monitor_keys(const std::vector<uint32_t>& keys) noexcept {
+    topologyFilterEnabled_ = true;
+    knownMonitorKeys_.clear();
+    for (uint32_t key : keys) {
+        if (key != 0) knownMonitorKeys_.insert(key);
+    }
+    prune_unknown_monitors();
+}
+
+bool MonitorAppearanceCoordinator::is_known_monitor_key(uint32_t monitorKey) const noexcept {
+    if (monitorKey == 0) return false;
+    if (!topologyFilterEnabled_) return true;
+    return knownMonitorKeys_.find(monitorKey) != knownMonitorKeys_.end();
+}
+
+void MonitorAppearanceCoordinator::prune_unknown_monitors() noexcept {
+    if (!topologyFilterEnabled_) return;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (knownMonitorKeys_.find(it->first) == knownMonitorKeys_.end()) {
+            if (primaryMonitorKey_ == it->first) {
+                primaryMonitorKey_ = 0;
+            }
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 bool MonitorAppearanceCoordinator::note_layout_frame(
     uint32_t monitorKey,
     uint32_t widthPx,
@@ -773,7 +923,14 @@ bool MonitorAppearanceCoordinator::note_layout_frame(
     if (monitorKey == 0) {
         return false;
     }
-    auto& entry = entries_[monitorKey];
+    if (!is_known_monitor_key(monitorKey)) {
+        return false;
+    }
+    auto it = entries_.find(monitorKey);
+    if (it == entries_.end() && entries_.size() >= kMaxMonitoredKeys) {
+        return false;
+    }
+    auto& entry = (it != entries_.end()) ? it->second : entries_[monitorKey];
     entry.monitorKey = monitorKey;
     const bool sizeChanged = entry.hasLayoutSize &&
                              (entry.widthPx != widthPx || entry.heightPx != heightPx);
@@ -825,7 +982,14 @@ bool MonitorAppearanceCoordinator::record_wallpaper_analysis(
     if (!roundly::is_valid_wallpaper_analysis_payload(payload) || payload.monitorKey == 0) {
         return false;
     }
-    auto& entry = entries_[payload.monitorKey];
+    if (!is_known_monitor_key(payload.monitorKey)) {
+        return false;
+    }
+    auto existingIt = entries_.find(payload.monitorKey);
+    if (existingIt == entries_.end() && entries_.size() >= kMaxMonitoredKeys) {
+        return false;
+    }
+    auto& entry = (existingIt != entries_.end()) ? existingIt->second : entries_[payload.monitorKey];
     bool epochChanged = false;
     if (entry.hasAnalysis) {
         if (payload.workerEpoch < entry.analysis.workerEpoch) {
@@ -862,7 +1026,14 @@ void MonitorAppearanceCoordinator::mark_analysis_dirty(
         }
         return;
     }
-    auto& entry = entries_[monitorKey];
+    if (!is_known_monitor_key(monitorKey)) {
+        return;
+    }
+    auto it = entries_.find(monitorKey);
+    if (it == entries_.end() && entries_.size() >= kMaxMonitoredKeys) {
+        return;
+    }
+    auto& entry = (it != entries_.end()) ? it->second : entries_[monitorKey];
     entry.monitorKey = monitorKey;
     entry.analysisDirty = true;
     if (minGeneration > entry.expectedMinGeneration) {
