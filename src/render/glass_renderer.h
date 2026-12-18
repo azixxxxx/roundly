@@ -12,10 +12,21 @@
 #include <winrt/base.h>
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace roundly::render {
+
+struct DeviceShaderCacheState;
+
+struct GpuResourceStats {
+    uint32_t pipelines = 0;
+    uint32_t surfaces = 0;
+    uint32_t backdrops = 0;
+    uint32_t idleReleases = 0;
+};
 
 struct alignas(16) GlassShapeGpu {
     float rect[4];
@@ -96,6 +107,13 @@ public:
         winrt::com_ptr<IDXGIAdapter1>& outAdapter,
         DXGI_ADAPTER_DESC1* outDesc = nullptr);
 
+    // Testable core: enumerates adapters via callback, stops on any enumeration error, ignores null adapters.
+    using AdapterEnumFn = std::function<HRESULT(UINT, winrt::com_ptr<IDXGIAdapter1>&)>;
+    static HRESULT SelectPreferredAdapterFromEnumerator(
+        const AdapterEnumFn& enumFn,
+        winrt::com_ptr<IDXGIAdapter1>& outAdapter,
+        DXGI_ADAPTER_DESC1* outDesc = nullptr);
+
     // Queries the underlying DXGI adapter of an already-created D3D11 device (catches hardware->Basic Render Driver VM fallbacks).
     static void InspectCreatedDeviceAdapter(
         ID3D11Device* device,
@@ -118,7 +136,8 @@ public:
         HANDLE dcompSurfaceHandle,
         uint32_t widthPx,
         uint32_t heightPx,
-        bool forceEmbeddedShader = false);
+        bool forceEmbeddedShader = false,
+        bool loadDefaultBackdrop = true);
 
     // Initializes an offscreen pipeline sharing an existing D3D11 device/context (used in tests).
     HRESULT InitializeOffscreenWithSharedDevice(
@@ -128,7 +147,8 @@ public:
         const std::wstring& adapterName,
         uint32_t widthPx,
         uint32_t heightPx,
-        bool forceEmbeddedShader = false);
+        bool forceEmbeddedShader = false,
+        bool loadDefaultBackdrop = true);
 
     // Initializes D3D11 device + shaders + buffers + offscreen BGRA8 render target (for tests/headless).
     HRESULT InitializeOffscreen(uint32_t widthPx, uint32_t heightPx, bool forceEmbeddedShader = false);
@@ -144,6 +164,8 @@ public:
     void SetLayoutFrame(const RoundlyLayoutFrame& frame);
     void SetPreviewEdge(TaskbarEdge edge);
     void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
+    // Applies material/config semantics for worker pipelines without enabling Settings preview background/shapes.
+    void SetConfigForInitial(const RoundlyConfigSnapshot& cfg);
     void SetPreviewSystemLight(bool light) noexcept;
     void SetAppearance(const RoundlyMonitorAppearancePayload& appearance) noexcept;
     void ClearAppearance() noexcept;
@@ -171,6 +193,32 @@ public:
         const UvRect& prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
     void ClearCrossfade();
 
+    // Captures the currently visible frame (including active crossfade) into a strip backdrop texture
+    // so a repeated wallpaper change during a transition continues from the visible blend (bounded memory).
+    HRESULT CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot) noexcept;
+
+    // Releases only wallpaper/crossfade GPU textures and SRVs for idle T0/T1 pipelines while
+    // keeping device, swapchain, shaders and sampler ready for fast T2 resume.
+    void ReleaseIdleGpuResources() noexcept;
+
+    // Device-scoped immutable shader/sampler cache telemetry (for tests and diagnostics).
+    static uint32_t GetDeviceShaderCacheEntries() noexcept;
+    static GpuResourceStats QueryGpuResourceStats() noexcept;
+
+    // Test-only hooks for fault injection and bytecode override (reset after test).
+    static void SetTestShaderBytecodeOverrideForTests(const std::vector<uint8_t>& vsBytes, const std::vector<uint8_t>& psBytes);
+    static void ClearTestShaderBytecodeOverrideForTests();
+    static void SetTestResizeBuffersFailureForTests(HRESULT hr, int count);
+    static void SetTestCreateRtvFailureForTests(HRESULT hr, int count);
+    static void SetTestPresentFailureForTests(HRESULT hr, int count);
+    static void SetTestQueryWaitTimeoutMsForTests(uint32_t timeoutMs);
+    void SimulateDeviceLostForTests(HRESULT reason) noexcept;
+    static bool CollectQuerySlotFromCallbackForTests(
+        const std::function<HRESULT(void* async, void* dst, UINT size, UINT flags)>& getData,
+        uint32_t timeoutMs,
+        bool& outTimedOut,
+        HRESULT& outLastHr);
+
     // Renders a single frame and presents (if backed by a swapchain).
     // If outGpuMs is non-null, writes the measured GPU render time in milliseconds.
     HRESULT RenderFrame(float* outGpuMs = nullptr, bool present = true);
@@ -197,6 +245,10 @@ public:
     bool ShaderLoadedFromFile() const { return m_shaderFromFile; }
     const std::wstring& AdapterName() const { return m_adapterName; }
     const std::wstring& ShaderSource() const { return m_shaderSource; }
+    ID3D11VertexShader* VertexShaderPtr() const { return m_vs.get(); }
+    ID3D11PixelShader* PixelShaderPtr() const { return m_ps.get(); }
+    ID3D11SamplerState* SamplerPtr() const { return m_sampler.get(); }
+    bool IdleGpuReleased() const noexcept { return m_idleGpuReleased; }
     const BakedWallpaper& CurrentWallpaper() const { return m_wallpaper; }
     const roundly::WallpaperAnalysis& CurrentWallpaperAnalysis() const noexcept { return m_wallpaper.analysis; }
     const roundly::ResolvedMaterialAppearance& ResolvedAppearance() const noexcept { return m_resolvedAppearance; }
@@ -237,9 +289,20 @@ private:
     HRESULT CreateRenderTargetViewFromSwapChain();
     HRESULT CreateOffscreenTarget(uint32_t widthPx, uint32_t heightPx);
     bool CollectQuerySlot(QuerySlot& slot, double& outMs, bool blockUntilReady);
+    HRESULT PollQueryData(
+        ID3D11Asynchronous* async,
+        void* dst,
+        UINT size,
+        UINT flags,
+        bool blockUntilReady,
+        ULONGLONG deadlineMs,
+        bool& outTimedOut);
     void RecordIfDeviceLost(HRESULT hr) noexcept;
     void RecomputeLocalAppearance() noexcept;
     void RefreshPreviewUvRect() noexcept;
+    void mark_surface_counted() noexcept;
+    void mark_backdrop_counted(bool active) noexcept;
+    void release_tracked_stats() noexcept;
 
     RenderTargetMode m_mode = RenderTargetMode::None;
     uint32_t m_width = 0;
@@ -258,6 +321,7 @@ private:
 
     winrt::com_ptr<ID3D11VertexShader> m_vs;
     winrt::com_ptr<ID3D11PixelShader> m_ps;
+    std::shared_ptr<DeviceShaderCacheState> m_deviceShaderCache;
     winrt::com_ptr<ID3D11Buffer> m_constantBuffer;
     winrt::com_ptr<ID3D11Buffer> m_shapeBuffer;
     winrt::com_ptr<ID3D11ShaderResourceView> m_shapeSrv;
@@ -307,6 +371,10 @@ private:
     bool m_deviceLost = false;
     HRESULT m_deviceRemovedReason = S_OK;
     bool m_isSoftwareAdapter = false;
+    bool m_idleGpuReleased = false;
+    bool m_statsPipelineCounted = false;
+    bool m_statsSurfaceCounted = false;
+    bool m_statsBackdropCounted = false;
 };
 
 } // namespace roundly::render

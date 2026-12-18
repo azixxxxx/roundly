@@ -11,7 +11,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace roundly::render {
@@ -69,6 +74,62 @@ struct PreviewCropPlan {
     UvRect monitorBackdropUv{};
 };
 
+struct WallpaperStageTimings {
+    double decodeMs = 0.0;
+    double resizeMs = 0.0;
+    double analysisMs = 0.0;
+    double blurMs = 0.0;
+    double uploadMs = 0.0;
+    uint64_t scratchBytes = 0;
+    uint64_t peakScratchBytes = 0;
+    bool usedRoiDecode = false;
+    bool usedOverview = false;
+    bool usedBlockFallback = false;
+};
+
+struct WallpaperJobSnapshot {
+    uint32_t monitorKey = 0;
+    uint64_t topologyEpoch = 0;
+    uint64_t revision = 0;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    TaskbarEdge edge = TaskbarEdge::Bottom;
+    uint64_t wallpaperGeneration = 0;
+    RECT monitorRect{};
+    uint64_t requestSeq = 0;
+    bool lightweight = false;
+    uint32_t artificialDelayMs = 0;
+    std::wstring filePath;
+    DESKTOP_WALLPAPER_POSITION position = DWPOS_FILL;
+    COLORREF bgColor = RGB(18, 22, 30);
+    uint32_t taskbarWidthPx = 0;
+    uint32_t taskbarHeightPx = 0;
+    uint32_t blurMarginPx = 48;
+
+    bool operator==(const WallpaperJobSnapshot& o) const noexcept {
+        return monitorKey == o.monitorKey &&
+            topologyEpoch == o.topologyEpoch &&
+            revision == o.revision &&
+            widthPx == o.widthPx &&
+            heightPx == o.heightPx &&
+            edge == o.edge &&
+            wallpaperGeneration == o.wallpaperGeneration &&
+            monitorRect.left == o.monitorRect.left &&
+            monitorRect.top == o.monitorRect.top &&
+            monitorRect.right == o.monitorRect.right &&
+            monitorRect.bottom == o.monitorRect.bottom &&
+            requestSeq == o.requestSeq &&
+            lightweight == o.lightweight &&
+            artificialDelayMs == o.artificialDelayMs &&
+            filePath == o.filePath &&
+            position == o.position &&
+            bgColor == o.bgColor &&
+            taskbarWidthPx == o.taskbarWidthPx &&
+            taskbarHeightPx == o.taskbarHeightPx &&
+            blurMarginPx == o.blurMarginPx;
+    }
+};
+
 struct BakedWallpaper {
     winrt::com_ptr<ID3D11Texture2D> texture;
     winrt::com_ptr<ID3D11ShaderResourceView> srv;
@@ -93,6 +154,7 @@ struct BakedWallpaper {
     bool isSolidFallback = false;
     bool isPreCroppedStrip = false;
     uint32_t fallbackReason = 0;
+    bool isLightweight = false;
     RECT stripRectInMonitor{};
     UvRect stripUvInTexture{ 0.0f, 0.0f, 1.0f, 1.0f };
     UvRect monitorBackdropUv{ 0.0f, 0.0f, 1.0f, 1.0f };
@@ -100,6 +162,7 @@ struct BakedWallpaper {
     WallpaperSignature signature{};
     roundly::WallpaperAnalysis analysis{};
     uint32_t monitorKey = 0;
+    WallpaperStageTimings timings{};
 };
 
 struct CpuBakedBackdrop {
@@ -109,6 +172,7 @@ struct CpuBakedBackdrop {
     bool isSolidFallback = false;
     bool isPreCroppedStrip = false;
     uint32_t fallbackReason = 0;
+    bool lightweight = false;
     DESKTOP_WALLPAPER_POSITION position = DWPOS_FILL;
     COLORREF backgroundColor = RGB(18, 22, 30);
     std::wstring wallpaperPath;
@@ -137,6 +201,49 @@ struct CpuBakedBackdrop {
     roundly::WallpaperAnalysis analysis{};
     WallpaperSignature signature{};
     uint32_t monitorKey = 0;
+    WallpaperStageTimings timings{};
+};
+
+// Per-monitor serialized CPU preparation queue: one active decode and only the latest pending request
+// per monitor key; pending requests for other monitors are preserved. Thread-safe.
+class WallpaperPrepQueue {
+public:
+    void Request(const WallpaperJobSnapshot& job);
+    bool PopNext(WallpaperJobSnapshot& outJob);
+    bool Complete(const WallpaperJobSnapshot& job, HRESULT hr, CpuBakedBackdrop&& cpu);
+    bool TakeReady(uint32_t monitorKey, WallpaperJobSnapshot& outJob, HRESULT& outHr, CpuBakedBackdrop& outCpu);
+    void CancelActive();
+    void CancelAll();
+    void CancelMonitor(uint32_t monitorKey);
+    void InvalidateTopology(uint64_t newTopologyEpoch);
+    const std::atomic<bool>* ActiveCancelFlag() const noexcept { return &m_activeCancel; }
+    bool HasActive() const;
+    bool HasPending() const;
+    size_t ReadyCount() const;
+    std::vector<uint32_t> PendingKeys() const;
+    uint64_t CurrentTopologyEpoch() const;
+private:
+    mutable std::mutex m_mutex;
+    uint64_t m_nextSeq = 0;
+    uint64_t m_topologyEpoch = 0;
+    bool m_hasActive = false;
+    bool m_activeAccepted = false;
+    WallpaperJobSnapshot m_active{};
+    std::atomic<bool> m_activeCancel{ false };
+    std::map<uint32_t, WallpaperJobSnapshot> m_pending;
+    struct ReadyEntry {
+        WallpaperJobSnapshot job{};
+        HRESULT hr = S_OK;
+        CpuBakedBackdrop cpu{};
+    };
+    std::map<uint32_t, ReadyEntry> m_ready;
+};
+
+struct MonitorTopologyReconcileResult {
+    std::vector<uint32_t> staleKeys;
+    std::vector<uint32_t> activeKeys;
+    bool primaryReassigned = false;
+    uint32_t primaryKey = 0;
 };
 
 class WallpaperBaker {
@@ -252,6 +359,7 @@ public:
         uint32_t blurMarginPx = 48u) noexcept;
 
     // CPU-side wallpaper decoding/analysis/blurring helpers (safe for background threads).
+    // lightweight=true decodes only the downscaled overview for analysis + Mica (skips sharp strip and mip pyramid).
     static HRESULT DecodeStripFromImageFileCpu(
         const std::wstring& filePath,
         DESKTOP_WALLPAPER_POSITION pos,
@@ -262,7 +370,75 @@ public:
         uint32_t taskbarHeightPx,
         uint32_t blurMarginPx,
         CpuBakedBackdrop& outCpu,
-        const std::atomic<bool>* cancelFlag = nullptr);
+        const std::atomic<bool>* cancelFlag = nullptr,
+        bool lightweight = false,
+        uint32_t artificialDelayMs = 0);
+
+    // Bounded scratch budget for wallpaper CPU preparation (derived from v1.2 memory targets).
+    static constexpr uint64_t kScratchBudgetBytes = 64ull * 1024ull * 1024ull;
+    static uint64_t EstimateDecodeScratchBytes(
+        uint32_t srcW,
+        uint32_t srcH,
+        uint32_t roiW,
+        uint32_t roiH,
+        uint32_t overviewW,
+        uint32_t overviewH,
+        uint32_t stripW,
+        uint32_t stripH,
+        uint32_t micaW,
+        uint32_t micaH) noexcept;
+    static HRESULT ValidateScratchBudget(uint64_t bytes) noexcept;
+
+    // Test-only fault injection for WIC scaler fallback coverage (reset after test).
+    static void SetForceWicScalerFailureForTests(bool force) noexcept;
+    static bool IsForceWicScalerFailureForTests() noexcept;
+
+    // Reconciles active pipeline keys against enumerated display keys.
+    static MonitorTopologyReconcileResult ReconcileMonitorTopology(
+        const std::vector<uint32_t>& pipelineKeys,
+        const std::vector<uint32_t>& enumeratedKeys,
+        uint32_t currentPrimaryKey);
+
+    // Resolves current desktop wallpaper source metadata for a monitor rect without decoding pixels.
+    static bool ResolveWallpaperSourceForRect(
+        const RECT& targetMonRect,
+        std::wstring& outPath,
+        DESKTOP_WALLPAPER_POSITION& outPos,
+        COLORREF& outBgColor,
+        RECT& outResolvedRect);
+
+    // Smoothstep crossfade alpha in [0,1] for elapsed milliseconds over durationMs.
+    static float ComputeCrossfadeAlpha(uint64_t elapsedMs, uint64_t durationMs) noexcept;
+
+    // Crossfade progress clock anchored at the moment both textures are ready on a display.
+    struct CrossfadeTiming {
+        bool active = false;
+        uint64_t startTickMs = 0;
+        static CrossfadeTiming StartAt(uint64_t readyTickMs) noexcept { return { true, readyTickMs }; }
+        float AlphaAt(uint64_t nowTickMs, uint64_t durationMs) const noexcept;
+        bool FinishedAt(uint64_t nowTickMs, uint64_t durationMs) const noexcept;
+    };
+
+    // Decides whether idle T0/T1 pipelines should release GPU backdrop resources.
+    static bool ShouldReleaseIdleGpu(bool allPipelinesLightTier, bool hasActiveCrossfade, bool hasPendingPrep, uint64_t idleMs, uint64_t thresholdMs) noexcept;
+
+    // True when a backdrop is a degraded synthetic/solid fallback that must not replace a healthy image.
+    static bool IsDegradedBackdrop(const BakedWallpaper& wp) noexcept;
+    static bool ShouldReplaceBackdrop(const BakedWallpaper& previous, const BakedWallpaper& candidate) noexcept;
+
+    // Resolves initial taskbar edge for a new pipeline: known live AppBar edge wins for non-explicit surface requests.
+    static TaskbarEdge ResolveInitialTaskbarEdge(
+        bool explicitLayout,
+        bool appBarQuerySucceeded,
+        TaskbarEdge appBarEdge,
+        TaskbarEdge requestedEdge) noexcept;
+
+    // Resolves current primary monitor key honoring explicit startup selection while it stays enumerated.
+    static uint32_t ResolvePrimaryMonitorKey(
+        uint32_t currentPrimaryKey,
+        uint32_t actualPrimaryKey,
+        const std::vector<uint32_t>& enumeratedKeys,
+        bool explicitSelection) noexcept;
 
     static HRESULT DecodePreviewFromImageFileCpu(
         const std::wstring& filePath,
@@ -327,6 +503,26 @@ public:
         uint32_t monW,
         uint32_t monH,
         BakedWallpaper& outBaked);
+};
+
+// Joinable stop-aware worker thread: Stop() guarantees the task finished before owner cleanup.
+class StoppableThread {
+public:
+    StoppableThread() = default;
+    ~StoppableThread() { Stop(); }
+    StoppableThread(const StoppableThread&) = delete;
+    StoppableThread& operator=(const StoppableThread&) = delete;
+
+    bool Start(std::function<void()> task);
+    void RequestStop() noexcept;
+    void Join() noexcept;
+    void Stop() noexcept;
+    bool Joinable() const noexcept { return m_thread.joinable(); }
+    bool StopRequested() const noexcept { return m_stopRequested.load(std::memory_order_acquire); }
+
+private:
+    std::thread m_thread;
+    std::atomic<bool> m_stopRequested{ false };
 };
 
 } // namespace roundly::render
