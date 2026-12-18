@@ -226,11 +226,20 @@ public sealed class RoundlyConfigDto
             BaseMaterial = BaseMaterial.ToNative(),
             BaseLayout = BaseLayout.ToNative()
         };
-        int count = Math.Min(States.Count, RoundlyProtocol.DynamicStateCount);
-        for (int i = 0; i < count; i++)
+        StateRuleOverride[] defaults = PresetCatalog.MakeDefaultStates(in cfg.BaseMaterial, in cfg.BaseLayout);
+        int count = States == null ? 0 : Math.Min(States.Count, RoundlyProtocol.DynamicStateCount);
+        for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
         {
-            var st = States[i].ToNative();
-            cfg.SetState((DynamicStateId)i, in st);
+            if (i < count && States![i] != null)
+            {
+                var st = States[i].ToNative();
+                cfg.SetState((DynamicStateId)i, in st);
+            }
+            else
+            {
+                StateRuleOverride st = defaults[i];
+                cfg.SetState((DynamicStateId)i, in st);
+            }
         }
         return cfg;
     }
@@ -240,6 +249,88 @@ public sealed class RoundlyConfigDto
 [JsonSerializable(typeof(RoundlyConfigDto))]
 internal sealed partial class RoundlyJsonContext : JsonSerializerContext
 {
+}
+
+public static class RoundlyConfigValidator
+{
+    private static bool InRange(float v, float lo, float hi)
+        => float.IsFinite(v) && v >= lo && v <= hi;
+
+    private static bool IsValidMaterial(in GlassMaterialParams m)
+    {
+        if (m.Material > (uint)MaterialKind.Aero7) return false;
+        if (m.PreferredTier > (uint)RenderTier.T3_LiveExact) return false;
+        return InRange(m.Refraction, 0f, 64f) &&
+               InRange(m.EdgeWidth, 0f, 128f) &&
+               InRange(m.Dispersion, 0f, 64f) &&
+               InRange(m.Blur, 0f, 128f) &&
+               InRange(m.Saturation, 0f, 8f) &&
+               InRange(m.SmoothK, 0f, 64f) &&
+               InRange(m.TintR, 0f, 1f) &&
+               InRange(m.TintG, 0f, 1f) &&
+               InRange(m.TintB, 0f, 1f) &&
+               InRange(m.TintOpacity, 0f, 1f) &&
+               InRange(m.RimDarkening, 0f, 1f) &&
+               InRange(m.SpecularIntensity, 0f, 4f) &&
+               InRange(m.SpecularSharpness, 0f, 256f) &&
+               InRange(m.Fresnel, 0f, 8f) &&
+               InRange(m.LightDirX, -1f, 1f) &&
+               InRange(m.LightDirY, -1f, 1f);
+    }
+
+    private static bool IsValidElement(in ElementStyleParams e)
+        => e.Shape <= (uint)ElementShapeKind.Capsule &&
+           InRange(e.CornerRadius, 0f, 2048f) &&
+           InRange(e.SquircleExp, 0f, 16f) &&
+           InRange(e.Padding, 0f, 128f) &&
+           InRange(e.Margin, 0f, 128f) &&
+           e.ShowOwnBackdrop <= 1u;
+
+    private static bool IsValidLayout(in LayoutGeometryParams l)
+        => l.Mode <= (uint)LayoutMode.IndividualElements &&
+           l.SizeMode <= (uint)TaskbarSizeMode.Custom &&
+           InRange(l.CustomThicknessPx, 0f, 512f) &&
+           InRange(l.OuterMarginEdge, 0f, 256f) &&
+           InRange(l.OuterMarginEnds, 0f, 512f) &&
+           InRange(l.IslandGap, 0f, 256f) &&
+           InRange(l.CapsuleCornerRadius, 0f, 2048f) &&
+           InRange(l.SquircleExp, 0f, 16f) &&
+           l.ClickThroughBetweenIslands <= 1u &&
+           l.ClickThroughBetweenIcons <= 1u &&
+           l.FittsEdgeExtend <= 1u &&
+           l.StyleTrayOverflow <= 1u &&
+           IsValidElement(in l.StartButton) &&
+           IsValidElement(in l.AppButtons) &&
+           IsValidElement(in l.TrayArea) &&
+           IsValidElement(in l.NotificationArea);
+
+    public static bool IsValid(in RoundlyConfigSnapshot cfg)
+    {
+        if (cfg.ProtocolVersion != RoundlyProtocol.ProtocolVersion) return false;
+        if (cfg.Enabled > 1u) return false;
+        uint schema = PresetCodec.GetSchema(cfg.ActivePresetIndex);
+        if (schema <= PresetCodec.PresetSchemaV4)
+        {
+            DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
+            if (!decoded.Valid) return false;
+            if (schema == PresetCodec.PresetSchemaLegacy && cfg.ActivePresetIndex > 7u) return false;
+            if ((schema == PresetCodec.PresetSchemaV1 || schema == PresetCodec.PresetSchemaV2) &&
+                (cfg.ActivePresetIndex & PresetCodec.PresetThemeIdMask) == PresetCodec.ReservedRemovedAeroThemeId)
+            {
+                return false;
+            }
+        }
+        if (!IsValidMaterial(in cfg.BaseMaterial)) return false;
+        if (!IsValidLayout(in cfg.BaseLayout)) return false;
+        for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
+        {
+            StateRuleOverride st = cfg.GetState((DynamicStateId)i);
+            if (st.Enabled > 1u) return false;
+            if (!IsValidMaterial(in st.Material)) return false;
+            if (!IsValidLayout(in st.Layout)) return false;
+        }
+        return true;
+    }
 }
 
 public static class LocalConfigCache
@@ -263,32 +354,47 @@ public static class LocalConfigCache
 
     public static RoundlyConfigSnapshot? TryLoad(string mainConfigPath, string cachePath)
     {
-        foreach (string path in new[] { mainConfigPath, cachePath })
+        RoundlyConfigSnapshot? mainCfg = TryLoadFile(mainConfigPath);
+        RoundlyConfigSnapshot? cacheCfg = TryLoadFile(cachePath);
+        if (mainCfg.HasValue && cacheCfg.HasValue)
         {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                {
-                    continue;
-                }
-                string json = File.ReadAllText(path);
-                var dto = JsonSerializer.Deserialize(json, RoundlyJsonContext.Default.RoundlyConfigDto);
-                if (dto != null)
-                {
-                    RoundlyConfigSnapshot cfg = dto.ToNative();
-                    if (PresetCodec.GetSchema(cfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
-                    {
-                        PresetCatalog.MigrateConfigSnapshot(ref cfg);
-                    }
-                    return cfg;
-                }
-            }
-            catch
-            {
-                // Fall back to secondary cache or material defaults
-            }
+            // K03: prefer the newer unconfirmed UI edit over a stale main config.
+            return cacheCfg.Value.Revision > mainCfg.Value.Revision ? cacheCfg : mainCfg;
         }
-        return null;
+        return mainCfg ?? cacheCfg;
+    }
+
+    private static RoundlyConfigSnapshot? TryLoadFile(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                return null;
+            }
+            string json = File.ReadAllText(path);
+            var dto = JsonSerializer.Deserialize(json, RoundlyJsonContext.Default.RoundlyConfigDto);
+            if (dto == null)
+            {
+                return null;
+            }
+            RoundlyConfigSnapshot cfg = dto.ToNative();
+            if (PresetCodec.GetSchema(cfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
+            {
+                PresetCatalog.MigrateConfigSnapshot(ref cfg);
+            }
+            cfg.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+            if (!RoundlyConfigValidator.IsValid(in cfg))
+            {
+                return null;
+            }
+            return cfg;
+        }
+        catch
+        {
+            // Fall back to secondary cache or material defaults
+            return null;
+        }
     }
 
     public static void TrySave(in RoundlyConfigSnapshot cfg, bool syncMainConfig = false)
@@ -300,6 +406,10 @@ public static class LocalConfigCache
         {
             uint targetSchema = PresetCodec.GetSchema(cfg.ActivePresetIndex);
             if (targetSchema > PresetCodec.PresetSchemaV4)
+            {
+                return;
+            }
+            if (!RoundlyConfigValidator.IsValid(in cfg))
             {
                 return;
             }

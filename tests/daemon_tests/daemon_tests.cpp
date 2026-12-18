@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -2147,6 +2148,200 @@ void test_wave3b1_dirty_refresh_and_prep_retry() {
     CHECK(prepTracker.pending_count() == 0u);
 }
 
+void test_fix1_config_safety() {
+    std::printf("[TEST] FIX-1 config safety (K01/K05/K06/K08)...\n");
+
+    auto read_bytes = [](const fs::path& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    auto write_bytes = [](const fs::path& p, const std::string& s) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+
+    // K01: corrupt JSON and foreign protocolVersion are Errors (never Missing), file stays byte-exact.
+    {
+        ScopedTempDir dir(L"fix1_k01");
+        const fs::path cfgPath = dir.path / L"config.json";
+
+        const std::string corrupt = "{ broken json !!!";
+        write_bytes(cfgPath, corrupt);
+        ConfigStore store(cfgPath.wstring());
+        RoundlyConfigSnapshot loaded{};
+        CHECK(store.load_status(loaded) == ConfigLoadStatus::Error);
+        CHECK(!store.load(loaded));
+        CHECK(read_bytes(cfgPath) == corrupt);
+        CHECK(!fs::exists(cfgPath.wstring() + L".bak-pre-schema4"));
+
+        RoundlyConfigSnapshot valid = make_default_config();
+        valid.revision = 12;
+        std::string validJson = serialize_config_to_json(valid);
+        const std::string protoMarker = "\"protocolVersion\": 1";
+        const size_t protoPos = validJson.find(protoMarker);
+        CHECK(protoPos != std::string::npos);
+        std::string foreignJson = validJson;
+        foreignJson.replace(protoPos, protoMarker.size(), "\"protocolVersion\": 99");
+        write_bytes(cfgPath, foreignJson);
+        CHECK(store.load_status(loaded) == ConfigLoadStatus::Error);
+        CHECK(read_bytes(cfgPath) == foreignJson);
+
+        // Missing file stays Missing and does not create anything.
+        const fs::path missingPath = dir.path / L"nested_missing" / L"config.json";
+        ConfigStore missingStore(missingPath.wstring());
+        CHECK(missingStore.load_status(loaded) == ConfigLoadStatus::Missing);
+        CHECK(!fs::exists(missingPath));
+
+        // K01: v3->v4 backup failure (permanent and transient) leaves original intact; retry migrates.
+        RoundlyConfigSnapshot v3Disk = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 50u);
+        v3Disk.baseMaterial = detail::make_v3_liquid_glass_material(50u);
+        v3Disk.activePresetIndex = 0x03003200u;
+        const std::string origRaw = serialize_config_to_json(v3Disk);
+        write_bytes(cfgPath, origRaw);
+        const fs::path bakPath = cfgPath.wstring() + L".bak-pre-schema4";
+        fs::create_directories(bakPath); // forces backup write failure
+        CHECK(store.load_status(loaded) == ConfigLoadStatus::Error);
+        CHECK(read_bytes(cfgPath) == origRaw);
+        CHECK(store.load_status(loaded) == ConfigLoadStatus::Error);
+        CHECK(read_bytes(cfgPath) == origRaw);
+        // Transient: remove obstruction; next load succeeds with exact backup.
+        fs::remove(bakPath);
+        CHECK(store.load_status(loaded) == ConfigLoadStatus::Migrated);
+        CHECK(preset_schema(loaded.activePresetIndex) == kPresetSchemaV4);
+        CHECK(read_bytes(bakPath) == origRaw);
+        CHECK(read_bytes(cfgPath) != origRaw);
+    }
+
+    // K05: partial states arrays (0, 1, 6, 7) are filled identically with canonical defaults.
+    {
+        RoundlyConfigSnapshot def = make_default_config();
+        def.revision = 7;
+        const std::string fullJson = serialize_config_to_json(def);
+        const std::string arrKey = "\"states\": [";
+        const size_t keyPos = fullJson.find(arrKey);
+        CHECK(keyPos != std::string::npos);
+        const size_t arrOpen = fullJson.find('[', keyPos);
+        const size_t arrClose = fullJson.find(']', arrOpen);
+        CHECK(arrOpen != std::string::npos && arrClose != std::string::npos);
+
+        std::vector<std::string> objs;
+        size_t p = arrOpen + 1;
+        while (p < arrClose) {
+            while (p < arrClose && (fullJson[p] == ' ' || fullJson[p] == '\n' || fullJson[p] == '\r' || fullJson[p] == '\t' || fullJson[p] == ',')) ++p;
+            if (p >= arrClose || fullJson[p] != '{') break;
+            const size_t start = p;
+            int depth = 0;
+            for (; p < arrClose; ++p) {
+                if (fullJson[p] == '{') ++depth;
+                else if (fullJson[p] == '}') {
+                    --depth;
+                    if (depth == 0) { ++p; break; }
+                }
+            }
+            objs.push_back(fullJson.substr(start, p - start));
+        }
+        CHECK(objs.size() == 7u);
+
+        for (size_t count : { size_t(0), size_t(1), size_t(6), size_t(7) }) {
+            std::string replacement = "[\n";
+            for (size_t i = 0; i < count; ++i) {
+                replacement += "    " + objs[i] + (i + 1 < count ? ",\n" : "\n");
+            }
+            replacement += "  ]";
+            std::string json = fullJson.substr(0, arrOpen) + replacement + fullJson.substr(arrClose + 1);
+            RoundlyConfigSnapshot parsed{};
+            CHECK(deserialize_config_from_json(json, parsed));
+            CHECK(detail::config_exact_eq(parsed, def));
+            const auto defaults = make_default_states(def.baseMaterial, def.baseLayout);
+            for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+                CHECK(parsed.states[i].enabled == defaults[i].enabled);
+                CHECK(materials_equal(parsed.states[i].material, defaults[i].material));
+                CHECK(layouts_equal(parsed.states[i].layout, defaults[i].layout));
+            }
+        }
+    }
+
+    // K06: strict parsing/validation rejects missing fields, extremes, NaN, unknown enums without changing file/revision.
+    {
+        ScopedTempDir dir(L"fix1_k06");
+        const fs::path cfgPath = dir.path / L"config.json";
+        ConfigStore store(cfgPath.wstring());
+        RoundlyConfigSnapshot def = make_default_config();
+        CHECK(store.save(def));
+        const std::string baseline = read_bytes(cfgPath);
+
+        // Missing field in JSON
+        std::string missingField = serialize_config_to_json(def);
+        const size_t aeroKeyPos = missingField.find("\"aeroReflections\"");
+        CHECK(aeroKeyPos != std::string::npos);
+        const size_t aeroLineStart = missingField.rfind('\n', aeroKeyPos) + 1;
+        const size_t aeroLineEnd = missingField.find('\n', aeroKeyPos);
+        CHECK(aeroLineEnd != std::string::npos);
+        missingField.erase(aeroLineStart, aeroLineEnd - aeroLineStart + 1);
+        RoundlyConfigSnapshot parsed{};
+        CHECK(!deserialize_config_from_json(missingField, parsed));
+
+        // Huge/out-of-range number in JSON
+        std::string hugeJson = serialize_config_to_json(def);
+        const std::string revMarker = "\"revision\": 1";
+        const size_t revPos = hugeJson.find(revMarker);
+        CHECK(revPos != std::string::npos);
+        hugeJson.replace(revPos, revMarker.size(), "\"revision\": 1e30");
+        CHECK(!deserialize_config_from_json(hugeJson, parsed));
+
+        // Unknown enum / NaN / extreme finite values rejected by validator and save leaves file intact.
+        RoundlyConfigSnapshot bad = def;
+        bad.baseLayout.mode = 99u;
+        const char* reason = nullptr;
+        CHECK(!validate_config_snapshot(bad, &reason));
+        CHECK(!store.save(bad));
+        CHECK(read_bytes(cfgPath) == baseline);
+
+        bad = def;
+        bad.baseMaterial.blur = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!validate_config_snapshot(bad));
+        CHECK(!store.save(bad));
+        CHECK(read_bytes(cfgPath) == baseline);
+
+        bad = def;
+        bad.baseMaterial.refraction = 1.0e6f;
+        CHECK(!validate_config_snapshot(bad));
+        CHECK(!store.save(bad));
+        CHECK(read_bytes(cfgPath) == baseline);
+
+        bad = def;
+        bad.states[static_cast<size_t>(DynamicStateId::StartOpen)].enabled = 2u;
+        CHECK(!validate_config_snapshot(bad));
+    }
+
+    // K08: tray/base changes inherit per-parameter (Max tier, Battery thickness/Fitts preserved; inherited fields follow base).
+    {
+        RoundlyConfigSnapshot cfg = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 35u);
+        const size_t maxIdx = static_cast<size_t>(DynamicStateId::MaximizedWindow);
+        const size_t batIdx = static_cast<size_t>(DynamicStateId::BatterySaver);
+
+        // User customizations in state rules.
+        cfg.states[maxIdx].material.preferredTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+        cfg.states[maxIdx].layout.fittsEdgeExtend = 0u;
+        cfg.states[batIdx].layout.customThicknessPx = 61.0f;
+        cfg.states[batIdx].layout.clickThroughBetweenIcons = 1u;
+
+        apply_material_selection(cfg, MaterialId::Mica, 0u);
+        CHECK(cfg.states[maxIdx].material.material == static_cast<uint32_t>(MaterialKind::MicaEmulated));
+        CHECK(cfg.states[maxIdx].material.preferredTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+        CHECK(cfg.states[maxIdx].layout.fittsEdgeExtend == 0u);
+
+        apply_layout_selection(cfg, LayoutMode::Docked);
+        CHECK(cfg.baseLayout.mode == static_cast<uint32_t>(LayoutMode::Docked));
+        CHECK(cfg.states[maxIdx].layout.mode == static_cast<uint32_t>(LayoutMode::Docked));
+        CHECK(cfg.states[maxIdx].layout.fittsEdgeExtend == 0u);
+        CHECK(approx_eq(cfg.states[batIdx].layout.customThicknessPx, 61.0f));
+        CHECK(cfg.states[batIdx].layout.clickThroughBetweenIcons == 1u);
+        CHECK(cfg.states[batIdx].layout.mode == static_cast<uint32_t>(LayoutMode::Docked));
+        CHECK(cfg.states[batIdx].material.material == static_cast<uint32_t>(MaterialKind::Clear));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2165,6 +2360,7 @@ int main() {
     test_wave1a_analysis_retry_and_cancellation();
     test_wave3b0_surface_transfer_and_retry();
     test_wave3b1_dirty_refresh_and_prep_retry();
+    test_fix1_config_safety();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -1355,6 +1355,300 @@ internal static partial class Program
         Check(!string.IsNullOrEmpty(resolvedIcon) && File.Exists(resolvedIcon), "RoundlyBrandAssets.TryResolveIconPath() failed");
     }
 
+    private static void TestFix1StateRuleInheritance()
+    {
+        Console.WriteLine("[TEST] FIX-1 K02/K08 state rule per-parameter inheritance...");
+
+        RoundlyConfigSnapshot cfg = PresetCatalog.MakeDefaultConfig();
+        StateRuleOverride max = cfg.GetState(DynamicStateId.MaximizedWindow);
+        max.Enabled = 1u;
+        max.Material.PreferredTier = (uint)RenderTier.T1_CompositionLive;
+        max.Layout.FittsEdgeExtend = 0u;
+        cfg.SetState(DynamicStateId.MaximizedWindow, in max);
+
+        StateRuleOverride bat = cfg.GetState(DynamicStateId.BatterySaver);
+        bat.Layout.CustomThicknessPx = 61.0f;
+        bat.Layout.ClickThroughBetweenIcons = 1u;
+        cfg.SetState(DynamicStateId.BatterySaver, in bat);
+
+        RoundlyConfigSnapshot afterMat = AppStateService.ApplyMaterialSelection(in cfg, MaterialId.Mica);
+        StateRuleOverride maxAfterMat = afterMat.GetState(DynamicStateId.MaximizedWindow);
+        StateRuleOverride batAfterMat = afterMat.GetState(DynamicStateId.BatterySaver);
+        Check(maxAfterMat.Material.Material == (uint)MaterialKind.MicaEmulated,
+            "Max rule inherited material should follow base material change");
+        Check(maxAfterMat.Material.PreferredTier == (uint)RenderTier.T1_CompositionLive,
+            "Max rule custom tier must survive material change");
+        Check(maxAfterMat.Layout.FittsEdgeExtend == 0u, "Max rule custom Fitts must survive material change");
+        Check(maxAfterMat.Enabled == 1u, "Max rule enabled flag must survive material change");
+        Check(batAfterMat.Layout.CustomThicknessPx == 61.0f, "Battery custom thickness must survive material change");
+        Check(batAfterMat.Material.Material == (uint)MaterialKind.Clear, "Battery material remains Clear T0");
+
+        RoundlyConfigSnapshot afterLay = AppStateService.ApplyLayoutSelection(in afterMat, LayoutMode.Docked);
+        StateRuleOverride maxAfterLay = afterLay.GetState(DynamicStateId.MaximizedWindow);
+        StateRuleOverride batAfterLay = afterLay.GetState(DynamicStateId.BatterySaver);
+        Check(afterLay.BaseLayout.Mode == (uint)LayoutMode.Docked, "Base layout mode must change to Docked");
+        Check(batAfterLay.Layout.Mode == (uint)LayoutMode.Docked, "Battery inherited layout mode must follow base");
+        Check(batAfterLay.Layout.CustomThicknessPx == 61.0f, "Battery custom thickness must survive layout change");
+        Check(batAfterLay.Layout.ClickThroughBetweenIcons == 1u, "Battery custom click-through must survive layout change");
+        Check(maxAfterLay.Layout.FittsEdgeExtend == 0u, "Max custom Fitts must survive layout change");
+        Check(maxAfterLay.Layout.Mode == (uint)LayoutMode.Docked, "Max rule stays Docked");
+    }
+
+    private static void TestFix1PartialStatesAndValidation()
+    {
+        Console.WriteLine("[TEST] FIX-1 K05/K06 partial states defaults, validator, and newer cache selection...");
+
+        RoundlyConfigSnapshot def = PresetCatalog.MakeDefaultConfig();
+        def.Revision = 7;
+        StateRuleOverride[] defaults = PresetCatalog.MakeDefaultStates(in def.BaseMaterial, in def.BaseLayout);
+
+        foreach (int count in new[] { 0, 1, 6, 7 })
+        {
+            RoundlyConfigDto dto = RoundlyConfigDto.FromNative(in def);
+            dto.States = dto.States.Take(count).ToList();
+            string json = JsonSerializer.Serialize(dto, TestJsonContext.Default.RoundlyConfigDto);
+            RoundlyConfigDto? decoded = JsonSerializer.Deserialize(json, TestJsonContext.Default.RoundlyConfigDto);
+            Check(decoded != null, $"Partial states {count}: JSON did not deserialize");
+            RoundlyConfigSnapshot cfg = decoded!.ToNative();
+            for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
+            {
+                StateRuleOverride st = cfg.GetState((DynamicStateId)i);
+                Check(st.Enabled == defaults[i].Enabled, $"Partial states {count}: state {i} enabled default mismatch");
+                Check(AppStateService.AreStateRulesEqual(in st, in defaults[i]),
+                    $"Partial states {count}: state {i} must match canonical defaults");
+            }
+        }
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"roundly_fix1_validate_{Environment.ProcessId}");
+        if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            string mainPath = Path.Combine(tempRoot, "config.json");
+            string cachePath = Path.Combine(tempRoot, "settings_ui_cache.json");
+
+            RoundlyConfigSnapshot mainOld = PresetCatalog.MakeDefaultConfig();
+            mainOld.Revision = 10;
+            RoundlyConfigSnapshot cacheNew = PresetCatalog.MakeDefaultConfig();
+            cacheNew.Revision = 11;
+            cacheNew.Enabled = 0u;
+            RoundlyConfigSnapshot copyMain = mainOld;
+            RoundlyConfigSnapshot copyCache = cacheNew;
+            LocalConfigCache.TrySave(in copyMain, cachePath: Path.Combine(tempRoot, "main_only.json"), mainConfigPath: null);
+            File.WriteAllText(mainPath, File.ReadAllText(Path.Combine(tempRoot, "main_only.json")));
+            LocalConfigCache.TrySave(in copyCache, cachePath, mainConfigPath: null);
+
+            RoundlyConfigSnapshot? loaded = LocalConfigCache.TryLoad(mainPath, cachePath);
+            Check(loaded.HasValue && loaded.Value.Revision == 11 && loaded.Value.Enabled == 0u,
+                "K03: TryLoad must choose newer settings_ui_cache.json over older main config");
+
+            string before = File.ReadAllText(cachePath);
+            RoundlyConfigSnapshot bad = cacheNew;
+            bad.BaseMaterial.Blur = float.NaN;
+            RoundlyConfigSnapshot badCopy = bad;
+            LocalConfigCache.TrySave(in badCopy, cachePath, mainPath);
+            Check(File.ReadAllText(cachePath) == before, "K06: invalid NaN config must not overwrite cache");
+
+            bad = cacheNew;
+            bad.BaseLayout.Mode = 99u;
+            badCopy = bad;
+            LocalConfigCache.TrySave(in badCopy, cachePath, mainPath);
+            Check(File.ReadAllText(cachePath) == before, "K06: unknown enum must not overwrite cache");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    private static AppStateTransport MakeFix1Transport(
+        Func<RoundlyConfigSnapshot> getConfig,
+        Func<RoundlyConfigSnapshot, CancellationToken, Task<IpcResult>> setConfig,
+        Func<CancellationToken, Task<IpcResult>>? ping = null)
+    {
+        return new AppStateTransport
+        {
+            GetConfig = _ => Task.FromResult(new IpcResult<RoundlyConfigSnapshot>(true, false, getConfig(), "ok")),
+            SetConfig = setConfig,
+            GetStatus = _ => Task.FromResult(new IpcResult<RoundlyStatusSnapshot>(true, false, new RoundlyStatusSnapshot
+            {
+                ProtocolVersion = RoundlyProtocol.ProtocolVersion,
+                AppliedRevision = getConfig().Revision
+            }, "ok")),
+            GetMonitorAppearance = (_, _) => Task.FromResult(new IpcResult<RoundlyMonitorAppearancePayload>(false, false, default, "none")),
+            ResetTaskbar = _ => Task.FromResult(new IpcResult(true, false, "ok")),
+            ExitSafeMode = _ => Task.FromResult(new IpcResult(true, false, "ok")),
+            Ping = ping ?? new Func<CancellationToken, Task<IpcResult>>(_ => Task.FromResult(new IpcResult(true, false, "ok"))),
+            IsConnected = () => true
+        };
+    }
+
+    private static AppStateStorage MakeFix1Storage(string mainPath, string cachePath)
+    {
+        return new AppStateStorage
+        {
+            Load = () => LocalConfigCache.TryLoad(mainPath, cachePath),
+            Save = (cfg, syncMain) =>
+            {
+                RoundlyConfigSnapshot copy = cfg;
+                LocalConfigCache.TrySave(in copy, cachePath, syncMain ? mainPath : null);
+            }
+        };
+    }
+
+    private static bool WaitFor(Func<bool> predicate, int timeoutMs = 2500)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (predicate()) return true;
+            Thread.Sleep(10);
+        }
+        return predicate();
+    }
+
+    private static void TestFix1AppStatePersistence()
+    {
+        Console.WriteLine("[TEST] FIX-1 K03/K04/K10 persistence, flush and confirmation state...");
+        TestFix1AppStatePersistenceCoreAsync().GetAwaiter().GetResult();
+    }
+
+    private static async Task TestFix1AppStatePersistenceCoreAsync()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"roundly_fix1_state_{Environment.ProcessId}");
+        if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            string mainPath = Path.Combine(tempRoot, "config.json");
+            string cachePath = Path.Combine(tempRoot, "settings_ui_cache.json");
+
+            RoundlyConfigSnapshot daemonCfg = PresetCatalog.MakeDefaultConfig();
+            daemonCfg.Revision = 10;
+            RoundlyConfigSnapshot daemonCopy = daemonCfg;
+            LocalConfigCache.TrySave(in daemonCopy, cachePath: mainPath, mainConfigPath: null);
+            LocalConfigCache.TrySave(in daemonCopy, cachePath, mainConfigPath: null);
+
+            // K03: failed online SetConfig leaves edit in cache, restart loads newer cache and retries push.
+            var failTransport = MakeFix1Transport(
+                () => daemonCfg,
+                (cfg, _) => Task.FromResult(new IpcResult(false, false, "save failed")));
+            var storage = MakeFix1Storage(mainPath, cachePath);
+            using (var svc = new AppStateService(failTransport, storage))
+            {
+                await svc.RefreshFromDaemonAsync();
+                svc.UpdateConfig(c => { c.Enabled = 0u; return c; }, debouncePush: false);
+                await svc.FlushPendingSaveAsync();
+                Check(svc.HasUnconfirmedChanges, "K03: failed online push must remain unconfirmed");
+                Check(!string.IsNullOrEmpty(svc.LastActionFeedback), "K10: failure must expose feedback");
+            }
+
+            RoundlyConfigSnapshot? restartedPushed = null;
+            var okTransport = MakeFix1Transport(
+                () => daemonCfg,
+                (cfg, _) =>
+                {
+                    restartedPushed = cfg;
+                    return Task.FromResult(new IpcResult(true, false, "ok"));
+                });
+            using (var svc2 = new AppStateService(okTransport, storage))
+            {
+                Check(svc2.GetConfig().Revision == 11u && svc2.GetConfig().Enabled == 0u,
+                    "K03: restart must load newer cache edit over stale main");
+                await svc2.RefreshFromDaemonAsync();
+                bool pushedOk = WaitFor(() => restartedPushed.HasValue && !svc2.HasUnconfirmedChanges);
+                Check(pushedOk, "K03: newer local cache edit must be pushed after restart");
+                Check(restartedPushed.HasValue && restartedPushed.Value.Revision == 11u && restartedPushed.Value.Enabled == 0u,
+                    "K03: pushed snapshot must carry unconfirmed revision");
+            }
+
+            // K03: fresher tray change from daemon is adopted and not overwritten.
+            daemonCfg.Revision = 12;
+            daemonCfg.BaseLayout.Mode = (uint)LayoutMode.Docked;
+            int setCalls = 0;
+            var trayTransport = MakeFix1Transport(
+                () => daemonCfg,
+                (_, _) => { Interlocked.Increment(ref setCalls); return Task.FromResult(new IpcResult(true, false, "ok")); });
+            using (var svc3 = new AppStateService(trayTransport, storage))
+            {
+                await svc3.RefreshFromDaemonAsync();
+                Check(svc3.GetConfig().Revision == 12u, "K03: fresher daemon tray change must be adopted");
+                Check(svc3.GetConfig().BaseLayout.Mode == (uint)LayoutMode.Docked, "K03: tray layout must be visible");
+                await Task.Delay(80);
+                Check(setCalls == 0, "K03: fresher tray change must not be overwritten by stale local push");
+            }
+
+            // K04: both immediate and debounced paths wait for delayed Ack and persist latest revision.
+            RoundlyConfigSnapshot latestDaemon = PresetCatalog.MakeDefaultConfig();
+            latestDaemon.Revision = 20;
+            foreach (bool debounce in new[] { false, true })
+            {
+                int calls = 0;
+                RoundlyConfigSnapshot captured = default;
+                uint expectedRevision = latestDaemon.Revision + 1u;
+                var delayedTransport = MakeFix1Transport(
+                    () => latestDaemon,
+                    async (cfg, _) =>
+                    {
+                        Interlocked.Increment(ref calls);
+                        await Task.Delay(150).ConfigureAwait(false);
+                        captured = cfg;
+                        latestDaemon = cfg;
+                        return new IpcResult(true, false, "ok");
+                    });
+                using var svc4 = new AppStateService(delayedTransport, storage);
+                await svc4.RefreshFromDaemonAsync();
+                svc4.UpdateConfig(c => { c.Enabled = 0u; return c; }, debouncePush: debounce);
+                await svc4.FlushPendingSaveAsync();
+                Check(calls >= 1, $"K04: flush must push (debounce={debounce})");
+                Check(captured.Revision == expectedRevision, $"K04: latest revision must reach daemon (debounce={debounce})");
+                Check(!svc4.HasUnconfirmedChanges, $"K04: flush must confirm latest revision (debounce={debounce})");
+            }
+
+            // K10: material/shape async result failure is visible through confirmation state.
+            var failMatTransport = MakeFix1Transport(
+                () => latestDaemon,
+                (_, _) => Task.FromResult(new IpcResult(false, false, "daemon rejected")));
+            using var svc5 = new AppStateService(failMatTransport, storage);
+            await svc5.RefreshFromDaemonAsync();
+            IpcResult matRes = await svc5.ApplyMaterialSelectionAsync(MaterialId.Mica);
+            Check(!matRes.Success, "K10: failing material apply returns failure");
+            Check(svc5.HasUnconfirmedChanges && !svc5.IsConfigConfirmed, "K10: confirmation state must expose unconfirmed edit");
+            Check(!string.IsNullOrEmpty(svc5.LastActionFeedback), "K10: feedback text must be set on rejection");
+
+            // U10: canonical scenario template for Reset is independent from disabling and base customizations.
+            RoundlyConfigSnapshot customBase = PresetCatalog.MakeDefaultConfig();
+            customBase.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.IndividualElements);
+            customBase.BaseLayout.CustomThicknessPx = 60.0f;
+            customBase.BaseLayout.FittsEdgeExtend = 0u;
+            customBase.BaseLayout.ClickThroughBetweenIcons = 1u;
+            customBase.BaseMaterial = PresetCatalog.MakeMaterial(MaterialId.Mica);
+            StateRuleOverride resetMax = AppStateService.MakeDefaultScenarioRule(DynamicStateId.MaximizedWindow, in customBase);
+            resetMax.Enabled = 0u;
+            Check(resetMax.Layout.Mode == (uint)LayoutMode.Docked, "U10: Max reset template keeps Docked scenario");
+            Check(resetMax.Layout.CustomThicknessPx == 60.0f && resetMax.Layout.FittsEdgeExtend == 0u &&
+                  resetMax.Layout.ClickThroughBetweenIcons == 1u, "U10: Max reset template inherits base flags/size");
+            Check(resetMax.Material.Material == (uint)MaterialKind.MicaEmulated, "U10: Max reset template uses base material");
+            StateRuleOverride resetBat = AppStateService.MakeDefaultScenarioRule(DynamicStateId.BatterySaver, in customBase);
+            resetBat.Enabled = 0u;
+            Check(resetBat.Material.Material == (uint)MaterialKind.Clear &&
+                  resetBat.Material.PreferredTier == (uint)RenderTier.T0_Static,
+                "U10: Battery reset template uses Clear T0 scenario material");
+            Check(resetBat.Layout.Mode == (uint)LayoutMode.IndividualElements &&
+                  resetBat.Layout.CustomThicknessPx == 60.0f,
+                "U10: Battery reset template uses base layout scenario");
+            // Re-enable path: scenario template already non-zero, so enabling preserves it.
+            resetBat.Enabled = 1u;
+            Check(resetBat.Material.Material == (uint)MaterialKind.Clear &&
+                  resetBat.Layout.Mode == (uint)LayoutMode.IndividualElements,
+                "U10: re-enabled Battery rule must keep scenario template");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -1371,6 +1665,9 @@ internal static partial class Program
         TestDiagnosticsExportDefaultAndOptInAndPrivacy(repoRoot);
         TestConfigSerializationRoundTrip();
         TestRenderPreviewBridgeSafeExports(repoRoot);
+        TestFix1StateRuleInheritance();
+        TestFix1PartialStatesAndValidation();
+        TestFix1AppStatePersistence();
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

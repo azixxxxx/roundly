@@ -380,9 +380,26 @@ public:
         const OsBuildVersion buildVer = roundly::daemon::parse_os_build_string(osBuild_);
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            if (!configStore_.load(config_)) {
+            const ConfigLoadStatus loadStatus = configStore_.load_status(config_);
+            if (loadStatus == ConfigLoadStatus::Missing) {
                 config_ = make_default_config();
                 configStore_.save(config_);
+            } else if (loadStatus == ConfigLoadStatus::Error) {
+                config_ = make_default_config();
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    "config.json could not be loaded (corrupt, unreadable, incompatible protocol, or migration failed); preserving original file and using in-memory defaults");
+            } else if (loadStatus == ConfigLoadStatus::Migrated) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Info,
+                    "daemon",
+                    "config.json migrated and persisted with pre-migration backup");
+            } else if (loadStatus == ConfigLoadStatus::FutureSchema) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    "config.json uses a newer schema; loaded without rewriting");
             }
             const bool loadedDb = !profilesPath.empty() && load_profiles_from_file(profilesPath, profileDb_);
             activeProfile_ = select_profile_for_build(profileDb_, buildVer.build, buildVer.ubr);
@@ -588,6 +605,9 @@ private:
                 if (preSchema <= kPresetSchemaV4) {
                     migrate_config_snapshot(normalized);
                 }
+                if (!validate_config_snapshot(normalized)) {
+                    return false;
+                }
                 if (!configStore_.save(normalized)) {
                     return false;
                 }
@@ -628,8 +648,7 @@ private:
             return snapshot;
         };
         h.onResetTaskbar = [this]() {
-            reset_taskbar();
-            return true;
+            return reset_taskbar();
         };
         h.onApplyPreset = [this](uint32_t presetIdx) {
             return apply_preset(presetIdx);
@@ -1530,13 +1549,21 @@ private:
         if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
     }
 
-    void toggle_enabled() {
+    bool toggle_enabled() {
         bool needAttach = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            config_.enabled = (config_.enabled != 0) ? 0u : 1u;
-            config_.revision += 1;
-            configStore_.save(config_);
+            RoundlyConfigSnapshot next = config_;
+            next.enabled = (next.enabled != 0) ? 0u : 1u;
+            next.revision += 1;
+            if (!configStore_.save(next)) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    "Pause toggle could not be persisted; keeping previous in-memory state");
+                return false;
+            }
+            config_ = next;
             status_.appliedRevision = config_.revision;
             needAttach = (config_.enabled != 0 && status_.tapAttached == 0 &&
                           status_.safeModeActive == 0 && status_.conflictDetected == 0);
@@ -1548,14 +1575,24 @@ private:
                 PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
             }
         }
+        return true;
     }
 
-    void reset_taskbar() {
+    bool reset_taskbar() {
+        bool saved = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            config_.enabled = 0;
-            config_.revision += 1;
-            configStore_.save(config_);
+            RoundlyConfigSnapshot next = config_;
+            next.enabled = 0;
+            next.revision += 1;
+            saved = configStore_.save(next);
+            config_ = next;
+            if (!saved) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    "Emergency taskbar reset applied in memory but could not be persisted; state is unsaved until the next successful save");
+            }
             status_.appliedRevision = config_.revision;
             status_.activeRenderTier = static_cast<uint32_t>(RenderTier::Auto);
             coordinator_.reset_all(true);
@@ -1575,6 +1612,7 @@ private:
         }
         dispatchCv_.notify_all();
         if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
+        return saved;
     }
 
     void exit_safe_mode() {

@@ -85,6 +85,7 @@ public sealed partial class AppearancePage : Page, IDisposable
     private bool _suppressUiEvents = true;
     private bool _disposed;
     private TextBlock? _labelMeasurer;
+    private TextBlock? _saveStateText;
     private ThumbnailCacheKey? _thumbnailCacheKey;
     private string _decodedCropPath = string.Empty;
     private long _decodedCropTimestampTicks;
@@ -97,9 +98,57 @@ public sealed partial class AppearancePage : Page, IDisposable
     {
         InitializeComponent();
         InitializeStaticTooltips();
+        InitializeSaveStateIndicator();
 
         Loaded += AppearancePage_Loaded;
         Unloaded += AppearancePage_Unloaded;
+    }
+
+    private void InitializeSaveStateIndicator()
+    {
+        try
+        {
+            _saveStateText = new TextBlock
+            {
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Visibility = Visibility.Collapsed
+            };
+            if (Application.Current.Resources.TryGetValue("CaptionMutedStyle", out object? styleObj) &&
+                styleObj is Style captionStyle)
+            {
+                _saveStateText.Style = captionStyle;
+            }
+            if (ControlsScrollViewer.Content is StackPanel stack)
+            {
+                int insertIndex = stack.Children.Count > 0 ? 1 : 0;
+                stack.Children.Insert(insertIndex, _saveStateText);
+            }
+        }
+        catch
+        {
+            _saveStateText = null;
+        }
+    }
+
+    private void UpdateSaveStateIndicator()
+    {
+        if (_saveStateText == null)
+        {
+            return;
+        }
+        AppStateService svc = AppStateService.Current;
+        string text = svc.LastActionFeedback;
+        if (svc.HasConfigSyncConflict && string.IsNullOrEmpty(text))
+        {
+            text = StringsService.Get("AppState_Offline");
+        }
+        else if (svc.HasUnconfirmedChanges && string.IsNullOrEmpty(text))
+        {
+            text = StringsService.Get("AppState_Offline");
+        }
+        _saveStateText.Text = text;
+        _saveStateText.Visibility = string.IsNullOrWhiteSpace(text) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void InitializeStaticTooltips()
@@ -119,6 +168,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.ConfigChanged += OnConfigChanged;
             AppStateService.Current.StatusChanged += OnStatusChanged;
             AppStateService.Current.AppearanceChanged += OnAppearanceChanged;
+            AppStateService.Current.SaveStateChanged += OnSaveStateChanged;
             ActualThemeChanged += AppearancePage_ActualThemeChanged;
             _eventsAttached = true;
         }
@@ -131,6 +181,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         ApplyResponsiveLayout(WorkbenchRootGrid.ActualWidth);
         UpdateMaterialCardsGridColumns();
         LoadFromState();
+        UpdateSaveStateIndicator();
         TryInitializeNativePreview();
     }
 
@@ -141,6 +192,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.ConfigChanged -= OnConfigChanged;
             AppStateService.Current.StatusChanged -= OnStatusChanged;
             AppStateService.Current.AppearanceChanged -= OnAppearanceChanged;
+            AppStateService.Current.SaveStateChanged -= OnSaveStateChanged;
             ActualThemeChanged -= AppearancePage_ActualThemeChanged;
             _eventsAttached = false;
         }
@@ -369,6 +421,15 @@ public sealed partial class AppearancePage : Page, IDisposable
             DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(curCfg.ActivePresetIndex);
             RoundlyMonitorAppearancePayload curAp = ResolveEffectiveAppearanceForUi(in curCfg);
             UpdateLiveStatusIndicators(in curCfg, in dec, in curAp);
+        });
+    }
+
+    private void OnSaveStateChanged()
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_disposed || !IsLoaded) return;
+            UpdateSaveStateIndicator();
         });
     }
 
@@ -1703,7 +1764,12 @@ public sealed partial class AppearancePage : Page, IDisposable
 
         var id = (MaterialId)rawId;
         uint variant = id == MaterialId.LiquidGlass ? 35u : PresetCodec.VariantDefault;
-        await AppStateService.Current.ApplyMaterialSelectionAsync(id, variant);
+        IpcResult result = await AppStateService.Current.ApplyMaterialSelectionAsync(id, variant);
+        UpdateSaveStateIndicator();
+        if (!result.Success)
+        {
+            UpdateSaveStateIndicator();
+        }
     }
 
     private void AdaptiveColorSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -1721,7 +1787,12 @@ public sealed partial class AppearancePage : Page, IDisposable
     {
         if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is null) return;
         if (!uint.TryParse(fe.Tag.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint rawMode)) return;
-        await AppStateService.Current.ApplyLayoutSelectionAsync((LayoutMode)rawMode);
+        IpcResult result = await AppStateService.Current.ApplyLayoutSelectionAsync((LayoutMode)rawMode);
+        UpdateSaveStateIndicator();
+        if (!result.Success)
+        {
+            UpdateSaveStateIndicator();
+        }
     }
 
     private void PreviewEdgeBtn_Click(object sender, RoutedEventArgs e)
@@ -2269,6 +2340,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.ConfigChanged -= OnConfigChanged;
             AppStateService.Current.StatusChanged -= OnStatusChanged;
             AppStateService.Current.AppearanceChanged -= OnAppearanceChanged;
+            AppStateService.Current.SaveStateChanged -= OnSaveStateChanged;
             ActualThemeChanged -= AppearancePage_ActualThemeChanged;
             _eventsAttached = false;
         }

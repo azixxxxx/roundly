@@ -554,46 +554,7 @@ public sealed partial class BehaviorPage : Page
     }
 
     private static StateRuleOverride MakeDefaultScenarioRule(DynamicStateId stateId, in RoundlyConfigSnapshot cfg)
-    {
-        LayoutGeometryParams docked = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked);
-        docked.ClickThroughBetweenIslands = cfg.BaseLayout.ClickThroughBetweenIslands;
-        docked.ClickThroughBetweenIcons = cfg.BaseLayout.ClickThroughBetweenIcons;
-        docked.FittsEdgeExtend = cfg.BaseLayout.FittsEdgeExtend;
-        docked.SizeMode = cfg.BaseLayout.SizeMode;
-        docked.CustomThicknessPx = cfg.BaseLayout.CustomThicknessPx;
-        docked.StyleTrayOverflow = 0u;
-
-        LayoutGeometryParams baseLay = cfg.BaseLayout;
-        baseLay.StyleTrayOverflow = 0u;
-
-        return stateId switch
-        {
-            DynamicStateId.MaximizedWindow => new StateRuleOverride
-            {
-                Enabled = 1,
-                Material = cfg.BaseMaterial,
-                Layout = docked
-            },
-            DynamicStateId.BatterySaver => new StateRuleOverride
-            {
-                Enabled = 1,
-                Material = PresetCatalog.MakeMaterialClear((uint)RenderTier.T0_Static),
-                Layout = baseLay
-            },
-            DynamicStateId.FullscreenApp => new StateRuleOverride
-            {
-                Enabled = 1,
-                Material = PresetCatalog.MakeMaterialClear((uint)RenderTier.T0_Static),
-                Layout = baseLay
-            },
-            _ => new StateRuleOverride
-            {
-                Enabled = 1,
-                Material = cfg.BaseMaterial,
-                Layout = baseLay
-            }
-        };
-    }
+        => AppStateService.MakeDefaultScenarioRule(stateId, in cfg);
 
     private void CommitRuleFromControls(bool debounce = true)
     {
@@ -714,16 +675,12 @@ public sealed partial class BehaviorPage : Page
         DynamicStateId target = _expandedState.Value;
         AppStateService.Current.UpdateConfig(cfg =>
         {
-            LayoutGeometryParams lay = cfg.BaseLayout;
-            lay.StyleTrayOverflow = 0u;
-            GlassMaterialParams mat = cfg.BaseMaterial;
-            mat.AeroReflections &= ~1u;
-            var cleared = new StateRuleOverride
-            {
-                Enabled = 0u,
-                Material = mat,
-                Layout = lay
-            };
+            // U10: reset stores the canonical scenario template (not a copy of the
+            // base), so re-enabling Battery/Maximized keeps their rule semantics.
+            StateRuleOverride cleared = AppStateService.MakeDefaultScenarioRule(target, in cfg);
+            cleared.Enabled = 0u;
+            cleared.Layout.StyleTrayOverflow = 0u;
+            cleared.Material.AeroReflections &= ~1u;
             cfg.SetState(target, in cleared);
             return cfg;
         }, debouncePush: false);

@@ -316,17 +316,246 @@ inline RoundlyConfigSnapshot make_default_config() noexcept {
         false);
 }
 
+namespace detail {
+
+inline bool approx_eq(float a, float b, float eps = 1e-4f) noexcept {
+    return std::fabs(a - b) <= eps;
+}
+
+inline uint32_t inherit_u32(uint32_t cur, uint32_t oldTpl, uint32_t newTpl) noexcept {
+    return (cur == oldTpl) ? newTpl : cur;
+}
+
+inline float inherit_f32(float cur, float oldTpl, float newTpl) noexcept {
+    return approx_eq(cur, oldTpl) ? newTpl : cur;
+}
+
+inline GlassMaterialParams inherit_material_params(
+    const GlassMaterialParams& cur,
+    const GlassMaterialParams& oldTpl,
+    const GlassMaterialParams& newTpl) noexcept {
+    GlassMaterialParams r = cur;
+    r.material = inherit_u32(cur.material, oldTpl.material, newTpl.material);
+    r.preferredTier = inherit_u32(cur.preferredTier, oldTpl.preferredTier, newTpl.preferredTier);
+    r.refraction = inherit_f32(cur.refraction, oldTpl.refraction, newTpl.refraction);
+    r.edgeWidth = inherit_f32(cur.edgeWidth, oldTpl.edgeWidth, newTpl.edgeWidth);
+    r.dispersion = inherit_f32(cur.dispersion, oldTpl.dispersion, newTpl.dispersion);
+    r.blur = inherit_f32(cur.blur, oldTpl.blur, newTpl.blur);
+    r.saturation = inherit_f32(cur.saturation, oldTpl.saturation, newTpl.saturation);
+    r.smoothK = inherit_f32(cur.smoothK, oldTpl.smoothK, newTpl.smoothK);
+    r.tintR = inherit_f32(cur.tintR, oldTpl.tintR, newTpl.tintR);
+    r.tintG = inherit_f32(cur.tintG, oldTpl.tintG, newTpl.tintG);
+    r.tintB = inherit_f32(cur.tintB, oldTpl.tintB, newTpl.tintB);
+    r.tintOpacity = inherit_f32(cur.tintOpacity, oldTpl.tintOpacity, newTpl.tintOpacity);
+    r.rimDarkening = inherit_f32(cur.rimDarkening, oldTpl.rimDarkening, newTpl.rimDarkening);
+    r.specularIntensity = inherit_f32(cur.specularIntensity, oldTpl.specularIntensity, newTpl.specularIntensity);
+    r.specularSharpness = inherit_f32(cur.specularSharpness, oldTpl.specularSharpness, newTpl.specularSharpness);
+    r.fresnel = inherit_f32(cur.fresnel, oldTpl.fresnel, newTpl.fresnel);
+    r.lightDirX = inherit_f32(cur.lightDirX, oldTpl.lightDirX, newTpl.lightDirX);
+    r.lightDirY = inherit_f32(cur.lightDirY, oldTpl.lightDirY, newTpl.lightDirY);
+    r.aeroReflections = inherit_u32(cur.aeroReflections, oldTpl.aeroReflections, newTpl.aeroReflections);
+    return r;
+}
+
+inline ElementStyleParams inherit_element_style(
+    const ElementStyleParams& cur,
+    const ElementStyleParams& oldTpl,
+    const ElementStyleParams& newTpl) noexcept {
+    ElementStyleParams r = cur;
+    r.shape = inherit_u32(cur.shape, oldTpl.shape, newTpl.shape);
+    r.cornerRadius = inherit_f32(cur.cornerRadius, oldTpl.cornerRadius, newTpl.cornerRadius);
+    r.squircleExp = inherit_f32(cur.squircleExp, oldTpl.squircleExp, newTpl.squircleExp);
+    r.padding = inherit_f32(cur.padding, oldTpl.padding, newTpl.padding);
+    r.margin = inherit_f32(cur.margin, oldTpl.margin, newTpl.margin);
+    r.showOwnBackdrop = inherit_u32(cur.showOwnBackdrop, oldTpl.showOwnBackdrop, newTpl.showOwnBackdrop);
+    return r;
+}
+
+inline LayoutGeometryParams inherit_layout_params(
+    const LayoutGeometryParams& cur,
+    const LayoutGeometryParams& oldTpl,
+    const LayoutGeometryParams& newTpl) noexcept {
+    LayoutGeometryParams r = cur;
+    r.mode = inherit_u32(cur.mode, oldTpl.mode, newTpl.mode);
+    r.sizeMode = inherit_u32(cur.sizeMode, oldTpl.sizeMode, newTpl.sizeMode);
+    r.customThicknessPx = inherit_f32(cur.customThicknessPx, oldTpl.customThicknessPx, newTpl.customThicknessPx);
+    r.outerMarginEdge = inherit_f32(cur.outerMarginEdge, oldTpl.outerMarginEdge, newTpl.outerMarginEdge);
+    r.outerMarginEnds = inherit_f32(cur.outerMarginEnds, oldTpl.outerMarginEnds, newTpl.outerMarginEnds);
+    r.islandGap = inherit_f32(cur.islandGap, oldTpl.islandGap, newTpl.islandGap);
+    r.capsuleCornerRadius = inherit_f32(cur.capsuleCornerRadius, oldTpl.capsuleCornerRadius, newTpl.capsuleCornerRadius);
+    r.squircleExp = inherit_f32(cur.squircleExp, oldTpl.squircleExp, newTpl.squircleExp);
+    r.clickThroughBetweenIslands = inherit_u32(cur.clickThroughBetweenIslands, oldTpl.clickThroughBetweenIslands, newTpl.clickThroughBetweenIslands);
+    r.clickThroughBetweenIcons = inherit_u32(cur.clickThroughBetweenIcons, oldTpl.clickThroughBetweenIcons, newTpl.clickThroughBetweenIcons);
+    r.fittsEdgeExtend = inherit_u32(cur.fittsEdgeExtend, oldTpl.fittsEdgeExtend, newTpl.fittsEdgeExtend);
+    r.styleTrayOverflow = inherit_u32(cur.styleTrayOverflow, oldTpl.styleTrayOverflow, newTpl.styleTrayOverflow);
+    r.startButton = inherit_element_style(cur.startButton, oldTpl.startButton, newTpl.startButton);
+    r.appButtons = inherit_element_style(cur.appButtons, oldTpl.appButtons, newTpl.appButtons);
+    r.trayArea = inherit_element_style(cur.trayArea, oldTpl.trayArea, newTpl.trayArea);
+    r.notificationArea = inherit_element_style(cur.notificationArea, oldTpl.notificationArea, newTpl.notificationArea);
+    return r;
+}
+
+inline StateRuleOverride make_inherited_state_template(
+    DynamicStateId id,
+    const GlassMaterialParams& baseMat,
+    const LayoutGeometryParams& baseLay) noexcept {
+    StateRuleOverride r{};
+    if (id == DynamicStateId::MaximizedWindow) {
+        r.enabled = 0u;
+        r.material = baseMat;
+        r.layout = make_default_layout(LayoutMode::Docked);
+        r.layout.sizeMode = baseLay.sizeMode;
+        r.layout.customThicknessPx = baseLay.customThicknessPx;
+        r.layout.clickThroughBetweenIslands = baseLay.clickThroughBetweenIslands;
+        r.layout.clickThroughBetweenIcons = baseLay.clickThroughBetweenIcons;
+        r.layout.fittsEdgeExtend = baseLay.fittsEdgeExtend;
+        r.layout.styleTrayOverflow = 0u;
+    } else if (id == DynamicStateId::BatterySaver) {
+        r.enabled = 1u;
+        r.material = make_material_clear(static_cast<uint32_t>(RenderTier::T0_Static));
+        r.layout = baseLay;
+        r.layout.styleTrayOverflow = 0u;
+    }
+    return r;
+}
+
+// Per-parameter inheritance contract shared with Settings (K02/K08): a field that
+// still equals the previous base-derived template follows the new base; any
+// user-customized field is preserved.
+inline void sync_inherited_state_rules(
+    RoundlyConfigSnapshot& cfg,
+    const GlassMaterialParams& oldBaseMat,
+    const LayoutGeometryParams& oldBaseLay) noexcept {
+    const size_t maxIdx = static_cast<size_t>(DynamicStateId::MaximizedWindow);
+    const size_t batIdx = static_cast<size_t>(DynamicStateId::BatterySaver);
+    const size_t indices[2] = { maxIdx, batIdx };
+    for (size_t idx : indices) {
+        const DynamicStateId id = static_cast<DynamicStateId>(idx);
+        const StateRuleOverride oldTpl = make_inherited_state_template(id, oldBaseMat, oldBaseLay);
+        const StateRuleOverride newTpl = make_inherited_state_template(id, cfg.baseMaterial, cfg.baseLayout);
+        const StateRuleOverride cur = cfg.states[idx];
+        StateRuleOverride merged{};
+        merged.enabled = cur.enabled;
+        merged.material = inherit_material_params(cur.material, oldTpl.material, newTpl.material);
+        merged.material.aeroReflections &= ~kLegacyAeroReflectionBit;
+        merged.layout = inherit_layout_params(cur.layout, oldTpl.layout, newTpl.layout);
+        merged.layout.styleTrayOverflow = 0u;
+        cfg.states[idx] = merged;
+    }
+}
+
+} // namespace detail
+
+inline bool validate_material_params(const GlassMaterialParams& m, const char** reason = nullptr) noexcept {
+    auto fail = [&](const char* r) {
+        if (reason) *reason = r;
+        return false;
+    };
+    auto in_f = [](float v, float lo, float hi) noexcept {
+        return std::isfinite(v) && v >= lo && v <= hi;
+    };
+    if (m.material > static_cast<uint32_t>(MaterialKind::Aero7)) return fail("material enum");
+    if (m.preferredTier > static_cast<uint32_t>(RenderTier::T3_LiveExact)) return fail("preferredTier enum");
+    if (!in_f(m.refraction, 0.0f, 64.0f)) return fail("refraction");
+    if (!in_f(m.edgeWidth, 0.0f, 128.0f)) return fail("edgeWidth");
+    if (!in_f(m.dispersion, 0.0f, 64.0f)) return fail("dispersion");
+    if (!in_f(m.blur, 0.0f, 128.0f)) return fail("blur");
+    if (!in_f(m.saturation, 0.0f, 8.0f)) return fail("saturation");
+    if (!in_f(m.smoothK, 0.0f, 64.0f)) return fail("smoothK");
+    if (!in_f(m.tintR, 0.0f, 1.0f)) return fail("tintR");
+    if (!in_f(m.tintG, 0.0f, 1.0f)) return fail("tintG");
+    if (!in_f(m.tintB, 0.0f, 1.0f)) return fail("tintB");
+    if (!in_f(m.tintOpacity, 0.0f, 1.0f)) return fail("tintOpacity");
+    if (!in_f(m.rimDarkening, 0.0f, 1.0f)) return fail("rimDarkening");
+    if (!in_f(m.specularIntensity, 0.0f, 4.0f)) return fail("specularIntensity");
+    if (!in_f(m.specularSharpness, 0.0f, 256.0f)) return fail("specularSharpness");
+    if (!in_f(m.fresnel, 0.0f, 8.0f)) return fail("fresnel");
+    if (!in_f(m.lightDirX, -1.0f, 1.0f)) return fail("lightDirX");
+    if (!in_f(m.lightDirY, -1.0f, 1.0f)) return fail("lightDirY");
+    return true;
+}
+
+inline bool validate_element_style_params(const ElementStyleParams& e, const char** reason = nullptr) noexcept {
+    auto fail = [&](const char* r) {
+        if (reason) *reason = r;
+        return false;
+    };
+    auto in_f = [](float v, float lo, float hi) noexcept {
+        return std::isfinite(v) && v >= lo && v <= hi;
+    };
+    if (e.shape > static_cast<uint32_t>(ElementShapeKind::Capsule)) return fail("shape enum");
+    if (!in_f(e.cornerRadius, 0.0f, 2048.0f)) return fail("cornerRadius");
+    if (!in_f(e.squircleExp, 0.0f, 16.0f)) return fail("element squircleExp");
+    if (!in_f(e.padding, 0.0f, 128.0f)) return fail("padding");
+    if (!in_f(e.margin, 0.0f, 128.0f)) return fail("margin");
+    if (e.showOwnBackdrop > 1u) return fail("showOwnBackdrop");
+    return true;
+}
+
+inline bool validate_layout_params(const LayoutGeometryParams& l, const char** reason = nullptr) noexcept {
+    auto fail = [&](const char* r) {
+        if (reason) *reason = r;
+        return false;
+    };
+    auto in_f = [](float v, float lo, float hi) noexcept {
+        return std::isfinite(v) && v >= lo && v <= hi;
+    };
+    if (l.mode > static_cast<uint32_t>(LayoutMode::IndividualElements)) return fail("layout mode enum");
+    if (l.sizeMode > static_cast<uint32_t>(TaskbarSizeMode::Custom)) return fail("sizeMode enum");
+    if (!in_f(l.customThicknessPx, 0.0f, 512.0f)) return fail("customThicknessPx");
+    if (!in_f(l.outerMarginEdge, 0.0f, 256.0f)) return fail("outerMarginEdge");
+    if (!in_f(l.outerMarginEnds, 0.0f, 512.0f)) return fail("outerMarginEnds");
+    if (!in_f(l.islandGap, 0.0f, 256.0f)) return fail("islandGap");
+    if (!in_f(l.capsuleCornerRadius, 0.0f, 2048.0f)) return fail("capsuleCornerRadius");
+    if (!in_f(l.squircleExp, 0.0f, 16.0f)) return fail("squircleExp");
+    if (l.clickThroughBetweenIslands > 1u) return fail("clickThroughBetweenIslands");
+    if (l.clickThroughBetweenIcons > 1u) return fail("clickThroughBetweenIcons");
+    if (l.fittsEdgeExtend > 1u) return fail("fittsEdgeExtend");
+    if (l.styleTrayOverflow > 1u) return fail("styleTrayOverflow");
+    if (!validate_element_style_params(l.startButton, reason)) return false;
+    if (!validate_element_style_params(l.appButtons, reason)) return false;
+    if (!validate_element_style_params(l.trayArea, reason)) return false;
+    if (!validate_element_style_params(l.notificationArea, reason)) return false;
+    return true;
+}
+
+inline bool validate_config_snapshot(const RoundlyConfigSnapshot& cfg, const char** reason = nullptr) noexcept {
+    auto fail = [&](const char* r) {
+        if (reason) *reason = r;
+        return false;
+    };
+    if (cfg.protocolVersion != kProtocolVersion) return fail("protocolVersion");
+    if (cfg.enabled > 1u) return fail("enabled");
+    if (preset_schema(cfg.activePresetIndex) <= kPresetSchemaV4 &&
+        !is_valid_apply_preset_code(cfg.activePresetIndex)) {
+        return fail("activePresetIndex");
+    }
+    if (!validate_material_params(cfg.baseMaterial, reason)) return false;
+    if (!validate_layout_params(cfg.baseLayout, reason)) return false;
+    for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+        if (cfg.states[i].enabled > 1u) return fail("state enabled");
+        if (!validate_material_params(cfg.states[i].material, reason)) return false;
+        if (!validate_layout_params(cfg.states[i].layout, reason)) return false;
+    }
+    return true;
+}
+
 inline void apply_material_selection(
     RoundlyConfigSnapshot& cfg,
     MaterialId id,
     uint32_t variant = kVariantDefault) noexcept {
+    const GlassMaterialParams oldMat = cfg.baseMaterial;
+    const LayoutGeometryParams oldLay = cfg.baseLayout;
     cfg.activePresetIndex = with_material(cfg.activePresetIndex, id, variant);
     cfg.baseMaterial = make_material(id, variant);
+    detail::sync_inherited_state_rules(cfg, oldMat, oldLay);
 }
 
 inline void apply_layout_selection(
     RoundlyConfigSnapshot& cfg,
     LayoutMode mode) noexcept {
+    const GlassMaterialParams oldMat = cfg.baseMaterial;
+    const LayoutGeometryParams oldLay = cfg.baseLayout;
     const LayoutGeometryParams prev = cfg.baseLayout;
     cfg.baseLayout = make_default_layout(mode);
     cfg.baseLayout.sizeMode = prev.sizeMode;
@@ -335,13 +564,10 @@ inline void apply_layout_selection(
     cfg.baseLayout.clickThroughBetweenIcons = prev.clickThroughBetweenIcons;
     cfg.baseLayout.fittsEdgeExtend = prev.fittsEdgeExtend;
     cfg.baseLayout.styleTrayOverflow = 0u;
+    detail::sync_inherited_state_rules(cfg, oldMat, oldLay);
 }
 
 namespace detail {
-
-inline bool approx_eq(float a, float b, float eps = 1e-4f) noexcept {
-    return std::fabs(a - b) <= eps;
-}
 
 inline bool material_optical_approx_eq(
     const GlassMaterialParams& a,

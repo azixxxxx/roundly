@@ -16,13 +16,28 @@ std::string serialize_config_to_json(const RoundlyConfigSnapshot& cfg);
 // On failure, returns false and populates outCfg with default preset 0.
 bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnapshot& outCfg);
 
+// Outcome of loading config.json. Missing, corrupt/unreadable, and migration
+// failures are distinct so callers never overwrite an existing file with defaults.
+enum class ConfigLoadStatus {
+    Loaded,
+    Migrated,
+    FutureSchema,
+    Missing,
+    Error
+};
+
 class ConfigStore {
 public:
     explicit ConfigStore(std::wstring configPath = default_config_path());
 
     const std::wstring& path() const noexcept { return configPath_; }
 
-    // Load config from disk. If missing or malformed, initializes outCfg with default preset 0 and returns false.
+    // Detailed load status. Missing returns default config without touching disk.
+    // Error leaves any existing file untouched (byte-for-byte).
+    ConfigLoadStatus load_status(RoundlyConfigSnapshot& outCfg) const;
+
+    // Load config from disk. Returns true for Loaded/Migrated/FutureSchema, false for Missing/Error.
+    // On failure, initializes outCfg with default preset 0.
     bool load(RoundlyConfigSnapshot& outCfg) const;
 
     // Atomically write config to disk (temp file -> FlushFileBuffers -> MoveFileExW REPLACE_EXISTING | WRITE_THROUGH).

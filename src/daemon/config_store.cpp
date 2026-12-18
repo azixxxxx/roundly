@@ -392,8 +392,8 @@ bool read_u32(const JsonObject& obj, const char* key, uint32_t& dst) {
     if (it == obj.end()) return false;
     if (it->second.is_number()) {
         double v = it->second.as_number();
-        if (v < 0.0 || v > 4294967295.0) return false;
-        dst = static_cast<uint32_t>(std::llround(v));
+        if (v < 0.0 || v > 4294967295.0 || std::floor(v) != v) return false;
+        dst = static_cast<uint32_t>(v);
         return true;
     }
     if (it->second.is_bool()) {
@@ -408,67 +408,74 @@ bool read_f32(const JsonObject& obj, const char* key, float& dst) {
     if (it == obj.end() || !it->second.is_number()) return false;
     double v = it->second.as_number();
     if (!std::isfinite(v)) return false;
-    dst = static_cast<float>(v);
+    const float f = static_cast<float>(v);
+    if (!std::isfinite(f)) return false;
+    dst = f;
     return true;
 }
 
 bool parse_material(const JsonValue& v, GlassMaterialParams& m) {
     if (!v.is_object()) return false;
     const auto& o = v.as_object();
-    read_u32(o, "material", m.material);
-    read_u32(o, "preferredTier", m.preferredTier);
-    read_f32(o, "refraction", m.refraction);
-    read_f32(o, "edgeWidth", m.edgeWidth);
-    read_f32(o, "dispersion", m.dispersion);
-    read_f32(o, "blur", m.blur);
-    read_f32(o, "saturation", m.saturation);
-    read_f32(o, "smoothK", m.smoothK);
-    read_f32(o, "tintR", m.tintR);
-    read_f32(o, "tintG", m.tintG);
-    read_f32(o, "tintB", m.tintB);
-    read_f32(o, "tintOpacity", m.tintOpacity);
-    read_f32(o, "rimDarkening", m.rimDarkening);
-    read_f32(o, "specularIntensity", m.specularIntensity);
-    read_f32(o, "specularSharpness", m.specularSharpness);
-    read_f32(o, "fresnel", m.fresnel);
-    read_f32(o, "lightDirX", m.lightDirX);
-    read_f32(o, "lightDirY", m.lightDirY);
-    read_u32(o, "aeroReflections", m.aeroReflections);
+    if (!read_u32(o, "material", m.material)) return false;
+    if (!read_u32(o, "preferredTier", m.preferredTier)) return false;
+    if (!read_f32(o, "refraction", m.refraction)) return false;
+    if (!read_f32(o, "edgeWidth", m.edgeWidth)) return false;
+    if (!read_f32(o, "dispersion", m.dispersion)) return false;
+    if (!read_f32(o, "blur", m.blur)) return false;
+    if (!read_f32(o, "saturation", m.saturation)) return false;
+    if (!read_f32(o, "smoothK", m.smoothK)) return false;
+    if (!read_f32(o, "tintR", m.tintR)) return false;
+    if (!read_f32(o, "tintG", m.tintG)) return false;
+    if (!read_f32(o, "tintB", m.tintB)) return false;
+    if (!read_f32(o, "tintOpacity", m.tintOpacity)) return false;
+    if (!read_f32(o, "rimDarkening", m.rimDarkening)) return false;
+    if (!read_f32(o, "specularIntensity", m.specularIntensity)) return false;
+    if (!read_f32(o, "specularSharpness", m.specularSharpness)) return false;
+    if (!read_f32(o, "fresnel", m.fresnel)) return false;
+    if (!read_f32(o, "lightDirX", m.lightDirX)) return false;
+    if (!read_f32(o, "lightDirY", m.lightDirY)) return false;
+    if (!read_u32(o, "aeroReflections", m.aeroReflections)) return false;
     return true;
 }
 
 bool parse_element_style(const JsonValue& v, ElementStyleParams& e) {
     if (!v.is_object()) return false;
     const auto& o = v.as_object();
-    read_u32(o, "shape", e.shape);
-    read_f32(o, "cornerRadius", e.cornerRadius);
-    read_f32(o, "squircleExp", e.squircleExp);
-    read_f32(o, "padding", e.padding);
-    read_f32(o, "margin", e.margin);
-    read_u32(o, "showOwnBackdrop", e.showOwnBackdrop);
+    if (!read_u32(o, "shape", e.shape)) return false;
+    if (!read_f32(o, "cornerRadius", e.cornerRadius)) return false;
+    if (!read_f32(o, "squircleExp", e.squircleExp)) return false;
+    if (!read_f32(o, "padding", e.padding)) return false;
+    if (!read_f32(o, "margin", e.margin)) return false;
+    if (!read_u32(o, "showOwnBackdrop", e.showOwnBackdrop)) return false;
     return true;
 }
 
 bool parse_layout(const JsonValue& v, LayoutGeometryParams& l) {
     if (!v.is_object()) return false;
     const auto& o = v.as_object();
-    read_u32(o, "mode", l.mode);
-    read_u32(o, "sizeMode", l.sizeMode);
-    read_f32(o, "customThicknessPx", l.customThicknessPx);
-    read_f32(o, "outerMarginEdge", l.outerMarginEdge);
-    read_f32(o, "outerMarginEnds", l.outerMarginEnds);
-    read_f32(o, "islandGap", l.islandGap);
-    read_f32(o, "capsuleCornerRadius", l.capsuleCornerRadius);
-    read_f32(o, "squircleExp", l.squircleExp);
-    read_u32(o, "clickThroughBetweenIslands", l.clickThroughBetweenIslands);
-    read_u32(o, "clickThroughBetweenIcons", l.clickThroughBetweenIcons);
-    read_u32(o, "fittsEdgeExtend", l.fittsEdgeExtend);
-    read_u32(o, "styleTrayOverflow", l.styleTrayOverflow);
+    if (!read_u32(o, "mode", l.mode)) return false;
+    if (!read_u32(o, "sizeMode", l.sizeMode)) return false;
+    if (!read_f32(o, "customThicknessPx", l.customThicknessPx)) return false;
+    if (!read_f32(o, "outerMarginEdge", l.outerMarginEdge)) return false;
+    if (!read_f32(o, "outerMarginEnds", l.outerMarginEnds)) return false;
+    if (!read_f32(o, "islandGap", l.islandGap)) return false;
+    if (!read_f32(o, "capsuleCornerRadius", l.capsuleCornerRadius)) return false;
+    if (!read_f32(o, "squircleExp", l.squircleExp)) return false;
+    if (!read_u32(o, "clickThroughBetweenIslands", l.clickThroughBetweenIslands)) return false;
+    if (!read_u32(o, "clickThroughBetweenIcons", l.clickThroughBetweenIcons)) return false;
+    if (!read_u32(o, "fittsEdgeExtend", l.fittsEdgeExtend)) return false;
+    if (!read_u32(o, "styleTrayOverflow", l.styleTrayOverflow)) return false;
 
-    if (auto it = o.find("startButton"); it != o.end()) parse_element_style(it->second, l.startButton);
-    if (auto it = o.find("appButtons"); it != o.end()) parse_element_style(it->second, l.appButtons);
-    if (auto it = o.find("trayArea"); it != o.end()) parse_element_style(it->second, l.trayArea);
-    if (auto it = o.find("notificationArea"); it != o.end()) parse_element_style(it->second, l.notificationArea);
+    auto itStart = o.find("startButton");
+    auto itApps = o.find("appButtons");
+    auto itTray = o.find("trayArea");
+    auto itNotif = o.find("notificationArea");
+    if (itStart == o.end() || itApps == o.end() || itTray == o.end() || itNotif == o.end()) return false;
+    if (!parse_element_style(itStart->second, l.startButton)) return false;
+    if (!parse_element_style(itApps->second, l.appButtons)) return false;
+    if (!parse_element_style(itTray->second, l.trayArea)) return false;
+    if (!parse_element_style(itNotif->second, l.notificationArea)) return false;
     return true;
 }
 
@@ -562,9 +569,9 @@ bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfig
     parsed.enabled = 1;
     parsed.activePresetIndex = 0;
 
-    read_u32(obj, "revision", parsed.revision);
-    read_u32(obj, "enabled", parsed.enabled);
-    read_u32(obj, "activePresetIndex", parsed.activePresetIndex);
+    if (!read_u32(obj, "revision", parsed.revision)) return false;
+    if (!read_u32(obj, "enabled", parsed.enabled)) return false;
+    if (!read_u32(obj, "activePresetIndex", parsed.activePresetIndex)) return false;
 
     auto itMat = obj.find("baseMaterial");
     auto itLay = obj.find("baseLayout");
@@ -576,18 +583,19 @@ bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfig
         return false;
     }
 
+    size_t parsedStates = 0;
     if (auto itStates = obj.find("states"); itStates != obj.end()) {
         if (!itStates->second.is_array()) {
             return false;
         }
         const auto& arr = itStates->second.as_array();
-        const size_t count = (arr.size() < static_cast<size_t>(DynamicStateId::Count))
+        parsedStates = (arr.size() < static_cast<size_t>(DynamicStateId::Count))
             ? arr.size()
             : static_cast<size_t>(DynamicStateId::Count);
-        for (size_t i = 0; i < count; ++i) {
+        for (size_t i = 0; i < parsedStates; ++i) {
             if (!arr[i].is_object()) return false;
             const auto& so = arr[i].as_object();
-            read_u32(so, "enabled", parsed.states[i].enabled);
+            if (!read_u32(so, "enabled", parsed.states[i].enabled)) return false;
             if (auto mIt = so.find("material"); mIt != so.end()) {
                 if (!parse_material(mIt->second, parsed.states[i].material)) return false;
             }
@@ -597,13 +605,25 @@ bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfig
         }
     }
 
+    // Missing/partial states inherit canonical defaults for the loaded base (K05).
+    const auto defaults = make_default_states(parsed.baseMaterial, parsed.baseLayout);
+    for (size_t i = parsedStates; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+        parsed.states[i] = defaults[i];
+    }
+
+    if (!validate_config_snapshot(parsed)) {
+        return false;
+    }
+
     outCfg = parsed;
     return true;
 }
 
-bool read_raw_file_bytes(const std::wstring& path, std::string& outRaw) {
+enum class FileReadStatus { Ok, Missing, Error };
+
+FileReadStatus read_raw_file_bytes_ex(const std::wstring& path, std::string& outRaw) {
     outRaw.clear();
-    if (path.empty()) return false;
+    if (path.empty()) return FileReadStatus::Missing;
 
     HANDLE h = CreateFileW(
         path.c_str(),
@@ -614,13 +634,17 @@ bool read_raw_file_bytes(const std::wstring& path, std::string& outRaw) {
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        return false;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return FileReadStatus::Missing;
+        }
+        return FileReadStatus::Error;
     }
 
     LARGE_INTEGER sz{};
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) {
         CloseHandle(h);
-        return false;
+        return FileReadStatus::Error;
     }
 
     std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
@@ -634,19 +658,31 @@ bool read_raw_file_bytes(const std::wstring& path, std::string& outRaw) {
     }
     CloseHandle(h);
     if (totalRead != raw.size()) {
-        return false;
+        return FileReadStatus::Error;
     }
     outRaw = std::move(raw);
-    return true;
+    return FileReadStatus::Ok;
 }
 
-bool ensure_backup_pre_schema4(const std::wstring& configPath, const std::string& raw) {
+bool read_raw_file_bytes(const std::wstring& path, std::string& outRaw) {
+    return read_raw_file_bytes_ex(path, outRaw) == FileReadStatus::Ok;
+}
+
+bool ensure_backup_with_suffix(const std::wstring& configPath, const wchar_t* suffix, const std::string& raw) {
     if (configPath.empty()) return false;
-    const std::wstring backupPath = configPath + L".bak-pre-schema4";
-    if (GetFileAttributesW(backupPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    const std::wstring backupPath = configPath + suffix;
+    const DWORD attrs = GetFileAttributesW(backupPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return false;
+        }
         return true;
     }
     return write_file_atomic(backupPath, raw, false);
+}
+
+bool ensure_backup_pre_schema4(const std::wstring& configPath, const std::string& raw) {
+    return ensure_backup_with_suffix(configPath, L".bak-pre-schema4", raw);
 }
 
 } // namespace
@@ -700,41 +736,62 @@ bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnap
 
 ConfigStore::ConfigStore(std::wstring configPath) : configPath_(std::move(configPath)) {}
 
-bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
+ConfigLoadStatus ConfigStore::load_status(RoundlyConfigSnapshot& outCfg) const {
     outCfg = make_default_config();
 
     std::string raw;
-    if (!read_raw_file_bytes(configPath_, raw)) {
-        return false;
+    switch (read_raw_file_bytes_ex(configPath_, raw)) {
+        case FileReadStatus::Missing:
+            return ConfigLoadStatus::Missing;
+        case FileReadStatus::Error:
+            return ConfigLoadStatus::Error;
+        case FileReadStatus::Ok:
+            break;
     }
 
-    if (!deserialize_raw_config_from_json(raw, outCfg)) {
-        return false;
+    RoundlyConfigSnapshot parsed{};
+    if (!deserialize_raw_config_from_json(raw, parsed)) {
+        return ConfigLoadStatus::Error;
     }
 
-    const uint32_t preSchema = preset_schema(outCfg.activePresetIndex);
+    const uint32_t preSchema = preset_schema(parsed.activePresetIndex);
     if (preSchema > kPresetSchemaV4) {
-        return true;
+        outCfg = parsed;
+        return ConfigLoadStatus::FutureSchema;
     }
 
-    if (migrate_config_snapshot(outCfg)) {
+    RoundlyConfigSnapshot migrated = parsed;
+    if (migrate_config_snapshot(migrated)) {
         if (preSchema < kPresetSchemaV4) {
             if (!ensure_backup_pre_schema4(configPath_, raw)) {
-                return false;
+                return ConfigLoadStatus::Error;
             }
         }
-        if (!save(outCfg)) {
-            return false;
+        if (!save(migrated)) {
+            return ConfigLoadStatus::Error;
         }
+        outCfg = migrated;
+        return ConfigLoadStatus::Migrated;
     }
-    return true;
+
+    outCfg = migrated;
+    return ConfigLoadStatus::Loaded;
+}
+
+bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
+    const ConfigLoadStatus status = load_status(outCfg);
+    return status == ConfigLoadStatus::Loaded ||
+           status == ConfigLoadStatus::Migrated ||
+           status == ConfigLoadStatus::FutureSchema;
 }
 
 bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
     if (configPath_.empty()) return false;
+    if (!validate_config_snapshot(cfg)) return false;
 
     std::string existingRaw;
-    if (read_raw_file_bytes(configPath_, existingRaw)) {
+    const FileReadStatus existingStatus = read_raw_file_bytes_ex(configPath_, existingRaw);
+    if (existingStatus == FileReadStatus::Ok) {
         RoundlyConfigSnapshot diskCfg{};
         if (deserialize_raw_config_from_json(existingRaw, diskCfg)) {
             const uint32_t diskSchema = preset_schema(diskCfg.activePresetIndex);
@@ -746,7 +803,14 @@ bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
                     return false;
                 }
             }
+        } else {
+            // Preserve unreadable/corrupt/foreign-protocol bytes before an explicit overwrite.
+            if (!ensure_backup_with_suffix(configPath_, L".bak-invalid", existingRaw)) {
+                return false;
+            }
         }
+    } else if (existingStatus == FileReadStatus::Error) {
+        return false;
     }
 
     std::string content = serialize_config_to_json(cfg);
