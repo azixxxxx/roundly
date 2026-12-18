@@ -49,6 +49,25 @@ public:
 
     virtual bool get_child_visual(uint64_t elementHandle, std::any& outVisual) noexcept = 0;
     virtual bool set_child_visual(uint64_t elementHandle, const std::any& visual) noexcept = 0;
+    virtual bool values_equal(const PropertyValue& a, const PropertyValue& b) const noexcept {
+        if (a.isUnset != b.isUnset || a.payload.type() != b.payload.type()) return false;
+        if (a.isUnset) return true;
+        if (a.payload.type() == typeid(std::string)) {
+            return std::any_cast<const std::string&>(a.payload) == std::any_cast<const std::string&>(b.payload);
+        }
+        if (a.payload.type() == typeid(std::wstring)) {
+            return std::any_cast<const std::wstring&>(a.payload) == std::any_cast<const std::wstring&>(b.payload);
+        }
+        if (a.payload.type() == typeid(int)) return std::any_cast<int>(a.payload) == std::any_cast<int>(b.payload);
+        if (a.payload.type() == typeid(double)) return std::any_cast<double>(a.payload) == std::any_cast<double>(b.payload);
+        if (a.payload.type() == typeid(float)) return std::any_cast<float>(a.payload) == std::any_cast<float>(b.payload);
+        if (a.payload.type() == typeid(uint32_t)) return std::any_cast<uint32_t>(a.payload) == std::any_cast<uint32_t>(b.payload);
+        return false;
+    }
+    virtual bool visuals_equal(const std::any& a, const std::any& b) const noexcept {
+        return a.type() == typeid(std::string) && b.type() == typeid(std::string) && a.has_value() && b.has_value() &&
+            std::any_cast<const std::string&>(a) == std::any_cast<const std::string&>(b);
+    }
 };
 
 // Records original ReadLocalValue / ElementChildVisual states on first modification and
@@ -100,6 +119,8 @@ private:
         uint64_t elementHandle = 0;
         std::wstring propKey;
         PropertyValue originalValue;
+        PropertyValue lastWrittenValue;
+        bool ownsValue = false;
     };
 
     struct CompactPropEntry {
@@ -107,11 +128,15 @@ private:
         uint64_t elementHandle = 0;
         std::wstring propKey;
         PropertyValue originalValue;
+        PropertyValue lastWrittenValue;
+        bool ownsValue = false;
     };
 
     struct VisualEntry {
         uint64_t elementHandle = 0;
         std::any originalVisual;
+        std::any lastWrittenVisual;
+        bool ownsVisual = false;
     };
 
     static std::wstring make_composite_key(uint64_t elementHandle, const std::wstring& propKey);
@@ -141,6 +166,8 @@ public:
 
     bool get_child_visual(uint64_t elementHandle, std::any& outVisual) noexcept override;
     bool set_child_visual(uint64_t elementHandle, const std::any& visual) noexcept override;
+    bool values_equal(const PropertyValue& a, const PropertyValue& b) const noexcept override;
+    bool visuals_equal(const std::any& a, const std::any& b) const noexcept override;
 
 private:
     winrt::Windows::UI::Xaml::DependencyObject find_element(uint64_t handle) const noexcept;

@@ -5,6 +5,56 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Get-ProcessOwner {
+    param([int]$ProcessId, [string]$ExpectedPath, [datetime]$NotBefore = [datetime]::MinValue)
+    $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $p) { return $null }
+    try {
+        if ($p.Path -ine $ExpectedPath -or $p.StartTime.ToUniversalTime() -lt $NotBefore.ToUniversalTime()) { return $null }
+        return [pscustomobject]@{ Process = $p; Path = $p.Path; StartTime = $p.StartTime.ToUniversalTime() }
+    } catch { return $null }
+}
+
+function Stop-OwnedProcess {
+    param([int]$ProcessId, [string]$ExpectedPath, [datetime]$NotBefore = [datetime]::MinValue)
+    $owner = Get-ProcessOwner -ProcessId $ProcessId -ExpectedPath $ExpectedPath -NotBefore $NotBefore
+    if (-not $owner) { return }
+    if (-not $owner.Process.CloseMainWindow()) {
+        Start-Sleep -Milliseconds 100
+        if (-not $owner.Process.CloseMainWindow()) { return }
+    }
+    if (-not $owner.Process.WaitForExit(5000)) {
+        throw "Owned process $ProcessId did not exit after WM_CLOSE; left running for inspection."
+    }
+}
+
+function Get-OwnedRenderProcesses {
+    param([string]$ExpectedPath, [datetime]$NotBefore = [datetime]::MinValue)
+    @(Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | ForEach-Object {
+        $owner = Get-ProcessOwner -ProcessId $_.Id -ExpectedPath $ExpectedPath -NotBefore $NotBefore
+        if ($owner) { $owner }
+    })
+}
+
+function Restore-ConfigIfUnchanged {
+    param([string]$Path, [bool]$HadOriginal, [byte[]]$OriginalBytes)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $current = [System.IO.File]::ReadAllBytes($Path)
+    $same = $HadOriginal -and $null -ne $OriginalBytes -and $current.Length -eq $OriginalBytes.Length
+    if ($same) {
+        for ($i = 0; $i -lt $current.Length; ++$i) { if ($current[$i] -ne $OriginalBytes[$i]) { $same = $false; break } }
+    }
+    if ($same) { return }
+    # The script never owns a revision it did not write. Preserve concurrent changes and both copies.
+    $conflict = "$Path.roundly-conflict-$PID-$(Get-Date -Format 'yyyyMMddHHmmss')"
+    Copy-Item -LiteralPath $Path -Destination $conflict -Force
+    if ($HadOriginal -and $null -ne $OriginalBytes) {
+        [System.IO.File]::WriteAllBytes("$conflict.original", $OriginalBytes)
+    }
+    Write-Warning "Config changed outside this run; preserved current and original copies at $conflict"
+}
+
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $versionFile = Join-Path $repoRoot 'VERSION'
 $version = if (Test-Path $versionFile) { (Get-Content -Path $versionFile -Raw).Trim() } else { '1.0.0.0' }
@@ -129,16 +179,34 @@ public static class PortableE2ENative
         public uint ActiveState;
     }
 
-    private static bool ReadExact(Stream s, byte[] buf, int count)
+    private static bool ReadExact(Stream s, byte[] buf, int count, DateTime deadline)
     {
         int off = 0;
         while (off < count)
         {
-            int n = s.Read(buf, off, count - off);
-            if (n <= 0) return false;
+            double remaining = (deadline - DateTime.UtcNow).TotalMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("IPC read deadline exceeded");
+            int n; if (s is NamedPipeClientStream) { var task = System.Threading.Tasks.Task.Factory.StartNew(() => s.Read(buf, off, buf.Length - off)); if (!task.Wait((int)Math.Max(1, Math.Min(remaining, 250)))) throw new TimeoutException("IPC read deadline exceeded"); n = task.Result; } else { if (s.CanTimeout) s.ReadTimeout = (int)Math.Max(1, Math.Min(remaining, 250)); n = s.Read(buf, off, buf.Length - off); }
+            if (n <= 0) throw new EndOfStreamException("Truncated IPC response");
             off += n;
         }
         return true;
+    }
+
+    private static byte[] ReadResponse(Stream pipe)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        byte[] hdr = new byte[16];
+        if (!ReadExact(pipe, hdr, 16, deadline)) throw new IOException("Truncated IPC header");
+        if (BitConverter.ToUInt32(hdr, 0) != Magic || BitConverter.ToUInt32(hdr, 4) != ProtoVersion)
+            throw new InvalidDataException("Invalid IPC response header");
+        uint type = BitConverter.ToUInt32(hdr, 8);
+        uint len = BitConverter.ToUInt32(hdr, 12);
+        if (len > 1048576) throw new InvalidDataException("IPC payload too large");
+        byte[] payload = new byte[len];
+        if (len > 0 && !ReadExact(pipe, payload, (int)len, deadline)) throw new IOException("Truncated IPC payload");
+        if (type == 101u) throw new InvalidOperationException("Daemon returned Error");
+        return payload;
     }
 
     public static DaemonStatus GetStatus()
@@ -146,6 +214,7 @@ public static class PortableE2ENative
         using (var pipe = new NamedPipeClientStream(".", "RoundlyDaemonIpc", PipeDirection.InOut))
         {
             pipe.Connect(1500);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
             byte[] req = new byte[16];
             Array.Copy(BitConverter.GetBytes(Magic), 0, req, 0, 4);
             Array.Copy(BitConverter.GetBytes(ProtoVersion), 0, req, 4, 4);
@@ -154,13 +223,8 @@ public static class PortableE2ENative
             pipe.Write(req, 0, req.Length);
             pipe.Flush();
 
-            byte[] hdr = new byte[16];
-            if (!ReadExact(pipe, hdr, 16)) throw new IOException("Truncated IPC header");
-            uint respType = BitConverter.ToUInt32(hdr, 8);
-            uint len = BitConverter.ToUInt32(hdr, 12);
-            byte[] payload = len > 0 ? new byte[len] : new byte[0];
-            if (len > 0 && !ReadExact(pipe, payload, (int)len)) throw new IOException("Truncated IPC payload");
-            if (respType == 101u || payload.Length < 44)
+            byte[] payload = ReadResponse(pipe);
+            if (payload.Length != 144)
             {
                 throw new InvalidOperationException("GetStatus returned invalid payload");
             }
@@ -179,6 +243,7 @@ public static class PortableE2ENative
         using (var pipe = new NamedPipeClientStream(".", "RoundlyDaemonIpc", PipeDirection.InOut))
         {
             pipe.Connect(1500);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
             byte[] req = new byte[16];
             Array.Copy(BitConverter.GetBytes(Magic), 0, req, 0, 4);
             Array.Copy(BitConverter.GetBytes(ProtoVersion), 0, req, 4, 4);
@@ -186,8 +251,7 @@ public static class PortableE2ENative
             Array.Copy(BitConverter.GetBytes(0u), 0, req, 12, 4);
             pipe.Write(req, 0, req.Length);
             pipe.Flush();
-            byte[] hdr = new byte[16];
-            if (!ReadExact(pipe, hdr, 16)) throw new IOException("Truncated ResetTaskbar ack");
+            if (ReadResponse(pipe).Length != 0) throw new InvalidDataException("Unexpected ResetTaskbar payload");
         }
     }
 
@@ -237,6 +301,8 @@ $origPath = $env:PATH
 $runRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $hadPreExistingAutostart = $false
 $preExistingAutostartVal = $null
+$installedAutostartVal = $null
+$autostartTouched = $false
 $userConfigPath = Join-Path $env:LOCALAPPDATA 'Roundly\config.json'
 $hadPreExistingConfig = Test-Path -LiteralPath $userConfigPath
 $preExistingConfigBytes = if ($hadPreExistingConfig) { [System.IO.File]::ReadAllBytes($userConfigPath) } else { $null }
@@ -283,6 +349,8 @@ try {
     $iaProc = Start-Process -FilePath $pDaemon -ArgumentList @('--install-autostart') -WorkingDirectory $extractDir -Wait -PassThru
     if ($iaProc.ExitCode -ne 0) { throw "roundlyd --install-autostart failed ($($iaProc.ExitCode))" }
     $regAfterInstall = (Get-ItemProperty -Path $runRegPath -Name 'Roundly' -ErrorAction Stop).Roundly
+    $installedAutostartVal = $regAfterInstall
+    $autostartTouched = $true
     if ($regAfterInstall -notmatch [regex]::Escape($pDaemon)) {
         throw "HKCU Run Roundly value mismatch: '$regAfterInstall'"
     }
@@ -297,6 +365,7 @@ try {
     # d) First-launch UX: start ONLY Roundly.Settings.exe --page=system -> verifies roundlyd auto-launches & attaches TAP
     $settingsProc = $null
     try {
+        $settingsStartedAt = [datetime]::UtcNow
         $settingsProc = Start-Process -FilePath $pSettings -ArgumentList @('--page=system') -WorkingDirectory $extractDir -PassThru
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
         $autoStatus = $null
@@ -317,7 +386,7 @@ try {
             throw 'Roundly.Settings.exe did not auto-launch roundlyd.exe & attach TAP within 10s'
         }
         $spawnedDaemonProc = Get-Process -Id $autoStatus.DaemonPid -ErrorAction Stop
-        if ($spawnedDaemonProc.Path -ine $pDaemon) {
+        if (-not (Get-ProcessOwner -ProcessId $autoStatus.DaemonPid -ExpectedPath $pDaemon -NotBefore $settingsStartedAt.AddSeconds(-2))) {
             throw "Auto-launched roundlyd path mismatch: '$($spawnedDaemonProc.Path)' vs '$pDaemon'"
         }
         Write-Host ("  [OK] First-launch UX: Roundly.Settings auto-started portable roundlyd (PID={0}, TapAttached=1)" -f $autoStatus.DaemonPid)
@@ -345,33 +414,46 @@ try {
             throw 'Auto-launched portable roundlyd.exe did not exit cleanly on WM_CLOSE'
         }
         Start-Sleep -Milliseconds 800
-        $orphanDaemon = Get-Process -Name 'roundlyd' -ErrorAction SilentlyContinue
-        $orphanRender = Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue
+        $orphanDaemon = Get-ProcessOwner -ProcessId $autoStatus.DaemonPid -ExpectedPath $pDaemon -NotBefore $settingsStartedAt.AddSeconds(-2)
+        $orphanRender = Get-OwnedRenderProcesses -ExpectedPath $pRender -NotBefore $settingsStartedAt.AddSeconds(-2)
         if ($orphanDaemon -or $orphanRender) {
             throw 'Orphan roundlyd/roundly_render processes remain after portable E2E shutdown'
         }
         Write-Host ("  [OK] Portable E2E ResetTaskbar (unclipped rgnType={0}) & clean WM_CLOSE (0 orphans)" -f $rgnAfter)
     } finally {
-        if ($settingsProc -and -not $settingsProc.HasExited) {
-            Stop-Process -Id $settingsProc.Id -Force -ErrorAction SilentlyContinue
-        }
-        Get-Process -Name 'roundlyd' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        $cleanupErrors = New-Object System.Collections.Generic.List[string]
+        try {
+            if ($settingsProc -and -not $settingsProc.HasExited) { Stop-OwnedProcess -ProcessId $settingsProc.Id -ExpectedPath $pSettings }
+            if ($autoStatus -and (Get-ProcessOwner -ProcessId $autoStatus.DaemonPid -ExpectedPath $pDaemon -NotBefore $settingsStartedAt.AddSeconds(-2))) {
+                try {
+                    [PortableE2ENative]::ResetTaskbar()
+                    Start-Sleep -Milliseconds 800
+                    if (-not [PortableE2ENative]::IsShellTrayUnclipped()) { $cleanupErrors.Add('Taskbar region not restored in finally') }
+                } catch { $cleanupErrors.Add($_.Exception.Message) }
+                Stop-OwnedProcess -ProcessId $autoStatus.DaemonPid -ExpectedPath $pDaemon -NotBefore $settingsStartedAt.AddSeconds(-2)
+            }
+            foreach ($owned in @(Get-OwnedRenderProcesses -ExpectedPath $pRender -NotBefore $settingsStartedAt.AddSeconds(-2))) {
+                Stop-OwnedProcess -ProcessId $owned.Id -ExpectedPath $pRender -NotBefore $settingsStartedAt.AddSeconds(-2)
+            }
+        } catch { $cleanupErrors.Add($_.Exception.Message) }
+        if ($cleanupErrors.Count -gt 0) { throw "Portable E2E cleanup failed: $($cleanupErrors -join '; ')" }
     }
 } finally {
     Pop-Location
     $env:DOTNET_ROOT = $origDotnetRoot
     $env:PATH = $origPath
-    if ($hadPreExistingAutostart) {
-        Set-ItemProperty -Path $runRegPath -Name 'Roundly' -Value $preExistingAutostartVal -ErrorAction SilentlyContinue
+    $currentAutostart = Get-ItemProperty -Path $runRegPath -Name 'Roundly' -ErrorAction SilentlyContinue
+    $currentAutostartVal = if ($null -ne $currentAutostart) { $currentAutostart.Roundly } else { $null }
+    if ($autostartTouched -and $currentAutostartVal -eq $installedAutostartVal) {
+        if ($hadPreExistingAutostart) {
+            Set-ItemProperty -Path $runRegPath -Name 'Roundly' -Value $preExistingAutostartVal
+        } elseif ($null -ne $currentAutostart) {
+            Remove-ItemProperty -Path $runRegPath -Name 'Roundly'
+        }
+    } elseif ($autostartTouched) {
+        Write-Warning 'Autostart value changed outside this run; preserved the concurrent revision.'
     }
-    if ($hadPreExistingConfig -and $null -ne $preExistingConfigBytes) {
-        $cfgDir = Split-Path -Parent $userConfigPath
-        if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
-        [System.IO.File]::WriteAllBytes($userConfigPath, $preExistingConfigBytes)
-    } elseif (-not $hadPreExistingConfig -and (Test-Path -LiteralPath $userConfigPath)) {
-        Remove-Item -LiteralPath $userConfigPath -Force -ErrorAction SilentlyContinue
-    }
+    Restore-ConfigIfUnchanged -Path $userConfigPath -HadOriginal $hadPreExistingConfig -OriginalBytes $preExistingConfigBytes
     if (Test-Path -LiteralPath $extractDir) {
         try { [System.IO.Directory]::Delete($extractDir, $true) } catch {}
     }

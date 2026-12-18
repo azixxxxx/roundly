@@ -52,10 +52,19 @@ bool PropertyRollbackJournal::set_property(
             }
         }
 
-        if (newValue.isUnset) {
-            return backend->clear_value(elementHandle, propKey);
+        const bool applied = (newValue.isUnset)
+            ? backend->clear_value(elementHandle, propKey)
+            : backend->set_value(elementHandle, propKey, newValue);
+        if (applied) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_propIndex.find(key);
+            if (it != m_propIndex.end() && it->second < m_propLog.size()) {
+                auto& entry = m_propLog[it->second];
+                entry.lastWrittenValue = newValue;
+                entry.ownsValue = true;
+            }
         }
-        return backend->set_value(elementHandle, propKey, newValue);
+        return applied;
     } catch (...) {
         return false;
     }
@@ -88,7 +97,17 @@ bool PropertyRollbackJournal::set_child_visual(uint64_t elementHandle, const std
             }
         }
 
-        return backend->set_child_visual(elementHandle, newVisual);
+        const bool applied = backend->set_child_visual(elementHandle, newVisual);
+        if (applied) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_visualIndex.find(elementHandle);
+            if (it != m_visualIndex.end() && it->second < m_visualLog.size()) {
+                auto& entry = m_visualLog[it->second];
+                entry.lastWrittenVisual = newVisual;
+                entry.ownsVisual = true;
+            }
+        }
+        return applied;
     } catch (...) {
         return false;
     }
@@ -190,6 +209,13 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
         if (!backend) return stats;
 
         for (auto it = compactToRestore.rbegin(); it != compactToRestore.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -206,6 +232,10 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
         }
 
         for (auto it = visualsToRestore.rbegin(); it != visualsToRestore.rend(); ++it) {
+            if (!it->ownsVisual) continue;
+            std::any currentVisual;
+            if (!backend->get_child_visual(it->elementHandle, currentVisual) ||
+                !backend->visuals_equal(currentVisual, it->lastWrittenVisual)) continue;
             if (backend->set_child_visual(it->elementHandle, it->originalVisual)) {
                 ++stats.restoredVisuals;
             } else {
@@ -214,6 +244,13 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
         }
 
         for (auto it = propsToRestore.rbegin(); it != propsToRestore.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -257,6 +294,13 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
 
         // Restore Compact Dock transforms first (LIFO)
         for (auto it = compactProps.rbegin(); it != compactProps.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -274,6 +318,10 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
 
         // Restore child visuals (LIFO)
         for (auto it = visuals.rbegin(); it != visuals.rend(); ++it) {
+            if (!it->ownsVisual) continue;
+            std::any currentVisual;
+            if (!backend->get_child_visual(it->elementHandle, currentVisual) ||
+                !backend->visuals_equal(currentVisual, it->lastWrittenVisual)) continue;
             if (backend->set_child_visual(it->elementHandle, it->originalVisual)) {
                 ++stats.restoredVisuals;
             } else {
@@ -283,6 +331,13 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
 
         // Restore dependency properties (LIFO)
         for (auto it = props.rbegin(); it != props.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -335,10 +390,19 @@ bool PropertyRollbackJournal::set_compact_property(
             }
         }
 
-        if (newValue.isUnset) {
-            return backend->clear_value(elementHandle, propKey);
+        const bool applied = (newValue.isUnset)
+            ? backend->clear_value(elementHandle, propKey)
+            : backend->set_value(elementHandle, propKey, newValue);
+        if (applied) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_compactPropIndex.find(key);
+            if (it != m_compactPropIndex.end() && it->second < m_compactPropLog.size()) {
+                auto& entry = m_compactPropLog[it->second];
+                entry.lastWrittenValue = newValue;
+                entry.ownsValue = true;
+            }
         }
-        return backend->set_value(elementHandle, propKey, newValue);
+        return applied;
     } catch (...) {
         return false;
     }
@@ -378,6 +442,13 @@ RollbackStats PropertyRollbackJournal::rollback_compact_element(uint64_t element
 
         if (!backend) return stats;
         for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -428,6 +499,13 @@ RollbackStats PropertyRollbackJournal::rollback_compact_root(
 
         if (!backend) return stats;
         for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -462,6 +540,13 @@ RollbackStats PropertyRollbackJournal::rollback_compact_all() noexcept {
 
         if (!backend) return stats;
         for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+            if (!it->ownsValue) continue;
+            PropertyValue current{};
+            if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
+                ++stats.failedOps;
+                continue;
+            }
+            if (!backend->values_equal(current, it->lastWrittenValue)) continue;
             if (it->originalValue.isUnset) {
                 if (backend->clear_value(it->elementHandle, it->propKey)) {
                     ++stats.clearedValues;
@@ -704,6 +789,31 @@ bool XamlPropertyRollbackBackend::set_child_visual(uint64_t elementHandle, const
         }
         wux::Hosting::ElementCompositionPreview::SetElementChildVisual(uie, vis);
         return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool XamlPropertyRollbackBackend::values_equal(const PropertyValue& a, const PropertyValue& b) const noexcept {
+    if (a.isUnset != b.isUnset || a.payload.type() != b.payload.type()) return false;
+    if (a.isUnset) return true;
+    const auto* ai = std::any_cast<wf::IInspectable>(&a.payload);
+    const auto* bi = std::any_cast<wf::IInspectable>(&b.payload);
+    if (!ai || !bi) return false;
+    try {
+        if (!*ai || !*bi) return !*ai && !*bi;
+        return winrt::get_abi(*ai) == winrt::get_abi(*bi) || *ai == *bi;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool XamlPropertyRollbackBackend::visuals_equal(const std::any& a, const std::any& b) const noexcept {
+    if (a.type() != typeid(wuc::Visual) || b.type() != typeid(wuc::Visual)) return false;
+    try {
+        const auto av = std::any_cast<wuc::Visual>(a);
+        const auto bv = std::any_cast<wuc::Visual>(b);
+        return winrt::get_abi(av) == winrt::get_abi(bv) || av == bv;
     } catch (...) {
         return false;
     }

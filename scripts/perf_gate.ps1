@@ -49,6 +49,56 @@ function Add-GateResult {
     })
 }
 
+function Read-IpcExact {
+    param(
+        [System.IO.Stream]$Stream,
+        [int]$Count,
+        [DateTime]$Deadline
+    )
+    if ($Count -lt 0 -or $Count -gt 1048576) { throw 'Invalid IPC frame size' }
+    $buffer = New-Object byte[] $Count
+    $offset = 0
+    while ($offset -lt $Count) {
+        $remaining = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remaining -le 0) { throw 'IPC read deadline exceeded' }
+        if ($Stream -is [System.IO.Pipes.NamedPipeClientStream]) {
+            while ($Stream.Available -eq 0) {
+                if ([DateTime]::UtcNow -ge $Deadline) { throw 'IPC read deadline exceeded' }
+                Start-Sleep -Milliseconds 1
+            }
+        } else {
+            $Stream.ReadTimeout = [Math]::Max(1, [int][Math]::Min([Math]::Max(1, $remaining), 250))
+        }
+        $read = $Stream.Read($buffer, $offset, $Count - $offset)
+        if ($read -le 0) { throw 'Unexpected EOF from IPC peer' }
+        $offset += $read
+    }
+    return ,$buffer
+}
+
+function Read-IpcResponse {
+    param([System.IO.Stream]$Stream, [DateTime]$Deadline)
+    $header = Read-IpcExact -Stream $Stream -Count 16 -Deadline $Deadline
+    if ([BitConverter]::ToUInt32($header, 0) -ne 0x524E4459) { throw 'Invalid IPC response magic' }
+    if ([BitConverter]::ToUInt32($header, 4) -ne 1) { throw 'Unsupported IPC response version' }
+    $type = [BitConverter]::ToUInt32($header, 8)
+    $size = [BitConverter]::ToUInt32($header, 12)
+    if ($size -gt 1048576) { throw 'IPC response payload too large' }
+    $payload = Read-IpcExact -Stream $Stream -Count $size -Deadline $Deadline
+    return [pscustomobject]@{ Type = $type; Payload = $payload }
+}
+
+function Test-OwnedProcess {
+    param([int]$ProcessId, [string]$ExpectedPath)
+    $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { return $false }
+    try {
+        return $process.Path -ieq $ExpectedPath
+    } catch {
+        return $false
+    }
+}
+
 if (-not $SkipBuild) {
     $buildScript = Join-Path $PSScriptRoot 'build_all.ps1'
     Write-Host "=== [perf_gate] Running Release build ($Arch) ==="
@@ -199,9 +249,8 @@ try {
                 )
                 $pipeClient.Write($pingBytes, 0, $pingBytes.Length)
                 $pipeClient.Flush()
-                $ack = New-Object byte[] 16
-                $read = $pipeClient.Read($ack, 0, 16)
-                if ($read -eq 16 -and $ack[8] -eq 100) {
+                $response = Read-IpcResponse -Stream $pipeClient -Deadline ([DateTime]::UtcNow.AddSeconds(2))
+                if ($response.Type -eq 100 -and $response.Payload.Count -eq 0) {
                     $ready = $true
                     break
                 }
@@ -209,11 +258,12 @@ try {
                 $pipeClient.Dispose()
             }
         } catch {
+            $pingLastError = $_.Exception.Message
             Start-Sleep -Milliseconds 100
         }
     }
     if (-not $ready) {
-        throw "Isolated roundly_render.exe did not answer Ping within 30s (hasExited=$($proc.HasExited))."
+        throw "Isolated roundly_render.exe did not answer Ping within 30s (hasExited=$($proc.HasExited), lastError=$pingLastError)."
     }
 
     if (-not ('RoundlyPerfCpuNative' -as [type])) {
@@ -306,7 +356,7 @@ public static class RoundlyPerfCpuNative
         "cycleSingleCore={0:F4}% (<0.1%) kernelSingleCore={1:F4}% deltaCpuMs={2:F3} ws={3:F2}MB (<120MB) window={4:F2}s",
         $cycleSingleCorePct, $kernelSingleCorePct, $deltaCpuMs, $wsMb, $wallSec)
 } finally {
-    if ($proc -and -not $proc.HasExited) {
+    if ($proc -and (Test-OwnedProcess -ProcessId $proc.Id -ExpectedPath $renderExe)) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         $proc.WaitForExit(3000) | Out-Null
     }

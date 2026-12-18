@@ -333,6 +333,19 @@ public:
     ULONG STDMETHODCALLTYPE Release() noexcept override {
         long count = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (count == 0) {
+            const DWORD uiTid = m_uiThreadId.load(std::memory_order_acquire);
+            if (uiTid != 0 && uiTid != GetCurrentThreadId() &&
+                !m_finalReleaseQueued.exchange(true, std::memory_order_acq_rel)) {
+                // The queue callback owns the only remaining reference and destroys the site.
+                const bool queued = dispatch_to_ui([this]() {
+                    shutdown_internal();
+                }, true);
+                if (!queued) {
+                    m_shutdownDone.store(true, std::memory_order_release);
+                    delete this;
+                }
+                return 0;
+            }
             delete this;
             return 0;
         }
@@ -460,7 +473,7 @@ public:
         VisualElement element,
         VisualMutationType mutationType) noexcept override {
         try {
-            if (m_stopping.load(std::memory_order_acquire)) {
+            if (m_stopping.load(std::memory_order_acquire) || m_unadvised.load(std::memory_order_acquire)) {
                 return S_OK;
             }
 
@@ -471,10 +484,11 @@ public:
                 if (element.Type) info.type.assign(element.Type, SysStringLen(element.Type));
                 if (element.Name) info.name.assign(element.Name, SysStringLen(element.Name));
 
+                auto diag = local_diag();
                 winrt::com_ptr<IInspectable> inspAbi;
                 wux::DependencyObject depObj{ nullptr };
                 HWND detectedRootHwnd = nullptr;
-                if (m_diag && SUCCEEDED(m_diag->GetIInspectableFromHandle(element.Handle, inspAbi.put())) && inspAbi) {
+                if (diag && SUCCEEDED(diag->GetIInspectableFromHandle(element.Handle, inspAbi.put())) && inspAbi) {
                     try {
                         if (auto xamlSourceNative = inspAbi.try_as<IDesktopWindowXamlSourceNative>()) {
                             HWND islandHwnd = nullptr;
@@ -546,12 +560,13 @@ public:
                     signalHealth = queue_role_health_if_changed_locked(dummyHealth, false);
                 }
 
-                if (!needResolveHandles.empty() && m_diag) {
+                if (!needResolveHandles.empty()) {
+                    auto descendantDiag = local_diag();
                     std::vector<std::pair<uint64_t, wux::DependencyObject>> resolvedDesc;
                     resolvedDesc.reserve(needResolveHandles.size());
                     for (uint64_t dh : needResolveHandles) {
                         winrt::com_ptr<IInspectable> dInspAbi;
-                        if (SUCCEEDED(m_diag->GetIInspectableFromHandle(dh, dInspAbi.put())) && dInspAbi) {
+                        if (SUCCEEDED(descendantDiag->GetIInspectableFromHandle(dh, dInspAbi.put())) && dInspAbi) {
                             try {
                                 wf::IInspectable dInsp{ nullptr };
                                 winrt::attach_abi(dInsp, dInspAbi.detach());
@@ -842,6 +857,10 @@ private:
                     }
                 } catch (...) {
                 }
+            } else if (allowWhenStopping) {
+                // No XAML dispatcher exists in isolated mocks. Teardown has no UI work to queue.
+                wrapped();
+                return true;
             }
         } catch (...) {
         }
@@ -861,12 +880,39 @@ private:
         m_lastAcceptedSurfaceHandleByMonitor.clear();
     }
 
+    winrt::com_ptr<IXamlDiagnostics> local_diag() noexcept {
+        std::lock_guard<std::mutex> lock(m_comMutex);
+        winrt::com_ptr<IXamlDiagnostics> local;
+        local.copy_from(m_diag.get());
+        return local;
+    }
+
+    bool rollback_synthetic_handle(uint64_t handle) noexcept {
+        wux::DependencyObject object{ nullptr };
+        {
+            std::lock_guard<std::mutex> lock(m_syntheticMutex);
+            auto it = m_syntheticObjects.find(handle);
+            if (it == m_syntheticObjects.end()) return true;
+            object = it->second;
+        }
+        if (!object) return false;
+        const RollbackStats stats = m_rollback.rollback_element(handle);
+        if (stats.failedOps != 0) return false;
+        m_xamlBackend.unregister_element(handle);
+        std::lock_guard<std::mutex> lock(m_syntheticMutex);
+        m_syntheticObjects.erase(handle);
+        return true;
+    }
+
     void perform_ui_teardown_on_current_thread() noexcept {
         m_compactController.reset_all(m_rollback);
         remove_all_subclasses_and_restore_rgn();
         cleanup_all_persistent_trees();
         m_rollback.rollback_all();
-        m_syntheticObjects.clear();
+        {
+            std::lock_guard<std::mutex> lock(m_syntheticMutex);
+            m_syntheticObjects.clear();
+        }
         m_pipOriginByHandle.clear();
         m_loggedPipOverlapHandles.clear();
         m_loggedUnconfirmedRoots.clear();
@@ -1442,6 +1488,14 @@ private:
                 return;
             }
 
+            {
+                std::lock_guard<std::mutex> lock(m_treeMutex);
+                for (uint64_t h : m_profileDepartedHandles) {
+                    m_rollback.rollback_element(h);
+                }
+                m_profileDepartedHandles.clear();
+            }
+
             RoundlyRoleHealthPayload health{};
             {
                 std::lock_guard<std::mutex> lock(m_treeMutex);
@@ -1459,7 +1513,8 @@ private:
             m_loggedObserveHold.store(false, std::memory_order_release);
             install_taskbar_subclasses();
 
-            if (m_needResyncLiveObjects.exchange(false, std::memory_order_acq_rel) && m_diag) {
+            auto diag = local_diag();
+            if (m_needResyncLiveObjects.exchange(false, std::memory_order_acq_rel) && diag) {
                 std::vector<uint64_t> missingHandles;
                 {
                     std::lock_guard<std::mutex> lock(m_treeMutex);
@@ -1475,7 +1530,7 @@ private:
                     resolvedMissing.reserve(missingHandles.size());
                     for (uint64_t mh : missingHandles) {
                         winrt::com_ptr<IInspectable> mInspAbi;
-                        if (SUCCEEDED(m_diag->GetIInspectableFromHandle(mh, mInspAbi.put())) && mInspAbi) {
+                        if (SUCCEEDED(diag->GetIInspectableFromHandle(mh, mInspAbi.put())) && mInspAbi) {
                             try {
                                 wf::IInspectable mInsp{ nullptr };
                                 winrt::attach_abi(mInsp, mInspAbi.detach());
@@ -1558,7 +1613,7 @@ private:
                 if (!is_valid_taskbar_hwnd_for_current_process(hFound)) {
                     hFound = nullptr;
                     winrt::com_ptr<IInspectable> rootInsp;
-                    if (m_diag && SUCCEEDED(m_diag->GetIInspectableFromHandle(rootH, rootInsp.put())) && rootInsp) {
+                    if (diag && SUCCEEDED(diag->GetIInspectableFromHandle(rootH, rootInsp.put())) && rootInsp) {
                         if (auto xamlSourceNative = rootInsp.try_as<IDesktopWindowXamlSourceNative>()) {
                             HWND islandHwnd = nullptr;
                             if (SUCCEEDED(xamlSourceNative->get_WindowHandle(&islandHwnd)) && islandHwnd) {
@@ -1623,10 +1678,13 @@ private:
                 if (!comId) return 0;
                 if (auto itReal = comIdToRealHandle.find(comId); itReal != comIdToRealHandle.end()) {
                     const uint64_t maybeSynth = make_synthetic_handle(comId);
-                    if (m_syntheticObjects.find(maybeSynth) != m_syntheticObjects.end()) {
-                        if (m_rollback.has_element(maybeSynth)) {
-                            m_rollback.rollback_element(maybeSynth);
-                        }
+                    bool hasSynth = false;
+                    {
+                        std::lock_guard<std::mutex> lock(m_syntheticMutex);
+                        hasSynth = m_syntheticObjects.find(maybeSynth) != m_syntheticObjects.end();
+                    }
+                    if (hasSynth) {
+                        if (!rollback_synthetic_handle(maybeSynth)) return 0;
                         m_pipOriginByHandle.erase(maybeSynth);
                         m_loggedPipOverlapHandles.erase(maybeSynth);
                         m_xamlBackend.unregister_element(maybeSynth);
@@ -1635,10 +1693,13 @@ private:
                     return itReal->second;
                 }
                 const uint64_t synthH = make_synthetic_handle(comId);
-                auto itSyn = m_syntheticObjects.find(synthH);
-                if (itSyn == m_syntheticObjects.end() || com_identity(itSyn->second) != comId) {
-                    m_syntheticObjects.insert_or_assign(synthH, depObj);
-                    m_xamlBackend.register_element(synthH, depObj);
+                {
+                    std::lock_guard<std::mutex> lock(m_syntheticMutex);
+                    auto itSyn = m_syntheticObjects.find(synthH);
+                    if (itSyn == m_syntheticObjects.end() || com_identity(itSyn->second) != comId) {
+                        m_syntheticObjects.insert_or_assign(synthH, depObj);
+                        m_xamlBackend.register_element(synthH, depObj);
+                    }
                 }
                 seenSyntheticThisPass.insert(synthH);
                 return synthH;
@@ -2430,8 +2491,8 @@ private:
                     PersistentTreeSlot& slot = m_persistentTrees[bgHandle];
                     if (slot.tree.ensure_initialized(compositor)) {
                         if (!slot.childVisualAttached) {
-                            m_rollback.set_child_visual(bgHandle, std::any(wuc::Visual(slot.tree.root_visual())));
-                            slot.childVisualAttached = true;
+                            slot.childVisualAttached = m_rollback.set_child_visual(
+                                bgHandle, std::any(wuc::Visual(slot.tree.root_visual())));
                         }
 
                         VisualUpdateParams vp{};
@@ -3707,20 +3768,21 @@ private:
                 if (changed && m_sendEvent) SetEvent(m_sendEvent);
             }
 
-            if (anyConfirmedRoot && !m_syntheticObjects.empty()) {
+            if (!m_syntheticObjects.empty()) {
                 std::vector<uint64_t> staleSynth;
-                for (const auto& [sh, obj] : m_syntheticObjects) {
-                    (void)obj;
-                    if (seenSyntheticThisPass.find(sh) == seenSyntheticThisPass.end()) {
-                        staleSynth.push_back(sh);
+                {
+                    std::lock_guard<std::mutex> lock(m_syntheticMutex);
+                    for (const auto& [sh, obj] : m_syntheticObjects) {
+                        (void)obj;
+                        if (seenSyntheticThisPass.find(sh) == seenSyntheticThisPass.end()) {
+                            staleSynth.push_back(sh);
+                        }
                     }
                 }
                 for (uint64_t sh : staleSynth) {
+                    if (!rollback_synthetic_handle(sh)) continue;
                     m_pipOriginByHandle.erase(sh);
                     m_loggedPipOverlapHandles.erase(sh);
-                    m_rollback.forget_element(sh);
-                    m_xamlBackend.unregister_element(sh);
-                    m_syntheticObjects.erase(sh);
                 }
             }
 
@@ -4114,8 +4176,20 @@ private:
                         }
                         if (uiDone) SetEvent(uiDone.get());
                     }, true);
-                    if (queued && uiDone) {
-                        WaitForSingleObject(uiDone.get(), 1000);
+                    if (queued && uiDone && m_stopEvent) {
+                        const HANDLE waits[2] = { uiDone.get(), m_stopEvent };
+                        const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                        if (wr == WAIT_OBJECT_0 + 1) {
+                            ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                            break;
+                        }
+                        if (wr != WAIT_OBJECT_0) {
+                            ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                            break;
+                        }
+                    } else if (!queued || !uiDone) {
+                        ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                        break;
                     }
                     ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
                     {
@@ -4337,15 +4411,22 @@ private:
                             {
                                 std::lock_guard<std::mutex> lock(m_treeMutex);
                                 m_selectorProfile = incoming;
+                                std::unordered_set<uint64_t> departed;
+                                for (const auto& [h, oldRole] : m_handleRole) {
+                                    (void)oldRole;
+                                    departed.insert(h);
+                                }
                                 m_roleHandles.clear();
                                 m_handleRole.clear();
                                 for (const auto& [h, nodeInfo] : m_treeIndex.nodes()) {
                                     TaskbarNodeRole r = SelectorEngine::classify_node_with_profile(nodeInfo, m_treeIndex, m_selectorProfile);
                                     if (r != TaskbarNodeRole::Unknown) {
+                                        departed.erase(h);
                                         m_roleHandles[r].insert(h);
                                         m_handleRole[h] = r;
                                     }
                                 }
+                                m_profileDepartedHandles.swap(departed);
                                 signalHealth = queue_role_health_if_changed_locked(newHealth, true);
                             }
                             if (signalHealth && m_sendEvent) {
@@ -4377,6 +4458,7 @@ private:
     std::atomic<bool> m_stopping{ false };
     std::atomic<bool> m_shutdownDone{ false };
     std::atomic<bool> m_unadvised{ false };
+    std::atomic<bool> m_finalReleaseQueued{ false };
     std::atomic<DWORD> m_uiThreadId{ 0 };
 
     std::mutex m_comMutex;
@@ -4415,6 +4497,8 @@ private:
     std::unordered_set<uint64_t> m_loggedUnconfirmedRoots;
     std::unordered_map<uint64_t, wux::DependencyObject> m_liveObjects;
     std::unordered_map<uint64_t, wux::DependencyObject> m_syntheticObjects;
+    std::mutex m_syntheticMutex;
+    std::unordered_set<uint64_t> m_profileDepartedHandles;
     uint64_t m_treeGeneration = 1;
     std::atomic<bool> m_loggedObserveHold{ false };
     std::atomic<bool> m_loggedVisualDump{ false };

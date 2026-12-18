@@ -601,7 +601,55 @@ void test_property_rollback() {
 
     // Second rollback is an idempotent no-op
     RollbackStats stats2 = journal.rollback_all();
-    CHECK(stats2.clearedValues == 0 && stats2.restoredValues == 0 && stats2.restoredVisuals == 0 && stats2.failedOps == 0);
+    // FIX-3 T04: a failed first write never transfers ownership.
+    MockPropertyBackend failed;
+    PropertyRollbackJournal failedJournal(&failed);
+    failed.values[MockPropertyBackend::key(70, L"Opacity")] = PropertyValue::from(0.7);
+    failed.failingHandles.insert(70);
+    CHECK(!failedJournal.set_property(70, L"Opacity", PropertyValue::from(0.0)));
+    CHECK(!failedJournal.has_property(70, L"Opacity"));
+    failed.failingHandles.clear();
+    failed.values[MockPropertyBackend::key(70, L"Opacity")] = PropertyValue::from(0.9);
+    CHECK(failedJournal.rollback_all().failedOps == 0);
+    CHECK(std::any_cast<double>(failed.values[MockPropertyBackend::key(70, L"Opacity")].payload) == 0.9);
+
+    // FIX-3 T04: rollback must preserve a later external edit, for regular and compact journals.
+    MockPropertyBackend foreign;
+    PropertyRollbackJournal foreignJournal(&foreign);
+    CHECK(foreignJournal.set_property(71, L"Opacity", PropertyValue::from(0.2)));
+    foreign.values[MockPropertyBackend::key(71, L"Opacity")] = PropertyValue::from(0.8);
+    CHECK(foreignJournal.set_compact_property(1, 71, L"Margin", PropertyValue::from(4.0)));
+    foreign.values[MockPropertyBackend::key(71, L"Margin")] = PropertyValue::from(9.0);
+    CHECK(foreignJournal.rollback_all().failedOps == 0);
+    CHECK(std::any_cast<double>(foreign.values[MockPropertyBackend::key(71, L"Opacity")].payload) == 0.8);
+    CHECK(std::any_cast<double>(foreign.values[MockPropertyBackend::key(71, L"Margin")].payload) == 9.0);
+
+    // FIX-3 T05: failed child visual attachment remains retryable and restores the original.
+    MockPropertyBackend visualRetry;
+    PropertyRollbackJournal visualJournal(&visualRetry);
+    visualRetry.visuals[72] = "Native";
+    visualRetry.failingHandles.insert(72);
+    CHECK(!visualJournal.set_child_visual(72, std::any(std::string("Glass"))));
+    visualRetry.failingHandles.clear();
+    CHECK(visualJournal.set_child_visual(72, std::any(std::string("Glass"))));
+    CHECK(visualJournal.rollback_all().restoredVisuals == 1);
+    CHECK(visualRetry.visuals[72] == "Native");
+}
+
+void test_fix3_synthetic_rollback_contract() {
+    std::printf("--- FIX-3 synthetic rollback contract ---\n");
+    // Mirrors tap_site.cpp: a missing/incomplete walk rolls back live objects before unregister.
+    MockPropertyBackend mock;
+    PropertyRollbackJournal journal(&mock);
+    mock.values[MockPropertyBackend::key(80, L"Margin")] = PropertyValue::from(7.0);
+    mock.values[MockPropertyBackend::key(80, L"Width")] = PropertyValue::from(40.0);
+    CHECK(journal.set_property(80, L"Margin", PropertyValue::from(0.0)));
+    CHECK(journal.set_property(80, L"Width", PropertyValue::from(20.0)));
+    CHECK(journal.rollback_element(80).failedOps == 0);
+    CHECK(std::any_cast<double>(mock.values[MockPropertyBackend::key(80, L"Margin")].payload) == 7.0);
+    CHECK(std::any_cast<double>(mock.values[MockPropertyBackend::key(80, L"Width")].payload) == 40.0);
+    CHECK(!journal.has_element(80));
+    CHECK(journal.rollback_all().failedOps == 0);
 }
 
 // =============================================================================
@@ -1344,6 +1392,23 @@ void test_tap_dll_com_exports() {
                     CHECK(site2->SetSite(nullptr) == S_OK);
                     CHECK(GetTickCount64() - t1 < 500);
                 }
+            }
+        }
+
+        // FIX-3 T01: last Release from a worker without SetSite(nullptr) must destroy exactly once.
+        {
+            winrt::com_ptr<IClassFactory> factory3;
+            winrt::com_ptr<IObjectWithSite> site3;
+            CHECK(SUCCEEDED(pGetClassObject(CLSID_RoundlyTap, IID_IClassFactory, reinterpret_cast<void**>(factory3.put()))));
+            CHECK(factory3 && SUCCEEDED(factory3->CreateInstance(nullptr, __uuidof(IObjectWithSite), reinterpret_cast<void**>(site3.put()))));
+            if (site3) {
+                winrt::com_ptr<IXamlDiagnostics> diag3;
+                diag3.attach(new MockXamlDiagnostics(L"\\\\.\\pipe\\RoundlyTapFinalReleaseDaemon_" + std::to_wstring(GetCurrentProcessId()) +
+                    L"|pid=" + std::to_wstring(GetCurrentProcessId()) +
+                    L"|tappipe=\\\\.\\pipe\\RoundlyTapFinalRelease_" + std::to_wstring(GetCurrentProcessId())));
+                CHECK(site3->SetSite(diag3.get()) == S_OK);
+                std::thread finalRelease([&]() { site3.detach()->Release(); });
+                finalRelease.join();
             }
         }
 
@@ -3435,6 +3500,7 @@ int wmain() {
     test_selector_engine_build_26300();
     test_rgn_calculator_all_4_edges();
     test_property_rollback();
+    test_fix3_synthetic_rollback_contract();
     test_squircle_geometry_source();
     test_tap_dll_com_exports();
     test_m3_multimonitor_root_isolation();

@@ -7,6 +7,56 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Get-ProcessOwner {
+    param([int]$ProcessId, [string]$ExpectedPath, [datetime]$NotBefore = [datetime]::MinValue)
+    $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $p) { return $null }
+    try {
+        if ($p.Path -ine $ExpectedPath -or $p.StartTime.ToUniversalTime() -lt $NotBefore.ToUniversalTime()) { return $null }
+        return [pscustomobject]@{ Process = $p; Path = $p.Path; StartTime = $p.StartTime.ToUniversalTime() }
+    } catch { return $null }
+}
+
+function Stop-OwnedProcess {
+    param([int]$ProcessId, [string]$ExpectedPath, [datetime]$NotBefore = [datetime]::MinValue)
+    $owner = Get-ProcessOwner -ProcessId $ProcessId -ExpectedPath $ExpectedPath -NotBefore $NotBefore
+    if (-not $owner) { return }
+    if (-not $owner.Process.CloseMainWindow()) {
+        Start-Sleep -Milliseconds 100
+        if (-not $owner.Process.CloseMainWindow()) { return }
+    }
+    if (-not $owner.Process.WaitForExit(5000)) {
+        throw "Owned process $ProcessId did not exit after WM_CLOSE; left running for inspection."
+    }
+}
+
+function Get-OwnedRenderProcesses {
+    param([string]$ExpectedPath, [datetime]$NotBefore = [datetime]::MinValue)
+        @(Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | ForEach-Object {
+        $owner = Get-ProcessOwner -ProcessId $_.Id -ExpectedPath $ExpectedPath -NotBefore $NotBefore
+        if ($owner) { $owner.Process }
+    })
+}
+
+function Restore-ConfigIfUnchanged {
+    param([string]$Path, [bool]$HadOriginal, [byte[]]$OriginalBytes)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $current = [System.IO.File]::ReadAllBytes($Path)
+    $same = $HadOriginal -and $null -ne $OriginalBytes -and $current.Length -eq $OriginalBytes.Length
+    if ($same) {
+        for ($i = 0; $i -lt $current.Length; ++$i) { if ($current[$i] -ne $OriginalBytes[$i]) { $same = $false; break } }
+    }
+    if ($same) { return }
+    # The script never owns a revision it did not write. Preserve concurrent changes and both copies.
+    $conflict = "$Path.roundly-conflict-$PID-$(Get-Date -Format 'yyyyMMddHHmmss')"
+    Copy-Item -LiteralPath $Path -Destination $conflict -Force
+    if ($HadOriginal -and $null -ne $OriginalBytes) {
+        [System.IO.File]::WriteAllBytes("$conflict.original", $OriginalBytes)
+    }
+    Write-Warning "Config changed outside this run; preserved current and original copies at $conflict"
+}
+
+
 $root = Split-Path -Parent $PSScriptRoot
 $binDir = Join-Path $root 'build\x64-release\bin'
 $daemonExe = Join-Path $binDir 'roundlyd.exe'
@@ -386,7 +436,10 @@ public static class LiveSoakNative
                 client.Write(req, 0, req.Length);
                 client.Flush();
                 byte[] hdr = new byte[16];
-                ReadExact(client, hdr);
+                ReadExact(client, hdr, DateTime.UtcNow.AddSeconds(5));
+                if (BitConverter.ToUInt32(hdr, 0) != Magic || BitConverter.ToUInt32(hdr, 12) != 0 ||
+            BitConverter.ToUInt32(hdr, 8) != 100u)
+            throw new InvalidDataException("Invalid Detach response");
             }
             for (int i = 0; i < 50; i++)
             {
@@ -397,8 +450,7 @@ public static class LiveSoakNative
                 }
                 System.Threading.Thread.Sleep(50);
             }
-            System.Threading.Thread.Sleep(500);
-            return true;
+            return false;
         }
         catch
         {
@@ -406,12 +458,14 @@ public static class LiveSoakNative
         }
     }
 
-    private static void ReadExact(Stream s, byte[] buf)
+    private static void ReadExact(Stream s, byte[] buf, DateTime deadline)
     {
         int off = 0;
         while (off < buf.Length)
         {
-            int n = s.Read(buf, off, buf.Length - off);
+            double remaining = (deadline - DateTime.UtcNow).TotalMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("IPC read deadline exceeded");
+            int n; if (s is NamedPipeClientStream) { var task = System.Threading.Tasks.Task.Factory.StartNew(() => s.Read(buf, off, buf.Length - off)); if (!task.Wait((int)Math.Max(1, Math.Min(remaining, 250)))) throw new TimeoutException("IPC read deadline exceeded"); n = task.Result; } else { if (s.CanTimeout) s.ReadTimeout = (int)Math.Max(1, Math.Min(remaining, 250)); n = s.Read(buf, off, buf.Length - off); }
             if (n <= 0) throw new EndOfStreamException("Unexpected EOF from RoundlyDaemonIpc");
             off += n;
         }
@@ -427,6 +481,7 @@ public static class LiveSoakNative
     public static byte[] SendIpc(uint msgType, byte[] payload, out uint respType)
     {
         byte[] body = payload ?? new byte[0];
+        DateTime deadline = DateTime.UtcNow.AddSeconds(7);
         using (var client = new NamedPipeClientStream(".", "RoundlyDaemonIpc", PipeDirection.InOut))
         {
             client.Connect(2000);
@@ -440,13 +495,15 @@ public static class LiveSoakNative
             client.Flush();
 
             byte[] rHdr = new byte[16];
-            ReadExact(client, rHdr);
+            ReadExact(client, rHdr, deadline);
             uint rMagic = BitConverter.ToUInt32(rHdr, 0);
-            if (rMagic != Magic) throw new InvalidDataException("Invalid IPC response magic");
+            if (rMagic != Magic || BitConverter.ToUInt32(rHdr, 4) != ProtocolVersion)
+                throw new InvalidDataException("Invalid IPC response header");
             respType = BitConverter.ToUInt32(rHdr, 8);
             uint rSize = BitConverter.ToUInt32(rHdr, 12);
+            if (rSize > 1048576) throw new InvalidDataException("IPC response payload too large");
             byte[] rBody = new byte[rSize];
-            if (rSize > 0) ReadExact(client, rBody);
+            if (rSize > 0) ReadExact(client, rBody, deadline);
             return rBody;
         }
     }
@@ -773,11 +830,16 @@ $daemonProc = $null
 $settingsProc = $null
 
 try {
-    if ($ForceDetach -and [LiveSoakNative]::DetachStaleTap()) {
+    if ($ForceDetach) {
+        if (-not [LiveSoakNative]::DetachStaleTap()) {
+            throw 'Prior TAP pipe is still active; refusing to start live soak.'
+        }
         Write-Host 'Detached prior passive RoundlyTAP instance before fresh injection.'
     }
     Write-Host "Starting live daemon: $daemonExe"
+    $daemonStartedAt = [datetime]::UtcNow
     $daemonProc = Start-Process -FilePath $daemonExe -WorkingDirectory $binDir -PassThru
+    $null = Get-ProcessOwner -ProcessId $daemonProc.Id -ExpectedPath $daemonExe -NotBefore $daemonStartedAt.AddSeconds(-2)
     Start-Sleep -Milliseconds 300
 
     # Wait up to 12s for TAP attachment
@@ -980,7 +1042,7 @@ try {
     # Measure live idle CPU & WorkingSet across roundlyd.exe + roundly_render.exe
     Write-Host ("Measuring live idle CPU & RAM for {0}s..." -f $IdleSeconds)
     $d0 = Get-Process -Id $daemonProc.Id -ErrorAction Stop
-    $rProc = Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $rProc = Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2) | Select-Object -First 1
     $dCpu0 = $d0.TotalProcessorTime.TotalSeconds
     $rCpu0 = if ($rProc) { $rProc.TotalProcessorTime.TotalSeconds } else { 0.0 }
 
@@ -1067,7 +1129,7 @@ try {
         throw "roundlyd.exe did not respond to graceful WM_CLOSE within 6s"
     }
     Start-Sleep -Milliseconds 800
-    $orphanRender = Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue
+    $orphanRender = Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2)
     if ($orphanRender) {
         throw "Orphan roundly_render.exe still running after roundlyd shutdown (PID=$($orphanRender.Id -join ','))"
     }
@@ -1075,24 +1137,21 @@ try {
     $daemonProc = $null
 }
 finally {
-    if ($settingsProc -and -not $settingsProc.HasExited) {
-        Stop-Process -Id $settingsProc.Id -Force -ErrorAction SilentlyContinue
-    }
-    if ($daemonProc -and -not $daemonProc.HasExited) {
-        [void][LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
-        if (-not $daemonProc.WaitForExit(3000)) {
-            Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+    $cleanupErrors = New-Object System.Collections.Generic.List[string]
+    try {
+        if ($settingsProc -and -not $settingsProc.HasExited) { Stop-OwnedProcess -ProcessId $settingsProc.Id -ExpectedPath $settingsExe }
+        if ($daemonProc -and -not $daemonProc.HasExited) {
+            try { [LiveSoakNative]::ResetTaskbar() } catch { $cleanupErrors.Add("ResetTaskbar: $($_.Exception.Message)") }
+            Start-Sleep -Milliseconds 800
+            if (-not [LiveSoakNative]::IsWindowUnclipped('Shell_TrayWnd')) { $cleanupErrors.Add('Taskbar region not restored in finally') }
+            Stop-OwnedProcess -ProcessId $daemonProc.Id -ExpectedPath $daemonExe -NotBefore $daemonStartedAt.AddSeconds(-2)
         }
-    }
-    Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-
-    if ($hadOriginalConfig -and $null -ne $originalConfigBytes) {
-        $cfgDir = Split-Path -Parent $userConfigPath
-        if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
-        [System.IO.File]::WriteAllBytes($userConfigPath, $originalConfigBytes)
-    } elseif (-not $hadOriginalConfig -and (Test-Path -LiteralPath $userConfigPath)) {
-        Remove-Item -LiteralPath $userConfigPath -Force -ErrorAction SilentlyContinue
-    }
+        foreach ($owned in @(Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2))) {
+            Stop-OwnedProcess -ProcessId $owned.Id -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2)
+        }
+    } catch { $cleanupErrors.Add($_.Exception.Message) }
+    try { Restore-ConfigIfUnchanged -Path $userConfigPath -HadOriginal $hadOriginalConfig -OriginalBytes $originalConfigBytes } catch { $cleanupErrors.Add($_.Exception.Message) }
+    if ($cleanupErrors.Count -gt 0) { throw "Live soak cleanup failed: $($cleanupErrors -join '; ')" }
 
     $daemonLogSrc = Join-Path $env:LOCALAPPDATA 'Roundly\logs\roundlyd.log'
     if (Test-Path $daemonLogSrc) {
@@ -1157,7 +1216,7 @@ try {
         $_.Message -match 'explorer\.exe|roundlyd\.exe|roundly_render\.exe|Roundly\.Settings\.exe|RoundlyTAP'
     })
 } catch {
-    $crashEvents = @()
+    throw "Application Event Log audit failed: $($_.Exception.Message)"
 }
 
 Write-Host ("Post-flight explorer PID={0} (unchanged), Event ID 1000 crashes={1}" -f $explorerAfter.Id, $crashEvents.Count)
