@@ -822,6 +822,20 @@ public:
         return true;
     }
 
+    // Called when a queued wake dispatch item is evicted by queue overflow: the pending
+    // coordinate must still be deliverable. Returns true when a wake should be re-enqueued.
+    bool rearm_wake(uint32_t monitorKey) noexcept {
+        auto it = slots_.find(monitorKey);
+        if (it == slots_.end() || !it->second.hasPending) {
+            if (it != slots_.end()) {
+                it->second.wakeQueued = false;
+            }
+            return false;
+        }
+        it->second.wakeQueued = false;
+        return true;
+    }
+
     size_t pending_monitor_count() const noexcept {
         size_t n = 0u;
         for (const auto& kv : slots_) {

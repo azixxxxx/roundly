@@ -23,6 +23,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -70,6 +71,15 @@ std::wstring get_exe_dir() {
     std::wstring path = get_exe_path();
     auto pos = path.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
+}
+
+// VD01: obtain the QPC frequency once and pass it explicitly to every motion consumer.
+uint64_t query_qpc_frequency_hz() noexcept {
+    LARGE_INTEGER freq{};
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        return static_cast<uint64_t>(freq.QuadPart);
+    }
+    return kMotionQpcHzDefault;
 }
 
 DWORD get_taskbar_explorer_pid() {
@@ -345,7 +355,8 @@ public:
           watchdog_(default_roundly_data_dir()),
           osBuild_(query_os_build_string()),
           daemonEpoch_(query_process_creation_epoch()),
-          coordinator_(daemonEpoch_) {}
+          coordinator_(daemonEpoch_),
+          qpcHz_(query_qpc_frequency_hz()) {}
 
     ~RoundlyDaemonApp() {
         shutdown();
@@ -449,11 +460,10 @@ public:
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     coordinator_.on_explorer_session_changed();
                     motionRouter_.reset_connection();
+                    motionRouter_.note_peer_ready(MotionPeer::Tap);
                     pointerMailbox_.reset();
                 }
-                DispatchItem capsItem{};
-                capsItem.kind = DispatchKind::NegotiateMotionCaps;
-                enqueue_dispatch(capsItem);
+                enqueue_motion_caps_if_needed();
                 tray_.on_taskbar_created();
                 if (hwnd_) PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
             },
@@ -612,6 +622,7 @@ private:
         h.onGetStatus = [this]() {
             RoundlyStatusSnapshot snapshot{};
             bool canQueryRender = false;
+            bool renderReachable = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 snapshot = status_;
@@ -632,9 +643,16 @@ private:
                     if (renderSt.liveWallpaperDetected != 0) {
                         snapshot.liveWallpaperDetected = 1;
                     }
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    status_.lastRenderGpuMs = snapshot.lastRenderGpuMs;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        status_.lastRenderGpuMs = snapshot.lastRenderGpuMs;
+                        motionRouter_.note_peer_ready(MotionPeer::Render);
+                    }
+                    renderReachable = true;
                 }
+            }
+            if (renderReachable) {
+                enqueue_motion_caps_if_needed();
             }
             return snapshot;
         };
@@ -706,15 +724,15 @@ private:
                     motionRouter_.reset_connection();
                     pointerMailbox_.reset();
                 }
+                // Heartbeat is a TAP readiness signal: bounded caps retry if not negotiated yet.
+                motionRouter_.note_peer_ready(MotionPeer::Tap);
             }
             if (attachTransition) {
                 enqueue_selector_profile_push();
                 enqueue_effective_config_push();
-                DispatchItem capsItem{};
-                capsItem.kind = DispatchKind::NegotiateMotionCaps;
-                enqueue_dispatch(capsItem);
                 if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
             }
+            enqueue_motion_caps_if_needed();
             return true;
         };
         h.onExitSafeMode = [this]() {
@@ -782,9 +800,15 @@ private:
             return act.accepted;
         };
         h.onWallpaperAnalysisChanged = [this](const RoundlyWallpaperAnalysisChangedPayload& changed) {
-            if ((changed.changeFlags & kWallpaperMonitorRemoved) == 0u) {
+            bool needConfigPush = false;
+            {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                coordinator_.mark_analysis_dirty(changed.monitorKey, changed.generation);
+                if ((changed.changeFlags & kWallpaperMonitorRemoved) == 0u) {
+                    coordinator_.mark_analysis_dirty(changed.monitorKey, changed.generation);
+                }
+                // Render worker analysis event is a readiness signal for late-started worker.
+                motionRouter_.note_peer_ready(MotionPeer::Render);
+                needConfigPush = !hasLastPushedEffective_;
             }
             {
                 std::lock_guard<std::mutex> lock(dispatchMutex_);
@@ -797,6 +821,10 @@ private:
                 ? DispatchKind::RemoveMonitorAppearance
                 : DispatchKind::SyncMonitorAnalysis;
             enqueue_dispatch(item);
+            if (needConfigPush) {
+                enqueue_effective_config_push();
+            }
+            enqueue_motion_caps_if_needed();
             return true;
         };
         h.onGetMonitorAppearance = [this](
@@ -821,7 +849,8 @@ private:
                     header,
                     records.empty() ? nullptr : records.data(),
                     payloadBytes,
-                    nowQpc);
+                    nowQpc,
+                    qpcHz_);
             }
             if (!decision.accepted) {
                 return false; // peer keeps existing LayoutUpdate fallback
@@ -880,9 +909,15 @@ private:
             }
             RoundlyIpcHeader hdr{};
             std::vector<uint8_t> payload;
-            const bool ok =
-                ipc_client_request(pipeName, RoundlyIpcMsgType::MotionCaps, nullptr, 0, hdr, payload, 120) &&
-                hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+            const bool transportOk =
+                ipc_client_request(pipeName, RoundlyIpcMsgType::MotionCaps, nullptr, 0, hdr, payload, 120);
+            if (!transportOk) {
+                // Peer not listening yet (worker still starting): not incompatible, bounded retry later.
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                motionRouter_.note_peer_not_ready(peer);
+                return;
+            }
+            const bool ok = hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
                 payload.size() == sizeof(RoundlyMotionCapsPayload);
             RoundlyMotionCapsPayload caps{};
             if (ok) {
@@ -895,6 +930,31 @@ private:
         };
         queryPeer(kRenderPipeName, MotionPeer::Render);
         queryPeer(kTapPipeName, MotionPeer::Tap);
+    }
+
+    void enqueue_motion_caps_if_needed() {
+        bool need = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            need = motionRouter_.should_query_caps(MotionPeer::Render) ||
+                   motionRouter_.should_query_caps(MotionPeer::Tap);
+        }
+        if (!need) {
+            return;
+        }
+        DispatchItem capsItem{};
+        capsItem.kind = DispatchKind::NegotiateMotionCaps;
+        uint32_t ignoredWake = 0;
+        {
+            std::lock_guard<std::mutex> lock(dispatchMutex_);
+            for (const auto& existing : dispatchQueue_) {
+                if (existing.kind == DispatchKind::NegotiateMotionCaps) {
+                    return;
+                }
+            }
+            push_dispatch_locked(capsItem, ignoredWake);
+        }
+        dispatchCv_.notify_one();
     }
 
     void start_dispatch_worker() {
@@ -955,7 +1015,13 @@ private:
                 switch (item.kind) {
                     case DispatchKind::PushConfig: {
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
+                        const bool renderSent = ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
+                        const bool renderAck = renderSent && respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                        if (!renderAck) {
+                            // Worker not ready or refused: re-push config when it becomes ready.
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            hasLastPushedEffective_ = false;
+                        }
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
                         ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500);
                         break;
@@ -1102,7 +1168,7 @@ private:
                             resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) {
                             break;
                         }
-                        ipc_client_request(
+                        const bool sent = ipc_client_request(
                             kRenderPipeName,
                             RoundlyIpcMsgType::MotionPlan,
                             item.motionPlanBytes.data(),
@@ -1110,6 +1176,14 @@ private:
                             respHdr,
                             respPayload,
                             150);
+                        const bool delivered = sent &&
+                            respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                        if (!delivered) {
+                            // VD04: distinguish delivery failure from static mode; stop forwarding
+                            // until the render peer signals readiness again.
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            motionRouter_.note_delivery_failure(MotionPeer::Render);
+                        }
                         break;
                     }
                     case DispatchKind::ForwardMotionPointer: {
@@ -1125,7 +1199,7 @@ private:
                         if (!hasPointer) {
                             break;
                         }
-                        ipc_client_request(
+                        const bool sent = ipc_client_request(
                             kRenderPipeName,
                             RoundlyIpcMsgType::MotionPointer,
                             &pointer,
@@ -1133,13 +1207,19 @@ private:
                             respHdr,
                             respPayload,
                             150);
+                        const bool delivered = sent &&
+                            respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                        if (!delivered) {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            motionRouter_.note_delivery_failure(MotionPeer::Render);
+                        }
                         break;
                     }
                     case DispatchKind::ForwardSurfaceState: {
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) {
                             break;
                         }
-                        ipc_client_request(
+                        const bool sent = ipc_client_request(
                             kTapPipeName,
                             RoundlyIpcMsgType::SurfaceState,
                             &item.surfaceState,
@@ -1147,6 +1227,12 @@ private:
                             respHdr,
                             respPayload,
                             150);
+                        const bool delivered = sent &&
+                            respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                        if (!delivered) {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            motionRouter_.note_delivery_failure(MotionPeer::Tap);
+                        }
                         break;
                     }
                 }
@@ -1345,6 +1431,11 @@ private:
                 std::lock_guard<std::mutex> lock(dispatchMutex_);
                 prepRetryTracker_.cancel_for_monitor(dec.monitorKey, false);
             }
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                motionRouter_.note_peer_ready(MotionPeer::Render);
+            }
+            enqueue_motion_caps_if_needed();
             if (dec.needSurfaceTransfer && targetPid != 0) {
                 SurfaceTransferArgs transferArgs{};
                 transferArgs.targetPid = targetPid;
@@ -1396,13 +1487,47 @@ private:
         }
     }
 
-    void enqueue_dispatch(const DispatchItem& item) {
-        {
-            std::lock_guard<std::mutex> lock(dispatchMutex_);
-            if (dispatchQueue_.size() >= 64) {
+    void push_dispatch_locked(const DispatchItem& item, uint32_t& evictedWakeMonitor) {
+        evictedWakeMonitor = 0;
+        if (dispatchQueue_.size() >= 64) {
+            // VD05: keep pointer wake items alive; evict a non-wake item first.
+            auto it = std::find_if(
+                dispatchQueue_.begin(),
+                dispatchQueue_.end(),
+                [](const DispatchItem& d) { return d.kind != DispatchKind::ForwardMotionPointer; });
+            if (it != dispatchQueue_.end()) {
+                dispatchQueue_.erase(it);
+            } else {
+                evictedWakeMonitor = dispatchQueue_.front().monitorKey;
                 dispatchQueue_.pop_front();
             }
-            dispatchQueue_.push_back(item);
+        }
+        dispatchQueue_.push_back(item);
+    }
+
+    void enqueue_dispatch(const DispatchItem& item) {
+        uint32_t evictedWakeMonitor = 0;
+        {
+            std::lock_guard<std::mutex> lock(dispatchMutex_);
+            push_dispatch_locked(item, evictedWakeMonitor);
+        }
+        if (evictedWakeMonitor != 0) {
+            // Wake item was evicted: re-arm the mailbox and re-enqueue a wake if a coordinate is pending.
+            bool needWake = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                needWake = pointerMailbox_.rearm_wake(evictedWakeMonitor);
+            }
+            if (needWake) {
+                DispatchItem wakeItem{};
+                wakeItem.kind = DispatchKind::ForwardMotionPointer;
+                wakeItem.monitorKey = evictedWakeMonitor;
+                uint32_t ignoredWake = 0;
+                {
+                    std::lock_guard<std::mutex> lock(dispatchMutex_);
+                    push_dispatch_locked(wakeItem, ignoredWake);
+                }
+            }
         }
         dispatchCv_.notify_one();
     }
@@ -1456,6 +1581,7 @@ private:
         std::vector<uint32_t> monitorKeys;
         bool hasPrimary = false;
         bool safeOrConflict = false;
+        bool pushConfig = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             EffectiveConfig eff = resolve_effective_config(config_, lastSignals_);
@@ -1464,13 +1590,21 @@ private:
             effectiveSnap.enabled = (eff.enabled && !safeOrConflict) ? 1u : 0u;
             effectiveSnap.baseMaterial = eff.material;
             effectiveSnap.baseLayout = eff.layout;
+            // R12: dedupe repeated signals with unchanged effective style.
+            pushConfig = config_snapshot_push_needed(hasLastPushedEffective_, lastPushedEffectiveSnap_, effectiveSnap);
+            if (pushConfig) {
+                lastPushedEffectiveSnap_ = effectiveSnap;
+                hasLastPushedEffective_ = true;
+            }
             monitorKeys = coordinator_.analyzed_monitor_keys();
             hasPrimary = coordinator_.has_analysis(0);
         }
-        DispatchItem item{};
-        item.kind = DispatchKind::PushConfig;
-        item.config = effectiveSnap;
-        enqueue_dispatch(item);
+        if (pushConfig) {
+            DispatchItem item{};
+            item.kind = DispatchKind::PushConfig;
+            item.config = effectiveSnap;
+            enqueue_dispatch(item);
+        }
 
         if (!hasPrimary && !safeOrConflict) {
             enqueue_sync_monitor_analysis_debounced(0);
@@ -1719,6 +1853,7 @@ private:
             coordinator_.reset_all(true);
             motionRouter_.reset_all();
             pointerMailbox_.reset();
+            hasLastPushedEffective_ = false;
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         RoundlyIpcHeader tapRespHdr{};
@@ -1734,6 +1869,7 @@ private:
             dispatchQueue_.push_front(item);
         }
         dispatchCv_.notify_all();
+        enqueue_motion_caps_if_needed();
         if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
     }
 
@@ -1746,9 +1882,11 @@ private:
             coordinator_.reset_all(true);
             motionRouter_.reset_all();
             pointerMailbox_.reset();
+            hasLastPushedEffective_ = false;
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
+        enqueue_motion_caps_if_needed();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
             PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
@@ -1836,6 +1974,7 @@ private:
                 motionRouter_.reset_connection();
             }
             pointerMailbox_.reset();
+            hasLastPushedEffective_ = false;
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
@@ -1870,6 +2009,7 @@ private:
             coordinator_.reset_all(true);
             motionRouter_.reset_connection();
             pointerMailbox_.reset();
+            hasLastPushedEffective_ = false;
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cancel_all_analysis_retries();
@@ -1887,11 +2027,7 @@ private:
         renderRestartTimestamps_.push_back(now);
 
         ensure_render_helper_running();
-        {
-            DispatchItem capsItem{};
-            capsItem.kind = DispatchKind::NegotiateMotionCaps;
-            enqueue_dispatch(capsItem);
-        }
+        enqueue_motion_caps_if_needed();
         if (tapAttached && explorerPid != 0) {
             enqueue_effective_config_push();
         }
@@ -1909,6 +2045,11 @@ private:
         RoundlyIpcHeader hdr{};
         std::vector<uint8_t> payload;
         if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 150)) {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                motionRouter_.note_peer_ready(MotionPeer::Render);
+            }
+            enqueue_motion_caps_if_needed();
             return;
         }
 
@@ -1997,11 +2138,7 @@ private:
 
         // Start out-of-process D3D11/DirectComposition render helper if present
         ensure_render_helper_running();
-        {
-            DispatchItem capsItem{};
-            capsItem.kind = DispatchKind::NegotiateMotionCaps;
-            enqueue_dispatch(capsItem);
-        }
+        enqueue_motion_caps_if_needed();
         {
             bool hasPrimary = false;
             {
@@ -2180,6 +2317,9 @@ private:
     MonitorAppearanceCoordinator coordinator_;
     MotionRouter motionRouter_;
     MotionPointerMailbox pointerMailbox_;
+    uint64_t qpcHz_ = kMotionQpcHzDefault;
+    bool hasLastPushedEffective_ = false;
+    RoundlyConfigSnapshot lastPushedEffectiveSnap_{};
     RoundlyConfigSnapshot config_{};
     RoundlyStatusSnapshot status_{};
     StateSignals lastSignals_{};

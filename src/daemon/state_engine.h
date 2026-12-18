@@ -58,6 +58,17 @@ EffectiveConfig resolve_effective_config(const RoundlyConfigSnapshot& cfg, const
 bool materials_effectively_equal(const GlassMaterialParams& a, const GlassMaterialParams& b) noexcept;
 bool layouts_effectively_equal(const LayoutGeometryParams& a, const LayoutGeometryParams& b) noexcept;
 bool effective_configs_style_equal(const EffectiveConfig& a, const EffectiveConfig& b) noexcept;
+// True when two raw snapshots resolve to the same effective visual style for render push.
+bool config_snapshots_style_equal(const RoundlyConfigSnapshot& a, const RoundlyConfigSnapshot& b) noexcept;
+// Dedupe gate for SetConfig forwarding: repeated signals with unchanged effective style do not push.
+bool effective_config_push_needed(
+    bool hasPrevious,
+    const EffectiveConfig& previous,
+    const EffectiveConfig& next) noexcept;
+bool config_snapshot_push_needed(
+    bool hasPrevious,
+    const RoundlyConfigSnapshot& previous,
+    const RoundlyConfigSnapshot& next) noexcept;
 
 struct StateMotionPlan {
     bool styleChanged = false;
@@ -104,7 +115,12 @@ struct MotionPeerCapsState {
     bool queryFailed = false;
     uint32_t version = 0u;
     uint32_t flags = 0u;
+    uint32_t notReadyAttempts = 0u;
+    uint32_t readinessGeneration = 0u;
 };
+
+// Bounded retries for peers that are simply not ready yet (worker still starting).
+inline constexpr uint32_t kMotionCapsMaxNotReadyAttempts = 3u;
 
 struct MotionMonitorState {
     uint32_t epoch = 0u;
@@ -136,6 +152,13 @@ public:
     void reset_connection() noexcept;
 
     void note_peer_caps(MotionPeer peer, bool ok, const RoundlyMotionCapsPayload& caps) noexcept;
+    // Transport failure / peer not listening yet: retry is bounded per readiness generation.
+    void note_peer_not_ready(MotionPeer peer) noexcept;
+    // Readiness signal (heartbeat, worker analysis event, successful status/prep):
+    // advances generation and re-enables bounded retries for a not-ready peer.
+    void note_peer_ready(MotionPeer peer) noexcept;
+    // Forwarding to the peer failed or was refused: drop caps until renegotiation.
+    void note_delivery_failure(MotionPeer peer) noexcept;
     bool should_query_caps(MotionPeer peer) const noexcept;
     MotionPeerCapsState peer_caps(MotionPeer peer) const noexcept;
     bool can_forward_plan() const noexcept;

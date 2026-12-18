@@ -3109,6 +3109,280 @@ void test_v12_motion_scheduler_and_cadence() {
     }
 }
 
+// ============================================================================
+// v1.2 FIX-8 regressions: R11, R12, VD01, VD02, VD04, VD05, VD06
+// ============================================================================
+void test_v12_fix8_regressions() {
+    std::printf("[TEST] v1.2 FIX-8 QPC frequencies, caps readiness, delivery, mailbox, scheduler, crossfade...\n");
+
+    // VD01: same millisecond boundaries at 3, 10 and 24 MHz, including exact end
+    for (uint64_t hz : { 3000000ull, 10000000ull, 24000000ull }) {
+        MotionRouter router;
+        RoundlyMotionCapsPayload caps{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagPointer };
+        router.note_peer_caps(MotionPeer::Tap, true, caps);
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 1u;
+        ph.startQpc = 1000u * hz; // 1000 ms in ticks at this frequency
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t now = ph.startQpc + motion_ms_to_qpc(80u, hz);
+
+        // Lead boundary: exactly 5000 ms ahead accepted, one tick more rejected.
+        auto phLead = ph;
+        phLead.generation = 10u;
+        phLead.transitionId = 10u;
+        phLead.startQpc = now + motion_ms_to_qpc(5000u, hz);
+        MotionRouteDecision d = router.route_plan(phLead, &rec, bytes, now, hz);
+        CHECK(d.accepted && d.forward);
+
+        auto phTooFar = phLead;
+        phTooFar.generation = 11u;
+        phTooFar.transitionId = 11u;
+        phTooFar.startQpc = now + motion_ms_to_qpc(5000u, hz) + 1u;
+        d = router.route_plan(phTooFar, &rec, bytes, now, hz);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::Invalid);
+
+        // Expiry boundary: one tick before deadline accepted, exact deadline expired.
+        auto phExp = ph;
+        phExp.generation = 12u;
+        phExp.transitionId = 12u;
+        phExp.startQpc = now;
+        const uint64_t deadline = motion_plan_deadline_qpc(phExp, hz);
+        CHECK(deadline == now + motion_ms_to_qpc(160u, hz));
+        d = router.route_plan(phExp, &rec, bytes, deadline - 1u, hz);
+        CHECK(d.accepted);
+
+        auto phEnd = phExp;
+        phEnd.generation = 13u;
+        phEnd.transitionId = 13u;
+        d = router.route_plan(phEnd, &rec, bytes, deadline, hz);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::Expired && d.staticFallback);
+
+        // Sampler and scheduler use the same explicit frequency.
+        MotionSampler sampler;
+        CHECK(sampler.submit(ph, &rec, ph.startQpc, hz));
+        MotionSample mid = sampler.sample(ph.startQpc + motion_ms_to_qpc(80u, hz));
+        CHECK(approx_eq(mid.progress, 0.5f, 0.01f));
+        MotionSample end = sampler.sample(deadline);
+        CHECK(!end.active && approx_eq(end.progress, 1.0f));
+        CHECK(motion_scheduler_timeout_ms(now, now + motion_ms_to_qpc(8u, hz), true, hz) == 8u);
+        CHECK(motion_scheduler_timeout_ms(now, now - 1u, true, hz) == 0u);
+    }
+
+    // VD02: distinguish not-ready from incompatible; bounded retries per readiness generation.
+    {
+        MotionRouter router;
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        router.note_peer_not_ready(MotionPeer::Render);
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        router.note_peer_not_ready(MotionPeer::Render);
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        router.note_peer_not_ready(MotionPeer::Render);
+        CHECK(!router.should_query_caps(MotionPeer::Render)); // bounded attempts exhausted
+        CHECK(router.peer_caps(MotionPeer::Render).readinessGeneration == 0u);
+        router.note_peer_ready(MotionPeer::Render); // late worker readiness signal
+        CHECK(router.peer_caps(MotionPeer::Render).readinessGeneration == 1u);
+        CHECK(router.should_query_caps(MotionPeer::Render));
+
+        RoundlyMotionCapsPayload renderCaps{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagPointer };
+        RoundlyMotionCapsPayload tapCaps{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagPointer };
+        router.note_peer_caps(MotionPeer::Render, true, renderCaps);
+        router.note_peer_caps(MotionPeer::Tap, true, tapCaps);
+        CHECK(router.can_forward_plan());
+        CHECK(!router.should_query_caps(MotionPeer::Render));
+
+        // Reconnect clears caps and allows renegotiation.
+        router.reset_connection();
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        CHECK(router.should_query_caps(MotionPeer::Tap));
+
+        // Old peer without support: answered Error -> incompatible, readiness signal does not retry.
+        RoundlyMotionCapsPayload emptyCaps{};
+        router.note_peer_caps(MotionPeer::Render, false, emptyCaps);
+        CHECK(!router.should_query_caps(MotionPeer::Render));
+        const uint32_t genBefore = router.peer_caps(MotionPeer::Render).readinessGeneration;
+        router.note_peer_ready(MotionPeer::Render);
+        CHECK(router.peer_caps(MotionPeer::Render).readinessGeneration == genBefore + 1u);
+        CHECK(!router.should_query_caps(MotionPeer::Render));
+        router.note_peer_not_ready(MotionPeer::Render);
+        CHECK(!router.should_query_caps(MotionPeer::Render)); // incompatible stays incompatible
+        CHECK(!router.can_forward_plan());
+        router.reset_connection();
+        CHECK(router.should_query_caps(MotionPeer::Render));
+    }
+
+    // VD04: old peer gets only static fallback; delivery failure drops caps until ready.
+    {
+        MotionRouter router;
+        RoundlyMotionCapsPayload caps{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        router.note_peer_caps(MotionPeer::Tap, true, caps); // render caps missing (old peer)
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 20u;
+        ph.startQpc = 1000u * kMotionQpcHzDefault;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t now = ph.startQpc + motion_ms_to_qpc(10u);
+        MotionRouteDecision d = router.route_plan(ph, &rec, bytes, now);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::NoCaps && d.staticFallback);
+        RoundlyMotionPointerPayload ptr{};
+        ptr.monitorKey = 1001u; ptr.epoch = 1u; ptr.generation = 1u;
+        ptr.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+        ptr.xPx = 12.0f; ptr.yPx = 12.0f; ptr.qpc = 1u;
+        CHECK(router.route_pointer(ptr).staticFallback);
+        RoundlySurfaceStatePayload st{};
+        st.monitorKey = 1001u; st.epoch = 1u; st.generation = 1u;
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Prepare); st.transitionId = 20u;
+        CHECK(router.route_surface_state(st).staticFallback);
+
+        // Two new peers confirm plan, pointer and surface state.
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        CHECK(router.can_forward_plan());
+        d = router.route_plan(ph, &rec, bytes, now);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.route_pointer(ptr).accepted);
+        CHECK(router.note_surface_prepare(1001u, 1u, 1u, 20u));
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        CHECK(router.route_surface_state(st).accepted);
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+        CHECK(router.route_surface_state(st).accepted);
+
+        // Delivery failure to render: static fallback, then recovery on readiness + caps.
+        router.note_delivery_failure(MotionPeer::Render);
+        CHECK(!router.can_forward_plan());
+        auto ph2 = ph;
+        ph2.generation = 2u;
+        ph2.transitionId = 21u;
+        d = router.route_plan(ph2, &rec, bytes, now);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::NoCaps && d.staticFallback);
+        CHECK(!router.should_query_caps(MotionPeer::Render));
+        router.note_peer_ready(MotionPeer::Render);
+        CHECK(router.should_query_caps(MotionPeer::Render));
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        CHECK(router.can_forward_plan());
+        d = router.route_plan(ph2, &rec, bytes, now);
+        CHECK(d.accepted && d.forward);
+    }
+
+    // VD05: wake evicted by queue overflow re-arms; latest coordinate delivered once.
+    {
+        MotionPointerMailbox mb;
+        RoundlyMotionPointerPayload p{};
+        p.monitorKey = 1001u;
+        p.epoch = 1u;
+        p.generation = 1u;
+        p.phase = static_cast<uint32_t>(MotionPointerPhase::Move);
+        p.xPx = 10.0f; p.yPx = 20.0f; p.qpc = 1u;
+        CHECK(mb.post(p));
+        CHECK(mb.wake_count() == 1u);
+        p.xPx = 15.0f; p.qpc = 2u;
+        CHECK(!mb.post(p)); // coalesced while wake queued
+        // Simulate dispatch queue overflow evicting the wake item.
+        CHECK(mb.rearm_wake(1001u));
+        p.xPx = 25.0f; p.qpc = 3u;
+        CHECK(mb.post(p)); // new wake after re-arm
+        CHECK(mb.wake_count() == 2u);
+        RoundlyMotionPointerPayload out{};
+        CHECK(mb.take_latest(1001u, out));
+        CHECK(approx_eq(out.xPx, 25.0f) && out.qpc == 3u);
+        CHECK(!mb.take_latest(1001u, out)); // delivered exactly once
+        CHECK(!mb.rearm_wake(1001u)); // nothing pending to wake
+    }
+
+    // VD06: far deadline, overdue frame, uint64 limit, inactive mode, overflow-safe late check.
+    {
+        const uint64_t hz = kMotionQpcHzDefault;
+        const uint64_t now = 1000000u;
+        const uint64_t maxU = std::numeric_limits<uint64_t>::max();
+        const uint64_t refresh = motion_ms_to_qpc(8u, hz);
+
+        CHECK(motion_scheduler_timeout_ms(now, maxU, false, hz) == kMotionSchedulerInfiniteTimeoutMs);
+        CHECK(motion_scheduler_timeout_ms(now, maxU, true, hz) == kMotionSchedulerInfiniteTimeoutMs - 1u);
+        CHECK(motion_scheduler_next_deadline(now, maxU, true, hz, 8u) == maxU);
+        CHECK(motion_scheduler_next_deadline(maxU, maxU - 1u, true, hz, 8u) == maxU);
+        CHECK(motion_scheduler_next_deadline(maxU, 0u, true, hz, 8u) == maxU);
+        CHECK(motion_scheduler_next_deadline(now, maxU, false, hz, 8u) == 0u);
+
+        const uint64_t overdue = now - 3u * refresh;
+        CHECK(motion_scheduler_timeout_ms(now, overdue, true, hz) == 0u);
+        CHECK(motion_scheduler_next_deadline(now, overdue, true, hz, 8u) == now + refresh);
+        CHECK(motion_scheduler_skipped_missed_tick(now, now - refresh, hz, 8u));
+        CHECK(!motion_scheduler_skipped_missed_tick(now, now, hz, 8u));
+        CHECK(!motion_scheduler_skipped_missed_tick(now, now + refresh, hz, 8u));
+
+        // Near uint64 max: late computation must not overflow.
+        CHECK(motion_scheduler_skipped_missed_tick(maxU, maxU - refresh, hz, 8u));
+        CHECK(!motion_scheduler_skipped_missed_tick(maxU, maxU - refresh + 1u, hz, 8u));
+        CHECK(!motion_scheduler_skipped_missed_tick(maxU, maxU, hz, 8u));
+    }
+
+    // R11: crossfade decision respects system motion/accessibility constraints.
+    {
+        CHECK(motion_crossfade_allowed(true, false, false));
+        CHECK(!motion_crossfade_allowed(false, false, false));
+        CHECK(!motion_crossfade_allowed(true, true, false));
+        CHECK(!motion_crossfade_allowed(true, false, true));
+        CHECK(motion_crossfade_should_complete(false, false, false, true, true, 10u, 300u));
+        CHECK(motion_crossfade_should_complete(true, false, false, true, true, 10u, 300u) == false);
+        CHECK(motion_crossfade_should_complete(true, false, false, true, true, 300u, 300u));
+        CHECK(motion_crossfade_should_complete(true, true, false, true, true, 10u, 300u));
+        CHECK(motion_crossfade_should_complete(true, false, true, true, true, 10u, 300u));
+        CHECK(motion_crossfade_should_complete(true, false, false, false, true, 10u, 300u));
+        CHECK(motion_crossfade_should_complete(true, false, false, true, false, 10u, 300u));
+    }
+
+    // R12: repeated effective style does not push SetConfig; style changes do.
+    {
+        RoundlyConfigSnapshot cfg = make_default_config();
+        StateSignals desktop{};
+        EffectiveConfig effA = resolve_effective_config(cfg, desktop);
+        CHECK(effective_config_push_needed(false, effA, effA));
+        CHECK(!effective_config_push_needed(true, effA, effA)); // repeated signal, same style
+        EffectiveConfig effMat = effA;
+        effMat.material.tintR += 0.01f;
+        CHECK(effective_config_push_needed(true, effA, effMat));
+        EffectiveConfig effLay = effA;
+        effLay.layout.islandGap += 1.0f;
+        CHECK(effective_config_push_needed(true, effA, effLay));
+        EffectiveConfig effEnabled = effA;
+        effEnabled.enabled = !effA.enabled;
+        CHECK(effective_config_push_needed(true, effA, effEnabled));
+
+        RoundlyConfigSnapshot cfg2 = cfg;
+        CHECK(config_snapshots_style_equal(cfg, cfg2));
+        CHECK(config_snapshot_push_needed(false, cfg, cfg2));
+        CHECK(!config_snapshot_push_needed(true, cfg, cfg2));
+        cfg2.baseMaterial.tintR += 0.01f;
+        CHECK(!config_snapshots_style_equal(cfg, cfg2));
+        CHECK(config_snapshot_push_needed(true, cfg, cfg2));
+        RoundlyConfigSnapshot cfg3 = cfg;
+        cfg3.activePresetIndex ^= 1u;
+        CHECK(config_snapshot_push_needed(true, cfg, cfg3));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3131,6 +3405,7 @@ int main() {
     test_v12_motion_sampling_and_policy();
     test_v12_motion_state_and_router();
     test_v12_motion_scheduler_and_cadence();
+    test_v12_fix8_regressions();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

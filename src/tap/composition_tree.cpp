@@ -1030,6 +1030,11 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_glass = compositor.CreateContainerVisual();
         m_glass.Offset(wfn::float3{ 0.0f, 0.0f, 0.0f });
 
+        // Dedicated content layer: clip-transition opacity animates here, while motionOpacity
+        // stays the single owner of m_glass.Opacity.
+        m_content = compositor.CreateContainerVisual();
+        m_content.Offset(wfn::float3{ 0.0f, 0.0f, 0.0f });
+
         // Layer 1: Out-of-process D3D11/DirectComposition surface (T2/T3)
         m_externalBrush = compositor.CreateSurfaceBrush();
         m_externalBrush.Stretch(wuc::CompositionStretch::Fill);
@@ -1096,13 +1101,16 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_highlightSprite.Opacity(0.0f);
         m_highlightSprite.IsVisible(false);
 
+        auto contentChildren = m_content.Children();
+        contentChildren.InsertAtTop(m_externalSprite);
+        contentChildren.InsertAtTop(m_backdropSprite);
+        contentChildren.InsertAtTop(m_tintSprite);
+        contentChildren.InsertAtTop(m_noiseSprite);
+        contentChildren.InsertAtTop(m_bodyVisual);
+        contentChildren.InsertAtTop(m_highlightSprite);
+
         auto glassChildren = m_glass.Children();
-        glassChildren.InsertAtTop(m_externalSprite);
-        glassChildren.InsertAtTop(m_backdropSprite);
-        glassChildren.InsertAtTop(m_tintSprite);
-        glassChildren.InsertAtTop(m_noiseSprite);
-        glassChildren.InsertAtTop(m_bodyVisual);
-        glassChildren.InsertAtTop(m_highlightSprite);
+        glassChildren.InsertAtTop(m_content);
 
         // Tier C: Crisp vector AA rim overlay (3 concentric strokes per island/circle)
         m_outerFrameBrush = compositor.CreateColorBrush(winrt::Windows::UI::Color{ 76, 0, 0, 0 });
@@ -1208,9 +1216,13 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
         } else {
             m_clipPathGeo.Path(clipPath);
         }
-        // Stream D: explicit clip transition on own layer only when requested by the sampler.
-        if (clipPathChanged && params.motionClipTransition && params.animationsEnabled &&
-            !m_systemEffectsBlocked && m_glass) {
+        // Stream D: explicit clip transition on the dedicated content layer only when requested
+        // and system motion is allowed. Never touches m_glass.Opacity (motionOpacity owner).
+        const bool clipMotionAllowed = should_enable_motion_effects(
+            params.animationsEnabled,
+            (params.appearanceFlags & kAppearanceSaver) != 0u,
+            (params.appearanceFlags & kAppearanceHighContrast) != 0u);
+        if (clipPathChanged && params.motionClipTransition && clipMotionAllowed && m_content) {
             try {
                 auto settle = m_compositor.CreateScalarKeyFrameAnimation();
                 settle.Duration(std::chrono::milliseconds(kMotionAppearDurationMs));
@@ -1218,7 +1230,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
                 settle.InsertKeyFrame(0.0f, kMotionBackdropScaleFrom);
                 settle.InsertKeyFrame(1.0f, 1.0f, ease);
-                m_glass.StartAnimation(L"Opacity", settle);
+                m_content.StartAnimation(L"Opacity", settle);
                 ++m_clipTransitionCount;
             } catch (...) {
             }
@@ -1712,6 +1724,13 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
             params.animationsEnabled, saverActive, highContrastActive);
         if (!motionEffectsAllowed) {
             reset_interaction(false);
+            if (m_content) {
+                try {
+                    m_content.StopAnimation(L"Opacity");
+                    m_content.Opacity(1.0f);
+                } catch (...) {
+                }
+            }
         }
 
         m_root.Size(fullSize);
@@ -1719,18 +1738,23 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
         if (m_shadowSprite) m_shadowSprite.Size(fullSize);
 
         {
-            const float targetScale = std::clamp(params.motionScale, 0.5f, 1.5f);
-            const float targetOpacity = std::clamp(params.motionOpacity, 0.0f, 1.0f);
-            if (std::fabs(params.motionOffsetX - m_lastMotionOffsetX) > 1e-4f ||
-                std::fabs(params.motionOffsetY - m_lastMotionOffsetY) > 1e-4f ||
-                std::fabs(targetScale - m_lastMotionScale) > 1e-4f ||
-                std::fabs(targetOpacity - m_lastMotionOpacity) > 1e-4f) {
-                apply_motion_visual(
-                    params.motionOffsetX,
-                    params.motionOffsetY,
-                    targetScale,
-                    targetOpacity,
-                    params.animationsEnabled && !m_systemEffectsBlocked);
+            if (!motionEffectsAllowed) {
+                // VD08: forbidden motion always resets own-layer motion to neutral values.
+                apply_motion_visual(0.0f, 0.0f, 1.0f, 1.0f, false);
+            } else {
+                const float targetScale = std::clamp(params.motionScale, 0.5f, 1.5f);
+                const float targetOpacity = std::clamp(params.motionOpacity, 0.0f, 1.0f);
+                if (std::fabs(params.motionOffsetX - m_lastMotionOffsetX) > 1e-4f ||
+                    std::fabs(params.motionOffsetY - m_lastMotionOffsetY) > 1e-4f ||
+                    std::fabs(targetScale - m_lastMotionScale) > 1e-4f ||
+                    std::fabs(targetOpacity - m_lastMotionOpacity) > 1e-4f) {
+                    apply_motion_visual(
+                        params.motionOffsetX,
+                        params.motionOffsetY,
+                        targetScale,
+                        targetOpacity,
+                        true);
+                }
             }
         }
 
@@ -2096,15 +2120,26 @@ void PersistentGlassVisualTree::apply_motion_visual(
     try {
         const float safeScale = std::clamp(scale, 0.5f, 1.5f);
         const float safeOpacity = std::clamp(opacity, 0.0f, 1.0f);
-        if (!animationsEnabled) {
-            m_glass.StopAnimation(L"Offset");
-            m_glass.StopAnimation(L"Scale");
-            m_glass.StopAnimation(L"Opacity");
-        }
-        m_glass.CenterPoint(wfn::float3{ m_widthDips * 0.5f, m_heightDips * 0.5f, 0.0f });
-        m_glass.Offset(wfn::float3{ offsetX, offsetY, 0.0f });
-        m_glass.Scale(wfn::float3{ safeScale, safeScale, 1.0f });
-        m_glass.Opacity(safeOpacity);
+        const wfn::float3 center{ m_widthDips * 0.5f, m_heightDips * 0.5f, 0.0f };
+        const wfn::float3 offset{ offsetX, offsetY, 0.0f };
+        const wfn::float3 scaleVec{ safeScale, safeScale, 1.0f };
+        // VD11: shadow, glass content and rim share one transform so the three layers stay
+        // aligned on intermediate frames of offset/scale motion.
+        auto applyLayer = [&](const winrt::Windows::UI::Composition::Visual& layer) {
+            if (!layer) return;
+            if (!animationsEnabled) {
+                layer.StopAnimation(L"Offset");
+                layer.StopAnimation(L"Scale");
+                layer.StopAnimation(L"Opacity");
+            }
+            layer.CenterPoint(center);
+            layer.Offset(offset);
+            layer.Scale(scaleVec);
+            layer.Opacity(safeOpacity);
+        };
+        applyLayer(m_glass);
+        applyLayer(m_shadowSprite);
+        applyLayer(m_rimVisual);
         m_lastMotionOffsetX = offsetX;
         m_lastMotionOffsetY = offsetY;
         m_lastMotionScale = safeScale;
@@ -2261,6 +2296,10 @@ void PersistentGlassVisualTree::reset() noexcept {
             m_glass.ImplicitAnimations(nullptr);
             m_glass.Children().RemoveAll();
         }
+        if (m_content) {
+            m_content.StopAnimation(L"Opacity");
+            m_content.Children().RemoveAll();
+        }
         if (m_shadowSprite) {
             m_shadowSprite.Clip(nullptr);
             m_shadowSprite.Shadow(nullptr);
@@ -2285,6 +2324,17 @@ void PersistentGlassVisualTree::reset() noexcept {
     m_highlightSprite = nullptr;
     m_highlightBrush = nullptr;
     m_bodyVisual = nullptr;
+    m_content = nullptr;
+    m_lastMotionOffsetX = 0.0f;
+    m_lastMotionOffsetY = 0.0f;
+    m_lastMotionScale = 1.0f;
+    m_lastMotionOpacity = 1.0f;
+    m_isHovered = false;
+    m_pressed = false;
+    m_systemEffectsBlocked = false;
+    m_hoverBaseOpacity = 0.0f;
+    m_highlightScale = 1.0f;
+    m_reflectionGain = 1.0f;
     m_lastBodySpecular = -1.0f;
     m_lastBodyLightX = -99.0f;
     m_lastBodyLightY = -99.0f;

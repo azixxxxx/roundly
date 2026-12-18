@@ -129,6 +129,9 @@ public:
 
     winrt::Windows::UI::Composition::ContainerVisual root_visual() const noexcept { return m_root; }
     winrt::Windows::UI::Composition::ContainerVisual glass_visual() const noexcept { return m_glass; }
+    // Dedicated clip-transition opacity layer inside m_glass so motionOpacity and clip fade
+    // never fight over the same Opacity property.
+    winrt::Windows::UI::Composition::ContainerVisual content_visual() const noexcept { return m_content; }
     winrt::Windows::UI::Composition::SpriteVisual shadow_visual() const noexcept { return m_shadowSprite; }
     winrt::Windows::UI::Composition::ShapeVisual rim_visual() const noexcept { return m_rimVisual; }
     winrt::Windows::UI::Composition::SpriteVisual external_visual() const noexcept { return m_externalSprite; }
@@ -177,6 +180,7 @@ private:
     winrt::Windows::UI::Composition::Compositor m_compositor{ nullptr };
     winrt::Windows::UI::Composition::ContainerVisual m_root{ nullptr };
     winrt::Windows::UI::Composition::ContainerVisual m_glass{ nullptr };
+    winrt::Windows::UI::Composition::ContainerVisual m_content{ nullptr };
 
     winrt::Windows::UI::Composition::SpriteVisual m_shadowSprite{ nullptr };
     winrt::Windows::UI::Composition::DropShadow m_dropShadow{ nullptr };

@@ -21,6 +21,11 @@ inline constexpr uint32_t kMotionSchedulerDefaultRefreshMs = 8u; // 120 Hz step 
 // - inactive: INFINITE (no periodic timer, no Present)
 // - due or overdue: 0 (serve now, skip missed ticks)
 // - active: ceil(remaining ms), bounded by refresh
+// Deadline semantics for motion_scheduler_timeout_ms:
+// - returns wait until the precomputed nearest frame deadline (caller caps by frame cadence);
+// - due/overdue returns 0 so missed ticks are skipped rather than queued;
+// - inactive returns INFINITE (no periodic timer, no Present).
+// All late/remaining arithmetic is subtraction-based to stay safe near uint64 limits.
 inline uint32_t motion_scheduler_timeout_ms(
     uint64_t nowQpc,
     uint64_t deadlineQpc,
@@ -81,7 +86,38 @@ inline bool motion_scheduler_skipped_missed_tick(
         qpcHz = kMotionQpcHzDefault;
     }
     const uint64_t refresh = std::max<uint64_t>(1u, motion_ms_to_qpc(refreshMs, qpcHz));
-    return nowQpc >= deadlineQpc + refresh;
+    // Safe late amount: never add refresh to a deadline near UINT64_MAX.
+    if (nowQpc < deadlineQpc) {
+        return false;
+    }
+    return (nowQpc - deadlineQpc) >= refresh;
+}
+
+// T2 crossfade permission: system animations off, Battery Saver and High Contrast forbid
+// a timed transition, so the renderer must swap immediately without extra frames.
+inline bool motion_crossfade_allowed(
+    bool systemAnimationsEnabled,
+    bool batterySaverActive,
+    bool highContrast) noexcept {
+    return should_enable_motion_effects(systemAnimationsEnabled, batterySaverActive, highContrast);
+}
+
+// True when an in-flight crossfade must complete immediately (no additional fade frames).
+inline bool motion_crossfade_should_complete(
+    bool systemAnimationsEnabled,
+    bool batterySaverActive,
+    bool highContrast,
+    bool renderEnabled,
+    bool tierSupportsCrossfade,
+    uint32_t elapsedMs,
+    uint32_t durationMs) noexcept {
+    if (!renderEnabled || !tierSupportsCrossfade || durationMs == 0u) {
+        return true;
+    }
+    if (!motion_crossfade_allowed(systemAnimationsEnabled, batterySaverActive, highContrast)) {
+        return true;
+    }
+    return elapsedMs >= durationMs;
 }
 
 struct MotionCadenceStats {

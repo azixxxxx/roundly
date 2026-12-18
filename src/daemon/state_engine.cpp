@@ -268,6 +268,27 @@ bool effective_configs_style_equal(const EffectiveConfig& a, const EffectiveConf
            layouts_effectively_equal(a.layout, b.layout);
 }
 
+bool config_snapshots_style_equal(const RoundlyConfigSnapshot& a, const RoundlyConfigSnapshot& b) noexcept {
+    return a.enabled == b.enabled &&
+           a.activePresetIndex == b.activePresetIndex &&
+           materials_effectively_equal(a.baseMaterial, b.baseMaterial) &&
+           layouts_effectively_equal(a.baseLayout, b.baseLayout);
+}
+
+bool effective_config_push_needed(
+    bool hasPrevious,
+    const EffectiveConfig& previous,
+    const EffectiveConfig& next) noexcept {
+    return !hasPrevious || !effective_configs_style_equal(previous, next);
+}
+
+bool config_snapshot_push_needed(
+    bool hasPrevious,
+    const RoundlyConfigSnapshot& previous,
+    const RoundlyConfigSnapshot& next) noexcept {
+    return !hasPrevious || !config_snapshots_style_equal(previous, next);
+}
+
 StateMotionPlan plan_state_motion(
     const EffectiveConfig& previous,
     const EffectiveConfig& next,
@@ -339,17 +360,51 @@ void MotionRouter::note_peer_caps(MotionPeer peer, bool ok, const RoundlyMotionC
         slot.queryFailed = false;
         slot.version = caps.version;
         slot.flags = caps.flags;
+        slot.notReadyAttempts = 0u;
     } else {
         slot.negotiated = false;
-        slot.queryFailed = true;
+        slot.queryFailed = true; // answered but incompatible/legacy: no retries until reconnect
         slot.version = 0u;
         slot.flags = 0u;
+        slot.notReadyAttempts = 0u;
     }
+}
+
+void MotionRouter::note_peer_not_ready(MotionPeer peer) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    if (slot.negotiated || slot.queryFailed) {
+        return;
+    }
+    if (slot.notReadyAttempts < kMotionCapsMaxNotReadyAttempts) {
+        ++slot.notReadyAttempts;
+    }
+    slot.version = 0u;
+    slot.flags = 0u;
+}
+
+void MotionRouter::note_peer_ready(MotionPeer peer) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    ++slot.readinessGeneration;
+    if (slot.negotiated || slot.queryFailed) {
+        return;
+    }
+    slot.notReadyAttempts = 0u;
+}
+
+void MotionRouter::note_delivery_failure(MotionPeer peer) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    slot.negotiated = false;
+    slot.queryFailed = false;
+    slot.version = 0u;
+    slot.flags = 0u;
+    // Stop forwarding until the next readiness signal or reconnect re-negotiates caps.
+    slot.notReadyAttempts = kMotionCapsMaxNotReadyAttempts;
 }
 
 bool MotionRouter::should_query_caps(MotionPeer peer) const noexcept {
     const MotionPeerCapsState& slot = peer_slot(peer);
-    return !slot.negotiated && !slot.queryFailed;
+    return !slot.negotiated && !slot.queryFailed &&
+           slot.notReadyAttempts < kMotionCapsMaxNotReadyAttempts;
 }
 
 MotionPeerCapsState MotionRouter::peer_caps(MotionPeer peer) const noexcept {
@@ -385,7 +440,7 @@ MotionRouteDecision MotionRouter::route_plan(
         return out;
     }
     const uint64_t maxLead = motion_ms_to_qpc(5000u, qpcHz);
-    if (header.startQpc > nowQpc + maxLead) {
+    if (header.startQpc > nowQpc && (header.startQpc - nowQpc) > maxLead) {
         out.reason = MotionRejectReason::Invalid;
         return out;
     }
