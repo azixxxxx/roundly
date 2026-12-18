@@ -1,4 +1,5 @@
 #include "compact_dock_controller.h"
+#include "anim_sync.h"
 #include "roundly_appearance.h"
 #include "roundly_preset_codec.h"
 
@@ -262,20 +263,33 @@ void main_span_of(const MeasuredElement& me, bool vertical, float& out0, float& 
 
 bool HwndRgnDeduplicator::apply_rgn(HWND hwnd, RgnResult& rgn) noexcept {
     if (!hwnd || !IsWindow(hwnd)) return false;
+    const HANDLE ownerToken = reinterpret_cast<HANDLE>(this);
+    const wchar_t* ownerProp = L"Roundly.HwndRgnOwner";
+
+    auto found = m_entries.find(hwnd);
+    if (found != m_entries.end() && GetPropW(hwnd, ownerProp) != ownerToken) {
+        // The HWND was destroyed and its numeric handle reused. The old entry
+        // belongs to another window lifetime and must never be restored here.
+        m_entries.erase(found);
+    }
 
     auto& entry = m_entries[hwnd];
     if (!entry.hasSavedOriginal) {
         HRGN orig = CreateRectRgn(0, 0, 0, 0);
-        if (orig) {
-            const int rgnType = GetWindowRgn(hwnd, orig);
-            if (rgnType == ERROR || rgnType == 0) {
-                DeleteObject(orig);
-                entry.origWasCustom = false;
-                entry.origHrgn = nullptr;
-            } else {
-                entry.origWasCustom = true;
-                entry.origHrgn = orig;
-            }
+        if (!orig) return false;
+        const int rgnType = GetWindowRgn(hwnd, orig);
+        if (rgnType == 0) {
+            DeleteObject(orig);
+            entry.origWasCustom = false;
+            entry.origHrgn = nullptr;
+        } else {
+            entry.origWasCustom = true;
+            entry.origHrgn = orig;
+        }
+        if (!SetPropW(hwnd, ownerProp, ownerToken)) {
+            if (entry.origHrgn) DeleteObject(entry.origHrgn);
+            m_entries.erase(hwnd);
+            return false;
         }
         entry.hasSavedOriginal = true;
         entry.lastWasCustom = entry.origWasCustom;
@@ -297,6 +311,24 @@ bool HwndRgnDeduplicator::apply_rgn(HWND hwnd, RgnResult& rgn) noexcept {
         if (entry.lastAppliedHrgn) {
             DeleteObject(entry.lastAppliedHrgn);
             entry.lastAppliedHrgn = nullptr;
+        }
+        if (entry.origWasCustom && entry.origHrgn) {
+            HRGN restored = CreateRectRgn(0, 0, 0, 0);
+            HRGN copy = CreateRectRgn(0, 0, 0, 0);
+            if (!restored || !copy || CombineRgn(restored, entry.origHrgn, nullptr, RGN_COPY) == ERROR ||
+                CombineRgn(copy, entry.origHrgn, nullptr, RGN_COPY) == ERROR) {
+                if (restored) DeleteObject(restored);
+                if (copy) DeleteObject(copy);
+                return false;
+            }
+            if (!SetWindowRgn(hwnd, restored, TRUE)) {
+                DeleteObject(restored);
+                DeleteObject(copy);
+                return false;
+            }
+            entry.lastAppliedHrgn = copy;
+            entry.lastWasCustom = true;
+            return true;
         }
         entry.lastWasCustom = false;
         return SetWindowRgn(hwnd, nullptr, TRUE) != 0;
@@ -335,8 +367,10 @@ void HwndRgnDeduplicator::restore_hwnd(HWND hwnd) noexcept {
     auto it = m_entries.find(hwnd);
     if (it == m_entries.end()) return;
     Entry& entry = it->second;
+    const wchar_t* ownerProp = L"Roundly.HwndRgnOwner";
+    const bool ownsWindow = GetPropW(hwnd, ownerProp) == reinterpret_cast<HANDLE>(this);
 
-    if (hwnd && IsWindow(hwnd)) {
+    if (ownsWindow && hwnd && IsWindow(hwnd)) {
         if (entry.origWasCustom && entry.origHrgn) {
             HRGN copy = CreateRectRgn(0, 0, 0, 0);
             if (copy && CombineRgn(copy, entry.origHrgn, nullptr, RGN_COPY) != ERROR) {
@@ -351,6 +385,7 @@ void HwndRgnDeduplicator::restore_hwnd(HWND hwnd) noexcept {
             SetWindowRgn(hwnd, nullptr, TRUE);
         }
     }
+    if (ownsWindow) RemovePropW(hwnd, ownerProp);
 
     if (entry.origHrgn) {
         DeleteObject(entry.origHrgn);
@@ -410,7 +445,11 @@ void CompactDockController::RootContext::detach_events() noexcept {
     try {
         if (auto host = pointerHost.get()) {
             if (pressedHandler) host.RemoveHandler(wux::UIElement::PointerPressedEvent(), pressedHandler);
-            if (releasedHandler) host.RemoveHandler(wux::UIElement::PointerReleasedEvent(), releasedHandler);
+            if (releasedHandler) {
+                host.RemoveHandler(wux::UIElement::PointerReleasedEvent(), releasedHandler);
+                host.RemoveHandler(wux::UIElement::PointerCanceledEvent(), releasedHandler);
+                host.RemoveHandler(wux::UIElement::PointerExitedEvent(), releasedHandler);
+            }
             if (captureLostHandler) host.RemoveHandler(wux::UIElement::PointerCaptureLostEvent(), captureLostHandler);
         }
     } catch (...) {
@@ -483,7 +522,11 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
             if (hostUi && (!curHost || com_identity(curHost) != com_identity(hostUi))) {
                 if (curHost) {
                     if (ctx.pressedHandler) curHost.RemoveHandler(wux::UIElement::PointerPressedEvent(), ctx.pressedHandler);
-                    if (ctx.releasedHandler) curHost.RemoveHandler(wux::UIElement::PointerReleasedEvent(), ctx.releasedHandler);
+                    if (ctx.releasedHandler) {
+                        curHost.RemoveHandler(wux::UIElement::PointerReleasedEvent(), ctx.releasedHandler);
+                        curHost.RemoveHandler(wux::UIElement::PointerCanceledEvent(), ctx.releasedHandler);
+                        curHost.RemoveHandler(wux::UIElement::PointerExitedEvent(), ctx.releasedHandler);
+                    }
                     if (ctx.captureLostHandler) curHost.RemoveHandler(wux::UIElement::PointerCaptureLostEvent(), ctx.captureLostHandler);
                 }
                 ctx.pointerHost = winrt::make_weak(hostUi);
@@ -514,6 +557,8 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
                     }));
                 hostUi.AddHandler(wux::UIElement::PointerPressedEvent(), ctx.pressedHandler, true);
                 hostUi.AddHandler(wux::UIElement::PointerReleasedEvent(), ctx.releasedHandler, true);
+                hostUi.AddHandler(wux::UIElement::PointerCanceledEvent(), ctx.releasedHandler, true);
+                hostUi.AddHandler(wux::UIElement::PointerExitedEvent(), ctx.releasedHandler, true);
                 hostUi.AddHandler(wux::UIElement::PointerCaptureLostEvent(), ctx.captureLostHandler, true);
                 ctx.pointerHooksArmed = true;
             }
@@ -762,7 +807,9 @@ void CompactDockController::evaluate_and_apply(
     const bool pointerHeld = ctx.pointerDragActive ||
         has_any_native_pointer_capture(req.taskbarFrame, req.repeaterEl, req.trayFrameEl) ||
         is_lbutton_down_in_window(req.tbHwnd);
-    if (pointerHeld && ctx.hasLastHash && ctx.lastSolution.active && !appsClobbered && !startClobbered && !trayClobbered) {
+    if (anim_sync::compact_drag_freeze_allowed(
+            pointerHeld, ctx.hasLastHash, ctx.lastSolution.active,
+            appsClobbered, startClobbered, trayClobbered, sdClobbered, clkClobbered)) {
         const int32_t keepAppsTotal = ctx.appliedAppsPx;
         const int32_t keepStartTotal = ctx.appliedAppsPx + ctx.appliedStartRelPx;
         const int32_t keepTrayTotal = ctx.appliedTrayPx;

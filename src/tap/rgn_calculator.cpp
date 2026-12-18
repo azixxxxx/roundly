@@ -1140,6 +1140,143 @@ ChromeFitPlan RgnCalculator::compute_chrome_fit_plan(const LayoutCalcInput& inpu
     return compute_plan_for_input(input, vertical, mainSize, crossSize);
 }
 
+bool RgnCalculator::rgn_within_allowed_bounds(
+    const RgnResult& rgn,
+    const LayoutCalcInput& input,
+    const RoundlyLayoutFrame& frame) noexcept {
+    if (!rgn.useCustomRgn || rgn.rgnRects.empty()) {
+        return true;
+    }
+    if (input.widthPx == 0 || input.heightPx == 0) {
+        return false;
+    }
+    const int winW = static_cast<int>(input.widthPx);
+    const int winH = static_cast<int>(input.heightPx);
+    const float dpiScale = static_cast<float>(frame.dpi > 0 ? frame.dpi : (input.dpi > 0 ? input.dpi : 96u)) / 96.0f;
+    const float bleedDips = std::max(input.shadowExpandPx, kVisualBleedDips);
+    const float guard = std::ceil(bleedDips * dpiScale);
+    const bool fitts = (input.layout.fittsEdgeExtend != 0);
+
+    HRGN allowed = CreateRectRgn(0, 0, 0, 0);
+    if (!allowed) {
+        return false;
+    }
+    auto add_allowed_rect = [&](const RECT& rawRc) noexcept {
+        RECT rc = rawRc;
+        rc.left = std::clamp(static_cast<int>(rc.left), 0, winW);
+        rc.top = std::clamp(static_cast<int>(rc.top), 0, winH);
+        rc.right = std::clamp(static_cast<int>(rc.right), 0, winW);
+        rc.bottom = std::clamp(static_cast<int>(rc.bottom), 0, winH);
+        if (rc.right <= rc.left || rc.bottom <= rc.top) {
+            return;
+        }
+        if (HRGN piece = make_rectangular_guard_region(rc, input.edge, fitts, winW, winH)) {
+            CombineRgn(allowed, allowed, piece, RGN_OR);
+            DeleteObject(piece);
+        }
+    };
+
+    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+        const auto& s = frame.shapes[i];
+        RECT rc{};
+        rc.left = static_cast<int>(std::floor(s.x - guard));
+        rc.top = static_cast<int>(std::floor(s.y - guard));
+        rc.right = static_cast<int>(std::ceil(s.x + s.w + guard));
+        rc.bottom = static_cast<int>(std::ceil(s.y + s.h + guard));
+        add_allowed_rect(rc);
+    }
+
+    // Protected click-through cores are checked against the candidate below.
+    // Partial bleed is allowed; covering an entire core is not.
+    const bool vertical = is_vertical_edge(input.edge);
+    std::vector<AxisSpan> spans;
+    spans.reserve(frame.shapeCount);
+    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+        const auto& s = frame.shapes[i];
+        spans.push_back(to_axis(s.x, s.y, s.w, s.h, vertical));
+    }
+    std::sort(spans.begin(), spans.end(), [](const AxisSpan& a, const AxisSpan& b) {
+        return a.mainStart < b.mainStart;
+    });
+    const float minClickPx = std::ceil(kMinClickThroughDips * dpiScale);
+    const bool protectShapeGaps = !(static_cast<LayoutMode>(input.layout.mode) == LayoutMode::IndividualElements &&
+        input.layout.clickThroughBetweenIcons == 0u);
+    for (const auto& el : input.elements) {
+        if (el.kind != TaskbarElementKind::ShowDesktop || !el.visible || el.w <= 0.5f || el.h <= 0.5f) {
+            continue;
+        }
+        RECT sdRc{};
+        sdRc.left = static_cast<int>(std::floor(el.x));
+        sdRc.top = static_cast<int>(std::floor(el.y));
+        sdRc.right = static_cast<int>(std::ceil(el.x + el.w));
+        sdRc.bottom = static_cast<int>(std::ceil(el.y + el.h));
+        add_allowed_rect(sdRc);
+    }
+
+    bool ok = true;
+    if (protectShapeGaps) {
+        for (size_t i = 1; i < spans.size() && ok; ++i) {
+            const float gap = spans[i].mainStart - spans[i - 1].mainEnd;
+            if (gap <= 0.0f) continue;
+            const float margin = (std::max)(0.0f, (gap - minClickPx) * 0.5f);
+            int coreStart = static_cast<int>(std::ceil(spans[i - 1].mainEnd + margin));
+            int coreEnd = static_cast<int>(std::floor(spans[i].mainStart - margin));
+            if (coreEnd <= coreStart && gap < 2.0f * minClickPx) {
+                coreStart = static_cast<int>(std::floor(spans[i - 1].mainEnd));
+                coreEnd = static_cast<int>(std::ceil(spans[i].mainStart));
+            }
+            RECT gapRc = vertical
+                ? RECT{ 0, coreStart, winW, coreEnd }
+                : RECT{ coreStart, 0, coreEnd, winH };
+            gapRc.left = std::clamp<LONG>(gapRc.left, 0, winW);
+            gapRc.top = std::clamp<LONG>(gapRc.top, 0, winH);
+            gapRc.right = std::clamp<LONG>(gapRc.right, 0, winW);
+            gapRc.bottom = std::clamp<LONG>(gapRc.bottom, 0, winH);
+            if (gapRc.right <= gapRc.left || gapRc.bottom <= gapRc.top) continue;
+            HRGN core = CreateRectRgn(gapRc.left, gapRc.top, gapRc.right, gapRc.bottom);
+            HRGN uncovered = core ? CreateRectRgn(0, 0, 0, 0) : nullptr;
+            if (!core || !uncovered) {
+                if (core) DeleteObject(core);
+                if (uncovered) DeleteObject(uncovered);
+                ok = false;
+                break;
+            }
+            CombineRgn(uncovered, core, nullptr, RGN_COPY);
+            for (const RECT& rc : rgn.rgnRects) {
+                if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+                if (HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom)) {
+                    CombineRgn(piece, piece, core, RGN_AND);
+                    CombineRgn(uncovered, uncovered, piece, RGN_DIFF);
+                    DeleteObject(piece);
+                }
+            }
+            RECT uncoveredBox{};
+            const int uncoveredType = GetRgnBox(uncovered, &uncoveredBox);
+            DeleteObject(uncovered);
+            DeleteObject(core);
+            if (uncoveredType == NULLREGION || uncoveredType == ERROR) ok = false;
+        }
+    }
+    for (const RECT& rc : rgn.rgnRects) {
+        if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+        HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+        if (!piece) {
+            ok = false;
+            break;
+        }
+        CombineRgn(piece, piece, allowed, RGN_DIFF);
+        RECT diffBox{};
+        const int diffType = GetRgnBox(piece, &diffBox);
+        DeleteObject(piece);
+        if (diffType != NULLREGION && diffType != ERROR) {
+            ok = false;
+            break;
+        }
+    }
+    DeleteObject(allowed);
+    return ok;
+}
+
 bool RgnCalculator::hit_test(const RgnResult& rgn, int x, int y, uint32_t widthPx, uint32_t heightPx) noexcept {
     if (x < 0 || y < 0 || x >= static_cast<int>(widthPx) || y >= static_cast<int>(heightPx)) {
         return false;

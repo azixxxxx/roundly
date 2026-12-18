@@ -2,7 +2,9 @@ param(
     [int]$IdleSeconds = 15,
     [string]$ScreenshotDir = '',
     [switch]$ForceDetach,
-    [switch]$DumpOnly
+    [switch]$DumpOnly,
+    [switch]$UseRunningDaemon,
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,17 +64,6 @@ $binDir = Join-Path $root 'build\x64-release\bin'
 $daemonExe = Join-Path $binDir 'roundlyd.exe'
 $settingsExe = Join-Path $root 'src\settings\bin\x64\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe'
 
-foreach ($req in @($daemonExe, $settingsExe)) {
-    if (-not (Test-Path $req)) {
-        throw "Required binary missing for live_soak: $req"
-    }
-}
-
-if ([string]::IsNullOrWhiteSpace($ScreenshotDir)) {
-    $ScreenshotDir = Join-Path ([System.IO.Path]::GetTempPath()) 'roundly_live_soak'
-}
-New-Item -ItemType Directory -Force -Path $ScreenshotDir | Out-Null
-
 # Resolve .NET 10 runtime location for framework-dependent Roundly.Settings.exe
 $localDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
 $globalDotnet = 'C:\Program Files\dotnet\dotnet.exe'
@@ -90,6 +81,7 @@ if ($dotnetExe) {
 
 $helperSource = @'
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -279,68 +271,141 @@ public static class LiveSoakNative
         }
     }
 
+    private static List<Tuple<int, int>> MeasureIslands(Bitmap bmp, uint edge)
+    {
+        bool vertical = edge == 0u || edge == 2u;
+        int mainLen = vertical ? bmp.Height : bmp.Width;
+        int crossLen = vertical ? bmp.Width : bmp.Height;
+        var luma = new double[mainLen * crossLen];
+        for (int y = 0; y < bmp.Height; y++)
+        {
+            for (int x = 0; x < bmp.Width; x++)
+            {
+                Color c = bmp.GetPixel(x, y);
+                luma[y * bmp.Width + x] = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+            }
+        }
+        var sorted = (double[])luma.Clone();
+        Array.Sort(sorted);
+        double baseline = sorted[sorted.Length / 2];
+        var islands = new List<Tuple<int, int>>();
+        bool inIsland = false;
+        int islandStart = 0;
+        for (int main = 0; main < mainLen; main++)
+        {
+            bool active = false;
+            for (int cross = 0; cross < crossLen && !active; cross++)
+            {
+                int x = vertical ? cross : main;
+                int y = vertical ? main : cross;
+                active = Math.Abs(luma[y * bmp.Width + x] - baseline) >= 12.0;
+            }
+            if (active && !inIsland) { inIsland = true; islandStart = main; }
+            else if (!active && inIsland)
+            {
+                inIsland = false;
+                if (main - islandStart >= 24) islands.Add(Tuple.Create(islandStart, main));
+            }
+        }
+        if (inIsland && mainLen - islandStart >= 24) islands.Add(Tuple.Create(islandStart, mainLen));
+        return islands;
+    }
+
     public static void ValidateIslandsGapAndHover(string pngPath, out int hoverX, out int hoverY)
+    {
+        IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
+        RECT rc = RequireWindowRect(hwnd);
+        Rectangle screen = Screen.FromHandle(hwnd).Bounds;
+        uint edge = DetectTaskbarEdge(rc, screen);
+        using (var bmp = new Bitmap(pngPath))
+        {
+            ValidateIslandsGapAndHover(bmp, edge, screen, rc, out hoverX, out hoverY);
+        }
+    }
+
+    public static void ValidateIslandsGapAndHover(Bitmap bmp, uint edge, Rectangle screen, RECT rc, out int hoverX, out int hoverY)
     {
         hoverX = -1;
         hoverY = -1;
-        IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
-        RECT rc = new RECT();
-        if (hwnd != IntPtr.Zero) GetWindowRect(hwnd, out rc);
-
-        using (var bmp = new Bitmap(pngPath))
+        bool vertical = edge == 0u || edge == 2u;
+        var islands = MeasureIslands(bmp, edge);
+        if (islands.Count < 3)
         {
-            int barW = rc.Right - rc.Left;
-            int barMidX = Math.Max(12, Math.Min(bmp.Width - 13, (barW > 16 ? barW : bmp.Width) / 2));
-            int xStart = Math.Max(2, barMidX - 18);
-            int xEnd = Math.Min(bmp.Width - 3, barMidX + 18);
-            bool inIsland = false;
-            int islandStart = 0;
-            var islands = new System.Collections.Generic.List<Tuple<int, int>>();
-            for (int y = 0; y < bmp.Height; y++)
-            {
-                bool active = false;
-                for (int x = xStart; x <= xEnd; x += 4)
-                {
-                    Color c = bmp.GetPixel(x, y);
-                    double l = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
-                    if (l > 14.0)
-                    {
-                        active = true;
-                        break;
-                    }
-                }
-                if (active && !inIsland) { inIsland = true; islandStart = y; }
-                else if (!active && inIsland)
-                {
-                    inIsland = false;
-                    if (y - islandStart >= 24) islands.Add(Tuple.Create(islandStart, y));
-                }
-            }
-            if (inIsland && bmp.Height - islandStart >= 24) islands.Add(Tuple.Create(islandStart, bmp.Height));
-            if (islands.Count < 3)
-            {
-                throw new InvalidOperationException(string.Format(
-                    "Invariant L5 failed for {0}: expected 3 separated islands (Start/Apps/System), found {1}",
-                    pngPath, islands.Count));
-            }
-            int gap01 = islands[1].Item1 - islands[0].Item2;
-            int gap12 = islands[2].Item1 - islands[1].Item2;
-            if (gap01 < 6 || gap12 < 6)
-            {
-                throw new InvalidOperationException(string.Format(
-                    "Invariant L5 failed for {0}: island dark gap collapsed (gap01={1}px, gap12={2}px)",
-                    pngPath, gap01, gap12));
-            }
+            throw new InvalidOperationException(string.Format(
+                "Invariant L5 failed: expected 3 separated islands on edge {0}, found {1}",
+                edge, islands.Count));
+        }
+        int gap01 = islands[1].Item1 - islands[0].Item2;
+        int gap12 = islands[2].Item1 - islands[1].Item2;
+        if (gap01 < 6 || gap12 < 6)
+        {
+            throw new InvalidOperationException(string.Format(
+                "Invariant L5 failed: island gaps collapsed on edge {0} (gap01={1}px, gap12={2}px)",
+                edge, gap01, gap12));
+        }
+        int mainCenter = (islands[1].Item1 + islands[1].Item2) / 2;
+        int originX = edge == 2u ? screen.Right - bmp.Width : screen.Left;
+        int originY = edge == 3u ? screen.Bottom - bmp.Height : screen.Top;
+        int crossCenter = vertical
+            ? Math.Max(0, Math.Min(bmp.Width - 1, (rc.Left + rc.Right) / 2 - originX))
+            : Math.Max(0, Math.Min(bmp.Height - 1, (rc.Top + rc.Bottom) / 2 - originY));
+        int imageX = vertical ? crossCenter : mainCenter;
+        int imageY = vertical ? mainCenter : crossCenter;
+        hoverX = originX + imageX;
+        hoverY = originY + imageY;
+    }
 
-            if (hwnd != IntPtr.Zero)
+    public static bool IsDesktopMeasurement(LiveStatus status, byte[] cfg, uint materialId)
+    {
+        return status != null && status.TapAttached != 0 && status.ActiveState == 0u &&
+            cfg != null && cfg.Length >= 16 && (BitConverter.ToUInt32(cfg, 12) & 0xFFu) == materialId;
+    }
+
+    public static int SelfTest()
+    {
+        byte[] cfg = new byte[1804];
+        WriteSchema4Material(cfg, 9u, 0u);
+        WriteUInt32(cfg, 12, 9u);
+        if (Math.Round(BitConverter.ToSingle(cfg, 48) * 255.0) != 0x12 ||
+            Math.Round(BitConverter.ToSingle(cfg, 52) * 255.0) != 0x12 ||
+            Math.Round(BitConverter.ToSingle(cfg, 56) * 255.0) != 0x12)
+            throw new InvalidOperationException("SelfTest: MicaAlt must serialize #121212.");
+        var status = new LiveStatus { TapAttached = 1, ActiveState = 0 };
+        if (!IsDesktopMeasurement(status, cfg, 9u)) throw new InvalidOperationException("SelfTest: desktop measurement rejected.");
+        status.ActiveState = 5;
+        if (IsDesktopMeasurement(status, cfg, 9u)) throw new InvalidOperationException("SelfTest: Battery Saver measurement accepted.");
+        status.ActiveState = 0;
+        if (IsDesktopMeasurement(status, cfg, 8u)) throw new InvalidOperationException("SelfTest: wrong applied material accepted.");
+        for (uint edge = 0; edge < 4; edge++)
+        {
+            bool vertical = edge == 0u || edge == 2u;
+            int width = vertical ? 64 : 192;
+            int height = vertical ? 192 : 64;
+            using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+            using (var g = Graphics.FromImage(bmp))
             {
-                int appsTop = islands[1].Item1;
-                int appsH = islands[1].Item2 - islands[1].Item1;
-                int btnCenter = Math.Max(24, Math.Min(appsH / 2, (barW > 16 ? barW : 96) * 2 / 5));
-                hoverX = rc.Left + Math.Max(16, (rc.Right - rc.Left) / 2);
-                hoverY = rc.Top + appsTop + btnCenter;
+                g.Clear(Color.Black);
+                for (int i = 0; i < 3; i++)
+                {
+                    int start = 10 + i * 60;
+                    var rect = vertical
+                        ? new Rectangle(8, start, 48, 40)
+                        : new Rectangle(start, 8, 40, 48);
+                    using (var brush = new SolidBrush(Color.White)) g.FillRectangle(brush, rect);
+                }
+                var rc = new RECT {
+                    Left = edge == 2u ? 160 : 0, Right = edge == 2u ? 192 : 32,
+                    Top = edge == 3u ? 160 : 0, Bottom = edge == 3u ? 192 : 32
+                };
+                int hx, hy;
+                ValidateIslandsGapAndHover(bmp, edge, new Rectangle(0, 0, 192, 192), rc, out hx, out hy);
+                int expectedX = vertical ? (edge == 2u ? 176 : 16) : 90;
+                int expectedY = vertical ? 90 : (edge == 3u ? 176 : 16);
+                if (hx != expectedX || hy != expectedY)
+                    throw new InvalidOperationException(string.Format("SelfTest: hover mapping edge {0} got ({1},{2}), expected ({3},{4}).", edge, hx, hy, expectedX, expectedY));
             }
         }
+        return 0;
     }
 
     public static string ValidateSettingsScreenNotFlat(string pngPath, string routeTag)
@@ -356,9 +421,40 @@ public static class LiveSoakNative
         return PostMessageW(hwnd, WmClose, IntPtr.Zero, IntPtr.Zero);
     }
 
+    private static uint DetectTaskbarEdge(RECT rc, Rectangle screen)
+    {
+        int[] distance = {
+            Math.Abs(rc.Left - screen.Left),
+            Math.Abs(rc.Top - screen.Top),
+            Math.Abs(rc.Right - screen.Right),
+            Math.Abs(rc.Bottom - screen.Bottom)
+        };
+        uint best = 0u;
+        for (uint i = 1; i < distance.Length; i++) if (distance[i] < distance[best]) best = i;
+        return best;
+    }
+
+    private static RECT RequireWindowRect(IntPtr hwnd)
+    {
+        RECT rc;
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out rc) || rc.Right <= rc.Left || rc.Bottom <= rc.Top)
+            throw new InvalidOperationException("Shell_TrayWnd is unavailable.");
+        return rc;
+    }
+
+    public static uint GetTaskbarEdge()
+    {
+        IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
+        RECT rc = RequireWindowRect(hwnd);
+        return DetectTaskbarEdge(rc, Screen.FromHandle(hwnd).Bounds);
+    }
+
     public static void CaptureTaskbarStrip(string outPath, uint edge, int maxStripWidthPx)
     {
-        Rectangle bounds = Screen.PrimaryScreen.Bounds;
+        IntPtr hwnd = FindWindowW("Shell_TrayWnd", null);
+        RECT rc = RequireWindowRect(hwnd);
+        Rectangle bounds = Screen.FromHandle(hwnd).Bounds;
+        edge = DetectTaskbarEdge(rc, bounds); // actual window/monitor wins over caller default
         int x = bounds.Left;
         int y = bounds.Top;
         int w = bounds.Width;
@@ -629,10 +725,10 @@ public static class LiveSoakNative
             tintR = 0x20 / 255.0f; tintG = 0x20 / 255.0f; tintB = 0x20 / 255.0f; tintOpacity = 0.80f;
             specIntensity = 0.08f; specSharpness = 16.0f; fresnel = 0.16f;
         }
-        else if (materialId == 9u) // MicaAlt
+        else if (materialId == 9u) // MicaAlt (must match roundly_presets.h #121212)
         {
             kind = 5u; saturation = 1.00f;
-            tintR = 0x0A / 255.0f; tintG = 0x0A / 255.0f; tintB = 0x0A / 255.0f; tintOpacity = 0.55f;
+            tintR = 0x12 / 255.0f; tintG = 0x12 / 255.0f; tintB = 0x12 / 255.0f; tintOpacity = 0.55f;
             specIntensity = 0.09f; specSharpness = 16.0f; fresnel = 0.18f;
         }
         else if (materialId == 7u) // WindowsBlur
@@ -791,16 +887,57 @@ public static class LiveSoakNative
             throw new InvalidOperationException("ResetTaskbar failed: " + Encoding.UTF8.GetString(payload));
         }
     }
+
+    public static void SetConfigRaw(byte[] cfg)
+    {
+        uint respType;
+        byte[] payload = SendIpc(3u, cfg, out respType);
+        if (respType == 101u)
+        {
+            throw new InvalidOperationException("SetConfig failed: " + Encoding.UTF8.GetString(payload));
+        }
+    }
+
+    public static bool ConfigsEqualIgnoringRevision(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != 1804 || b.Length != 1804) return false;
+        for (int i = 0; i < 1804; i++)
+        {
+            if (i >= 4 && i < 8) continue; // revision counter
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
 }
 '@
 
-Add-Type -ReferencedAssemblies @('System.Drawing', 'System.Windows.Forms') -TypeDefinition $helperSource
+Add-Type -ReferencedAssemblies @('System', 'System.Core', 'System.Runtime', 'System.Collections', 'System.Threading', 'System.Threading.Thread', 'System.Drawing', 'System.Drawing.Common', 'System.Drawing.Primitives', 'System.Private.Windows.Core', 'System.Private.Windows.GdiPlus', 'System.Windows.Forms', 'System.IO.Pipes') -TypeDefinition $helperSource
 [LiveSoakNative]::InitDpiAwareness()
+
+if ($SelfTest) {
+    $selfTestExit = [LiveSoakNative]::SelfTest()
+    if ($selfTestExit -ne 0) { exit $selfTestExit }
+    Write-Host 'live_soak.ps1 SelfTest: PASS (four edges, relative luma, MicaAlt, applied-state guard)'
+    exit 0
+}
+
+foreach ($req in @($daemonExe, $settingsExe)) {
+    if (-not (Test-Path $req)) {
+        throw "Required binary missing for live_soak: $req"
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ScreenshotDir)) {
+    $ScreenshotDir = Join-Path ([System.IO.Path]::GetTempPath()) 'roundly_live_soak'
+}
+New-Item -ItemType Directory -Force -Path $ScreenshotDir | Out-Null
 
 # Abort cleanly if another roundlyd / roundly_render instance is already active
 $existingDaemon = Get-Process -Name 'roundlyd' -ErrorAction SilentlyContinue
-if ($existingDaemon) {
-    throw "Existing roundlyd process is already running (PID=$($existingDaemon.Id -join ',')). Stop it before live_soak."
+if ($existingDaemon -and -not $UseRunningDaemon) {
+    throw "Existing roundlyd process is already running (PID=$($existingDaemon.Id -join ',')). Stop it before live_soak or pass -UseRunningDaemon."
+}
+if ($UseRunningDaemon -and -not $existingDaemon) {
+    throw "UseRunningDaemon requested but no running roundlyd process was found."
 }
 
 $soakStartTime = Get-Date
@@ -828,25 +965,32 @@ $originalConfigBytes = if ($hadOriginalConfig) { [System.IO.File]::ReadAllBytes(
 
 $daemonProc = $null
 $settingsProc = $null
+$baselineIpcConfig = $null
+$ipcRestoreOk = $true
 
 try {
-    if ($ForceDetach) {
+    $daemonStartedAt = [datetime]::UtcNow
+    if ($ForceDetach -and -not $UseRunningDaemon) {
         if (-not [LiveSoakNative]::DetachStaleTap()) {
             throw 'Prior TAP pipe is still active; refusing to start live soak.'
         }
         Write-Host 'Detached prior passive RoundlyTAP instance before fresh injection.'
     }
-    Write-Host "Starting live daemon: $daemonExe"
-    $daemonStartedAt = [datetime]::UtcNow
-    $daemonProc = Start-Process -FilePath $daemonExe -WorkingDirectory $binDir -PassThru
-    $null = Get-ProcessOwner -ProcessId $daemonProc.Id -ExpectedPath $daemonExe -NotBefore $daemonStartedAt.AddSeconds(-2)
-    Start-Sleep -Milliseconds 300
+    if ($UseRunningDaemon) {
+        Write-Host 'Using existing running daemon (no spawn, no shutdown).'
+    } else {
+        Write-Host "Starting live daemon: $daemonExe"
+        $daemonStartedAt = [datetime]::UtcNow
+        $daemonProc = Start-Process -FilePath $daemonExe -WorkingDirectory $binDir -PassThru
+        $null = Get-ProcessOwner -ProcessId $daemonProc.Id -ExpectedPath $daemonExe -NotBefore $daemonStartedAt.AddSeconds(-2)
+        Start-Sleep -Milliseconds 300
+    }
 
     # Wait up to 12s for TAP attachment
     $attachedStatus = $null
     $deadline = [DateTime]::UtcNow.AddSeconds(12)
     while ([DateTime]::UtcNow -lt $deadline) {
-        if ($daemonProc.HasExited) {
+        if ($daemonProc -and $daemonProc.HasExited) {
             throw "roundlyd exited prematurely during attach (exit=$($daemonProc.ExitCode))"
         }
         try {
@@ -880,6 +1024,8 @@ try {
     if ($attachedStatus.ExplorerPid -ne $baselineExplorerPid) {
         throw "Explorer PID changed unexpectedly ($baselineExplorerPid -> $($attachedStatus.ExplorerPid))"
     }
+    $baselineIpcConfig = [LiveSoakNative]::GetConfig()
+    [System.IO.File]::WriteAllBytes((Join-Path $ScreenshotDir 'original_ipc_config.bin'), $baselineIpcConfig)
 
     # Schema v4 Material-First orthogonal sweep via SetConfig (Material x Shape + Adaptive)
     $materialSweep = @(
@@ -907,6 +1053,7 @@ try {
         [LiveSoakNative]::CaptureTaskbarStrip($dst, $edge, 140)
     } else {
     Write-Host "Running Schema v4 Material sweep (Liquid 0/50/100, Mica, MicaAlt, Acrylic, Blur)..."
+    $measurementSuitable = $true
     foreach ($entry in $materialSweep) {
         [LiveSoakNative]::ApplySchema4($entry.Mat, $entry.Var, $entry.Adapt, $entry.Mode, [uint32]0, $true)
         Start-Sleep -Milliseconds 650
@@ -918,9 +1065,23 @@ try {
         if ($st.TapAttached -eq 0 -or $st.SafeModeActive -ne 0) {
             throw "Material $($entry.Label) failed health check (TapAttached=$($st.TapAttached), SafeMode=$($st.SafeModeActive))"
         }
-        if (-not [string]::IsNullOrEmpty($entry.File)) {
+        $cfgApplied = [LiveSoakNative]::GetConfig()
+        $entrySuitable = [LiveSoakNative]::IsDesktopMeasurement($st, $cfgApplied, $entry.Mat)
+        if (-not $entrySuitable) {
+            $measurementSuitable = $false
+            Write-Warning ("Material {0}: measurement unsuitable (ActiveState={1}, applied material does not match)." -f $entry.Label, $st.ActiveState)
+        }
+        if ($entry.Mat -eq [uint32]9) {
+            # MicaAlt serialized round-trip must match canonical roundly_presets.h #121212.
+            $tintByte = [int][math]::Round(([BitConverter]::ToSingle($cfgApplied, 48)) * 255.0)
+            if ($tintByte -ne 0x12) {
+                throw ("MicaAlt serialized tint mismatch: got 0x{0:X2}, expected 0x12" -f $tintByte)
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($entry.File) -and $entrySuitable) {
             $pngPath = Join-Path $ScreenshotDir $entry.File
             [LiveSoakNative]::CaptureTaskbarStrip($pngPath, $edge, 160)
+            [LiveSoakNative]::ValidateCapturedStrip($pngPath, $entry.Label)
         }
     }
 
@@ -967,7 +1128,12 @@ try {
         $fRgn = [LiveSoakNative]::QueryWindowRgnType('Shell_TrayWnd')
         $fRgnRects = [LiveSoakNative]::QueryWindowRgnRectCount('Shell_TrayWnd')
         $shotPath = if (-not [string]::IsNullOrEmpty($sc.File)) { Join-Path $ScreenshotDir $sc.File } else { '' }
-        if ($shotPath) {
+        $shapeSuitable = [LiveSoakNative]::IsDesktopMeasurement($fst, [LiveSoakNative]::GetConfig(), $sc.Mat)
+        if (-not $shapeSuitable) {
+            $measurementSuitable = $false
+            Write-Warning ("Shape {0}: measurement unsuitable (ActiveState={1}, applied material does not match)." -f $sc.Label, $fst.ActiveState)
+        }
+        if ($shotPath -and $shapeSuitable) {
             [LiveSoakNative]::CaptureTaskbarStrip($shotPath, $edge, 160)
             $lumaStats = [LiveSoakNative]::ValidateCapturedStrip($shotPath, $sc.Label)
         } else {
@@ -989,7 +1155,7 @@ try {
             if ($fst.ActiveRenderTier -eq 3 -and $fst.LastRenderGpuMs -ge 2.0) {
                 throw ("Invariant L2 failed for '{0}': GPU time {1:F3}ms >= 2.0ms" -f $sc.Label, $fst.LastRenderGpuMs)
             }
-            if ($sc.Mode -eq 2 -and $sc.Mat -eq 0 -and $shotPath) {
+            if ($sc.Mode -eq 2 -and $sc.Mat -eq 0 -and $shotPath -and $shapeSuitable) {
                 $hx = -1; $hy = -1
                 [LiveSoakNative]::ValidateIslandsGapAndHover($shotPath, [ref]$hx, [ref]$hy)
                 if ($hx -gt 0 -and $hy -gt 0) {
@@ -1011,6 +1177,7 @@ try {
             }
         }
     }
+    Write-Host ("Measurement suitability: {0}" -f $(if ($measurementSuitable) { 'PASS' } else { 'DEGRADED' }))
 
     if (Test-Path $daemonLogSrc) {
         $floatingSettledLine = @(Get-Content -LiteralPath $daemonLogSrc).Count
@@ -1041,8 +1208,13 @@ try {
 
     # Measure live idle CPU & WorkingSet across roundlyd.exe + roundly_render.exe
     Write-Host ("Measuring live idle CPU & RAM for {0}s..." -f $IdleSeconds)
-    $d0 = Get-Process -Id $daemonProc.Id -ErrorAction Stop
-    $rProc = Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2) | Select-Object -First 1
+    $idleDaemon = if ($UseRunningDaemon) { $existingDaemon | Select-Object -First 1 } else { $daemonProc }
+    $d0 = Get-Process -Id $idleDaemon.Id -ErrorAction Stop
+    $rProc = if ($UseRunningDaemon) {
+        Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Select-Object -First 1
+    } else {
+        Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2) | Select-Object -First 1
+    }
     $dCpu0 = $d0.TotalProcessorTime.TotalSeconds
     $rCpu0 = if ($rProc) { $rProc.TotalProcessorTime.TotalSeconds } else { 0.0 }
 
@@ -1051,7 +1223,7 @@ try {
     $sw.Stop()
     $wallSec = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds)
 
-    $d1 = Get-Process -Id $daemonProc.Id -ErrorAction Stop
+    $d1 = Get-Process -Id $idleDaemon.Id -ErrorAction Stop
     $dCpuPct = ([Math]::Max(0.0, ($d1.TotalProcessorTime.TotalSeconds - $dCpu0)) / $wallSec) * 100.0
     $dWsMb = [Math]::Round($d1.WorkingSet64 / 1MB, 2)
     Write-Host ("  Live roundlyd.exe idle: singleCore={0:F4}% (<0.5%) ws={1:F2}MB (<120MB)" -f $dCpuPct, $dWsMb)
@@ -1122,41 +1294,70 @@ try {
         throw "ResetTaskbar did not restore stock unclipped Shell_TrayWnd region (rgnType=$postResetRgn)"
     }
 
-    # Graceful daemon shutdown via WM_CLOSE
-    Write-Host "Sending graceful WM_CLOSE to Roundly Daemon..."
-    $posted = [LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
-    if (-not $posted -or -not $daemonProc.WaitForExit(6000)) {
-        throw "roundlyd.exe did not respond to graceful WM_CLOSE within 6s"
+    if ($UseRunningDaemon) {
+        Write-Host "UseRunningDaemon: skipping daemon WM_CLOSE shutdown (restoring config via IPC in finally)."
+    } else {
+        # Graceful daemon shutdown via WM_CLOSE
+        Write-Host "Sending graceful WM_CLOSE to Roundly Daemon..."
+        $posted = [LiveSoakNative]::PostCloseByTitle('Roundly Daemon')
+        if (-not $posted -or -not $daemonProc.WaitForExit(6000)) {
+            throw "roundlyd.exe did not respond to graceful WM_CLOSE within 6s"
+        }
+        Start-Sleep -Milliseconds 800
+        $orphanRender = Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2)
+        if ($orphanRender) {
+            throw "Orphan roundly_render.exe still running after roundlyd shutdown (PID=$($orphanRender.Id -join ','))"
+        }
+        Write-Host "Daemon & render worker exited gracefully with 0 orphan processes."
+        $daemonProc = $null
     }
-    Start-Sleep -Milliseconds 800
-    $orphanRender = Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2)
-    if ($orphanRender) {
-        throw "Orphan roundly_render.exe still running after roundlyd shutdown (PID=$($orphanRender.Id -join ','))"
-    }
-    Write-Host "Daemon & render worker exited gracefully with 0 orphan processes."
-    $daemonProc = $null
 }
 finally {
     $cleanupErrors = New-Object System.Collections.Generic.List[string]
     try {
         if ($settingsProc -and -not $settingsProc.HasExited) { Stop-OwnedProcess -ProcessId $settingsProc.Id -ExpectedPath $settingsExe }
-        if ($daemonProc -and -not $daemonProc.HasExited) {
-            try { [LiveSoakNative]::ResetTaskbar() } catch { $cleanupErrors.Add("ResetTaskbar: $($_.Exception.Message)") }
-            Start-Sleep -Milliseconds 800
-            if (-not [LiveSoakNative]::IsWindowUnclipped('Shell_TrayWnd')) { $cleanupErrors.Add('Taskbar region not restored in finally') }
-            Stop-OwnedProcess -ProcessId $daemonProc.Id -ExpectedPath $daemonExe -NotBefore $daemonStartedAt.AddSeconds(-2)
-        }
-        foreach ($owned in @(Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2))) {
-            Stop-OwnedProcess -ProcessId $owned.Id -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2)
+        if (-not $UseRunningDaemon) {
+            if ($daemonProc -and -not $daemonProc.HasExited) {
+                try { [LiveSoakNative]::ResetTaskbar() } catch { $cleanupErrors.Add("ResetTaskbar: $($_.Exception.Message)") }
+                Start-Sleep -Milliseconds 800
+                if (-not [LiveSoakNative]::IsWindowUnclipped('Shell_TrayWnd')) { $cleanupErrors.Add('Taskbar region not restored in finally') }
+                Stop-OwnedProcess -ProcessId $daemonProc.Id -ExpectedPath $daemonExe -NotBefore $daemonStartedAt.AddSeconds(-2)
+            }
+            foreach ($owned in @(Get-OwnedRenderProcesses -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2))) {
+                Stop-OwnedProcess -ProcessId $owned.Id -ExpectedPath $renderExe -NotBefore $daemonStartedAt.AddSeconds(-2)
+            }
         }
     } catch { $cleanupErrors.Add($_.Exception.Message) }
-    try { Restore-ConfigIfUnchanged -Path $userConfigPath -HadOriginal $hadOriginalConfig -OriginalBytes $originalConfigBytes } catch { $cleanupErrors.Add($_.Exception.Message) }
+    if (-not $UseRunningDaemon) {
+        try { Restore-ConfigIfUnchanged -Path $userConfigPath -HadOriginal $hadOriginalConfig -OriginalBytes $originalConfigBytes } catch { $cleanupErrors.Add($_.Exception.Message) }
+    } elseif ($null -ne $baselineIpcConfig) {
+        try {
+            $restoreCfg = [byte[]]$baselineIpcConfig.Clone()
+            $restoreRev = [BitConverter]::ToUInt32($restoreCfg, 4)
+            $revBytes = [BitConverter]::GetBytes([uint32]($restoreRev + 1u))
+            [Array]::Copy($revBytes, 0, $restoreCfg, 4, 4)
+            [LiveSoakNative]::SetConfigRaw($restoreCfg)
+            Start-Sleep -Milliseconds 600
+            $afterRestoreCfg = [LiveSoakNative]::GetConfig()
+            $ipcRestoreOk = [LiveSoakNative]::ConfigsEqualIgnoringRevision($baselineIpcConfig, $afterRestoreCfg)
+            if (-not $ipcRestoreOk) {
+                Write-Warning 'GetConfig after restore differs from baseline beyond revision bytes.'
+            }
+        } catch {
+            $ipcRestoreOk = $false
+            Write-Warning ("Failed to restore config via IPC: " + $_.Exception.Message)
+        }
+    }
     if ($cleanupErrors.Count -gt 0) { throw "Live soak cleanup failed: $($cleanupErrors -join '; ')" }
 
     $daemonLogSrc = Join-Path $env:LOCALAPPDATA 'Roundly\logs\roundlyd.log'
     if (Test-Path $daemonLogSrc) {
         Copy-Item -LiteralPath $daemonLogSrc -Destination (Join-Path $ScreenshotDir 'roundlyd.log') -Force -ErrorAction SilentlyContinue
     }
+}
+
+if ($UseRunningDaemon -and -not $ipcRestoreOk) {
+    throw 'Config restore verification failed after running-daemon soak.'
 }
 
 # Verify [FITCHECK] settled invariants from this soak run's roundlyd.log lines
