@@ -12,9 +12,11 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace roundly::render {
@@ -201,6 +203,7 @@ public:
     bool TakeReady(uint32_t monitorKey, WallpaperJobSnapshot& outJob, HRESULT& outHr, CpuBakedBackdrop& outCpu);
     void CancelActive();
     void CancelAll();
+    void CancelMonitor(uint32_t monitorKey);
     void InvalidateTopology(uint64_t newTopologyEpoch);
     const std::atomic<bool>* ActiveCancelFlag() const noexcept { return &m_activeCancel; }
     bool HasActive() const;
@@ -379,8 +382,35 @@ public:
     // Smoothstep crossfade alpha in [0,1] for elapsed milliseconds over durationMs.
     static float ComputeCrossfadeAlpha(uint64_t elapsedMs, uint64_t durationMs) noexcept;
 
+    // Crossfade progress clock anchored at the moment both textures are ready on a display.
+    struct CrossfadeTiming {
+        bool active = false;
+        uint64_t startTickMs = 0;
+        static CrossfadeTiming StartAt(uint64_t readyTickMs) noexcept { return { true, readyTickMs }; }
+        float AlphaAt(uint64_t nowTickMs, uint64_t durationMs) const noexcept;
+        bool FinishedAt(uint64_t nowTickMs, uint64_t durationMs) const noexcept;
+    };
+
     // Decides whether idle T0/T1 pipelines should release GPU backdrop resources.
     static bool ShouldReleaseIdleGpu(bool allPipelinesLightTier, bool hasActiveCrossfade, bool hasPendingPrep, uint64_t idleMs, uint64_t thresholdMs) noexcept;
+
+    // True when a backdrop is a degraded synthetic/solid fallback that must not replace a healthy image.
+    static bool IsDegradedBackdrop(const BakedWallpaper& wp) noexcept;
+    static bool ShouldReplaceBackdrop(const BakedWallpaper& previous, const BakedWallpaper& candidate) noexcept;
+
+    // Resolves initial taskbar edge for a new pipeline: known live AppBar edge wins for non-explicit surface requests.
+    static TaskbarEdge ResolveInitialTaskbarEdge(
+        bool explicitLayout,
+        bool appBarQuerySucceeded,
+        TaskbarEdge appBarEdge,
+        TaskbarEdge requestedEdge) noexcept;
+
+    // Resolves current primary monitor key honoring explicit startup selection while it stays enumerated.
+    static uint32_t ResolvePrimaryMonitorKey(
+        uint32_t currentPrimaryKey,
+        uint32_t actualPrimaryKey,
+        const std::vector<uint32_t>& enumeratedKeys,
+        bool explicitSelection) noexcept;
 
     static HRESULT DecodePreviewFromImageFileCpu(
         const std::wstring& filePath,
@@ -445,6 +475,26 @@ public:
         uint32_t monW,
         uint32_t monH,
         BakedWallpaper& outBaked);
+};
+
+// Joinable stop-aware worker thread: Stop() guarantees the task finished before owner cleanup.
+class StoppableThread {
+public:
+    StoppableThread() = default;
+    ~StoppableThread() { Stop(); }
+    StoppableThread(const StoppableThread&) = delete;
+    StoppableThread& operator=(const StoppableThread&) = delete;
+
+    bool Start(std::function<void()> task);
+    void RequestStop() noexcept;
+    void Join() noexcept;
+    void Stop() noexcept;
+    bool Joinable() const noexcept { return m_thread.joinable(); }
+    bool StopRequested() const noexcept { return m_stopRequested.load(std::memory_order_acquire); }
+
+private:
+    std::thread m_thread;
+    std::atomic<bool> m_stopRequested{ false };
 };
 
 } // namespace roundly::render

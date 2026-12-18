@@ -180,12 +180,31 @@ inline bool is_valid_image_view(const BgraImageView& v) noexcept {
     if (!v.pixels || v.width == 0u || v.height == 0u) {
         return false;
     }
-    const uint32_t minStride = v.width * 4u;
-    return (v.strideBytes == 0u) || (v.strideBytes >= minStride);
+    // Compute minimum stride and full byte size in 64 bits before any row walk.
+    const uint64_t minStride64 = static_cast<uint64_t>(v.width) * 4ull;
+    if (minStride64 > 0xFFFFFFFFull) {
+        return false;
+    }
+    const uint64_t stride64 = (v.strideBytes == 0u) ? minStride64 : static_cast<uint64_t>(v.strideBytes);
+    if (stride64 < minStride64 || stride64 > 0xFFFFFFFFull) {
+        return false;
+    }
+    const uint64_t totalBytes = stride64 * static_cast<uint64_t>(v.height);
+    if (totalBytes / stride64 != static_cast<uint64_t>(v.height)) {
+        return false;
+    }
+    if (totalBytes > static_cast<uint64_t>(static_cast<size_t>(-1)) - 4ull) {
+        return false;
+    }
+    return true;
 }
 
 inline uint32_t effective_stride(const BgraImageView& v) noexcept {
-    return (v.strideBytes == 0u) ? (v.width * 4u) : v.strideBytes;
+    if (v.strideBytes != 0u) {
+        return v.strideBytes;
+    }
+    const uint64_t minStride = static_cast<uint64_t>(v.width) * 4ull;
+    return (minStride <= 0xFFFFFFFFull) ? static_cast<uint32_t>(minStride) : 0u;
 }
 
 inline uint32_t pick_sample_step(uint32_t w, uint32_t h) noexcept {
@@ -222,6 +241,9 @@ struct HistAccum {
 };
 
 inline void accumulate_view(const BgraImageView& view, HistAccum& acc) noexcept {
+    if (!is_valid_image_view(view)) {
+        return;
+    }
     const uint32_t stride = effective_stride(view);
     const uint32_t step = pick_sample_step(view.width, view.height);
     const auto& lut = srgb_byte_to_linear_lut();

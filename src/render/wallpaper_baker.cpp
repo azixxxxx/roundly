@@ -604,7 +604,8 @@ HRESULT copy_bgra_blocks(
     uint32_t regionT,
     uint32_t regionW,
     uint32_t regionH,
-    std::vector<uint8_t>& outPixels);
+    std::vector<uint8_t>& outPixels,
+    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes);
 
 HRESULT decode_image_bgra_cpu(
     const std::wstring& filePath,
@@ -613,7 +614,8 @@ HRESULT decode_image_bgra_cpu(
     uint32_t& outImgW,
     uint32_t& outImgH,
     uint32_t& outTexW,
-    uint32_t& outTexH) {
+    uint32_t& outTexH,
+    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes) {
     if (filePath.empty()) return E_INVALIDARG;
 
     ScopedComInit comInit;
@@ -661,8 +663,11 @@ HRESULT decode_image_bgra_cpu(
 
         winrt::com_ptr<IWICBitmapScaler> scaler;
         hr = wicFactory->CreateBitmapScaler(scaler.put());
-        if (SUCCEEDED(hr) && !g_forceWicScalerFailure.load(std::memory_order_acquire)) {
-            hr = scaler->Initialize(source.get(), texW, texH, WICBitmapInterpolationModeFant);
+        if (SUCCEEDED(hr)) {
+            // Fault injection models Initialize() failure after scaler creation (returns original dims).
+            hr = g_forceWicScalerFailure.load(std::memory_order_acquire)
+                ? E_FAIL
+                : scaler->Initialize(source.get(), texW, texH, WICBitmapInterpolationModeFant);
             if (SUCCEEDED(hr)) {
                 source = scaler;
             } else {
@@ -678,8 +683,8 @@ HRESULT decode_image_bgra_cpu(
     }
 
     if (scalerFailed) {
-        // Bounded row-block fallback when WIC scaler is unavailable or fails.
-        HRESULT hrBlock = copy_bgra_blocks(wicFactory.get(), frame.get(), 0, 0, imgW, imgH, outPixels);
+        // Bounded row-block fallback when WIC scaler is unavailable or Initialize fails.
+        HRESULT hrBlock = copy_bgra_blocks(wicFactory.get(), frame.get(), 0, 0, imgW, imgH, outPixels, maxBudgetBytes);
         if (FAILED(hrBlock)) {
             return hrBlock;
         }
@@ -701,14 +706,18 @@ HRESULT decode_image_bgra_cpu(
         WICBitmapPaletteTypeCustom);
     if (FAILED(hr)) return hr;
 
-    const uint32_t stride = texW * 4u;
-    const uint64_t outBytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(texH);
-    if (outBytes > WallpaperBaker::kScratchBudgetBytes) {
+    const uint64_t stride64 = static_cast<uint64_t>(texW) * 4ULL;
+    if (stride64 > 0xFFFFFFFFULL) {
+        outPixels.clear();
+        return E_OUTOFMEMORY;
+    }
+    const uint64_t outBytes = stride64 * static_cast<uint64_t>(texH);
+    if (outBytes > maxBudgetBytes || outBytes > WallpaperBaker::kScratchBudgetBytes) {
         outPixels.clear();
         return E_OUTOFMEMORY;
     }
     outPixels.resize(static_cast<size_t>(outBytes));
-    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
+    hr = converter->CopyPixels(nullptr, static_cast<UINT>(stride64), static_cast<UINT>(outPixels.size()), outPixels.data());
     if (FAILED(hr)) {
         outPixels.clear();
         return hr;
@@ -728,14 +737,19 @@ HRESULT copy_bgra_blocks(
     uint32_t regionT,
     uint32_t regionW,
     uint32_t regionH,
-    std::vector<uint8_t>& outPixels) {
+    std::vector<uint8_t>& outPixels,
+    uint64_t maxBudgetBytes) {
     outPixels.clear();
     if (!wicFactory || !frame || regionW == 0 || regionH == 0) {
         return E_INVALIDARG;
     }
+    if (regionL > 0x7FFFFFFFu || regionT > 0x7FFFFFFFu || regionW > 0x7FFFFFFFu || regionH > 0x7FFFFFFFu) {
+        return E_INVALIDARG;
+    }
     const uint64_t stride64 = static_cast<uint64_t>(regionW) * 4ULL;
     const uint64_t totalBytes = stride64 * static_cast<uint64_t>(regionH);
-    if (stride64 > 0xFFFFFFFFULL || totalBytes > WallpaperBaker::kScratchBudgetBytes) {
+    const uint64_t budget = std::min(maxBudgetBytes, WallpaperBaker::kScratchBudgetBytes);
+    if (stride64 > 0xFFFFFFFFULL || totalBytes > budget) {
         return E_OUTOFMEMORY;
     }
     outPixels.resize(static_cast<size_t>(totalBytes));
@@ -796,7 +810,8 @@ HRESULT decode_region_scaled_or_blocked(
     std::vector<uint8_t>& outPixels,
     uint32_t& outW,
     uint32_t& outH,
-    bool& outUsedBlock) {
+    bool& outUsedBlock,
+    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes) {
     outW = 0;
     outH = 0;
     outUsedBlock = false;
@@ -805,11 +820,12 @@ HRESULT decode_region_scaled_or_blocked(
         return E_INVALIDARG;
     }
     const uint64_t outBytes = static_cast<uint64_t>(targetW) * targetH * 4ULL;
-    if (outBytes > WallpaperBaker::kScratchBudgetBytes) {
+    const uint64_t budget = std::min(maxBudgetBytes, WallpaperBaker::kScratchBudgetBytes);
+    if (outBytes > budget) {
         return E_OUTOFMEMORY;
     }
 
-    if (allowScaler && !g_forceWicScalerFailure.load(std::memory_order_acquire)) {
+    if (allowScaler) {
         bool ok = false;
         HRESULT hr = S_OK;
         winrt::com_ptr<IWICBitmapClipper> clipper;
@@ -829,7 +845,10 @@ HRESULT decode_region_scaled_or_blocked(
             winrt::com_ptr<IWICBitmapScaler> scaler;
             hr = wicFactory->CreateBitmapScaler(scaler.put());
             if (SUCCEEDED(hr)) {
-                hr = scaler->Initialize(regionSource.get(), targetW, targetH, WICBitmapInterpolationModeFant);
+                // Fault injection models Initialize() failure after scaler creation.
+                hr = g_forceWicScalerFailure.load(std::memory_order_acquire)
+                    ? E_FAIL
+                    : scaler->Initialize(regionSource.get(), targetW, targetH, WICBitmapInterpolationModeFant);
             }
             if (SUCCEEDED(hr)) {
                 winrt::com_ptr<IWICFormatConverter> converter;
@@ -863,7 +882,7 @@ HRESULT decode_region_scaled_or_blocked(
     }
 
     // Block fallback: copy the source region at native resolution in bounded row bands.
-    HRESULT hrBlock = copy_bgra_blocks(wicFactory, frame, regionL, regionT, regionW, regionH, outPixels);
+    HRESULT hrBlock = copy_bgra_blocks(wicFactory, frame, regionL, regionT, regionW, regionH, outPixels, budget);
     if (FAILED(hrBlock)) {
         outPixels.clear();
         return hrBlock;
@@ -1754,6 +1773,20 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         return E_ABORT;
     }
 
+    // Track actual live scratch allocations separately from the strip texture size.
+    uint64_t liveScratchBytes = 0ULL;
+    uint64_t peakScratchBytes = 0ULL;
+    const auto add_scratch = [&](uint64_t bytes) {
+        liveScratchBytes += bytes;
+        peakScratchBytes = std::max(peakScratchBytes, liveScratchBytes);
+    };
+    const auto remove_scratch = [&](uint64_t bytes) {
+        liveScratchBytes = (liveScratchBytes >= bytes) ? (liveScratchBytes - bytes) : 0ULL;
+    };
+    const auto remaining_budget = [&]() -> uint64_t {
+        return (liveScratchBytes < kScratchBudgetBytes) ? (kScratchBudgetBytes - liveScratchBytes) : 0ULL;
+    };
+
     // 1. Decode bounded overview for Mica and adaptive palette.
     std::vector<uint8_t> overviewBytes;
     uint32_t ovW = 0, ovH = 0;
@@ -1774,11 +1807,13 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         overviewBytes,
         ovW,
         ovH,
-        ovUsedBlock);
+        ovUsedBlock,
+        remaining_budget());
     decodeMsAccum += qpc_now_ms() - tDecodeStart;
     if (FAILED(hr) || ovW == 0 || ovH == 0) {
         return FAILED(hr) ? hr : E_FAIL;
     }
+    add_scratch(static_cast<uint64_t>(overviewBytes.size()));
     outCpu.timings.usedOverview = true;
     outCpu.timings.usedBlockFallback = ovUsedBlock;
 
@@ -1788,6 +1823,11 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
 
     // 2. Build Mica thumbnail + adaptive analysis from overview (and strip when available).
     double tResizeStart = qpc_now_ms();
+    const uint64_t micaAllocBytes = static_cast<uint64_t>(micaW) * micaH * 4ULL;
+    if (micaAllocBytes > remaining_budget()) {
+        return E_OUTOFMEMORY;
+    }
+    add_scratch(micaAllocBytes);
     std::vector<uint32_t> micaPixels(static_cast<size_t>(micaW) * static_cast<size_t>(micaH));
     for (uint32_t ty = 0; ty < micaH; ++ty) {
         const float nyBase = static_cast<float>(ty) / static_cast<float>(micaH);
@@ -1833,6 +1873,10 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     // 3. Decode/sample sharp strip (skipped on lightweight T0/T1 path).
     std::vector<uint32_t> stripPixels;
     if (!lightweight) {
+        if (stripBytes > remaining_budget()) {
+            return E_OUTOFMEMORY;
+        }
+        add_scratch(stripBytes);
         stripPixels.resize(static_cast<size_t>(plan.texWidth) * static_cast<size_t>(plan.texHeight));
         if (useRoi) {
             std::vector<uint8_t> roiBytes;
@@ -1854,11 +1898,13 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
                 roiBytes,
                 roiFW,
                 roiFH,
-                roiUsedBlock);
+                roiUsedBlock,
+                remaining_budget());
             decodeMsAccum += qpc_now_ms() - tDecodeStart;
             if (FAILED(hr) || roiFW == 0 || roiFH == 0) {
                 return FAILED(hr) ? hr : E_FAIL;
             }
+            add_scratch(static_cast<uint64_t>(roiBytes.size()));
             outCpu.timings.usedRoiDecode = true;
             outCpu.timings.usedBlockFallback = outCpu.timings.usedBlockFallback || roiUsedBlock;
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
@@ -1882,15 +1928,17 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
                 }
             }
             resizeMsAccum += qpc_now_ms() - tResizeStart;
+            remove_scratch(static_cast<uint64_t>(roiBytes.size()));
         } else {
             std::vector<uint8_t> srcPixels;
             uint32_t origW2 = 0, origH2 = 0, srcTexW = 0, srcTexH = 0;
             tDecodeStart = qpc_now_ms();
-            hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origW2, origH2, srcTexW, srcTexH);
+            hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origW2, origH2, srcTexW, srcTexH, remaining_budget());
             decodeMsAccum += qpc_now_ms() - tDecodeStart;
             if (FAILED(hr) || srcTexW == 0 || srcTexH == 0) {
                 return FAILED(hr) ? hr : E_FAIL;
             }
+            add_scratch(static_cast<uint64_t>(srcPixels.size()));
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
                 return E_ABORT;
             }
@@ -1920,6 +1968,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
                 }
             }
             resizeMsAccum += qpc_now_ms() - tResizeStart;
+            remove_scratch(static_cast<uint64_t>(srcPixels.size()));
         }
     }
 
@@ -1995,6 +2044,9 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             outCpu.bw1, outCpu.bh1, outCpu.mip1,
             outCpu.bw2, outCpu.bh2, outCpu.mip2,
             outCpu.bw3, outCpu.bh3, outCpu.mip3);
+        const uint64_t mipBytes =
+            static_cast<uint64_t>(outCpu.mip0.size() + outCpu.mip1.size() + outCpu.mip2.size() + outCpu.mip3.size()) * 4ULL;
+        add_scratch(mipBytes);
     }
     const double blurMs = qpc_now_ms() - tBlurStart;
 
@@ -2036,7 +2088,11 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     outCpu.timings.resizeMs = resizeMsAccum;
     outCpu.timings.analysisMs = analysisMs;
     outCpu.timings.blurMs = blurMs;
-    outCpu.timings.peakScratchBytes = std::max(outCpu.timings.peakScratchBytes, estimatedScratch);
+    outCpu.timings.peakScratchBytes = std::max(peakScratchBytes, static_cast<uint64_t>(stripBytes));
+    if (outCpu.timings.peakScratchBytes > kScratchBudgetBytes) {
+        outCpu = {};
+        return E_OUTOFMEMORY;
+    }
     (void)tTotalStart;
     return S_OK;
 }
@@ -2819,6 +2875,19 @@ float WallpaperBaker::ComputeCrossfadeAlpha(uint64_t elapsedMs, uint64_t duratio
     return rawT * rawT * (3.0f - 2.0f * rawT);
 }
 
+float WallpaperBaker::CrossfadeTiming::AlphaAt(uint64_t nowTickMs, uint64_t durationMs) const noexcept {
+    if (!active) return 1.0f;
+    const uint64_t elapsed = (nowTickMs >= startTickMs) ? (nowTickMs - startTickMs) : 0ULL;
+    return WallpaperBaker::ComputeCrossfadeAlpha(elapsed, durationMs);
+}
+
+bool WallpaperBaker::CrossfadeTiming::FinishedAt(uint64_t nowTickMs, uint64_t durationMs) const noexcept {
+    if (!active) return true;
+    if (durationMs == 0u) return true;
+    const uint64_t elapsed = (nowTickMs >= startTickMs) ? (nowTickMs - startTickMs) : 0ULL;
+    return elapsed >= durationMs;
+}
+
 bool WallpaperBaker::ShouldReleaseIdleGpu(
     bool allPipelinesLightTier,
     bool hasActiveCrossfade,
@@ -2826,6 +2895,86 @@ bool WallpaperBaker::ShouldReleaseIdleGpu(
     uint64_t idleMs,
     uint64_t thresholdMs) noexcept {
     return allPipelinesLightTier && !hasActiveCrossfade && !hasPendingPrep && idleMs >= thresholdMs;
+}
+
+bool WallpaperBaker::IsDegradedBackdrop(const BakedWallpaper& wp) noexcept {
+    // Synthetic gradient is only an error fallback; solid color is a legitimate desktop background.
+    return wp.isSyntheticFallback;
+}
+
+bool WallpaperBaker::ShouldReplaceBackdrop(const BakedWallpaper& previous, const BakedWallpaper& candidate) noexcept {
+    if (!candidate.srv && !candidate.micaSrv) {
+        return false;
+    }
+    if (IsDegradedBackdrop(candidate) && previous.srv != nullptr && !IsDegradedBackdrop(previous)) {
+        return false;
+    }
+    return true;
+}
+
+TaskbarEdge WallpaperBaker::ResolveInitialTaskbarEdge(
+    bool explicitLayout,
+    bool appBarQuerySucceeded,
+    TaskbarEdge appBarEdge,
+    TaskbarEdge requestedEdge) noexcept {
+    if (explicitLayout) {
+        return requestedEdge;
+    }
+    if (appBarQuerySucceeded) {
+        return appBarEdge;
+    }
+    return requestedEdge;
+}
+
+uint32_t WallpaperBaker::ResolvePrimaryMonitorKey(
+    uint32_t currentPrimaryKey,
+    uint32_t actualPrimaryKey,
+    const std::vector<uint32_t>& enumeratedKeys,
+    bool explicitSelection) noexcept {
+    const auto isEnumerated = [&](uint32_t key) {
+        return std::find(enumeratedKeys.begin(), enumeratedKeys.end(), key) != enumeratedKeys.end();
+    };
+    if (enumeratedKeys.empty()) {
+        return currentPrimaryKey;
+    }
+    if (explicitSelection && currentPrimaryKey != 0u && isEnumerated(currentPrimaryKey)) {
+        return currentPrimaryKey;
+    }
+    if (actualPrimaryKey != 0u && isEnumerated(actualPrimaryKey)) {
+        return actualPrimaryKey;
+    }
+    if (currentPrimaryKey != 0u && isEnumerated(currentPrimaryKey)) {
+        return currentPrimaryKey;
+    }
+    return enumeratedKeys.front();
+}
+
+bool StoppableThread::Start(std::function<void()> task) {
+    if (m_thread.joinable() || !task) {
+        return false;
+    }
+    m_stopRequested.store(false, std::memory_order_release);
+    try {
+        m_thread = std::thread([this, task = std::move(task)]() { task(); });
+    } catch (...) {
+        return false;
+    }
+    return m_thread.joinable();
+}
+
+void StoppableThread::RequestStop() noexcept {
+    m_stopRequested.store(true, std::memory_order_release);
+}
+
+void StoppableThread::Join() noexcept {
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
+}
+
+void StoppableThread::Stop() noexcept {
+    RequestStop();
+    Join();
 }
 
 void WallpaperPrepQueue::Request(const WallpaperJobSnapshot& job) {
@@ -2923,6 +3072,16 @@ void WallpaperPrepQueue::CancelAll() {
     }
     m_pending.clear();
     m_ready.clear();
+}
+
+void WallpaperPrepQueue::CancelMonitor(uint32_t monitorKey) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_hasActive && m_active.monitorKey == monitorKey) {
+        m_activeCancel.store(true, std::memory_order_release);
+        m_activeAccepted = false;
+    }
+    m_pending.erase(monitorKey);
+    m_ready.erase(monitorKey);
 }
 
 void WallpaperPrepQueue::InvalidateTopology(uint64_t newTopologyEpoch) {

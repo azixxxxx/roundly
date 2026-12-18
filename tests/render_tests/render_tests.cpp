@@ -96,6 +96,82 @@ public:
     }
 };
 
+class FakeDxgiAdapter1 : public IDXGIAdapter1 {
+public:
+    explicit FakeDxgiAdapter1(const DXGI_ADAPTER_DESC1& d) : desc_(d) {}
+    std::atomic<ULONG> refs{ 1 };
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIAdapter1) || riid == __uuidof(IDXGIAdapter)) {
+            *ppv = static_cast<IDXGIAdapter1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumOutputs(UINT, IDXGIOutput**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID, LARGE_INTEGER*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_ADAPTER_DESC1* out) override {
+        if (!out) return E_POINTER;
+        *out = desc_;
+        return S_OK;
+    }
+
+private:
+    DXGI_ADAPTER_DESC1 desc_{};
+};
+
+winrt::com_ptr<IDXGIAdapter1> make_fake_adapter(const wchar_t* name, UINT vendorId, UINT flags) {
+    DXGI_ADAPTER_DESC1 desc{};
+    desc.VendorId = vendorId;
+    desc.Flags = flags;
+    wcsncpy_s(desc.Description, name, _TRUNCATE);
+    auto* raw = new FakeDxgiAdapter1(desc);
+    winrt::com_ptr<IDXGIAdapter1> ptr;
+    ptr.attach(raw);
+    return ptr;
+}
+
+bool compile_test_shader_program(
+    const char* hlsl,
+    std::vector<uint8_t>& outVs,
+    std::vector<uint8_t>& outPs) {
+    auto compileOne = [&](const char* entry, const char* target, std::vector<uint8_t>& out) -> bool {
+        winrt::com_ptr<ID3DBlob> blob;
+        winrt::com_ptr<ID3DBlob> err;
+        const HRESULT hr = D3DCompile(
+            hlsl,
+            std::strlen(hlsl),
+            nullptr,
+            nullptr,
+            nullptr,
+            entry,
+            target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL0,
+            0,
+            blob.put(),
+            err.put());
+        if (FAILED(hr) || !blob) return false;
+        const auto* p = static_cast<const uint8_t*>(blob->GetBufferPointer());
+        out.assign(p, p + blob->GetBufferSize());
+        return true;
+    };
+    return compileOne("VSMain", "vs_5_0", outVs) && compileOne("PSMain", "ps_5_0", outPs);
+}
+
 // ============================================================================
 // Test 1: All 6 DESKTOP_WALLPAPER_POSITION modes of RoundlyWallpaper_ComputeCropRect
 // ============================================================================
@@ -2618,6 +2694,884 @@ bool test_v12_wallpaper_memory() {
     return true;
 }
 
+struct Fix5TestWorker {
+    PROCESS_INFORMATION pi{};
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    std::wstring pipeName;
+
+    ~Fix5TestWorker() {
+        if (pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+        }
+        if (pi.hProcess) {
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            pi = {};
+        }
+    }
+
+    bool Start(const std::wstring& extraArgs) {
+        pipeName = L"\\\\.\\pipe\\RoundlyRenderFix5_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        const std::wstring cmd = std::wstring(L"\"") + ROUNDLY_RENDER_EXE_PATH + L"\" --pipe \"" + pipeName + L"\" " + extraArgs;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(L'\0');
+        if (!CreateProcessW(ROUNDLY_RENDER_EXE_PATH, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        for (int attempt = 0; attempt < 400; ++attempt) {
+            if (WaitNamedPipeW(pipeName.c_str(), 25)) {
+                pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (pipe != INVALID_HANDLE_VALUE) return true;
+            }
+            if (WaitForSingleObject(pi.hProcess, 25) == WAIT_OBJECT_0) break;
+        }
+        return false;
+    }
+
+    bool Send(roundly::RoundlyIpcMsgType type, const void* payload = nullptr, uint32_t size = 0) {
+        return roundly::ipc_send_message(pipe, type, payload, size);
+    }
+
+    bool Recv(roundly::RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload) {
+        return roundly::ipc_recv_message(pipe, hdr, payload);
+    }
+};
+
+bool test_v12_fix5_core_contracts() {
+    using namespace roundly::render;
+    const char* kName = "V12Fix5CoreContracts";
+    struct HooksGuard {
+        ~HooksGuard() {
+            GlassRenderer::ClearTestShaderBytecodeOverrideForTests();
+            GlassRenderer::SetTestResizeBuffersFailureForTests(S_OK, 0);
+            GlassRenderer::SetTestCreateRtvFailureForTests(S_OK, 0);
+            GlassRenderer::SetTestPresentFailureForTests(S_OK, 0);
+            GlassRenderer::SetTestQueryWaitTimeoutMsForTests(250);
+        }
+    } guard;
+
+    // D13: image view validation must use 64-bit stride/size before walking rows.
+    {
+        uint8_t dummy[16]{};
+        roundly::BgraImageView v{};
+        v.pixels = dummy; v.width = 0x40000000u; v.height = 1; v.strideBytes = 0;
+        CHECK(kName, !roundly::appearance_detail::is_valid_image_view(v), "width*4 uint32 overflow must be rejected");
+        v.width = 0x40000000u; v.strideBytes = 0xFFFFFFFFu;
+        CHECK(kName, !roundly::appearance_detail::is_valid_image_view(v), "oversized stride must be rejected");
+        v.width = 0x3FFFFFFFu; v.height = 1; v.strideBytes = 0;
+        CHECK(kName, roundly::appearance_detail::is_valid_image_view(v), "max fitting width must be valid");
+        v.width = 4; v.height = 2; v.strideBytes = 15;
+        CHECK(kName, !roundly::appearance_detail::is_valid_image_view(v), "stride below width*4 must be rejected");
+        v.strideBytes = 16;
+        CHECK(kName, roundly::appearance_detail::is_valid_image_view(v), "exact stride must be valid");
+        v.pixels = nullptr;
+        CHECK(kName, !roundly::appearance_detail::is_valid_image_view(v), "null pixels must be invalid");
+        v.pixels = dummy; v.width = 0; v.height = 1; v.strideBytes = 0;
+        CHECK(kName, !roundly::appearance_detail::is_valid_image_view(v), "zero width must be invalid");
+        roundly::appearance_detail::HistAccum acc{};
+        roundly::BgraImageView bad{ dummy, 0x40000000u, 1, 0 };
+        roundly::appearance_detail::accumulate_view(bad, acc);
+        CHECK(kName, acc.totalSamples == 0u, "invalid view must be rejected before row walk");
+    }
+
+    // R08: adapter enumeration HRESULT/null handling and fallback.
+    {
+        int calls = 0;
+        winrt::com_ptr<IDXGIAdapter1> out;
+        DXGI_ADAPTER_DESC1 desc{};
+        HRESULT hr = GlassRenderer::SelectPreferredAdapterFromEnumerator(
+            [&](UINT, winrt::com_ptr<IDXGIAdapter1>&) -> HRESULT { ++calls; return DXGI_ERROR_NOT_FOUND; },
+            out, &desc);
+        CHECK(kName, hr == DXGI_ERROR_NOT_FOUND && !out && calls == 1, "NOT_FOUND enumeration must return NOT_FOUND");
+
+        calls = 0;
+        hr = GlassRenderer::SelectPreferredAdapterFromEnumerator(
+            [&](UINT, winrt::com_ptr<IDXGIAdapter1>&) -> HRESULT { ++calls; return E_FAIL; },
+            out, &desc);
+        CHECK(kName, hr == E_FAIL && !out && calls == 1, "E_FAIL with null adapter must stop enumeration safely");
+
+        calls = 0;
+        hr = GlassRenderer::SelectPreferredAdapterFromEnumerator(
+            [&](UINT, winrt::com_ptr<IDXGIAdapter1>&) -> HRESULT { ++calls; return S_OK; },
+            out, &desc);
+        CHECK(kName, hr == E_FAIL && !out && calls == 1, "S_OK with null adapter must be treated as error");
+
+        calls = 0;
+        hr = GlassRenderer::SelectPreferredAdapterFromEnumerator(
+            [&](UINT idx, winrt::com_ptr<IDXGIAdapter1>& a) -> HRESULT {
+                ++calls;
+                if (idx == 0) { a = make_fake_adapter(L"Microsoft Basic Render Driver", 0x1414u, DXGI_ADAPTER_FLAG_SOFTWARE); return S_OK; }
+                if (idx == 1) { a = make_fake_adapter(L"AMD Radeon", 0x1002u, 0); return S_OK; }
+                if (idx == 2) { a = make_fake_adapter(L"Intel(R) UHD", 0x8086u, 0); return S_OK; }
+                return DXGI_ERROR_NOT_FOUND;
+            },
+            out, &desc);
+        CHECK(kName, hr == S_OK && out && desc.VendorId == 0x8086u && calls == 4, "Intel hardware must be preferred");
+
+        calls = 0;
+        hr = GlassRenderer::SelectPreferredAdapterFromEnumerator(
+            [&](UINT idx, winrt::com_ptr<IDXGIAdapter1>& a) -> HRESULT {
+                ++calls;
+                if (idx == 0) { a = make_fake_adapter(L"AMD Radeon", 0x1002u, 0); return S_OK; }
+                if (idx == 1) return E_FAIL;
+                return DXGI_ERROR_NOT_FOUND;
+            },
+            out, &desc);
+        CHECK(kName, hr == S_OK && out && desc.VendorId == 0x1002u && calls == 2, "Hardware found before enum error must fallback");
+    }
+
+    // R18: bounded query wait with S_FALSE timeout and DEVICE_REMOVED.
+    {
+        bool timedOut = false;
+        HRESULT lastHr = S_OK;
+        const ULONGLONG t0 = GetTickCount64();
+        const bool ok = GlassRenderer::CollectQuerySlotFromCallbackForTests(
+            [](void*, void*, UINT, UINT) -> HRESULT { return S_FALSE; }, 60, timedOut, lastHr);
+        const ULONGLONG elapsed = GetTickCount64() - t0;
+        CHECK(kName, !ok && timedOut && lastHr == S_FALSE && elapsed >= 50u && elapsed < 600u,
+            "Persistent S_FALSE must time out with bounded wait");
+
+        timedOut = false; lastHr = S_OK;
+        const bool okRemoved = GlassRenderer::CollectQuerySlotFromCallbackForTests(
+            [](void* async, void* dst, UINT, UINT) -> HRESULT {
+                if (reinterpret_cast<uintptr_t>(async) == 1) {
+                    auto* dj = static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT*>(dst);
+                    dj->Disjoint = FALSE; dj->Frequency = 10000000ull;
+                    return S_OK;
+                }
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }, 60, timedOut, lastHr);
+        CHECK(kName, !okRemoved && !timedOut && lastHr == DXGI_ERROR_DEVICE_REMOVED,
+            "DXGI_ERROR_DEVICE_REMOVED must terminate query wait");
+
+        timedOut = false; lastHr = S_OK;
+        const bool okGood = GlassRenderer::CollectQuerySlotFromCallbackForTests(
+            [](void* async, void* dst, UINT, UINT) -> HRESULT {
+                const uintptr_t id = reinterpret_cast<uintptr_t>(async);
+                if (id == 1) {
+                    auto* dj = static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT*>(dst);
+                    dj->Disjoint = FALSE; dj->Frequency = 10000000ull;
+                } else if (id == 2) {
+                    *static_cast<UINT64*>(dst) = 1000ull;
+                } else if (id == 3) {
+                    *static_cast<UINT64*>(dst) = 1500ull;
+                }
+                return S_OK;
+            }, 60, timedOut, lastHr);
+        CHECK(kName, okGood && !timedOut, "Valid query data must succeed");
+    }
+
+    // R03: crossfade clock anchored at ready time per display.
+    {
+        const auto c1 = WallpaperBaker::CrossfadeTiming::StartAt(1000);
+        const auto c2 = WallpaperBaker::CrossfadeTiming::StartAt(1450);
+        CHECK(kName, c1.AlphaAt(1000, 300) == 0.0f && near_eq(c1.AlphaAt(1150, 300), 0.5f) &&
+                     c1.AlphaAt(1300, 300) == 1.0f && !c1.FinishedAt(1299, 300) && c1.FinishedAt(1300, 300),
+            "Crossfade progress must run from ready time");
+        CHECK(kName, c2.AlphaAt(1450, 300) == 0.0f && near_eq(c2.AlphaAt(1600, 300), 0.5f),
+            "Second display starts progress from zero after long decode");
+    }
+
+    // R23/R06 helpers.
+    {
+        CHECK(kName, WallpaperBaker::ResolveInitialTaskbarEdge(false, true, roundly::TaskbarEdge::Right, roundly::TaskbarEdge::Bottom) == roundly::TaskbarEdge::Right,
+            "Surface request must use live AppBar Right edge even with explicit size");
+        CHECK(kName, WallpaperBaker::ResolveInitialTaskbarEdge(false, true, roundly::TaskbarEdge::Top, roundly::TaskbarEdge::Bottom) == roundly::TaskbarEdge::Top,
+            "Surface request must use live AppBar Top edge");
+        CHECK(kName, WallpaperBaker::ResolveInitialTaskbarEdge(true, true, roundly::TaskbarEdge::Bottom, roundly::TaskbarEdge::Right) == roundly::TaskbarEdge::Right,
+            "Explicit layout edge wins");
+        CHECK(kName, WallpaperBaker::ResolveInitialTaskbarEdge(false, false, roundly::TaskbarEdge::Top, roundly::TaskbarEdge::Bottom) == roundly::TaskbarEdge::Bottom,
+            "Fallback edge when AppBar unavailable");
+
+        const std::vector<uint32_t> enumKeys{ 10u, 20u };
+        CHECK(kName, WallpaperBaker::ResolvePrimaryMonitorKey(10u, 20u, enumKeys, false) == 20u,
+            "Changed primary among enumerated keys must update");
+        CHECK(kName, WallpaperBaker::ResolvePrimaryMonitorKey(10u, 20u, enumKeys, true) == 10u,
+            "Explicit startup selection kept while enumerated");
+        CHECK(kName, WallpaperBaker::ResolvePrimaryMonitorKey(99u, 20u, enumKeys, false) == 20u,
+            "Stale primary must move to actual primary");
+        CHECK(kName, WallpaperBaker::ResolvePrimaryMonitorKey(0u, 0u, enumKeys, false) == 10u,
+            "Zero primary falls back to first enumerated");
+    }
+
+    // R05: per-monitor queue cancellation preserves neighbors.
+    {
+        WallpaperPrepQueue q;
+        WallpaperJobSnapshot a{}; a.monitorKey = 100; a.topologyEpoch = 1; a.filePath = L"a";
+        WallpaperJobSnapshot b{}; b.monitorKey = 200; b.topologyEpoch = 1; b.filePath = L"b";
+        WallpaperJobSnapshot c{}; c.monitorKey = 300; c.topologyEpoch = 1; c.filePath = L"c";
+        q.Request(a);
+        WallpaperJobSnapshot active{};
+        CHECK(kName, q.PopNext(active) && active.monitorKey == 100, "Active job popped");
+        q.Request(b);
+        q.CancelMonitor(100);
+        CpuBakedBackdrop cpu{};
+        cpu.valid = true;
+        CHECK(kName, !q.Complete(active, S_OK, std::move(cpu)), "Canceled monitor active job rejected");
+        WallpaperJobSnapshot next{};
+        CHECK(kName, q.PopNext(next) && next.monitorKey == 200, "Neighbor pending job preserved");
+        CpuBakedBackdrop okCpu{};
+        okCpu.valid = true;
+        CHECK(kName, q.Complete(next, S_OK, std::move(okCpu)), "Neighbor job completes");
+        q.Request(c);
+        q.CancelMonitor(200);
+        WallpaperJobSnapshot readyJob{};
+        HRESULT readyHr = E_FAIL;
+        CpuBakedBackdrop readyCpu{};
+        CHECK(kName, !q.TakeReady(200, readyJob, readyHr, readyCpu), "Canceled monitor ready result removed");
+        q.CancelMonitor(300);
+        CHECK(kName, !q.HasPending(), "Canceled neighbor pending removed");
+
+        // New request for the same monitor erases an old ready result (stale generation guard).
+        WallpaperJobSnapshot d{}; d.monitorKey = 400; d.topologyEpoch = 1; d.filePath = L"d";
+        WallpaperJobSnapshot d2 = d; d2.filePath = L"d2";
+        q.Request(d);
+        WallpaperJobSnapshot activeD{};
+        CHECK(kName, q.PopNext(activeD) && activeD.monitorKey == 400, "Ready test job popped");
+        CpuBakedBackdrop readyCpuD{};
+        readyCpuD.valid = true;
+        CHECK(kName, q.Complete(activeD, S_OK, std::move(readyCpuD)), "Ready test job completed");
+        q.Request(d2);
+        WallpaperJobSnapshot staleJob{};
+        HRESULT staleHr = S_OK;
+        CpuBakedBackdrop staleCpu{};
+        CHECK(kName, !q.TakeReady(400, staleJob, staleHr, staleCpu),
+            "Old ready result must be discarded by a newer request for the same monitor");
+    }
+
+    // R07: Stop must join delayed RunLoop beyond old 1500 ms timeout; repeated Stop safe.
+    {
+        roundly::render::StoppableThread worker;
+        std::atomic<bool> finished{ false };
+        std::atomic<int> cleanupSawFinished{ 0 };
+        CHECK(kName, worker.Start([&] { Sleep(1650); finished.store(true, std::memory_order_release); }),
+            "StoppableThread start failed");
+        const ULONGLONG t0 = GetTickCount64();
+        worker.Stop();
+        const ULONGLONG stopElapsed = GetTickCount64() - t0;
+        if (finished.load(std::memory_order_acquire)) {
+            cleanupSawFinished.store(1);
+        }
+        CHECK(kName, stopElapsed >= 1500u && finished.load() && cleanupSawFinished.load() == 1,
+            "Stop must wait for RunLoop completion before owner cleanup");
+        worker.Stop(); // repeated Stop must be safe
+        CHECK(kName, !worker.Joinable(), "Repeated Stop must leave thread joined");
+        std::atomic<bool> second{ false };
+        CHECK(kName, worker.Start([&] { second.store(true, std::memory_order_release); }), "Restart after Stop failed");
+        worker.Stop();
+        CHECK(kName, second.load(), "Restarted worker task completed before Stop returned");
+    }
+
+    // R04: Initialize failure returns original dimensions; peak scratch tracked separately from strip size.
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tempDir);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring sfx = std::to_wstring(GetCurrentProcessId());
+        const std::wstring bmp = std::wstring(tempDir) + L"roundly_fix5_r04_" + sfx + L".bmp";
+        struct Cleanup { std::wstring p; ~Cleanup() { DeleteFileW(p.c_str()); } } cleanup{ bmp };
+        CHECK(kName, write_solid_bmp24(bmp, 1024u, 512u, 90u, 140u, 210u), "write R04 BMP failed");
+
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(64u, 64u, false)), "R04 renderer init failed");
+        winrt::com_ptr<ID3D11Texture2D> tex;
+        winrt::com_ptr<ID3D11ShaderResourceView> srv;
+        uint32_t imgW = 0, imgH = 0, texW = 0, texH = 0;
+        CHECK(kName, SUCCEEDED(WallpaperBaker::LoadImageFileToTexture(
+                         r.Device(), bmp, 320u, tex, srv, imgW, imgH, texW, texH)),
+            "Normal scaled decode failed");
+        CHECK(kName, imgW == 1024u && imgH == 512u && texW == 320u && texH == 160u,
+            "Normal scaler output dimensions mismatch");
+        WallpaperBaker::SetForceWicScalerFailureForTests(true);
+        winrt::com_ptr<ID3D11Texture2D> texFail;
+        winrt::com_ptr<ID3D11ShaderResourceView> srvFail;
+        uint32_t imgW2 = 0, imgH2 = 0, texW2 = 0, texH2 = 0;
+        const HRESULT hrFail = WallpaperBaker::LoadImageFileToTexture(
+            r.Device(), bmp, 320u, texFail, srvFail, imgW2, imgH2, texW2, texH2);
+        WallpaperBaker::SetForceWicScalerFailureForTests(false);
+        CHECK(kName, SUCCEEDED(hrFail) && texW2 == 1024u && texH2 == 512u,
+            "Scaler Initialize failure must fall back with original dimensions");
+
+        const RECT mon{ 0, 0, 1024, 512 };
+        CpuBakedBackdrop cpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         bmp, DWPOS_FILL, RGB(18, 22, 30), mon, roundly::TaskbarEdge::Bottom,
+                         1024u, 48u, 48u, cpu)), "R04 strip decode failed");
+        const uint64_t stripBytes = static_cast<uint64_t>(cpu.texWidth) * cpu.texHeight * 4ULL;
+        CHECK(kName, cpu.timings.peakScratchBytes > stripBytes &&
+                     cpu.timings.peakScratchBytes <= WallpaperBaker::kScratchBudgetBytes,
+            "Peak temporary memory must be tracked separately from strip texture size");
+        r.Shutdown();
+    }
+
+    // R27: synthetic fallback cannot replace healthy backdrop; corrupt then valid decode.
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(64u, 64u, false)), "R27 renderer init failed");
+        BakedWallpaper healthy{}, synth{}, solid{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(10, 20, 30), 64u, 64u, healthy)), "healthy backdrop");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 64u, 64u, synth)), "synthetic backdrop");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(40, 50, 60), 64u, 64u, solid)), "solid backdrop");
+        CHECK(kName, WallpaperBaker::IsDegradedBackdrop(synth) && !WallpaperBaker::IsDegradedBackdrop(healthy) && !WallpaperBaker::IsDegradedBackdrop(solid),
+            "Only synthetic fallback is degraded");
+        CHECK(kName, !WallpaperBaker::ShouldReplaceBackdrop(healthy, synth),
+            "Synthetic fallback must not replace healthy backdrop");
+        CHECK(kName, WallpaperBaker::ShouldReplaceBackdrop(healthy, solid),
+            "Legitimate solid desktop remains accepted");
+        CHECK(kName, !WallpaperBaker::ShouldReplaceBackdrop(healthy, BakedWallpaper{}),
+            "Empty candidate rejected");
+        r.Shutdown();
+
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tempDir);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring sfx = std::to_wstring(GetCurrentProcessId());
+        const std::wstring corruptBmp = std::wstring(tempDir) + L"roundly_fix5_corrupt_" + sfx + L".bmp";
+        const std::wstring validBmp = std::wstring(tempDir) + L"roundly_fix5_valid_" + sfx + L".bmp";
+        struct Cleanup {
+            std::wstring a, b;
+            ~Cleanup() { DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); }
+        } cleanup{ corruptBmp, validBmp };
+        {
+            std::ofstream bad(corruptBmp, std::ios::binary);
+            bad << "not a bitmap";
+        }
+        CHECK(kName, write_solid_bmp24(validBmp, 160u, 90u, 200u, 120u, 60u), "write valid BMP failed");
+        CpuBakedBackdrop badCpu{}, goodCpu{};
+        const RECT mon{ 0, 0, 160, 90 };
+        CHECK(kName, FAILED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         corruptBmp, DWPOS_FILL, RGB(18, 22, 30), mon,
+                         roundly::TaskbarEdge::Bottom, 160u, 48u, 48u, badCpu)) && !badCpu.valid,
+            "Corrupt replacement must fail without synthetic acceptance");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         validBmp, DWPOS_FILL, RGB(18, 22, 30), mon,
+                         roundly::TaskbarEdge::Bottom, 160u, 48u, 48u, goodCpu)) && goodCpu.valid,
+            "Subsequent valid decode must succeed");
+    }
+
+    std::printf("[PASS] %s (D13 view bounds, R08 adapter errors, R18 query timeout, R03 clock, R23/R06 helpers, R05 cancel, R27 fallback)\n", kName);
+    return true;
+}
+
+bool test_v12_fix5_renderer_lifecycle() {
+    using namespace roundly::render;
+    const char* kName = "V12Fix5RendererLifecycle";
+    struct HooksGuard {
+        ~HooksGuard() {
+            GlassRenderer::ClearTestShaderBytecodeOverrideForTests();
+            GlassRenderer::SetTestResizeBuffersFailureForTests(S_OK, 0);
+            GlassRenderer::SetTestCreateRtvFailureForTests(S_OK, 0);
+            GlassRenderer::SetTestPresentFailureForTests(S_OK, 0);
+            GlassRenderer::SetTestQueryWaitTimeoutMsForTests(250);
+        }
+    } guard;
+
+    // R01: initial worker config keeps surface transparent until explicit layout; Settings preview keeps bg.
+    {
+        const roundly::RoundlyConfigSnapshot cfg = roundly::make_default_config();
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(640u, 96u, false)), "R01 renderer init failed");
+        r.SetConfigForInitial(cfg);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Initial frame render failed");
+        std::vector<uint32_t> px;
+        uint32_t w = 0, h = 0;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(px, w, h)) && w == 640u && h == 96u, "Readback failed");
+        bool allZero = true;
+        for (uint32_t p : px) {
+            if ((p >> 24) != 0u) { allZero = false; break; }
+        }
+        CHECK(kName, allZero, "Worker surface must be transparent before first layout");
+
+        roundly::RoundlyLayoutFrame frame{};
+        frame.protocolVersion = roundly::kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(roundly::TaskbarEdge::Bottom);
+        frame.dpi = 96;
+        frame.widthPx = 640;
+        frame.heightPx = 96;
+        frame.shapeCount = 1;
+        frame.shapes[0] = { 200.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1, 1 };
+        r.SetLayoutFrame(frame);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Layout frame render failed");
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(px, w, h)), "Layout readback failed");
+        CHECK(kName, (px[0] >> 24) == 0u, "Alpha outside shapes must stay zero after layout");
+        CHECK(kName, (px[static_cast<size_t>(24u) * w + 224u] >> 24) != 0u, "Shape pixels must render");
+
+        GlassRenderer preview;
+        CHECK(kName, SUCCEEDED(preview.InitializeOffscreen(640u, 96u, false)), "Preview renderer init failed");
+        preview.SetConfigForPreview(cfg);
+        CHECK(kName, SUCCEEDED(preview.RenderFrame(nullptr, false)), "Preview frame failed");
+        CHECK(kName, SUCCEEDED(preview.ReadbackPixels(px, w, h)), "Preview readback failed");
+        CHECK(kName, (px[0] >> 24) == 255u, "Settings preview must keep opaque background");
+        r.Shutdown();
+        preview.Shutdown();
+    }
+
+    // R09: ResizeBuffers and RTV creation failures; repeat same size retries RTV.
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeComposition(640u, 96u, false)), "R09 composition init failed");
+        GlassRenderer::SetTestResizeBuffersFailureForTests(E_FAIL, 1);
+        HRESULT hr = r.Resize(800u, 96u);
+        CHECK(kName, FAILED(hr), "ResizeBuffers failure must be reported");
+        CHECK(kName, r.Width() == 640u && r.Height() == 96u, "Old dimensions preserved after ResizeBuffers failure");
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Renderer usable after ResizeBuffers failure");
+        GlassRenderer::SetTestResizeBuffersFailureForTests(S_OK, 0);
+
+        GlassRenderer::SetTestCreateRtvFailureForTests(E_FAIL, 1);
+        hr = r.Resize(800u, 96u);
+        CHECK(kName, FAILED(hr), "RTV creation failure must be reported");
+        CHECK(kName, r.Width() == 800u && r.Height() == 96u, "New dimensions tracked on RTV failure");
+        CHECK(kName, SUCCEEDED(r.Resize(800u, 96u)), "Same-size repeat must retry RTV creation");
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Frame after RTV retry must succeed");
+        GlassRenderer::SetTestCreateRtvFailureForTests(S_OK, 0);
+        r.Shutdown();
+
+        GlassRenderer o;
+        CHECK(kName, SUCCEEDED(o.InitializeOffscreen(320u, 48u, false)), "R09 offscreen init failed");
+        GlassRenderer::SetTestCreateRtvFailureForTests(E_FAIL, 1);
+        CHECK(kName, FAILED(o.Resize(400u, 48u)), "Offscreen target failure reported");
+        CHECK(kName, o.Width() == 320u && o.Height() == 48u, "Offscreen restores previous target");
+        CHECK(kName, SUCCEEDED(o.Resize(400u, 48u)), "Offscreen resize retry succeeds");
+        GlassRenderer::SetTestCreateRtvFailureForTests(S_OK, 0);
+        o.Shutdown();
+    }
+
+    // R31/L10: present failure -> device lost; simulated device loss -> restart renders and releases resources.
+    {
+        GlassRenderer::SetTestPresentFailureForTests(DXGI_ERROR_DEVICE_REMOVED, 1);
+        GlassRenderer c;
+        CHECK(kName, SUCCEEDED(c.InitializeComposition(320u, 48u, false)), "Present test init failed");
+        CHECK(kName, FAILED(c.ClearTransparent(true)), "Present failure must propagate from Reset path");
+        CHECK(kName, c.IsDeviceLost(), "Device removed present failure must mark device lost");
+        GlassRenderer::SetTestPresentFailureForTests(S_OK, 0);
+        c.Shutdown();
+
+        const GpuResourceStats base = GlassRenderer::QueryGpuResourceStats();
+        {
+            GlassRenderer r;
+            CHECK(kName, SUCCEEDED(r.InitializeOffscreen(320u, 48u, false)), "Device loss renderer init failed");
+            CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Pre-loss frame failed");
+            r.SimulateDeviceLostForTests(DXGI_ERROR_DEVICE_REMOVED);
+            CHECK(kName, r.IsDeviceLost() && r.RenderFrame(nullptr, false) == DXGI_ERROR_DEVICE_REMOVED,
+                "Device lost renderer must report error");
+        }
+        {
+            GlassRenderer r2;
+            CHECK(kName, SUCCEEDED(r2.InitializeOffscreen(320u, 48u, false)), "Restart renderer init failed");
+            CHECK(kName, SUCCEEDED(r2.RenderFrame(nullptr, false)), "Restarted renderer must render frame");
+        }
+        const GpuResourceStats after = GlassRenderer::QueryGpuResourceStats();
+        CHECK(kName, after.pipelines == base.pipelines && after.surfaces == base.surfaces && after.backdrops == base.backdrops,
+            "Device loss restart must release pipeline/surface/backdrop resources");
+    }
+
+    // VB03: shader cache keyed by device + bytecode; different programs coexist and release independently.
+    {
+        const char* shA =
+            "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "VSOut VSMain(uint id : SV_VertexID){ VSOut o; float2 p=float2((id==2)?3.0:-1.0,(id==1)?3.0:-1.0); o.pos=float4(p,0,1); o.uv=p*0.5+0.5; return o; }\n"
+            "float4 PSMain(VSOut i):SV_TARGET{ return float4(1,0,0,1); }\n";
+        const char* shB =
+            "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "VSOut VSMain(uint id : SV_VertexID){ VSOut o; float2 p=float2((id==2)?3.0:-1.0,(id==1)?3.0:-1.0); o.pos=float4(p,0,1); o.uv=p*0.5+0.5; return o; }\n"
+            "float4 PSMain(VSOut i):SV_TARGET{ return float4(0,1,0,1); }\n";
+        std::vector<uint8_t> vsA, psA, vsB, psB;
+        CHECK(kName, compile_test_shader_program(shA, vsA, psA) && compile_test_shader_program(shB, vsB, psB),
+            "Compile test shader programs failed");
+
+        const uint32_t cacheBase = GlassRenderer::GetDeviceShaderCacheEntries();
+        GlassRenderer owner;
+        CHECK(kName, SUCCEEDED(owner.InitializeOffscreen(320u, 48u, false)), "VB03 owner init failed");
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase + 1u, "Embedded program cached");
+
+        GlassRenderer::SetTestShaderBytecodeOverrideForTests(vsA, psA);
+        GlassRenderer a1;
+        CHECK(kName, SUCCEEDED(a1.InitializeOffscreenWithSharedDevice(
+                         nullptr, owner.Device(), owner.Context(), owner.AdapterName(), 320u, 48u, false)),
+            "VB03 program A init failed");
+        CHECK(kName, a1.VertexShaderPtr() != owner.VertexShaderPtr() && a1.PixelShaderPtr() != owner.PixelShaderPtr(),
+            "Different bytecode must not reuse embedded shaders");
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase + 2u, "Second program cached separately");
+
+        GlassRenderer a2;
+        CHECK(kName, SUCCEEDED(a2.InitializeOffscreenWithSharedDevice(
+                         nullptr, owner.Device(), owner.Context(), owner.AdapterName(), 320u, 48u, false)),
+            "VB03 program A second renderer init failed");
+        CHECK(kName, a2.VertexShaderPtr() == a1.VertexShaderPtr() && a2.PixelShaderPtr() == a1.PixelShaderPtr(),
+            "Same bytecode shares shaders");
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase + 2u, "Same bytecode does not duplicate entry");
+
+        GlassRenderer::SetTestShaderBytecodeOverrideForTests(vsB, psB);
+        GlassRenderer b;
+        CHECK(kName, SUCCEEDED(b.InitializeOffscreenWithSharedDevice(
+                         nullptr, owner.Device(), owner.Context(), owner.AdapterName(), 320u, 48u, false)),
+            "VB03 program B init failed");
+        CHECK(kName, b.VertexShaderPtr() != a1.VertexShaderPtr() && b.PixelShaderPtr() != a1.PixelShaderPtr(),
+            "Third program has distinct shaders");
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase + 3u, "Three programs coexist");
+        b.Shutdown();
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase + 2u, "Third program released");
+        a2.Shutdown();
+        a1.Shutdown();
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase + 1u, "Second program released");
+        GlassRenderer::ClearTestShaderBytecodeOverrideForTests();
+        owner.Shutdown();
+        CHECK(kName, GlassRenderer::GetDeviceShaderCacheEntries() == cacheBase, "All shader cache entries released");
+    }
+
+    // R34: deferred heavy resources; lightweight -> full T2 transition.
+    {
+        GlassRenderer owner;
+        CHECK(kName, SUCCEEDED(owner.InitializeOffscreen(320u, 48u, false)), "R34 owner init failed");
+        const GpuResourceStats before = GlassRenderer::QueryGpuResourceStats();
+        GlassRenderer light;
+        CHECK(kName, SUCCEEDED(light.InitializeOffscreenWithSharedDevice(
+                         nullptr, owner.Device(), owner.Context(), owner.AdapterName(), 320u, 48u, false,
+                         /*loadDefaultBackdrop=*/false)),
+            "Deferred backdrop init failed");
+        CHECK(kName, light.CurrentWallpaper().srv == nullptr && light.CurrentWallpaper().micaSrv == nullptr,
+            "No default synthetic backdrop when deferred");
+        CHECK(kName, GlassRenderer::QueryGpuResourceStats().backdrops == before.backdrops,
+            "No backdrop counted before prep");
+        CHECK(kName, SUCCEEDED(light.ClearTransparent(false)), "Transparent clear works without backdrop");
+
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tempDir);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring bmp = std::wstring(tempDir) + L"roundly_fix5_r34_" + std::to_wstring(GetCurrentProcessId()) + L".bmp";
+        struct Cleanup { std::wstring p; ~Cleanup() { DeleteFileW(p.c_str()); } } cleanup{ bmp };
+        CHECK(kName, write_solid_bmp24(bmp, 320u, 180u, 60u, 110u, 190u), "write BMP failed");
+        const RECT mon{ 0, 0, 320, 180 };
+        CpuBakedBackdrop lightCpu{}, fullCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         bmp, DWPOS_FILL, RGB(18, 22, 30), mon, roundly::TaskbarEdge::Bottom,
+                         320u, 48u, 48u, lightCpu, nullptr, true)), "Lightweight decode failed");
+        BakedWallpaper lightWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::UploadCpuBackdropToGpu(light.Device(), lightCpu, lightWp)), "Lightweight upload failed");
+        light.SetBakedWallpaper(std::move(lightWp), roundly::TaskbarEdge::Bottom);
+        CHECK(kName, light.CurrentWallpaper().isLightweight && light.CurrentWallpaper().srv == nullptr &&
+                     light.CurrentWallpaper().micaSrv != nullptr && light.CurrentWallpaper().vramBytes == 0u,
+            "T1 path must keep only Mica/analysis without full strip texture");
+        CHECK(kName, SUCCEEDED(light.RenderFrame(nullptr, false)), "T1 render failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         bmp, DWPOS_FILL, RGB(18, 22, 30), mon, roundly::TaskbarEdge::Bottom,
+                         320u, 48u, 48u, fullCpu, nullptr, false)), "Full decode failed");
+        BakedWallpaper fullWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::UploadCpuBackdropToGpu(light.Device(), fullCpu, fullWp)), "Full upload failed");
+        light.SetBakedWallpaper(std::move(fullWp), roundly::TaskbarEdge::Bottom);
+        CHECK(kName, light.CurrentWallpaper().srv != nullptr && light.CurrentWallpaper().vramBytes > 0u,
+            "T2 transition must upload full strip");
+        CHECK(kName, SUCCEEDED(light.RenderFrame(nullptr, false)), "T2 render failed");
+        light.Shutdown();
+        owner.Shutdown();
+    }
+
+    // VB02: idle release preserves semantic custom/adaptive/daemon appearance and analysis.
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(320u, 48u, false)), "VB02 renderer init failed");
+        BakedWallpaper wp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(40, 90, 160), 320u, 48u, wp)), "VB02 solid failed");
+        r.SetBakedWallpaper(std::move(wp), roundly::TaskbarEdge::Bottom);
+        roundly::GlassMaterialParams custom = roundly::make_material(roundly::MaterialId::LiquidGlass);
+        custom.tintR = 0.25f;
+        custom.tintG = 0.65f;
+        custom.tintB = 0.45f;
+        custom.tintOpacity = 0.55f;
+        r.SetMaterial(custom);
+        const roundly::ResolvedMaterialAppearance before = r.ResolvedAppearance();
+        const float beforeAnalysisL = r.CurrentWallpaperAnalysis().dominantOklab.L;
+        r.ReleaseIdleGpuResources();
+        const roundly::ResolvedMaterialAppearance after = r.ResolvedAppearance();
+        CHECK(kName, near_eq(before.tint.r, after.tint.r) && near_eq(before.tint.g, after.tint.g) &&
+                     near_eq(before.tint.b, after.tint.b) && near_eq(before.tintOpacity, after.tintOpacity) &&
+                     (before.flags & ~roundly::kAppearanceSurfaceReady) == (after.flags & ~roundly::kAppearanceSurfaceReady),
+            "Local custom tint must survive idle GPU release");
+        CHECK(kName, near_eq(beforeAnalysisL, r.CurrentWallpaperAnalysis().dominantOklab.L),
+            "Wallpaper analysis must survive idle GPU release");
+        CHECK(kName, r.IdleGpuReleased() && r.CurrentWallpaper().srv == nullptr, "GPU resources released");
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "First frame after idle release must render");
+        std::vector<uint32_t> px;
+        uint32_t w = 0, h = 0;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(px, w, h)), "VB02 readback failed");
+        bool allZero = true;
+        for (uint32_t p : px) {
+            if ((p >> 24) != 0u) { allZero = false; break; }
+        }
+        CHECK(kName, allZero, "First frame after idle release must be transparent before reload");
+
+        roundly::RoundlyMonitorAppearancePayload ap{};
+        ap.version = roundly::kAppearancePayloadVersion;
+        ap.sizeBytes = sizeof(ap);
+        ap.effectiveTier = static_cast<uint32_t>(roundly::RenderTier::T2_BakedExact);
+        ap.flags = roundly::kAppearanceApplied | roundly::kAppearanceTintApplied;
+        ap.analysis.version = roundly::kAppearancePayloadVersion;
+        ap.analysis.sizeBytes = sizeof(ap.analysis);
+        ap.analysis.flags = roundly::kAnalysisValid;
+        ap.material = roundly::make_material(roundly::MaterialId::Acrylic);
+        ap.tintR = 0.9f; ap.tintG = 0.4f; ap.tintB = 0.2f; ap.tintOpacity = 0.4f;
+        ap.luminosityOpacity = 0.2f; ap.noiseOpacity = 0.01f;
+        ap.strokeR = 1.0f; ap.strokeG = 1.0f; ap.strokeB = 1.0f; ap.strokeOpacity = 0.15f;
+        ap.minBackgroundY = 0.0f; ap.maxBackgroundY = 1.0f;
+        CHECK(kName, roundly::is_valid_monitor_appearance_payload(ap), "Test appearance payload valid");
+        r.SetAppearance(ap);
+        const roundly::ResolvedMaterialAppearance dbefore = r.ResolvedAppearance();
+        r.ReleaseIdleGpuResources();
+        const roundly::ResolvedMaterialAppearance dafter = r.ResolvedAppearance();
+        CHECK(kName, near_eq(dbefore.tint.r, dafter.tint.r) && near_eq(dbefore.tint.g, dafter.tint.g) &&
+                     near_eq(dbefore.tint.b, dafter.tint.b) && near_eq(dbefore.tintOpacity, dafter.tintOpacity) &&
+                     (dbefore.flags & ~roundly::kAppearanceSurfaceReady) == (dafter.flags & ~roundly::kAppearanceSurfaceReady),
+            "Daemon appearance must survive idle GPU release");
+        r.Shutdown();
+    }
+
+    // R33: repeated change during crossfade captures visible blend as next previous backdrop.
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(640u, 96u, false)), "R33 renderer init failed");
+        r.SetConfigForPreview(roundly::make_default_config());
+        BakedWallpaper red{}, blue{}, green{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(230, 40, 40), 640u, 96u, red)), "red backdrop");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(40, 60, 230), 640u, 96u, blue)), "blue backdrop");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(40, 220, 60), 640u, 96u, green)), "green backdrop");
+        r.SetBakedWallpaper(std::move(red), roundly::TaskbarEdge::Bottom);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "red frame failed");
+        winrt::com_ptr<ID3D11ShaderResourceView> redSrv = r.CurrentWallpaper().srv;
+        r.SetBakedWallpaper(std::move(blue), roundly::TaskbarEdge::Bottom);
+        r.SetCrossfadeBackdrop(redSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, false, 0.5f, nullptr, nullptr, UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "blend frame failed");
+        std::vector<uint32_t> beforeMix;
+        uint32_t w = 0, h = 0;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(beforeMix, w, h)) && w == 640u && h == 96u, "blend readback failed");
+        BakedWallpaper snapshot{};
+        CHECK(kName, SUCCEEDED(r.CaptureVisibleFrameAsBackdrop(snapshot)) && snapshot.srv != nullptr,
+            "Visible blend snapshot failed");
+        r.SetBakedWallpaper(std::move(green), roundly::TaskbarEdge::Bottom);
+        r.SetCrossfadeBackdrop(snapshot.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, false, 0.0f, nullptr, nullptr, UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "second transition frame failed");
+        std::vector<uint32_t> afterMix;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(afterMix, w, h)), "second readback failed");
+        const size_t corner = static_cast<size_t>(2u) * w + 2u;
+        const uint32_t b = beforeMix[corner];
+        const uint32_t a = afterMix[corner];
+        const int db = std::abs(static_cast<int>(b & 0xFFu) - static_cast<int>(a & 0xFFu));
+        const int dg = std::abs(static_cast<int>((b >> 8) & 0xFFu) - static_cast<int>((a >> 8) & 0xFFu));
+        const int dr = std::abs(static_cast<int>((b >> 16) & 0xFFu) - static_cast<int>((a >> 16) & 0xFFu));
+        CHECK(kName, db <= 2 && dg <= 2 && dr <= 2,
+            "Second crossfade start must match visible blend without jump");
+        CHECK(kName, std::abs(static_cast<int>((a >> 8) & 0xFFu) - 220) > 20,
+            "Second transition must not jump directly to target green");
+        r.Shutdown();
+    }
+
+    std::printf("[PASS] %s (R01 transparency/preview, R09 resize/RTV, R31/L10 device loss, VB03 cache, R34 deferred T2, VB02 idle semantics, R33 snapshot)\n", kName);
+    return true;
+}
+
+bool test_v12_fix5_worker_flows() {
+    using namespace roundly::render;
+    const char* kName = "V12Fix5WorkerFlows";
+    if (GetFileAttributesW(ROUNDLY_RENDER_EXE_PATH) == INVALID_FILE_ATTRIBUTES) {
+        std::printf("[SKIP] %s (render exe missing)\n", kName);
+        return true;
+    }
+
+    // R01/R02/R03/R34: startup T2 async delayed prep, fast Ping, forced reload async, R23 surface->layout, R05 stale cleanup.
+    {
+        Fix5TestWorker w;
+        CHECK(kName, w.Start(L"--tier t2 --monitor 0 --width 640 --height 48 --decode-delay-ms 1200 --test-force-reload"),
+            "Start worker failed");
+        roundly::RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const ULONGLONG tPing0 = GetTickCount64();
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::Ping) && w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "Startup Ping failed");
+        const ULONGLONG pingStartupMs = GetTickCount64() - tPing0;
+        const ULONGLONG tPing1 = GetTickCount64();
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::Ping) && w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "Second startup Ping failed");
+        CHECK(kName, GetTickCount64() - tPing1 < 250u, "Ping must not wait for delayed decode");
+
+        auto query_primary_gen = [&](uint64_t& outGen, bool& outOk) -> bool {
+            roundly::RoundlyMonitorQueryPayload mq{};
+            mq.version = roundly::kAppearancePayloadVersion;
+            mq.sizeBytes = sizeof(mq);
+            mq.monitorKey = 0u;
+            outOk = false;
+            if (!w.Send(roundly::RoundlyIpcMsgType::GetWallpaperAnalysis, &mq, sizeof(mq)) ||
+                !w.Recv(hdr, payload) ||
+                hdr.type != static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack) ||
+                payload.size() != sizeof(roundly::RoundlyWallpaperAnalysisPayload)) {
+                return false;
+            }
+            roundly::RoundlyWallpaperAnalysisPayload ar{};
+            std::memcpy(&ar, payload.data(), sizeof(ar));
+            outGen = ar.generation;
+            outOk = true;
+            return true;
+        };
+        uint64_t gen = 0;
+        bool ok = false;
+        for (int i = 0; i < 120; ++i) {
+            CHECK(kName, query_primary_gen(gen, ok), "Startup analysis query failed");
+            if (gen >= 2u) break;
+            Sleep(25);
+        }
+        const ULONGLONG startupElapsed = GetTickCount64() - tPing0;
+        std::printf("[INFO] %s: startupPingMs=%llu startupPrepMs=%llu gen=%llu\n",
+            kName,
+            static_cast<unsigned long long>(pingStartupMs),
+            static_cast<unsigned long long>(startupElapsed),
+            static_cast<unsigned long long>(gen));
+        CHECK(kName, gen >= 2u && startupElapsed >= 900u,
+            "Startup full prep must be async and delayed (R02/R34)");
+
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::WallpaperChanged) && w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "WallpaperChanged failed");
+        const ULONGLONG tReload = GetTickCount64();
+        Sleep(320);
+        const ULONGLONG tPing2 = GetTickCount64();
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::Ping) && w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "Ping during delayed reload failed");
+        CHECK(kName, GetTickCount64() - tPing2 < 250u, "Ping must be served during delayed reload decode");
+        uint64_t genAfter = 0;
+        for (int i = 0; i < 120; ++i) {
+            CHECK(kName, query_primary_gen(genAfter, ok), "Reload analysis query failed");
+            if (genAfter > gen) break;
+            Sleep(25);
+        }
+        CHECK(kName, genAfter > gen && (GetTickCount64() - tReload) >= 1000u,
+            "Forced reload must complete asynchronously with new generation");
+
+        // R23: surface request before layout, then Right/Top layout edges.
+        roundly::RoundlySurfaceRequestPayload req{};
+        req.targetPid = GetCurrentProcessId();
+        req.monitorKey = 0u;
+        req.widthPx = 640u;
+        req.heightPx = 48u;
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &req, sizeof(req)) &&
+                     w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::TransferSurfaceHandle) &&
+                     payload.size() == sizeof(roundly::RoundlySurfaceTransferPayload),
+            "TransferSurfaceHandle failed");
+        roundly::RoundlySurfaceTransferPayload resp{};
+        std::memcpy(&resp, payload.data(), sizeof(resp));
+        CHECK(kName, resp.surfaceHandleValue != 0u, "Surface handle value missing");
+        CloseHandle(reinterpret_cast<HANDLE>(resp.surfaceHandleValue));
+
+        auto send_layout = [&](uint32_t monIdx, roundly::TaskbarEdge edge, uint32_t wPx, uint32_t hPx) -> bool {
+            roundly::RoundlyLayoutFrame frame{};
+            frame.protocolVersion = roundly::kProtocolVersion;
+            frame.edge = static_cast<uint32_t>(edge);
+            frame.dpi = 96;
+            frame.monitorIndex = monIdx;
+            frame.widthPx = wPx;
+            frame.heightPx = hPx;
+            frame.shapeCount = 1;
+            frame.shapes[0] = { 10.0f, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1, 1 };
+            return w.Send(roundly::RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(frame)) &&
+                   w.Recv(hdr, payload) &&
+                   hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack);
+        };
+        auto get_status_edge = [&](uint32_t& outEdge) -> bool {
+            if (!w.Send(roundly::RoundlyIpcMsgType::GetStatus) || !w.Recv(hdr, payload) ||
+                hdr.type != static_cast<uint32_t>(roundly::RoundlyIpcMsgType::GetStatus) ||
+                payload.size() != sizeof(roundly::RoundlyStatusSnapshot)) {
+                return false;
+            }
+            roundly::RoundlyStatusSnapshot st{};
+            std::memcpy(&st, payload.data(), sizeof(st));
+            outEdge = st.taskbarEdge;
+            return true;
+        };
+        uint32_t edgeOut = 0;
+        CHECK(kName, send_layout(0u, roundly::TaskbarEdge::Right, 48u, 640u), "Right layout after surface failed");
+        CHECK(kName, get_status_edge(edgeOut) && edgeOut == static_cast<uint32_t>(roundly::TaskbarEdge::Right),
+            "Right edge must be published after layout");
+        CHECK(kName, send_layout(0u, roundly::TaskbarEdge::Top, 640u, 48u), "Top layout after surface failed");
+        CHECK(kName, get_status_edge(edgeOut) && edgeOut == static_cast<uint32_t>(roundly::TaskbarEdge::Top),
+            "Top edge must be published after layout");
+
+        // R05: two neighbor keys not in enumerated topology are removed after confirmed detach.
+        CHECK(kName, send_layout(100u, roundly::TaskbarEdge::Bottom, 640u, 48u), "Create neighbor 100 failed");
+        CHECK(kName, send_layout(200u, roundly::TaskbarEdge::Bottom, 640u, 48u), "Create neighbor 200 failed");
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::WallpaperChanged) && w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "Topology check trigger failed");
+        auto query_key_removed = [&](uint32_t key) -> bool {
+            roundly::RoundlyMonitorQueryPayload mq{};
+            mq.version = roundly::kAppearancePayloadVersion;
+            mq.sizeBytes = sizeof(mq);
+            mq.monitorKey = key;
+            if (!w.Send(roundly::RoundlyIpcMsgType::GetWallpaperAnalysis, &mq, sizeof(mq))) return false;
+            if (!w.Recv(hdr, payload)) return false;
+            return hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Error);
+        };
+        bool removed = false;
+        for (int i = 0; i < 100; ++i) {
+            if (query_key_removed(100u)) { removed = true; break; }
+            Sleep(30);
+        }
+        CHECK(kName, removed, "Stale neighbor pipeline must be removed after confirmed detach");
+        CHECK(kName, query_key_removed(200u), "Second stale neighbor must be removed");
+        CloseHandle(w.pipe);
+        w.pipe = INVALID_HANDLE_VALUE;
+        TerminateProcess(w.pi.hProcess, 0);
+    }
+
+    // R31/L10: Reset Present failure returns Error and worker exits code 3; simulate-device-lost exits 3.
+    {
+        Fix5TestWorker w;
+        CHECK(kName, w.Start(L"--tier t2 --monitor 0 --width 320 --height 48 --test-present-failure"),
+            "Start present-failure worker failed");
+        roundly::RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::Ping) && w.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+            "Present-failure worker Ping failed");
+        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::ResetTaskbar), "ResetTaskbar send failed");
+        bool gotAck = false;
+        if (w.Recv(hdr, payload)) {
+            gotAck = (hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack));
+        }
+        CHECK(kName, !gotAck, "Reset Present failure must not return false Ack");
+        CHECK(kName, WaitForSingleObject(w.pi.hProcess, 3000u) == WAIT_OBJECT_0, "Worker must exit after device loss");
+        DWORD exitCode = 0;
+        CHECK(kName, GetExitCodeProcess(w.pi.hProcess, &exitCode) && exitCode == 3u,
+            "Device-lost worker must exit with code 3 for daemon restart");
+        CloseHandle(w.pipe);
+        w.pipe = INVALID_HANDLE_VALUE;
+    }
+    {
+        const std::wstring cmd = std::wstring(L"\"") + ROUNDLY_RENDER_EXE_PATH + L"\" --simulate-device-lost";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(L'\0');
+        CHECK(kName, CreateProcessW(ROUNDLY_RENDER_EXE_PATH, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != FALSE,
+            "Launch simulate-device-lost failed");
+        CHECK(kName, WaitForSingleObject(pi.hProcess, 3000u) == WAIT_OBJECT_0, "Simulated device-lost exit timeout");
+        DWORD exitCode = 0;
+        CHECK(kName, GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode == 3u,
+            "Simulated device-lost worker must exit code 3");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    std::printf("[PASS] %s (async startup/reload, R23 surface+layout edges, R05 stale cleanup, R31/L10 worker exit)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2642,6 +3596,9 @@ int main(int argc, char** argv) {
     test_m4_auto_tier_and_startup_benchmark();
     test_phase3_t2_and_preview_gates();
     test_v12_wallpaper_memory();
+    test_v12_fix5_core_contracts();
+    test_v12_fix5_renderer_lifecycle();
+    test_v12_fix5_worker_flows();
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");
