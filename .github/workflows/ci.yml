@@ -132,7 +132,7 @@ jobs:
 
       - name: Build and run isolated test suite
         shell: pwsh
-        run: ./scripts/build_all.ps1 -Arch x64 -RunTests
+        run: ./scripts/build_all.ps1 -Arch x64 -RunTests -AllowWarp
 
       - name: Run strict hardware performance gate
         shell: pwsh

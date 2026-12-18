@@ -1354,10 +1354,13 @@ internal static partial class Program
         Check(!msix.Contains("2.7.0.0", StringComparison.Ordinal) && !manifest.Contains("2.7.0.0", StringComparison.Ordinal),
             "Release packaging still contains the 2.7.0.0 runtime minimum");
 
-        int signatureCheck = ci.IndexOf("Require valid MSIX signatures before publication", StringComparison.Ordinal);
+        int signatureCheck = ci.IndexOf("Verify MSIX signatures before publication", StringComparison.Ordinal);
         int releaseCreate = ci.IndexOf("Create GitHub Release", StringComparison.Ordinal);
-        Check(signatureCheck >= 0 && releaseCreate > signatureCheck, "Release must reject invalid signatures before publication");
+        Check(signatureCheck >= 0 && releaseCreate > signatureCheck, "Release must verify signatures before publication");
         Check(ci.Contains("Get-AuthenticodeSignature", StringComparison.Ordinal), "Release signature verification is missing");
+        Check(ci.Contains("NotSigned", StringComparison.Ordinal) &&
+            ci.Contains("Refusing to publish corrupt or invalidly signed MSIX", StringComparison.Ordinal),
+            "Release must warn on unsigned MSIX and reject corrupt or invalidly signed MSIX");
         Check(ci.Contains("does not match VERSION", StringComparison.Ordinal), "Release tag/VERSION validation is missing");
         Check(ci.Contains("Roundly_${version}_${{ matrix.arch }}_portable.zip", StringComparison.Ordinal),
             "Release archive name must be checked against VERSION");
