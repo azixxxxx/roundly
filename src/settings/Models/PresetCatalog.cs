@@ -3,156 +3,46 @@ using Roundly.Settings.Services;
 
 namespace Roundly.Settings.Models;
 
-public sealed class PresetDescriptor
+public sealed class MaterialDescriptor
 {
-    private readonly string _fixedName;
-    private readonly string? _nameKey;
-    private readonly string _subtitleKey;
-    private readonly string _layoutBadgeKey;
-
-    public PresetDescriptor(
-        uint index,
-        string fixedName,
-        string? nameKey,
-        string subtitleKey,
-        string materialBadge,
-        string layoutBadgeKey,
-        string accentHex,
-        string secondaryHex,
-        string glassTintHex)
+    public MaterialDescriptor(
+        MaterialId id,
+        MaterialKind materialKind,
+        string nameKey,
+        string descriptionKey)
     {
-        Index = index;
-        _fixedName = fixedName;
-        _nameKey = nameKey;
-        _subtitleKey = subtitleKey;
-        MaterialBadge = materialBadge;
-        _layoutBadgeKey = layoutBadgeKey;
-        AccentHex = accentHex;
-        SecondaryHex = secondaryHex;
-        GlassTintHex = glassTintHex;
+        Id = id;
+        MaterialKind = materialKind;
+        NameKey = nameKey;
+        DescriptionKey = descriptionKey;
     }
 
-    // Permanent Theme ID in {0, 2, 3, 4, 5, 6}; decoupled from card order 0..5.
-    public uint Index { get; }
-    public string Name => _nameKey is not null ? StringsService.Get(_nameKey) : _fixedName;
-    public string Subtitle => StringsService.Get(_subtitleKey);
-    public string MaterialBadge { get; }
-    public string LayoutBadge => StringsService.Get(_layoutBadgeKey);
-    public string AccentHex { get; }
-    public string SecondaryHex { get; }
-    public string GlassTintHex { get; }
-}
-
-public sealed record LinuxPalette(
-    uint VariantIndex,
-    string Name,
-    byte BgR,
-    byte BgG,
-    byte BgB,
-    byte AccentR,
-    byte AccentG,
-    byte AccentB,
-    byte SubtleRimR,
-    byte SubtleRimG,
-    byte SubtleRimB,
-    bool IsLight = false)
-{
-    public float BgRf => BgR / 255f;
-    public float BgGf => BgG / 255f;
-    public float BgBf => BgB / 255f;
-    public string BgHex => $"#{BgR:X2}{BgG:X2}{BgB:X2}";
-    public string AccentHex => $"#{AccentR:X2}{AccentG:X2}{AccentB:X2}";
+    public MaterialId Id { get; }
+    public MaterialKind MaterialKind { get; }
+    public string NameKey { get; }
+    public string DescriptionKey { get; }
+    public string Name => StringsService.Get(NameKey);
+    public string Description => StringsService.Get(DescriptionKey);
 }
 
 public static class PresetCatalog
 {
     private const uint LegacyAeroReflectionBit = 1u << 0;
 
-    public static IReadOnlyList<PresetDescriptor> Presets { get; } = (PresetDescriptor[])
+    public static IReadOnlyList<MaterialDescriptor> PrimaryMaterials { get; } =
     [
-        new(
-            0,
-            "Liquid Glass",
-            null,
-            "Presets_Desc_0",
-            "Liquid Glass",
-            "Presets_Tag_Islands",
-            "#5CA8FF",
-            "#A97BFF",
-            "#38D8E9FA"),
-        new(
-            2,
-            "ChromeOS Pill",
-            null,
-            "Presets_Desc_3",
-            "Acrylic",
-            "Presets_Tag_Capsule",
-            "#5ED3A4",
-            "#5496FF",
-            "#A320262E"),
-        new(
-            3,
-            "Linux Islands",
-            null,
-            "Presets_Desc_4",
-            "Acrylic",
-            "Presets_Tag_Islands",
-            "#FF8F5A",
-            "#C85DFF",
-            "#D110171E"),
-        new(
-            4,
-            "Linux Floating Circles",
-            null,
-            "Presets_Desc_5",
-            "Liquid Glass",
-            "Presets_Tag_Individual",
-            "#FF6BA9",
-            "#639BFF",
-            "#7A111D28"),
-        new(
-            5,
-            "Clear Minimal",
-            "Presets_Name_6",
-            "Presets_Desc_6",
-            "Clear",
-            "Presets_Tag_Docked",
-            "#6E7B8B",
-            "#9EB2C4",
-            "#1A000000"),
-        new(
-            6,
-            "Fluent Acrylic",
-            null,
-            "Presets_Desc_7",
-            "Acrylic",
-            "Presets_Tag_Capsule",
-            "#4CC2FF",
-            "#3B78E7",
-            "#B8202329")
+        new(MaterialId.LiquidGlass, MaterialKind.LiquidGlassIos26, "MatItemLiquidGlassText.Text", "Material_Desc_LiquidGlass"),
+        new(MaterialId.Mica, MaterialKind.MicaEmulated, "MatItemMicaText.Text", "Material_Desc_Mica"),
+        new(MaterialId.MicaAlt, MaterialKind.MicaAltEmulated, "MatItemMicaAltText.Text", "Material_Desc_MicaAlt"),
+        new(MaterialId.Acrylic, MaterialKind.Acrylic, "Material_WinUiAcrylicName", "Material_Desc_Acrylic"),
+        new(MaterialId.Blur, MaterialKind.WindowsBlur, "Material_WinUiBlurName", "Material_Desc_Blur")
     ];
 
-    public static IReadOnlyList<LinuxPalette> LinuxPalettes { get; } = (LinuxPalette[])
-    [
-        new(0, "Catppuccin Mocha", 0x1E, 0x1E, 0x2E, 0x89, 0xB4, 0xFA, 0x45, 0x47, 0x5A),
-        new(1, "Catppuccin Latte", 0xEF, 0xF1, 0xF5, 0x1E, 0x66, 0xF5, 0xBC, 0xC0, 0xCC, IsLight: true),
-        new(2, "Tokyo Night", 0x1A, 0x1B, 0x26, 0x7A, 0xA2, 0xF7, 0x3B, 0x42, 0x61),
-        new(3, "Nord Polar Night", 0x2E, 0x34, 0x40, 0x88, 0xC0, 0xD0, 0x4C, 0x56, 0x6A),
-        new(4, "Dracula", 0x28, 0x2A, 0x36, 0xBD, 0x93, 0xF9, 0x44, 0x47, 0x5A),
-        new(5, "Gruvbox Dark", 0x28, 0x28, 0x28, 0xFE, 0x80, 0x19, 0x50, 0x49, 0x45),
-        new(6, "Rose Pine", 0x19, 0x17, 0x24, 0xEB, 0xBC, 0xBA, 0x40, 0x3D, 0x52),
-        new(7, "One Dark", 0x28, 0x2C, 0x34, 0x61, 0xAF, 0xEF, 0x3E, 0x44, 0x51),
-        new(8, "Monokai Classic", 0x27, 0x28, 0x22, 0xF9, 0x26, 0x72, 0x49, 0x48, 0x3E),
-        new(9, "Everforest Dark", 0x2D, 0x35, 0x3B, 0xA7, 0xC0, 0x80, 0x47, 0x52, 0x58),
-        new(10, "Kanagawa Wave", 0x1F, 0x1F, 0x28, 0x7E, 0x9C, 0xD8, 0x36, 0x36, 0x46),
-        new(11, "Solarized Dark", 0x00, 0x2B, 0x36, 0x2A, 0xA1, 0x98, 0x1B, 0x4D, 0x59)
-    ];
-
-    public static PresetDescriptor? GetPresetDescriptor(uint themeId)
+    public static MaterialDescriptor? GetMaterialDescriptor(MaterialId id)
     {
-        foreach (PresetDescriptor desc in Presets)
+        foreach (MaterialDescriptor desc in PrimaryMaterials)
         {
-            if (desc.Index == themeId)
+            if (desc.Id == id)
             {
                 return desc;
             }
@@ -160,247 +50,182 @@ public static class PresetCatalog
         return null;
     }
 
-    public static PresetDescriptor GetPresetDescriptorOrDefault(uint themeId)
-        => GetPresetDescriptor(themeId) ?? Presets[0];
+    public static MaterialDescriptor GetMaterialDescriptorOrDefault(MaterialId id)
+        => GetMaterialDescriptor(id) ?? PrimaryMaterials[0];
 
     private static float Lerp(float a, float b, float t) => a + (b - a) * t;
 
-    private static float SrgbToLinear(float c)
+    private static float EvalQuad(float y0, float yMid, float y1, float t)
     {
-        c = Math.Clamp(c, 0.0f, 1.0f);
-        return c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+        float u = 1.0f - t;
+        float ctrl = 2.0f * yMid - 0.5f * (y0 + y1);
+        return u * u * y0 + 2.0f * u * t * ctrl + t * t * y1;
     }
 
-    private static float LinearToSrgb(float c)
-    {
-        c = Math.Clamp(c, 0.0f, 1.0f);
-        return c <= 0.0031308f ? c * 12.92f : 1.055f * MathF.Pow(c, 1.0f / 2.4f) - 0.055f;
-    }
-
-    private static float LerpSrgbViaLinear(float c0, float c1, float t)
-    {
-        if (t <= 0.0f) return c0;
-        if (t >= 1.0f) return c1;
-        float lin = Lerp(SrgbToLinear(c0), SrgbToLinear(c1), t);
-        return LinearToSrgb(lin);
-    }
-
+    // Continuous quadratic frost curve matching roundly_presets.h across 0..100:
+    // blur: 1.2 -> 4.5 -> 10.0; refraction: 1.00 -> 0.72 -> 0.32;
+    // tintOpacity: 0.08 -> 0.18 -> 0.38; dispersion: 0.55 -> 0.30 -> 0.08; saturation: 1.08 -> 1.03 -> 1.00.
     public static GlassMaterialParams MakeLiquidGlassMaterial(
         byte frostLevel0To100,
         uint preferredTier = (uint)RenderTier.Auto)
     {
         byte clampedLevel = frostLevel0To100 > 100 ? (byte)100 : frostLevel0To100;
         float f = clampedLevel / 100.0f;
-        float s = f * f * (3.0f - 2.0f * f);
-        float blurT = f > 0.0f ? MathF.Pow(f, 1.25f) : 0.0f;
-
-        const float clearR = 0xD8 / 255.0f;
-        const float clearG = 0xE9 / 255.0f;
-        const float clearB = 0xFA / 255.0f;
-        const float frostR = 0x29 / 255.0f;
-        const float frostG = 0x37 / 255.0f;
-        const float frostB = 0x46 / 255.0f;
 
         return new GlassMaterialParams
         {
             Material = (uint)(clampedLevel >= 50 ? MaterialKind.LiquidGlassIos27 : MaterialKind.LiquidGlassIos26),
             PreferredTier = preferredTier,
-            Refraction = Lerp(18.0f, 4.0f, s),
-            EdgeWidth = Lerp(12.0f, 8.0f, s),
-            Dispersion = Lerp(1.60f, 0.12f, s),
-            Blur = Lerp(0.6f, 16.0f, blurT),
-            Saturation = Lerp(1.18f, 1.04f, s),
+            Refraction = EvalQuad(1.00f, 0.72f, 0.32f, f),
+            EdgeWidth = Lerp(12.0f, 8.0f, f),
+            Dispersion = EvalQuad(0.55f, 0.30f, 0.08f, f),
+            Blur = EvalQuad(1.2f, 4.5f, 10.0f, f),
+            Saturation = EvalQuad(1.08f, 1.03f, 1.00f, f),
             SmoothK = 0.0f,
-            TintR = LerpSrgbViaLinear(clearR, frostR, s),
-            TintG = LerpSrgbViaLinear(clearG, frostG, s),
-            TintB = LerpSrgbViaLinear(clearB, frostB, s),
-            TintOpacity = Lerp(0.075f, 0.58f, s),
-            RimDarkening = Lerp(0.045f, 0.18f, s),
-            SpecularIntensity = Lerp(0.52f, 0.20f, s),
-            SpecularSharpness = Lerp(24.0f, 14.0f, s),
-            Fresnel = Lerp(1.10f, 0.62f, s),
+            TintR = 0x26 / 255.0f,
+            TintG = 0x31 / 255.0f,
+            TintB = 0x3B / 255.0f,
+            TintOpacity = EvalQuad(0.08f, 0.18f, 0.38f, f),
+            RimDarkening = Lerp(0.045f, 0.14f, f),
+            SpecularIntensity = Lerp(0.45f, 0.20f, f),
+            SpecularSharpness = Lerp(24.0f, 14.0f, f),
+            Fresnel = Lerp(1.00f, 0.60f, f),
             LightDirX = -0.52f,
             LightDirY = -0.85f,
             AeroReflections = 0u
         };
     }
 
-    public static GlassMaterialParams MakeMaterialIos26()
-        => MakeLiquidGlassMaterial(0, (uint)RenderTier.Auto);
-
-    public static GlassMaterialParams MakeMaterialIos27()
-        => MakeLiquidGlassMaterial(50, (uint)RenderTier.Auto);
-
-    public static GlassMaterialParams MakeChromeOsPillMaterial(uint preferredTier = (uint)RenderTier.Auto) => new()
+    public static MaterialId MaterialIdFromKind(MaterialKind kind) => kind switch
     {
-        Material = (uint)MaterialKind.Acrylic,
-        PreferredTier = preferredTier,
-        Refraction = 0.0f,
-        EdgeWidth = 0.0f,
-        Dispersion = 0.0f,
-        Blur = 13.0f,
-        Saturation = 1.04f,
-        SmoothK = 0.0f,
-        TintR = 0x20 / 255.0f,
-        TintG = 0x26 / 255.0f,
-        TintB = 0x2E / 255.0f,
-        TintOpacity = 0.64f,
-        RimDarkening = 0.0f,
-        SpecularIntensity = 0.10f,
-        SpecularSharpness = 12.0f,
-        Fresnel = 0.24f,
-        LightDirX = -0.52f,
-        LightDirY = -0.85f,
-        AeroReflections = 0u
+        MaterialKind.Clear => MaterialId.Clear,
+        MaterialKind.Solid => MaterialId.Solid,
+        MaterialKind.Acrylic or MaterialKind.Aero7 => MaterialId.Acrylic,
+        MaterialKind.WindowsBlur => MaterialId.Blur,
+        MaterialKind.MicaEmulated => MaterialId.Mica,
+        MaterialKind.MicaAltEmulated => MaterialId.MicaAlt,
+        MaterialKind.LiquidGlassIos26 or MaterialKind.LiquidGlassIos27 or _ => MaterialId.LiquidGlass
     };
 
-    public static GlassMaterialParams MakeLinuxIslandsMaterial(uint preferredTier = (uint)RenderTier.T1_CompositionLive) => new()
+    public static GlassMaterialParams MakeMaterial(
+        MaterialId id,
+        uint variant = PresetCodec.VariantDefault,
+        uint preferredTier = (uint)RenderTier.Auto)
     {
-        Material = (uint)MaterialKind.Acrylic,
-        PreferredTier = preferredTier,
-        Refraction = 0.0f,
-        EdgeWidth = 0.0f,
-        Dispersion = 0.0f,
-        Blur = 7.5f,
-        Saturation = 1.00f,
-        SmoothK = 0.0f,
-        TintR = 0x10 / 255.0f,
-        TintG = 0x17 / 255.0f,
-        TintB = 0x1E / 255.0f,
-        TintOpacity = 0.82f,
-        RimDarkening = 0.0f,
-        SpecularIntensity = 0.08f,
-        SpecularSharpness = 12.0f,
-        Fresnel = 0.16f,
-        LightDirX = -0.52f,
-        LightDirY = -0.85f,
-        AeroReflections = 0u
-    };
-
-    public static GlassMaterialParams MakeLinuxPaletteMaterial(
-        uint paletteIndex,
-        uint preferredTier = (uint)RenderTier.T1_CompositionLive)
-    {
-        LinuxPalette pal = paletteIndex < (uint)LinuxPalettes.Count
-            ? LinuxPalettes[(int)paletteIndex]
-            : LinuxPalettes[0];
-        GlassMaterialParams m = MakeLinuxIslandsMaterial(preferredTier);
-        m.TintR = pal.BgRf;
-        m.TintG = pal.BgGf;
-        m.TintB = pal.BgBf;
-        m.TintOpacity = pal.IsLight ? 0.84f : 0.82f;
-        return m;
+        switch (id)
+        {
+            case MaterialId.LiquidGlass:
+            {
+                byte frost = variant <= PresetCodec.LiquidFrostMax ? (byte)variant : (byte)35;
+                return MakeLiquidGlassMaterial(frost, preferredTier);
+            }
+            case MaterialId.Clear:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Clear,
+                    PreferredTier = preferredTier == (uint)RenderTier.Auto ? (uint)RenderTier.T0_Static : preferredTier,
+                    Saturation = 1.00f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Mica:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.MicaEmulated,
+                    PreferredTier = preferredTier,
+                    Blur = 0.0f,
+                    Saturation = 1.00f,
+                    TintR = 0x20 / 255.0f,
+                    TintG = 0x20 / 255.0f,
+                    TintB = 0x20 / 255.0f,
+                    TintOpacity = 0.80f,
+                    SpecularIntensity = 0.08f,
+                    SpecularSharpness = 16.0f,
+                    Fresnel = 0.16f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.MicaAlt:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.MicaAltEmulated,
+                    PreferredTier = preferredTier,
+                    Blur = 0.0f,
+                    Saturation = 1.00f,
+                    TintR = 0x12 / 255.0f,
+                    TintG = 0x12 / 255.0f,
+                    TintB = 0x12 / 255.0f,
+                    TintOpacity = 0.55f,
+                    SpecularIntensity = 0.09f,
+                    SpecularSharpness = 16.0f,
+                    Fresnel = 0.18f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Blur:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.WindowsBlur,
+                    PreferredTier = preferredTier,
+                    Blur = 14.0f,
+                    Saturation = 1.04f,
+                    TintR = 0x20 / 255.0f,
+                    TintG = 0x24 / 255.0f,
+                    TintB = 0x2A / 255.0f,
+                    TintOpacity = 0.18f,
+                    SpecularIntensity = 0.08f,
+                    SpecularSharpness = 14.0f,
+                    Fresnel = 0.16f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Solid:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Solid,
+                    PreferredTier = preferredTier,
+                    Blur = 0.0f,
+                    Saturation = 1.00f,
+                    TintR = 0x20 / 255.0f,
+                    TintG = 0x20 / 255.0f,
+                    TintB = 0x20 / 255.0f,
+                    TintOpacity = 0.92f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Acrylic:
+            default:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Acrylic,
+                    PreferredTier = preferredTier,
+                    Blur = 16.0f,
+                    Saturation = 1.06f,
+                    TintR = 0x2C / 255.0f,
+                    TintG = 0x2C / 255.0f,
+                    TintB = 0x2C / 255.0f,
+                    TintOpacity = 0.15f,
+                    SpecularIntensity = 0.09f,
+                    SpecularSharpness = 16.0f,
+                    Fresnel = 0.20f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+        }
     }
-
-    public static GlassMaterialParams MakeLinuxCirclesMaterial(uint preferredTier = (uint)RenderTier.Auto) => new()
-    {
-        Material = (uint)MaterialKind.LiquidGlassIos26,
-        PreferredTier = preferredTier,
-        Refraction = 6.0f,
-        EdgeWidth = 10.0f,
-        Dispersion = 0.25f,
-        Blur = 5.0f,
-        Saturation = 1.14f,
-        SmoothK = 0.0f,
-        TintR = 0x11 / 255.0f,
-        TintG = 0x1D / 255.0f,
-        TintB = 0x28 / 255.0f,
-        TintOpacity = 0.48f,
-        RimDarkening = 0.08f,
-        SpecularIntensity = 0.40f,
-        SpecularSharpness = 20.0f,
-        Fresnel = 0.88f,
-        LightDirX = -0.52f,
-        LightDirY = -0.85f,
-        AeroReflections = 0u
-    };
-
-    public static GlassMaterialParams MakeMaterialClear(uint preferredTier = (uint)RenderTier.T0_Static) => new()
-    {
-        Material = (uint)MaterialKind.Clear,
-        PreferredTier = preferredTier,
-        Saturation = 1.00f,
-        TintR = 0.0f,
-        TintG = 0.0f,
-        TintB = 0.0f,
-        TintOpacity = 0.0f
-    };
-
-    public static GlassMaterialParams MakeMaterialAcrylic(uint preferredTier = (uint)RenderTier.T1_CompositionLive) => new()
-    {
-        Material = (uint)MaterialKind.Acrylic,
-        PreferredTier = preferredTier,
-        Refraction = 0.0f,
-        EdgeWidth = 0.0f,
-        Dispersion = 0.0f,
-        Blur = 16.0f,
-        Saturation = 1.06f,
-        SmoothK = 0.0f,
-        TintR = 0x20 / 255.0f,
-        TintG = 0x23 / 255.0f,
-        TintB = 0x29 / 255.0f,
-        TintOpacity = 0.72f,
-        RimDarkening = 0.0f,
-        SpecularIntensity = 0.09f,
-        SpecularSharpness = 12.0f,
-        Fresnel = 0.20f,
-        LightDirX = -0.52f,
-        LightDirY = -0.85f,
-        AeroReflections = 0u
-    };
 
     public static GlassMaterialParams MakeDefaultMaterial(MaterialKind kind) => kind switch
     {
-        MaterialKind.Clear => MakeMaterialClear(),
-        MaterialKind.Solid => new GlassMaterialParams
-        {
-            Material = (uint)MaterialKind.Solid,
-            PreferredTier = (uint)RenderTier.T0_Static,
-            Saturation = 1.0f,
-            TintR = 0.12f,
-            TintG = 0.13f,
-            TintB = 0.16f,
-            TintOpacity = 0.92f
-        },
-        MaterialKind.Acrylic => MakeMaterialAcrylic(),
-        MaterialKind.WindowsBlur => new GlassMaterialParams
-        {
-            Material = (uint)MaterialKind.WindowsBlur,
-            PreferredTier = (uint)RenderTier.T1_CompositionLive,
-            Blur = 14.0f,
-            Saturation = 1.10f,
-            TintR = 0.16f,
-            TintG = 0.18f,
-            TintB = 0.22f,
-            TintOpacity = 0.40f
-        },
-        MaterialKind.MicaEmulated => new GlassMaterialParams
-        {
-            Material = (uint)MaterialKind.MicaEmulated,
-            PreferredTier = (uint)RenderTier.T1_CompositionLive,
-            Blur = 24.0f,
-            Saturation = 1.15f,
-            TintR = 0.15f,
-            TintG = 0.16f,
-            TintB = 0.19f,
-            TintOpacity = 0.72f
-        },
-        MaterialKind.MicaAltEmulated => new GlassMaterialParams
-        {
-            Material = (uint)MaterialKind.MicaAltEmulated,
-            PreferredTier = (uint)RenderTier.T1_CompositionLive,
-            Blur = 28.0f,
-            Saturation = 1.20f,
-            TintR = 0.10f,
-            TintG = 0.11f,
-            TintB = 0.14f,
-            TintOpacity = 0.80f
-        },
-        MaterialKind.LiquidGlassIos26 => MakeMaterialIos26(),
-        MaterialKind.LiquidGlassIos27 => MakeMaterialIos27(),
-        MaterialKind.Aero7 => MakeMaterialAcrylic(),
-        _ => MakeMaterialIos26()
+        MaterialKind.LiquidGlassIos26 => MakeMaterial(MaterialId.LiquidGlass, 35u),
+        MaterialKind.LiquidGlassIos27 => MakeMaterial(MaterialId.LiquidGlass, 50u),
+        _ => MakeMaterial(MaterialIdFromKind(kind))
     };
+
+    public static GlassMaterialParams MakeMaterialClear(uint preferredTier = (uint)RenderTier.T0_Static)
+        => MakeMaterial(MaterialId.Clear, PresetCodec.VariantDefault, preferredTier);
+
+    public static GlassMaterialParams MakeMaterialAcrylic(uint preferredTier = (uint)RenderTier.Auto)
+        => MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, preferredTier);
 
     public static LayoutGeometryParams MakeDefaultLayout(LayoutMode mode)
     {
@@ -473,70 +298,13 @@ public static class PresetCatalog
         };
     }
 
-    public static LayoutGeometryParams MakeThemeLayout(uint themeId)
-    {
-        uint id = PresetCodec.SanitizeThemeId(themeId);
-        switch ((ThemeId)id)
-        {
-            case ThemeId.LiquidGlass:
-                return MakeDefaultLayout(LayoutMode.Islands);
-            case ThemeId.ChromeOsPill:
-                return MakeDefaultLayout(LayoutMode.ChromebookPill);
-            case ThemeId.LinuxIslands:
-            {
-                LayoutGeometryParams l = MakeDefaultLayout(LayoutMode.Islands);
-                l.CapsuleCornerRadius = 7.0f;
-                l.SquircleExp = 4.5f;
-                l.IslandGap = 9.0f;
-                l.StartButton = new ElementStyleParams
-                {
-                    Shape = (uint)ElementShapeKind.Squircle,
-                    CornerRadius = 7.0f,
-                    SquircleExp = 4.5f,
-                    Padding = 2.0f,
-                    Margin = 2.0f,
-                    ShowOwnBackdrop = 0u
-                };
-                l.AppButtons = l.StartButton;
-                l.TrayArea = l.StartButton;
-                l.NotificationArea = l.StartButton;
-                return l;
-            }
-            case ThemeId.LinuxCircles:
-                return MakeDefaultLayout(LayoutMode.IndividualElements);
-            case ThemeId.ClearMinimal:
-                return MakeDefaultLayout(LayoutMode.Docked);
-            case ThemeId.FluentAcrylic:
-            default:
-            {
-                LayoutGeometryParams l = MakeDefaultLayout(LayoutMode.ChromebookPill);
-                l.CapsuleCornerRadius = 9.0f;
-                l.SquircleExp = 3.2f;
-                l.IslandGap = 12.0f;
-                l.StartButton = new ElementStyleParams
-                {
-                    Shape = (uint)ElementShapeKind.Default,
-                    CornerRadius = 9.0f,
-                    SquircleExp = 3.2f,
-                    Padding = 2.0f,
-                    Margin = 2.0f,
-                    ShowOwnBackdrop = 0u
-                };
-                l.AppButtons = l.StartButton;
-                l.TrayArea = l.StartButton;
-                l.NotificationArea = l.StartButton;
-                return l;
-            }
-        }
-    }
-
     public static StateRuleOverride[] MakeDefaultStates(
         in GlassMaterialParams baseMaterial,
         in LayoutGeometryParams baseLayout)
     {
         var states = new StateRuleOverride[RoundlyProtocol.DynamicStateCount];
 
-        // MaximizedWindow stays disabled in fresh presets so floating docks do not auto-force Docked.
+        // MaximizedWindow stays disabled in fresh configs so floating docks do not auto-force Docked.
         states[(int)DynamicStateId.MaximizedWindow] = new StateRuleOverride
         {
             Enabled = 0u,
@@ -549,53 +317,65 @@ public static class PresetCatalog
         states[(int)DynamicStateId.BatterySaver] = new StateRuleOverride
         {
             Enabled = 1u,
-            Material = MakeMaterialClear((uint)RenderTier.T0_Static),
+            Material = MakeMaterial(MaterialId.Clear, PresetCodec.VariantDefault, (uint)RenderTier.T0_Static),
             Layout = batLayout
         };
 
         return states;
     }
 
-    public static RoundlyConfigSnapshot MakePresetConfig(uint themeIdOrCode, uint variantOverride = uint.MaxValue)
+    public static RoundlyConfigSnapshot MakeMaterialConfig(
+        MaterialId id,
+        LayoutMode mode,
+        uint variant = PresetCodec.VariantDefault,
+        CompactDockPref compact = CompactDockPref.ThemeDefault,
+        bool adaptive = false)
     {
-        bool hasSchema = (themeIdOrCode >> PresetCodec.PresetSchemaShift) != 0u;
-        DecodedPresetCode decoded = PresetCodec.DecodePresetCode(themeIdOrCode);
-        uint themeId = hasSchema ? decoded.ThemeId : PresetCodec.SanitizeThemeId(themeIdOrCode);
-        uint variant = variantOverride != uint.MaxValue
-            ? (variantOverride & 0xFFu)
-            : (hasSchema ? decoded.Variant : PresetCodec.VariantDefault);
-        CompactDockPref compactPref = hasSchema ? decoded.CompactPref : CompactDockPref.ThemeDefault;
-
         var cfg = new RoundlyConfigSnapshot
         {
             ProtocolVersion = RoundlyProtocol.ProtocolVersion,
             Revision = 1u,
             Enabled = 1u,
-            ActivePresetIndex = PresetCodec.EncodeSchema3(themeId, variant, compactPref)
+            ActivePresetIndex = PresetCodec.EncodeSchema4(id, variant, compact, adaptive),
+            BaseMaterial = MakeMaterial(id, variant),
+            BaseLayout = MakeDefaultLayout(mode)
         };
-
-        cfg.BaseMaterial = (ThemeId)themeId switch
-        {
-            ThemeId.LiquidGlass => MakeLiquidGlassMaterial(
-                variant <= PresetCodec.LiquidFrostMax ? (byte)variant : (byte)0,
-                (uint)RenderTier.Auto),
-            ThemeId.ChromeOsPill => MakeChromeOsPillMaterial((uint)RenderTier.Auto),
-            ThemeId.LinuxIslands => (variant >= 1u && variant < (uint)LinuxPalettes.Count)
-                ? MakeLinuxPaletteMaterial(variant, (uint)RenderTier.T1_CompositionLive)
-                : MakeLinuxIslandsMaterial((uint)RenderTier.T1_CompositionLive),
-            ThemeId.LinuxCircles => MakeLinuxCirclesMaterial((uint)RenderTier.Auto),
-            ThemeId.ClearMinimal => MakeMaterialClear((uint)RenderTier.T0_Static),
-            ThemeId.FluentAcrylic => MakeMaterialAcrylic((uint)RenderTier.T1_CompositionLive),
-            _ => MakeMaterialAcrylic((uint)RenderTier.T1_CompositionLive)
-        };
-
-        cfg.BaseLayout = MakeThemeLayout(themeId);
         StateRuleOverride[] defs = MakeDefaultStates(in cfg.BaseMaterial, in cfg.BaseLayout);
         for (int i = 0; i < defs.Length; i++)
         {
             cfg.SetState((DynamicStateId)i, in defs[i]);
         }
         return cfg;
+    }
+
+    public static RoundlyConfigSnapshot MakeDefaultConfig()
+        => MakeMaterialConfig(
+            MaterialId.LiquidGlass,
+            LayoutMode.Islands,
+            35u,
+            CompactDockPref.ThemeDefault,
+            adaptive: false);
+
+    public static void ApplyMaterialSelection(
+        ref RoundlyConfigSnapshot cfg,
+        MaterialId id,
+        uint variant = PresetCodec.VariantDefault)
+    {
+        cfg.ActivePresetIndex = PresetCodec.WithMaterial(cfg.ActivePresetIndex, id, variant);
+        cfg.BaseMaterial = MakeMaterial(id, variant);
+    }
+
+    public static void ApplyLayoutSelection(ref RoundlyConfigSnapshot cfg, LayoutMode mode)
+    {
+        LayoutGeometryParams prev = cfg.BaseLayout;
+        LayoutGeometryParams next = MakeDefaultLayout(mode);
+        next.SizeMode = prev.SizeMode;
+        next.CustomThicknessPx = prev.CustomThicknessPx;
+        next.ClickThroughBetweenIslands = prev.ClickThroughBetweenIslands;
+        next.ClickThroughBetweenIcons = prev.ClickThroughBetweenIcons;
+        next.FittsEdgeExtend = prev.FittsEdgeExtend;
+        next.StyleTrayOverflow = 0u;
+        cfg.BaseLayout = next;
     }
 
     private static bool ApproxEq(float a, float b, float eps = 1e-4f) => MathF.Abs(a - b) <= eps;
@@ -771,40 +551,6 @@ public static class PresetCatalog
         LightDirY = -0.8f
     };
 
-    private static LayoutGeometryParams MakeLegacy0Layout(LayoutMode mode)
-    {
-        var defBtn = new ElementStyleParams
-        {
-            Shape = (uint)ElementShapeKind.Squircle,
-            CornerRadius = 10.0f,
-            SquircleExp = 4.2f,
-            Padding = 2.0f,
-            Margin = 2.0f,
-            ShowOwnBackdrop = mode == LayoutMode.IndividualElements ? 1u : 0u
-        };
-        var tray = defBtn;
-        tray.Shape = (uint)ElementShapeKind.Capsule;
-        tray.CornerRadius = 14.0f;
-        return new LayoutGeometryParams
-        {
-            Mode = (uint)mode,
-            SizeMode = (uint)TaskbarSizeMode.Standard,
-            CustomThicknessPx = 48.0f,
-            OuterMarginEdge = mode == LayoutMode.Docked ? 0.0f : 5.0f,
-            OuterMarginEnds = mode == LayoutMode.Docked ? 0.0f : 12.0f,
-            IslandGap = (mode == LayoutMode.Islands || mode == LayoutMode.IndividualElements) ? 10.0f : 0.0f,
-            CapsuleCornerRadius = mode == LayoutMode.ChromebookPill ? 22.0f : 16.0f,
-            SquircleExp = 4.2f,
-            ClickThroughBetweenIslands = 1u,
-            FittsEdgeExtend = 1u,
-            StyleTrayOverflow = 1u,
-            StartButton = defBtn,
-            AppButtons = defBtn,
-            TrayArea = tray,
-            NotificationArea = defBtn
-        };
-    }
-
     private static GlassMaterialParams MakeV1001IosLiquid(float frost)
     {
         float f = Math.Clamp(frost, 0.0f, 1.0f);
@@ -875,25 +621,25 @@ public static class PresetCatalog
         AeroReflections = 8u
     };
 
-    private static GlassMaterialParams MakeV1001LinuxAcrylic(LinuxPalette pal) => new()
+    private static GlassMaterialParams MakeV1001SwatchAcrylic((float R, float G, float B, bool IsLight) sw) => new()
     {
         Material = (uint)MaterialKind.Acrylic,
         PreferredTier = (uint)RenderTier.T1_CompositionLive,
         Blur = 14.0f,
-        Saturation = pal.IsLight ? 1.14f : 1.28f,
-        TintR = pal.BgRf,
-        TintG = pal.BgGf,
-        TintB = pal.BgBf,
-        TintOpacity = pal.IsLight ? 0.66f : 0.52f,
-        RimDarkening = pal.IsLight ? 0.14f : 0.10f,
-        SpecularIntensity = pal.IsLight ? 0.20f : 0.28f,
+        Saturation = sw.IsLight ? 1.14f : 1.28f,
+        TintR = sw.R,
+        TintG = sw.G,
+        TintB = sw.B,
+        TintOpacity = sw.IsLight ? 0.66f : 0.52f,
+        RimDarkening = sw.IsLight ? 0.14f : 0.10f,
+        SpecularIntensity = sw.IsLight ? 0.20f : 0.28f,
         SpecularSharpness = 12.0f,
-        Fresnel = pal.IsLight ? 0.22f : 0.30f,
+        Fresnel = sw.IsLight ? 0.22f : 0.30f,
         LightDirX = -0.52f,
         LightDirY = -0.85f
     };
 
-    private static GlassMaterialParams MakeV1001LinuxCirclesCrystal()
+    private static GlassMaterialParams MakeV1001CirclesCrystal()
     {
         GlassMaterialParams m = MakeV1001IosLiquid(0.0f);
         m.Refraction = 22.0f;
@@ -940,29 +686,145 @@ public static class PresetCatalog
         LightDirY = -0.85f
     };
 
-    private static LayoutGeometryParams MakeV1001Layout(LayoutMode mode)
+    private static GlassMaterialParams MakeV3PillAcrylic(uint preferredTier) => new()
     {
-        LayoutGeometryParams l = MakeLegacy0Layout(mode);
-        l.StyleTrayOverflow = 0u;
-        if (mode == LayoutMode.ChromebookPill)
+        Material = (uint)MaterialKind.Acrylic,
+        PreferredTier = preferredTier,
+        Blur = 13.0f,
+        Saturation = 1.04f,
+        TintR = 0x20 / 255.0f,
+        TintG = 0x26 / 255.0f,
+        TintB = 0x2E / 255.0f,
+        TintOpacity = 0.64f,
+        SpecularIntensity = 0.10f,
+        SpecularSharpness = 12.0f,
+        Fresnel = 0.24f,
+        LightDirX = -0.52f,
+        LightDirY = -0.85f
+    };
+
+    private static GlassMaterialParams MakeV3IslandsAcrylic(uint preferredTier) => new()
+    {
+        Material = (uint)MaterialKind.Acrylic,
+        PreferredTier = preferredTier,
+        Blur = 7.5f,
+        Saturation = 1.00f,
+        TintR = 0x10 / 255.0f,
+        TintG = 0x17 / 255.0f,
+        TintB = 0x1E / 255.0f,
+        TintOpacity = 0.82f,
+        SpecularIntensity = 0.08f,
+        SpecularSharpness = 12.0f,
+        Fresnel = 0.16f,
+        LightDirX = -0.52f,
+        LightDirY = -0.85f
+    };
+
+    private static GlassMaterialParams MakeV3CirclesGlass(uint preferredTier) => new()
+    {
+        Material = (uint)MaterialKind.LiquidGlassIos26,
+        PreferredTier = preferredTier,
+        Refraction = 6.0f,
+        EdgeWidth = 10.0f,
+        Dispersion = 0.25f,
+        Blur = 5.0f,
+        Saturation = 1.14f,
+        TintR = 0x11 / 255.0f,
+        TintG = 0x1D / 255.0f,
+        TintB = 0x28 / 255.0f,
+        TintOpacity = 0.48f,
+        RimDarkening = 0.08f,
+        SpecularIntensity = 0.40f,
+        SpecularSharpness = 20.0f,
+        Fresnel = 0.88f,
+        LightDirX = -0.52f,
+        LightDirY = -0.85f
+    };
+
+    private static GlassMaterialParams MakeV3Acrylic(uint preferredTier) => new()
+    {
+        Material = (uint)MaterialKind.Acrylic,
+        PreferredTier = preferredTier,
+        Blur = 16.0f,
+        Saturation = 1.06f,
+        TintR = 0x20 / 255.0f,
+        TintG = 0x23 / 255.0f,
+        TintB = 0x29 / 255.0f,
+        TintOpacity = 0.72f,
+        SpecularIntensity = 0.09f,
+        SpecularSharpness = 12.0f,
+        Fresnel = 0.20f,
+        LightDirX = -0.52f,
+        LightDirY = -0.85f
+    };
+
+    private static GlassMaterialParams MakeV3LiquidGlassMaterial(byte frostLevel0To100, uint preferredTier)
+    {
+        byte clampedLevel = frostLevel0To100 > 100 ? (byte)100 : frostLevel0To100;
+        float f = clampedLevel / 100.0f;
+        float s = f * f * (3.0f - 2.0f * f);
+        float blurT = f > 0.0f ? MathF.Pow(f, 1.25f) : 0.0f;
+
+        static float LerpSrgbViaLin(float c0, float c1, float t)
         {
-            l.OuterMarginEnds = 24.0f;
-            l.SquircleExp = 2.0f;
-            l.TrayArea.SquircleExp = 2.0f;
+            if (t <= 0.0f) return c0;
+            if (t >= 1.0f) return c1;
+            float l0 = c0 <= 0.04045f ? c0 / 12.92f : MathF.Pow((c0 + 0.055f) / 1.055f, 2.4f);
+            float l1 = c1 <= 0.04045f ? c1 / 12.92f : MathF.Pow((c1 + 0.055f) / 1.055f, 2.4f);
+            float lin = l0 + (l1 - l0) * t;
+            return lin <= 0.0031308f ? lin * 12.92f : 1.055f * MathF.Pow(lin, 1.0f / 2.4f) - 0.055f;
         }
-        if (mode == LayoutMode.IndividualElements)
+
+        return new GlassMaterialParams
         {
-            l.StartButton.Shape = (uint)ElementShapeKind.Circle;
-            l.StartButton.CornerRadius = 20.0f;
-            l.StartButton.SquircleExp = 2.0f;
-            l.AppButtons = l.StartButton;
-            l.TrayArea.CornerRadius = 20.0f;
-            l.TrayArea.SquircleExp = 2.0f;
-            l.NotificationArea.Shape = (uint)ElementShapeKind.Capsule;
-            l.NotificationArea.CornerRadius = 20.0f;
-            l.NotificationArea.SquircleExp = 2.0f;
+            Material = (uint)(clampedLevel >= 50 ? MaterialKind.LiquidGlassIos27 : MaterialKind.LiquidGlassIos26),
+            PreferredTier = preferredTier,
+            Refraction = Lerp(18.0f, 4.0f, s),
+            EdgeWidth = Lerp(12.0f, 8.0f, s),
+            Dispersion = Lerp(1.60f, 0.12f, s),
+            Blur = Lerp(0.6f, 16.0f, blurT),
+            Saturation = Lerp(1.18f, 1.04f, s),
+            TintR = LerpSrgbViaLin(0xD8 / 255.0f, 0x29 / 255.0f, s),
+            TintG = LerpSrgbViaLin(0xE9 / 255.0f, 0x37 / 255.0f, s),
+            TintB = LerpSrgbViaLin(0xFA / 255.0f, 0x46 / 255.0f, s),
+            TintOpacity = Lerp(0.075f, 0.58f, s),
+            RimDarkening = Lerp(0.045f, 0.18f, s),
+            SpecularIntensity = Lerp(0.52f, 0.20f, s),
+            SpecularSharpness = Lerp(24.0f, 14.0f, s),
+            Fresnel = Lerp(1.10f, 0.62f, s),
+            LightDirX = -0.52f,
+            LightDirY = -0.85f
+        };
+    }
+
+    private static readonly (float R, float G, float B, bool IsLight)[] LegacyFactorySwatches =
+    [
+        (0x1E / 255.0f, 0x1E / 255.0f, 0x2E / 255.0f, false),
+        (0xEF / 255.0f, 0xF1 / 255.0f, 0xF5 / 255.0f, true),
+        (0x1A / 255.0f, 0x1B / 255.0f, 0x26 / 255.0f, false),
+        (0x2E / 255.0f, 0x34 / 255.0f, 0x40 / 255.0f, false),
+        (0x28 / 255.0f, 0x2A / 255.0f, 0x36 / 255.0f, false),
+        (0x28 / 255.0f, 0x28 / 255.0f, 0x28 / 255.0f, false),
+        (0x19 / 255.0f, 0x17 / 255.0f, 0x24 / 255.0f, false),
+        (0x28 / 255.0f, 0x2C / 255.0f, 0x34 / 255.0f, false),
+        (0x27 / 255.0f, 0x28 / 255.0f, 0x22 / 255.0f, false),
+        (0x2D / 255.0f, 0x35 / 255.0f, 0x3B / 255.0f, false),
+        (0x1F / 255.0f, 0x1F / 255.0f, 0x28 / 255.0f, false),
+        (0x00 / 255.0f, 0x2B / 255.0f, 0x36 / 255.0f, false)
+    ];
+
+    private static bool MatchesLegacySwatchMaterial(in GlassMaterialParams m, (float R, float G, float B, bool IsLight) sw)
+    {
+        GlassMaterialParams v3 = MakeV3IslandsAcrylic(m.PreferredTier);
+        v3.TintR = sw.R;
+        v3.TintG = sw.G;
+        v3.TintB = sw.B;
+        v3.TintOpacity = sw.IsLight ? 0.84f : 0.82f;
+        if (MaterialOpticalApproxEq(in m, in v3, true, false, false))
+        {
+            return true;
         }
-        return l;
+        return MaterialOpticalApproxEq(in m, MakeV1001SwatchAcrylic(sw), true, false, false);
     }
 
     private static float RecoverV1001LiquidFrost(float blur)
@@ -977,48 +839,9 @@ public static class PresetCatalog
         {
             return false;
         }
-        return MaterialOpticalApproxEq(in m, MakeMaterialClear(), true, false, false) ||
+        return MaterialOpticalApproxEq(in m, MakeMaterial(MaterialId.Clear), true, false, false) ||
                MaterialOpticalApproxEq(in m, MakeV1001Clear(false), true, false, false) ||
                MaterialOpticalApproxEq(in m, MakeV1001Clear(true), true, false, false);
-    }
-
-    private static bool IsOldFactoryLayoutForMode(in LayoutGeometryParams l, LayoutMode mode)
-    {
-        if (LayoutApproxEqFlags(in l, MakeLegacy0Layout(mode), false) ||
-            LayoutApproxEqFlags(in l, MakeV1001Layout(mode), false))
-        {
-            return true;
-        }
-        if (mode == LayoutMode.ChromebookPill)
-        {
-            LayoutGeometryParams l0 = MakeLegacy0Layout(LayoutMode.ChromebookPill);
-            l0.OuterMarginEnds = 24.0f;
-            if (LayoutApproxEqFlags(in l, in l0, false)) return true;
-        }
-        if (mode == LayoutMode.Islands)
-        {
-            LayoutGeometryParams l0 = MakeLegacy0Layout(LayoutMode.Islands);
-            l0.IslandGap = 14.0f;
-            if (LayoutApproxEqFlags(in l, in l0, false)) return true;
-            LayoutGeometryParams lv = MakeV1001Layout(LayoutMode.Islands);
-            lv.CapsuleCornerRadius = 14.0f;
-            lv.IslandGap = 14.0f;
-            if (LayoutApproxEqFlags(in l, in lv, false)) return true;
-        }
-        if (mode == LayoutMode.IndividualElements)
-        {
-            LayoutGeometryParams l0 = MakeLegacy0Layout(LayoutMode.IndividualElements);
-            l0.StartButton.Shape = (uint)ElementShapeKind.Circle;
-            l0.StartButton.CornerRadius = 20.0f;
-            l0.AppButtons = l0.StartButton;
-            l0.TrayArea.Shape = (uint)ElementShapeKind.Capsule;
-            l0.TrayArea.SquircleExp = 2.0f;
-            l0.NotificationArea.Shape = (uint)ElementShapeKind.Capsule;
-            l0.NotificationArea.SquircleExp = 2.0f;
-            l0.NotificationArea.CornerRadius = 20.0f;
-            if (LayoutApproxEqFlags(in l, in l0, false)) return true;
-        }
-        return false;
     }
 
     private static void SanitizeMaterialInvariants(ref GlassMaterialParams m)
@@ -1030,343 +853,368 @@ public static class PresetCatalog
         m.AeroReflections &= ~LegacyAeroReflectionBit;
     }
 
-    private static void CopyPreservedLayoutPrefs(ref LayoutGeometryParams dst, in LayoutGeometryParams src)
-    {
-        dst.SizeMode = src.SizeMode;
-        dst.CustomThicknessPx = src.CustomThicknessPx;
-        dst.ClickThroughBetweenIslands = src.ClickThroughBetweenIslands;
-        dst.ClickThroughBetweenIcons = src.ClickThroughBetweenIcons;
-        dst.FittsEdgeExtend = src.FittsEdgeExtend;
-        dst.StyleTrayOverflow = 0u;
-    }
+    private static uint PreserveCustomTier(uint oldTier, uint expectedOldFactoryTier, uint targetDefaultTier)
+        => oldTier != expectedOldFactoryTier ? oldTier : targetDefaultTier;
 
-    // Idempotent migration from Legacy (schema 0) and Schema 1/2 to Schema 3.
-    // Unknown future schemas (> 3) are left completely untouched.
+    private static bool IsManualNonPresetMaterialKind(uint mat) => (MaterialKind)mat switch
+    {
+        MaterialKind.Clear or
+        MaterialKind.Solid or
+        MaterialKind.WindowsBlur or
+        MaterialKind.MicaEmulated or
+        MaterialKind.MicaAltEmulated => true,
+        _ => false
+    };
+
+    // Idempotent direct migration from Legacy/v1/v2/v3 to Schema 4.
+    // Unknown future schemas (> 4) are left completely untouched.
     public static bool MigrateConfigSnapshot(ref RoundlyConfigSnapshot cfg)
     {
         uint preSchema = PresetCodec.GetSchema(cfg.ActivePresetIndex);
-        if (preSchema > PresetCodec.PresetSchemaV3)
+        if (preSchema > PresetCodec.PresetSchemaV4)
         {
             return false;
         }
 
         RoundlyConfigSnapshot before = cfg;
         GlassMaterialParams oldMat = cfg.BaseMaterial;
-        LayoutGeometryParams oldLay = cfg.BaseLayout;
 
-        if (preSchema == PresetCodec.PresetSchemaV3)
+        if (preSchema == PresetCodec.PresetSchemaV4)
         {
-            DecodedPresetCode d = PresetCodec.DecodePresetCode(cfg.ActivePresetIndex);
-            cfg.ActivePresetIndex = PresetCodec.EncodeSchema3(d.ThemeId, d.Variant, d.CompactPref);
-        }
-        else if (preSchema == PresetCodec.PresetSchemaLegacy)
-        {
-            if (cfg.ActivePresetIndex <= 7u)
-            {
-                uint rawIdx = cfg.ActivePresetIndex;
-                uint targetTheme = PresetCodec.LegacyToTheme(rawIdx);
-                uint targetVariant = PresetCodec.LegacyToVariant(rawIdx);
-
-                GlassMaterialParams expectedOldMat;
-                LayoutMode expectedOldMode;
-                switch (rawIdx)
-                {
-                    case 0u:
-                        expectedOldMat = MakeLegacy0Ios26();
-                        expectedOldMode = LayoutMode.Islands;
-                        break;
-                    case 1u:
-                        expectedOldMat = MakeLegacy0Ios27();
-                        expectedOldMode = LayoutMode.Islands;
-                        break;
-                    case 2u:
-                        expectedOldMat = MakeLegacy0Aero7();
-                        expectedOldMode = LayoutMode.Docked;
-                        break;
-                    case 3u:
-                        expectedOldMat = MakeLegacy0Ios27();
-                        expectedOldMode = LayoutMode.ChromebookPill;
-                        break;
-                    case 4u:
-                        expectedOldMat = MakeLegacy0Acrylic();
-                        expectedOldMode = LayoutMode.Islands;
-                        break;
-                    case 5u:
-                        expectedOldMat = MakeLegacy0Ios26();
-                        expectedOldMode = LayoutMode.IndividualElements;
-                        break;
-                    case 6u:
-                        expectedOldMat = MakeMaterialClear((uint)RenderTier.T0_Static);
-                        expectedOldMode = LayoutMode.Docked;
-                        break;
-                    case 7u:
-                    default:
-                        expectedOldMat = MakeLegacy0Acrylic();
-                        expectedOldMode = LayoutMode.ChromebookPill;
-                        break;
-                }
-
-                RoundlyConfigSnapshot targetPreset = MakePresetConfig(targetTheme, targetVariant);
-                bool matIsFactory = rawIdx == 6u
-                    ? IsOldFactoryClearMaterial(in oldMat)
-                    : MaterialOpticalApproxEq(in oldMat, in expectedOldMat, true, false, false);
-
-                if (matIsFactory)
-                {
-                    bool tierCustomized = oldMat.PreferredTier != expectedOldMat.PreferredTier;
-                    cfg.BaseMaterial = targetPreset.BaseMaterial;
-                    if (tierCustomized)
-                    {
-                        cfg.BaseMaterial.PreferredTier = oldMat.PreferredTier;
-                    }
-                    if (IsOldFactoryLayoutForMode(in oldLay, expectedOldMode))
-                    {
-                        cfg.BaseLayout = targetPreset.BaseLayout;
-                        CopyPreservedLayoutPrefs(ref cfg.BaseLayout, in oldLay);
-                    }
-                }
-                else
-                {
-                    targetVariant = PresetCodec.VariantCustom;
-                }
-                cfg.ActivePresetIndex = PresetCodec.EncodeSchema3(targetTheme, targetVariant, CompactDockPref.ThemeDefault);
-            }
-            else
-            {
-                uint targetTheme = PresetCodec.SanitizeThemeId(cfg.ActivePresetIndex & PresetCodec.PresetThemeIdMask);
-                cfg.ActivePresetIndex = PresetCodec.EncodeSchema3(targetTheme, PresetCodec.VariantCustom, CompactDockPref.ThemeDefault);
-            }
+            DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
+            cfg.ActivePresetIndex = PresetCodec.EncodeSchema4(
+                d.MaterialId, d.Variant, d.CompactPref, d.AdaptiveWallpaperColor);
         }
         else
         {
-            uint rawLow = cfg.ActivePresetIndex & PresetCodec.PresetThemeIdMask;
-            uint savedVariant = (cfg.ActivePresetIndex >> PresetCodec.PresetVariantShift) & 0xFFu;
-            uint targetTheme = PresetCodec.Schema12LowByteToTheme(rawLow);
-            uint targetVariant = PresetCodec.VariantCustom;
-            bool upgradedFactoryMat = false;
+            var actualMode = cfg.BaseLayout.Mode <= (uint)LayoutMode.IndividualElements
+                ? (LayoutMode)cfg.BaseLayout.Mode
+                : LayoutMode.Islands;
+            bool prevEffectiveCompact = PresetCodec.ResolveCompactDockEnabled(cfg.ActivePresetIndex, actualMode);
+            CompactDockPref prevCompactPref = preSchema == PresetCodec.PresetSchemaV3
+                ? PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex).CompactPref
+                : CompactDockPref.ThemeDefault;
 
-            if (rawLow == 0u)
+            CompactDockPref newCompactPref = prevCompactPref;
+            if (newCompactPref == CompactDockPref.ThemeDefault &&
+                prevEffectiveCompact != PresetCodec.DefaultCompactForLayout(actualMode))
             {
-                if (savedVariant <= PresetCodec.LiquidFrostMax &&
-                    MaterialOpticalApproxEq(
-                        in oldMat,
-                        MakeLiquidGlassMaterial((byte)savedVariant, oldMat.PreferredTier),
-                        true, false, false))
+                newCompactPref = prevEffectiveCompact
+                    ? CompactDockPref.ExplicitOn
+                    : CompactDockPref.ExplicitOff;
+            }
+
+            MaterialId targetMaterial = MaterialId.LiquidGlass;
+            uint targetVariant = PresetCodec.VariantCustom;
+
+            if (IsManualNonPresetMaterialKind(oldMat.Material))
+            {
+                targetMaterial = MaterialIdFromKind((MaterialKind)oldMat.Material);
+                if (targetMaterial == MaterialId.Clear)
                 {
-                    targetVariant = savedVariant;
-                }
-                else
-                {
-                    float estFrost = RecoverV1001LiquidFrost(oldMat.Blur);
-                    GlassMaterialParams v1001Mat = MakeV1001IosLiquid(estFrost);
-                    if (MaterialOpticalApproxEq(in oldMat, in v1001Mat, true, false, false))
+                    if (IsOldFactoryClearMaterial(in oldMat))
                     {
-                        int rounded = (int)MathF.Round(estFrost * 100.0f);
-                        targetVariant = (uint)Math.Clamp(rounded, 0, 100);
-                        uint oldTier = v1001Mat.PreferredTier;
-                        cfg.BaseMaterial = MakeLiquidGlassMaterial(
-                            (byte)targetVariant,
-                            oldMat.PreferredTier != oldTier ? oldMat.PreferredTier : (uint)RenderTier.Auto);
-                        upgradedFactoryMat = true;
+                        uint tier = PreserveCustomTier(
+                            oldMat.PreferredTier,
+                            (uint)RenderTier.T0_Static,
+                            (uint)RenderTier.T0_Static);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Clear, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
                     }
-                    else if (MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios26(), true, false, false))
+                    else if (MaterialOpticalApproxEq(
+                                 in oldMat, MakeMaterial(MaterialId.Clear, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                                 true, false, false))
                     {
-                        targetVariant = 0u;
-                        uint oldTier = MakeLegacy0Ios26().PreferredTier;
-                        cfg.BaseMaterial = MakeLiquidGlassMaterial(
-                            0,
-                            oldMat.PreferredTier != oldTier ? oldMat.PreferredTier : (uint)RenderTier.Auto);
-                        upgradedFactoryMat = true;
-                    }
-                    else if (MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios27(), true, false, false))
-                    {
-                        targetVariant = 100u;
-                        uint oldTier = MakeLegacy0Ios27().PreferredTier;
-                        cfg.BaseMaterial = MakeLiquidGlassMaterial(
-                            100,
-                            oldMat.PreferredTier != oldTier ? oldMat.PreferredTier : (uint)RenderTier.Auto);
-                        upgradedFactoryMat = true;
+                        targetVariant = PresetCodec.VariantDefault;
                     }
                     else
                     {
                         targetVariant = PresetCodec.VariantCustom;
                     }
                 }
-            }
-            else if (rawLow == 1u)
-            {
-                GlassMaterialParams vAero = MakeV1001Aero7();
-                GlassMaterialParams lAero = MakeLegacy0Aero7();
-                if (MaterialOpticalApproxEq(in oldMat, in vAero, true, false, false) ||
-                    MaterialOpticalApproxEq(in oldMat, in lAero, true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                    const uint oldTier = (uint)RenderTier.Auto;
-                    cfg.BaseMaterial = MakeMaterialAcrylic(
-                        oldMat.PreferredTier != oldTier ? oldMat.PreferredTier : (uint)RenderTier.T1_CompositionLive);
-                    upgradedFactoryMat = true;
-                }
                 else
                 {
-                    targetVariant = PresetCodec.VariantCustom;
+                    GlassMaterialParams factoryMat = MakeMaterial(targetMaterial, PresetCodec.VariantDefault, oldMat.PreferredTier);
+                    targetVariant = MaterialOpticalApproxEq(in oldMat, in factoryMat, true, false, false)
+                        ? PresetCodec.VariantDefault
+                        : PresetCodec.VariantCustom;
                 }
             }
-            else if (rawLow == 2u)
+            else if (preSchema == PresetCodec.PresetSchemaLegacy)
             {
-                RoundlyConfigSnapshot s3 = MakePresetConfig(2u);
-                if (MaterialOpticalApproxEq(in oldMat, in s3.BaseMaterial, true, false, false))
+                if (cfg.ActivePresetIndex <= 7u)
                 {
-                    targetVariant = PresetCodec.VariantDefault;
-                }
-                else if (MaterialOpticalApproxEq(in oldMat, MakeV1001ChromeOs(false), true, false, false) ||
-                         MaterialOpticalApproxEq(in oldMat, MakeV1001ChromeOs(true), true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                    const uint oldTier = (uint)RenderTier.T1_CompositionLive;
-                    cfg.BaseMaterial = s3.BaseMaterial;
-                    if (oldMat.PreferredTier != oldTier)
+                    uint rawIdx = cfg.ActivePresetIndex;
+                    GlassMaterialParams expectedOldMat;
+                    uint defaultFactoryVariant = PresetCodec.VariantDefault;
+                    switch (rawIdx)
                     {
-                        cfg.BaseMaterial.PreferredTier = oldMat.PreferredTier;
+                        case 0u:
+                            targetMaterial = MaterialId.LiquidGlass;
+                            defaultFactoryVariant = 0u;
+                            expectedOldMat = MakeLegacy0Ios26();
+                            break;
+                        case 1u:
+                            targetMaterial = MaterialId.LiquidGlass;
+                            defaultFactoryVariant = 100u;
+                            expectedOldMat = MakeLegacy0Ios27();
+                            break;
+                        case 2u:
+                            targetMaterial = MaterialId.Acrylic;
+                            expectedOldMat = MakeLegacy0Aero7();
+                            break;
+                        case 3u:
+                            targetMaterial = MaterialId.Acrylic;
+                            expectedOldMat = MakeLegacy0Ios27();
+                            break;
+                        case 4u:
+                        case 7u:
+                        default:
+                            targetMaterial = MaterialId.Acrylic;
+                            expectedOldMat = MakeLegacy0Acrylic();
+                            break;
+                        case 5u:
+                            targetMaterial = MaterialId.LiquidGlass;
+                            defaultFactoryVariant = 0u;
+                            expectedOldMat = MakeLegacy0Ios26();
+                            break;
+                        case 6u:
+                            targetMaterial = MaterialId.Clear;
+                            expectedOldMat = MakeMaterial(MaterialId.Clear, PresetCodec.VariantDefault, (uint)RenderTier.T0_Static);
+                            break;
                     }
-                    upgradedFactoryMat = true;
-                }
-                else
-                {
-                    targetVariant = PresetCodec.VariantCustom;
-                }
-            }
-            else if (rawLow == 3u)
-            {
-                RoundlyConfigSnapshot s3 = MakePresetConfig(3u);
-                if (MaterialOpticalApproxEq(in oldMat, in s3.BaseMaterial, true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                }
-                else if (savedVariant >= 1u && savedVariant < (uint)LinuxPalettes.Count &&
-                         MaterialOpticalApproxEq(
-                             in oldMat,
-                             MakeLinuxPaletteMaterial(savedVariant, oldMat.PreferredTier),
-                             true, false, false))
-                {
-                    targetVariant = savedVariant;
-                }
-                else if (savedVariant >= 1u && savedVariant < (uint)LinuxPalettes.Count &&
-                         MaterialOpticalApproxEq(
-                             in oldMat,
-                             MakeV1001LinuxAcrylic(LinuxPalettes[(int)savedVariant]),
-                             true, false, false))
-                {
-                    targetVariant = savedVariant;
-                    cfg.BaseMaterial = MakeLinuxPaletteMaterial(savedVariant, oldMat.PreferredTier);
-                    upgradedFactoryMat = true;
-                }
-                else if (MaterialOpticalApproxEq(
-                             in oldMat,
-                             MakeV1001LinuxAcrylic(LinuxPalettes[0]),
-                             true, false, false) ||
-                         MaterialOpticalApproxEq(in oldMat, MakeLegacy0Acrylic(), true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                    const uint oldTier = (uint)RenderTier.T1_CompositionLive;
-                    cfg.BaseMaterial = s3.BaseMaterial;
-                    if (oldMat.PreferredTier != oldTier)
+
+                    if (MaterialOpticalApproxEq(in oldMat, in expectedOldMat, true, false, false))
                     {
-                        cfg.BaseMaterial.PreferredTier = oldMat.PreferredTier;
+                        uint tier = PreserveCustomTier(
+                            oldMat.PreferredTier,
+                            expectedOldMat.PreferredTier,
+                            (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(targetMaterial, defaultFactoryVariant, tier);
+                        targetVariant = defaultFactoryVariant;
                     }
-                    upgradedFactoryMat = true;
-                }
-                else
-                {
-                    targetVariant = PresetCodec.VariantCustom;
-                }
-            }
-            else if (rawLow == 4u)
-            {
-                RoundlyConfigSnapshot s3 = MakePresetConfig(4u);
-                if (MaterialOpticalApproxEq(in oldMat, in s3.BaseMaterial, true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                }
-                else if (MaterialOpticalApproxEq(in oldMat, MakeV1001LinuxCirclesCrystal(), true, false, false) ||
-                         MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios26(), true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                    const uint oldTier = (uint)RenderTier.Auto;
-                    cfg.BaseMaterial = s3.BaseMaterial;
-                    if (oldMat.PreferredTier != oldTier)
+                    else
                     {
-                        cfg.BaseMaterial.PreferredTier = oldMat.PreferredTier;
-                    }
-                    upgradedFactoryMat = true;
-                }
-                else
-                {
-                    targetVariant = PresetCodec.VariantCustom;
-                }
-            }
-            else if (rawLow == 5u)
-            {
-                if (IsOldFactoryClearMaterial(in oldMat))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                    if (!MaterialOpticalApproxEq(in oldMat, MakeMaterialClear(oldMat.PreferredTier), true, false, false) ||
-                        oldMat.AeroReflections != 0u)
-                    {
-                        cfg.BaseMaterial = MakeMaterialClear(oldMat.PreferredTier);
-                        upgradedFactoryMat = true;
+                        targetVariant = PresetCodec.VariantCustom;
                     }
                 }
                 else
                 {
+                    DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
+                    targetMaterial = decoded.MaterialId;
                     targetVariant = PresetCodec.VariantCustom;
                 }
             }
-            else if (rawLow == 6u)
+            else
             {
-                RoundlyConfigSnapshot s3 = MakePresetConfig(6u);
-                if (MaterialOpticalApproxEq(in oldMat, in s3.BaseMaterial, true, false, false))
+                uint rawLow = cfg.ActivePresetIndex & PresetCodec.PresetThemeIdMask;
+                uint savedVariant = (cfg.ActivePresetIndex >> PresetCodec.PresetVariantShift) & 0xFFu;
+
+                if (rawLow == 0u)
                 {
-                    targetVariant = PresetCodec.VariantDefault;
-                }
-                else if (MaterialOpticalApproxEq(in oldMat, MakeV1001Acrylic(false), true, false, false) ||
-                         MaterialOpticalApproxEq(in oldMat, MakeV1001Acrylic(true), true, false, false) ||
-                         MaterialOpticalApproxEq(in oldMat, MakeLegacy0Acrylic(), true, false, false))
-                {
-                    targetVariant = PresetCodec.VariantDefault;
-                    const uint oldTier = (uint)RenderTier.T1_CompositionLive;
-                    cfg.BaseMaterial = s3.BaseMaterial;
-                    if (oldMat.PreferredTier != oldTier)
+                    targetMaterial = MaterialId.LiquidGlass;
+                    if (savedVariant <= PresetCodec.LiquidFrostMax &&
+                        MaterialOpticalApproxEq(
+                            in oldMat,
+                            MakeLiquidGlassMaterial((byte)savedVariant, oldMat.PreferredTier),
+                            true, false, false))
                     {
-                        cfg.BaseMaterial.PreferredTier = oldMat.PreferredTier;
+                        targetVariant = savedVariant;
                     }
-                    upgradedFactoryMat = true;
+                    else if (savedVariant <= PresetCodec.LiquidFrostMax &&
+                             MaterialOpticalApproxEq(
+                                 in oldMat,
+                                 MakeV3LiquidGlassMaterial((byte)savedVariant, oldMat.PreferredTier),
+                                 true, false, false))
+                    {
+                        targetVariant = savedVariant;
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeLiquidGlassMaterial((byte)savedVariant, tier);
+                    }
+                    else
+                    {
+                        float estFrost = RecoverV1001LiquidFrost(oldMat.Blur);
+                        GlassMaterialParams v1001Mat = MakeV1001IosLiquid(estFrost);
+                        if (MaterialOpticalApproxEq(in oldMat, in v1001Mat, true, false, false))
+                        {
+                            int rounded = (int)MathF.Round(estFrost * 100.0f);
+                            targetVariant = (uint)Math.Clamp(rounded, 0, 100);
+                            uint tier = PreserveCustomTier(oldMat.PreferredTier, v1001Mat.PreferredTier, (uint)RenderTier.Auto);
+                            cfg.BaseMaterial = MakeLiquidGlassMaterial((byte)targetVariant, tier);
+                        }
+                        else if (MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios26(), true, false, false))
+                        {
+                            targetVariant = 0u;
+                            uint tier = PreserveCustomTier(oldMat.PreferredTier, MakeLegacy0Ios26().PreferredTier, (uint)RenderTier.Auto);
+                            cfg.BaseMaterial = MakeLiquidGlassMaterial(0, tier);
+                        }
+                        else if (MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios27(), true, false, false))
+                        {
+                            targetVariant = 100u;
+                            uint tier = PreserveCustomTier(oldMat.PreferredTier, MakeLegacy0Ios27().PreferredTier, (uint)RenderTier.Auto);
+                            cfg.BaseMaterial = MakeLiquidGlassMaterial(100, tier);
+                        }
+                        else
+                        {
+                            targetVariant = PresetCodec.VariantCustom;
+                        }
+                    }
+                }
+                else if (rawLow == 1u)
+                {
+                    targetMaterial = MaterialId.Acrylic;
+                    GlassMaterialParams vAero = MakeV1001Aero7();
+                    GlassMaterialParams lAero = MakeLegacy0Aero7();
+                    if (MaterialOpticalApproxEq(in oldMat, in vAero, true, false, false) ||
+                        MaterialOpticalApproxEq(in oldMat, in lAero, true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else
+                    {
+                        targetVariant = PresetCodec.VariantCustom;
+                    }
+                }
+                else if (rawLow == 2u)
+                {
+                    targetMaterial = MaterialId.Acrylic;
+                    if (MaterialOpticalApproxEq(
+                            in oldMat, MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                            true, false, false))
+                    {
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else if (MaterialOpticalApproxEq(in oldMat, MakeV3PillAcrylic(oldMat.PreferredTier), true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else if (MaterialOpticalApproxEq(in oldMat, MakeV1001ChromeOs(false), true, false, false) ||
+                             MaterialOpticalApproxEq(in oldMat, MakeV1001ChromeOs(true), true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.T1_CompositionLive, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else
+                    {
+                        targetVariant = PresetCodec.VariantCustom;
+                    }
+                }
+                else if (rawLow == 3u)
+                {
+                    targetMaterial = MaterialId.Acrylic;
+                    bool matchedFactory = false;
+                    const uint factoryTier = (uint)RenderTier.T1_CompositionLive;
+
+                    if (MaterialOpticalApproxEq(
+                            in oldMat, MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                            true, false, false))
+                    {
+                        targetVariant = PresetCodec.VariantDefault;
+                        matchedFactory = true;
+                    }
+                    else if (MaterialOpticalApproxEq(in oldMat, MakeV3IslandsAcrylic(oldMat.PreferredTier), true, false, false))
+                    {
+                        matchedFactory = true;
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, factoryTier, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else
+                    {
+                        foreach (var sw in LegacyFactorySwatches)
+                        {
+                            if (MatchesLegacySwatchMaterial(in oldMat, sw))
+                            {
+                                matchedFactory = true;
+                                uint tier = PreserveCustomTier(oldMat.PreferredTier, factoryTier, (uint)RenderTier.Auto);
+                                cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                                targetVariant = PresetCodec.VariantDefault;
+                                break;
+                            }
+                        }
+                        if (!matchedFactory &&
+                            MaterialOpticalApproxEq(in oldMat, MakeLegacy0Acrylic(), true, false, false))
+                        {
+                            matchedFactory = true;
+                            uint tier = PreserveCustomTier(oldMat.PreferredTier, factoryTier, (uint)RenderTier.Auto);
+                            cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                            targetVariant = PresetCodec.VariantDefault;
+                        }
+                    }
+                    if (!matchedFactory)
+                    {
+                        targetVariant = PresetCodec.VariantCustom;
+                    }
+                }
+                else if (rawLow == 4u)
+                {
+                    targetMaterial = MaterialId.LiquidGlass;
+                    if (MaterialOpticalApproxEq(in oldMat, MakeLiquidGlassMaterial(0, oldMat.PreferredTier), true, false, false))
+                    {
+                        targetVariant = 0u;
+                    }
+                    else if (MaterialOpticalApproxEq(in oldMat, MakeV3CirclesGlass(oldMat.PreferredTier), true, false, false) ||
+                             MaterialOpticalApproxEq(in oldMat, MakeV1001CirclesCrystal(), true, false, false) ||
+                             MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios26(), true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeLiquidGlassMaterial(0, tier);
+                        targetVariant = 0u;
+                    }
+                    else
+                    {
+                        targetVariant = PresetCodec.VariantCustom;
+                    }
+                }
+                else if (rawLow == 5u)
+                {
+                    targetMaterial = MaterialId.Clear;
+                    targetVariant = PresetCodec.VariantCustom;
+                }
+                else if (rawLow == 6u)
+                {
+                    targetMaterial = MaterialId.Acrylic;
+                    const uint oldT1 = (uint)RenderTier.T1_CompositionLive;
+                    if (MaterialOpticalApproxEq(
+                            in oldMat, MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                            true, false, false))
+                    {
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else if (MaterialOpticalApproxEq(in oldMat, MakeV3Acrylic(oldMat.PreferredTier), true, false, false) ||
+                             MaterialOpticalApproxEq(in oldMat, MakeV1001Acrylic(false), true, false, false) ||
+                             MaterialOpticalApproxEq(in oldMat, MakeV1001Acrylic(true), true, false, false) ||
+                             MaterialOpticalApproxEq(in oldMat, MakeLegacy0Acrylic(), true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, oldT1, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else
+                    {
+                        targetVariant = PresetCodec.VariantCustom;
+                    }
                 }
                 else
                 {
+                    targetMaterial = MaterialIdFromKind((MaterialKind)oldMat.Material);
                     targetVariant = PresetCodec.VariantCustom;
                 }
             }
 
-            if (upgradedFactoryMat)
-            {
-                LayoutMode oldExpectedMode = rawLow switch
-                {
-                    0u or 3u => LayoutMode.Islands,
-                    1u or 5u => LayoutMode.Docked,
-                    2u => LayoutMode.ChromebookPill,
-                    4u => LayoutMode.IndividualElements,
-                    _ => oldLay.Mode == (uint)LayoutMode.ChromebookPill ? LayoutMode.ChromebookPill : LayoutMode.Docked
-                };
-                if (IsOldFactoryLayoutForMode(in oldLay, oldExpectedMode))
-                {
-                    cfg.BaseLayout = MakeThemeLayout(targetTheme);
-                    CopyPreservedLayoutPrefs(ref cfg.BaseLayout, in oldLay);
-                }
-            }
-
-            cfg.ActivePresetIndex = PresetCodec.EncodeSchema3(targetTheme, targetVariant, CompactDockPref.ThemeDefault);
+            cfg.ActivePresetIndex = PresetCodec.EncodeSchema4(
+                targetMaterial,
+                targetVariant,
+                newCompactPref,
+                adaptiveWallpaperColor: false);
         }
 
+        // Preserve saved BaseLayout and all 7 StateRuleOverrides; enforce global safety invariants.
         cfg.BaseLayout.StyleTrayOverflow = 0u;
         SanitizeMaterialInvariants(ref cfg.BaseMaterial);
         for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
@@ -1378,53 +1226,30 @@ public static class PresetCatalog
             cfg.SetState(id, in st);
         }
 
-        if (preSchema < PresetCodec.PresetSchemaV3)
-        {
-            StateRuleOverride maxRule = cfg.GetState(DynamicStateId.MaximizedWindow);
-            if (maxRule.Enabled == 1u &&
-                MaterialOpticalApproxEq(in maxRule.Material, in oldMat, true, false, false) &&
-                IsOldFactoryLayoutForMode(in maxRule.Layout, LayoutMode.Docked))
-            {
-                uint prevRuleTier = maxRule.Material.PreferredTier;
-                LayoutGeometryParams prevRuleLay = maxRule.Layout;
-                maxRule.Material = cfg.BaseMaterial;
-                if (prevRuleTier != oldMat.PreferredTier)
-                {
-                    maxRule.Material.PreferredTier = prevRuleTier;
-                }
-                maxRule.Layout = MakeDefaultLayout(LayoutMode.Docked);
-                CopyPreservedLayoutPrefs(ref maxRule.Layout, in prevRuleLay);
-                cfg.SetState(DynamicStateId.MaximizedWindow, in maxRule);
-            }
-
-            StateRuleOverride batRule = cfg.GetState(DynamicStateId.BatterySaver);
-            if (batRule.Enabled == 1u &&
-                IsOldFactoryClearMaterial(in batRule.Material) &&
-                LayoutApproxEqFlags(in batRule.Layout, in oldLay, false))
-            {
-                uint prevRuleTier = batRule.Material.PreferredTier;
-                LayoutGeometryParams prevRuleLay = batRule.Layout;
-                batRule.Material = MakeMaterialClear(prevRuleTier);
-                batRule.Layout = cfg.BaseLayout;
-                CopyPreservedLayoutPrefs(ref batRule.Layout, in prevRuleLay);
-                cfg.SetState(DynamicStateId.BatterySaver, in batRule);
-            }
-        }
-
         return !ConfigExactEq(in before, in cfg);
     }
+
+    public static string GetMaterialDisplayName(MaterialId id) => id switch
+    {
+        MaterialId.LiquidGlass => StringsService.Get("MatItemLiquidGlassText.Text"),
+        MaterialId.Mica => StringsService.Get("MatItemMicaText.Text"),
+        MaterialId.MicaAlt => StringsService.Get("MatItemMicaAltText.Text"),
+        MaterialId.Acrylic => StringsService.Get("Material_WinUiAcrylicName"),
+        MaterialId.Blur => StringsService.Get("Material_WinUiBlurName"),
+        MaterialId.Clear => StringsService.Get("MatItemClearText.Text"),
+        MaterialId.Solid => StringsService.Get("MatItemSolidText.Text"),
+        _ => id.ToString()
+    };
 
     public static string GetMaterialDisplayName(MaterialKind kind) => kind switch
     {
         MaterialKind.Clear => StringsService.Get("Enum_Material_Clear"),
         MaterialKind.Solid => StringsService.Get("Enum_Material_Solid"),
-        MaterialKind.Acrylic => StringsService.Get("Enum_Material_Acrylic"),
-        MaterialKind.WindowsBlur => "Windows Blur",
-        MaterialKind.MicaEmulated => "Mica",
-        MaterialKind.MicaAltEmulated => "Mica Alt",
-        MaterialKind.LiquidGlassIos26 => "Liquid Glass",
-        MaterialKind.LiquidGlassIos27 => "Liquid Glass (Frosted)",
-        MaterialKind.Aero7 => "Acrylic (Legacy Aero)",
+        MaterialKind.Acrylic or MaterialKind.Aero7 => StringsService.Get("Material_WinUiAcrylicName"),
+        MaterialKind.WindowsBlur => StringsService.Get("Material_WinUiBlurName"),
+        MaterialKind.MicaEmulated => StringsService.Get("MatItemMicaText.Text"),
+        MaterialKind.MicaAltEmulated => StringsService.Get("MatItemMicaAltText.Text"),
+        MaterialKind.LiquidGlassIos26 or MaterialKind.LiquidGlassIos27 => StringsService.Get("MatItemLiquidGlassText.Text"),
         _ => kind.ToString()
     };
 

@@ -66,6 +66,10 @@ public sealed class RenderPreviewBridge : IDisposable
     private static bool _resolverRegistered;
     private static nint _cachedModuleHandle;
     private static string _resolvedDllPath = string.Empty;
+    private static nint _fnSetMonitor;
+    private static nint _fnSetDpi;
+    private static nint _fnSetAppearance;
+    private static nint _fnReloadBackdrop;
 
     private nint _previewHandle;
     private bool _isBound;
@@ -97,8 +101,7 @@ public sealed class RenderPreviewBridge : IDisposable
             {
                 if (File.Exists(candidate) && NativeLibrary.TryLoad(candidate, out nint handle))
                 {
-                    _cachedModuleHandle = handle;
-                    _resolvedDllPath = candidate;
+                    CacheModuleExports(handle, candidate);
                     diagnostic = StringsService.Format("Preview_LoadedPathFormat", candidate);
                     return true;
                 }
@@ -106,8 +109,7 @@ public sealed class RenderPreviewBridge : IDisposable
 
             if (NativeLibrary.TryLoad(RoundlyRenderNative.DllName, typeof(RenderPreviewBridge).Assembly, DllImportSearchPath.SafeDirectories, out nint defaultHandle))
             {
-                _cachedModuleHandle = defaultHandle;
-                _resolvedDllPath = RoundlyRenderNative.DllName;
+                CacheModuleExports(defaultHandle, RoundlyRenderNative.DllName);
                 diagnostic = StringsService.Format("Preview_LoadedNameFormat", RoundlyRenderNative.DllName);
                 return true;
             }
@@ -116,6 +118,22 @@ public sealed class RenderPreviewBridge : IDisposable
             return false;
         }
     }
+
+    private static void CacheModuleExports(nint handle, string path)
+    {
+        _cachedModuleHandle = handle;
+        _resolvedDllPath = path;
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetMonitor", out _fnSetMonitor);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetDpi", out _fnSetDpi);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetAppearance", out _fnSetAppearance);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_ReloadBackdrop", out _fnReloadBackdrop);
+    }
+
+    public bool SupportsMonitorAppearanceApi =>
+        _fnSetMonitor != nint.Zero &&
+        _fnSetDpi != nint.Zero &&
+        _fnSetAppearance != nint.Zero &&
+        _fnReloadBackdrop != nint.Zero;
 
     private static nint ResolveRenderCoreDll(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
@@ -298,6 +316,92 @@ public sealed class RenderPreviewBridge : IDisposable
             return false;
         }
     }
+
+    public unsafe bool SetMonitor(uint monitorKey)
+    {
+        nint fn = _fnSetMonitor;
+        if (!IsBound || fn == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            var cb = (delegate* unmanaged[Stdcall]<nint, uint, int>)fn;
+            return cb(_previewHandle, monitorKey) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public unsafe bool SetDpi(uint dpi)
+    {
+        nint fn = _fnSetDpi;
+        if (!IsBound || fn == nint.Zero || dpi == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var cb = (delegate* unmanaged[Stdcall]<nint, uint, int>)fn;
+            return cb(_previewHandle, dpi) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public unsafe bool SetAppearance(in RoundlyMonitorAppearancePayload appearance)
+    {
+        nint fn = _fnSetAppearance;
+        if (!IsBound || fn == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            RoundlyMonitorAppearancePayload copy = appearance;
+            var cb = (delegate* unmanaged[Stdcall]<nint, RoundlyMonitorAppearancePayload*, int>)fn;
+            return cb(_previewHandle, &copy) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public unsafe bool ReloadBackdrop(out bool newlyReady)
+    {
+        newlyReady = false;
+        nint fn = _fnReloadBackdrop;
+        if (!IsBound || fn == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            var cb = (delegate* unmanaged[Stdcall]<nint, int>)fn;
+            int hr = cb(_previewHandle);
+            if (hr < 0)
+            {
+                return false;
+            }
+            newlyReady = hr == 0;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool ReloadBackdrop() => ReloadBackdrop(out _);
 
     public bool RenderFrame(out float gpuMs)
     {

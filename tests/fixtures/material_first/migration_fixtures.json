@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 4,
+  "primaryMaterials": [0, 8, 9, 6, 7],
+  "schema4Vectors": [
+    {
+      "name": "liquid_0_default_off",
+      "codeHex": "0x04000000",
+      "materialId": 0,
+      "variant": 0,
+      "compactPref": 0,
+      "adaptiveWallpaperColor": false
+    },
+    {
+      "name": "liquid_50_default_adaptive",
+      "codeHex": "0x04043200",
+      "materialId": 0,
+      "variant": 50,
+      "compactPref": 0,
+      "adaptiveWallpaperColor": true
+    },
+    {
+      "name": "liquid_50_explicit_on_adaptive",
+      "codeHex": "0x04063200",
+      "materialId": 0,
+      "variant": 50,
+      "compactPref": 2,
+      "adaptiveWallpaperColor": true
+    },
+    {
+      "name": "mica_default",
+      "codeHex": "0x04000008",
+      "materialId": 8,
+      "variant": 0,
+      "compactPref": 0,
+      "adaptiveWallpaperColor": false
+    },
+    {
+      "name": "mica_alt_adaptive",
+      "codeHex": "0x04040009",
+      "materialId": 9,
+      "variant": 0,
+      "compactPref": 0,
+      "adaptiveWallpaperColor": true
+    },
+    {
+      "name": "blur_explicit_off",
+      "codeHex": "0x04010007",
+      "materialId": 7,
+      "variant": 0,
+      "compactPref": 1,
+      "adaptiveWallpaperColor": false
+    },
+    {
+      "name": "acrylic_custom",
+      "codeHex": "0x0400FF06",
+      "materialId": 6,
+      "variant": 255,
+      "compactPref": 0,
+      "adaptiveWallpaperColor": false
+    }
+  ],
+  "migrationCases": [
+    {
+      "name": "legacy_0_ios26",
+      "inputCodeHex": "0x00000000",
+      "expectedCodeHex": "0x04000000",
+      "expectedMaterialId": 0,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "legacy_1_ios27",
+      "inputCodeHex": "0x00000001",
+      "expectedCodeHex": "0x04006400",
+      "expectedMaterialId": 0,
+      "expectedVariant": 100,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "legacy_2_aero7_docked",
+      "inputCodeHex": "0x00000002",
+      "expectedCodeHex": "0x04020006",
+      "expectedMaterialId": 6,
+      "expectedVariant": 0,
+      "expectedCompactPref": 2,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v1_aero7_to_acrylic",
+      "inputCodeHex": "0x01000001",
+      "expectedCodeHex": "0x04020006",
+      "expectedMaterialId": 6,
+      "expectedVariant": 0,
+      "expectedCompactPref": 2,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v2_clear_minimal",
+      "inputCodeHex": "0x02000005",
+      "expectedCodeHex": "0x04000005",
+      "expectedMaterialId": 5,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_liquid_0",
+      "inputCodeHex": "0x03000000",
+      "expectedCodeHex": "0x04000000",
+      "expectedMaterialId": 0,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_liquid_50",
+      "inputCodeHex": "0x03003200",
+      "expectedCodeHex": "0x04003200",
+      "expectedMaterialId": 0,
+      "expectedVariant": 50,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_pill_acrylic",
+      "inputCodeHex": "0x03000002",
+      "expectedCodeHex": "0x04000006",
+      "expectedMaterialId": 6,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_islands_swatch_stripped",
+      "inputCodeHex": "0x03000303",
+      "expectedCodeHex": "0x04000006",
+      "expectedMaterialId": 6,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_islands_custom_rgb_preserved",
+      "inputCodeHex": "0x03000303",
+      "expectedCodeHex": "0x0400FF06",
+      "expectedMaterialId": 6,
+      "expectedVariant": 255,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_circles_liquid_radius999",
+      "inputCodeHex": "0x03000004",
+      "expectedCodeHex": "0x04000000",
+      "expectedMaterialId": 0,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "v3_fluent_pill_compact_preserved",
+      "inputCodeHex": "0x03000006",
+      "expectedCodeHex": "0x04020006",
+      "expectedMaterialId": 6,
+      "expectedVariant": 0,
+      "expectedCompactPref": 2,
+      "expectedAdaptive": false,
+      "expectedChanged": true
+    },
+    {
+      "name": "future_schema_5_untouched",
+      "inputCodeHex": "0x05000000",
+      "expectedCodeHex": "0x05000000",
+      "expectedMaterialId": 0,
+      "expectedVariant": 0,
+      "expectedCompactPref": 0,
+      "expectedAdaptive": false,
+      "expectedChanged": false
+    }
+  ]
+}

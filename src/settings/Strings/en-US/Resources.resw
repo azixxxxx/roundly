@@ -170,16 +170,16 @@
     <value>Layout Mode</value>
   </data>
   <data name="LayoutModeDocked.Content" xml:space="preserve">
-    <value>Docked</value>
+    <value>Full Width</value>
   </data>
   <data name="LayoutModePill.Content" xml:space="preserve">
-    <value>Chromebook Pill</value>
+    <value>Capsule</value>
   </data>
   <data name="LayoutModeIslands.Content" xml:space="preserve">
-    <value>Linux Islands</value>
+    <value>Islands</value>
   </data>
   <data name="LayoutModeIndividual.Content" xml:space="preserve">
-    <value>Individual Elements</value>
+    <value>Circles</value>
   </data>
   <data name="LayoutSizeLabel.Text" xml:space="preserve">
     <value>Taskbar Size / Height</value>
@@ -459,16 +459,16 @@
     <value>Layout Mode</value>
   </data>
   <data name="RulesModeDocked.Content" xml:space="preserve">
-    <value>Docked</value>
+    <value>Full Width</value>
   </data>
   <data name="RulesModePill.Content" xml:space="preserve">
-    <value>Chromebook Pill</value>
+    <value>Capsule</value>
   </data>
   <data name="RulesModeIslands.Content" xml:space="preserve">
-    <value>Linux Islands</value>
+    <value>Islands</value>
   </data>
   <data name="RulesModeIndividual.Content" xml:space="preserve">
-    <value>Individual Elements</value>
+    <value>Circles</value>
   </data>
   <data name="RulesSizeModeCombo.Header" xml:space="preserve">
     <value>Taskbar Size</value>
@@ -625,10 +625,10 @@
     <value>Export Diagnostics ZIP</value>
   </data>
   <data name="SystemAboutSection.Text" xml:space="preserve">
-    <value>About &amp; Open Source</value>
+    <value>About Roundly</value>
   </data>
   <data name="SystemAboutLicense.Text" xml:space="preserve">
-    <value>License: GNU General Public License v3.0 (GPL-3.0). All features are free and open source.</value>
+    <value>License: GNU GPL v3.0. Copyright © 2026 Roundly.</value>
   </data>
   <data name="SystemPackagingInitial.Text" xml:space="preserve">
     <value>Install mode: -</value>
@@ -657,51 +657,6 @@
   </data>
   <data name="MainWindow_ConflictUnknown" xml:space="preserve">
     <value>third-party taskbar modifier</value>
-  </data>
-  <data name="Presets_BtnApplied" xml:space="preserve">
-    <value>Applied</value>
-  </data>
-  <data name="Presets_BtnApply" xml:space="preserve">
-    <value>Apply</value>
-  </data>
-  <data name="Presets_InfoApplied" xml:space="preserve">
-    <value>Preset applied</value>
-  </data>
-  <data name="Presets_InfoSavedLocal" xml:space="preserve">
-    <value>Saved locally</value>
-  </data>
-  <data name="Presets_Desc_0" xml:space="preserve">
-    <value>Continuous crystal-to-frosted liquid glass with floating islands</value>
-  </data>
-  <data name="Presets_Desc_3" xml:space="preserve">
-    <value>Single smooth floating pill with frosted glass finish</value>
-  </data>
-  <data name="Presets_Desc_4" xml:space="preserve">
-    <value>Distinct frosted acrylic islands with 12 Linux palettes</value>
-  </data>
-  <data name="Presets_Desc_5" xml:space="preserve">
-    <value>Floating crystal glass circles with compact system pill</value>
-  </data>
-  <data name="Presets_Desc_6" xml:space="preserve">
-    <value>Completely clear taskbar with ultra-light battery impact</value>
-  </data>
-  <data name="Presets_Desc_7" xml:space="preserve">
-    <value>Modern Windows 11 acrylic inside a compact rounded pill</value>
-  </data>
-  <data name="Presets_Name_6" xml:space="preserve">
-    <value>Clear Minimal</value>
-  </data>
-  <data name="Presets_Tag_Islands" xml:space="preserve">
-    <value>Islands</value>
-  </data>
-  <data name="Presets_Tag_Docked" xml:space="preserve">
-    <value>Docked</value>
-  </data>
-  <data name="Presets_Tag_Capsule" xml:space="preserve">
-    <value>Capsule</value>
-  </data>
-  <data name="Presets_Tag_Individual" xml:space="preserve">
-    <value>Individual</value>
   </data>
   <data name="Material_PreviewGpuFormat" xml:space="preserve">
     <value>GPU {0:F2} ms</value>
@@ -851,10 +806,10 @@
     <value>Offline (roundlyd not running)</value>
   </data>
   <data name="AppState_PresetAppliedFormat" xml:space="preserve">
-    <value>Preset "{0}" applied</value>
+    <value>Applied "{0}"</value>
   </data>
   <data name="AppState_PresetSavedLocalFormat" xml:space="preserve">
-    <value>Preset "{0}" saved locally (offline mode)</value>
+    <value>Saved "{0}" locally (offline mode)</value>
   </data>
   <data name="Startup_DisabledInSettings" xml:space="preserve">
     <value>Autostart is disabled by user in Windows Settings (Task Manager -&gt; Startup).</value>
@@ -986,16 +941,16 @@
     <value>Acrylic</value>
   </data>
   <data name="Enum_Layout_Docked" xml:space="preserve">
-    <value>Docked</value>
+    <value>Full Width</value>
   </data>
   <data name="Enum_Layout_ChromebookPill" xml:space="preserve">
-    <value>Chromebook Pill</value>
+    <value>Capsule</value>
   </data>
   <data name="Enum_Layout_Islands" xml:space="preserve">
-    <value>Linux Islands</value>
+    <value>Islands</value>
   </data>
   <data name="Enum_Layout_IndividualElements" xml:space="preserve">
-    <value>Individual Elements</value>
+    <value>Circles</value>
   </data>
   <data name="Enum_Size_Compact" xml:space="preserve">
     <value>Compact</value>
@@ -1091,7 +1046,7 @@
     <value>Bottom</value>
   </data>
   <data name="AppAboutLicense.Text" xml:space="preserve">
-    <value>Free and open-source software under GNU GPL v3.0.</value>
+    <value>GNU GPL v3.0. Copyright © 2026 Roundly.</value>
   </data>
   <data name="AppDiagnosticsHeader.Text" xml:space="preserve">
     <value>Diagnostics &amp; troubleshooting</value>
@@ -1100,13 +1055,10 @@
     <value>Selected</value>
   </data>
   <data name="AppearanceAdvGlassHeader.Text" xml:space="preserve">
-    <value>Advanced optics</value>
+    <value>Advanced Optics</value>
   </data>
   <data name="AppearanceAdvLayoutHeader.Text" xml:space="preserve">
     <value>Advanced geometry</value>
-  </data>
-  <data name="AppearanceAllStylesHeader.Text" xml:space="preserve">
-    <value>All styles (6)</value>
   </data>
   <data name="AppearanceCustomColorBtn.Content" xml:space="preserve">
     <value>Custom...</value>
@@ -1118,7 +1070,7 @@
     <value>Glass finish</value>
   </data>
   <data name="AppearancePageSubtitle.Text" xml:space="preserve">
-    <value>Pick a ready style or adjust shape, glass finish, and color tint.</value>
+    <value>Choose material, adaptive tint, and taskbar shape.</value>
   </data>
   <data name="AppearancePageTitle.Text" xml:space="preserve">
     <value>Appearance</value>
@@ -1130,16 +1082,16 @@
     <value>Circles</value>
   </data>
   <data name="AppearanceShapeDocked.Text" xml:space="preserve">
-    <value>Classic bar</value>
+    <value>Full Width</value>
   </data>
   <data name="AppearanceShapeIslands.Text" xml:space="preserve">
     <value>Islands</value>
   </data>
   <data name="AppearanceShapeLabel.Text" xml:space="preserve">
-    <value>Shape</value>
+    <value>Taskbar Shape</value>
   </data>
   <data name="AppearanceShapePill.Text" xml:space="preserve">
-    <value>Floating pill</value>
+    <value>Capsule</value>
   </data>
   <data name="AppearanceSizeLabel.Text" xml:space="preserve">
     <value>Size</value>
@@ -1286,7 +1238,7 @@
     <value>Reset Finish</value>
   </data>
   <data name="MatItemAcrylic.Content" xml:space="preserve">
-    <value>Acrylic</value>
+    <value>WinUI 3 Acrylic</value>
   </data>
   <data name="MatItemClear.Content" xml:space="preserve">
     <value>Clear</value>
@@ -1430,7 +1382,7 @@
     <value>XAML fallback</value>
   </data>
   <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
-    <value>Liquid Glass frost</value>
+    <value>Glass Frost</value>
   </data>
   <data name="AppearanceLiquidFrostCrystal.Text" xml:space="preserve">
     <value>Crystal</value>
@@ -1440,9 +1392,6 @@
   </data>
   <data name="AppearanceLiquidFrostCustomBadge.Text" xml:space="preserve">
     <value>Custom</value>
-  </data>
-  <data name="LinuxPaletteLabel.Text" xml:space="preserve">
-    <value>Color palette</value>
   </data>
   <data name="AppearanceCompactTitle.Text" xml:space="preserve">
     <value>Compact Dock</value>
@@ -1459,14 +1408,11 @@
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
     <value>Island / group spacing</value>
   </data>
-  <data name="AppearanceChangeThemeLabel.Text" xml:space="preserve">
-    <value>Change theme</value>
-  </data>
   <data name="AppearancePreviewPill.Text" xml:space="preserve">
     <value>Preview</value>
   </data>
   <data name="AppearancePreviewInfoBody.Text" xml:space="preserve">
-    <value>Shows a sample of the active finish. On your desktop the result depends on wallpaper and active render tier.</value>
+    <value>Shows a live preview against your desktop wallpaper and active optics.</value>
   </data>
   <data name="AppearancePreviewInfoTooltip" xml:space="preserve">
     <value>Preview info &amp; metrics</value>
@@ -1502,10 +1448,10 @@
     <value>Solid</value>
   </data>
   <data name="MatItemAcrylicText.Text" xml:space="preserve">
-    <value>Acrylic</value>
+    <value>WinUI 3 Acrylic</value>
   </data>
   <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
-    <value>Windows Blur</value>
+    <value>WinUI 3 Blur</value>
   </data>
   <data name="MatItemMicaText.Text" xml:space="preserve">
     <value>Mica</value>
@@ -1538,13 +1484,13 @@
     <value>Off</value>
   </data>
   <data name="Appearance_CompactStatusFormat" xml:space="preserve">
-    <value>Currently {0} (theme default: {1})</value>
+    <value>Currently {0} (shape default: {1})</value>
   </data>
   <data name="AppearanceSizeNote.Text" xml:space="preserve">
     <value>Adjusts the inner taskbar bar layout inside the native Windows taskbar strip.</value>
   </data>
   <data name="MatItemWindowsBlur.Content" xml:space="preserve">
-    <value>Windows Blur</value>
+    <value>WinUI 3 Blur</value>
   </data>
   <data name="MatItemMica.Content" xml:space="preserve">
     <value>Mica</value>
@@ -1575,5 +1521,137 @@
   </data>
   <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
     <value>Last frame GPU time: {0:F2} ms</value>
+  </data>
+  <data name="Appearance_MetaTierT0" xml:space="preserve">
+    <value>T0 Static</value>
+  </data>
+  <data name="Material_Desc_Acrylic" xml:space="preserve">
+    <value>Frosted Windows 11 Acrylic with subtle surface grain.</value>
+  </data>
+  <data name="Material_Desc_LiquidGlass" xml:space="preserve">
+    <value>Refractive optical lens with continuous crystal-to-frosted depth.</value>
+  </data>
+  <data name="AppearanceDensityDense.Text" xml:space="preserve">
+    <value>Dense</value>
+  </data>
+  <data name="AppearanceDensitySubtle.Text" xml:space="preserve">
+    <value>Subtle</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceSolid" xml:space="preserve">
+    <value>Solid desktop color</value>
+  </data>
+  <data name="AppearanceAdaptiveTitle.Text" xml:space="preserve">
+    <value>Wallpaper-Adaptive Color</value>
+  </data>
+  <data name="MatCardMicaLabel.Text" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="Appearance_MetaSourceDesktopWallpaper" xml:space="preserve">
+    <value>Desktop Wallpaper</value>
+  </data>
+  <data name="Appearance_MetaSourceLive" xml:space="preserve">
+    <value>Live Wallpaper</value>
+  </data>
+  <data name="AppearanceTechModesLabel.Text" xml:space="preserve">
+    <value>Extra modes</value>
+  </data>
+  <data name="Material_Desc_Clear" xml:space="preserve">
+    <value>Transparent taskbar with zero backdrop tint or blur.</value>
+  </data>
+  <data name="Ipc_AppearanceLoaded" xml:space="preserve">
+    <value>Monitor appearance loaded</value>
+  </data>
+  <data name="AppearanceMaterialSectionTitle.Text" xml:space="preserve">
+    <value>Material</value>
+  </data>
+  <data name="Appearance_MetaTierLocal" xml:space="preserve">
+    <value>Local Preview</value>
+  </data>
+  <data name="Appearance_AdaptiveTooltipFormat" xml:space="preserve">
+    <value>Source: {0} | Resolved tint: {1} ({2:F0}%)</value>
+  </data>
+  <data name="AppearanceSizeSpacingHeader.Text" xml:space="preserve">
+    <value>Size &amp; Spacing</value>
+  </data>
+  <data name="Material_Desc_MicaAlt" xml:space="preserve">
+    <value>Deeper high-contrast Mica Alt desktop finish.</value>
+  </data>
+  <data name="Ipc_InvalidAppearanceSizeFormat" xml:space="preserve">
+    <value>Invalid appearance packet size: {0} != {1}</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceLive" xml:space="preserve">
+    <value>Live wallpaper</value>
+  </data>
+  <data name="Ipc_InvalidAppearancePayload" xml:space="preserve">
+    <value>Invalid monitor appearance payload</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceOffline" xml:space="preserve">
+    <value>Using local preview palette</value>
+  </data>
+  <data name="AppearanceManualTintAdaptiveHint.Text" xml:space="preserve">
+    <value>Wallpaper-Adaptive Color is active. Turn it off above to use a manual tint.</value>
+  </data>
+  <data name="MatCardBlurLabel.Text" xml:space="preserve">
+    <value>WinUI&#160;3 Blur</value>
+  </data>
+  <data name="Appearance_MetaTierT2" xml:space="preserve">
+    <value>T2 Optical</value>
+  </data>
+  <data name="AppearanceMaterialDensityTitle.Text" xml:space="preserve">
+    <value>Material Density</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceMonitorFormat" xml:space="preserve">
+    <value>Extracted from Monitor {0}</value>
+  </data>
+  <data name="Appearance_MetaSourceSolid" xml:space="preserve">
+    <value>Solid Backdrop</value>
+  </data>
+  <data name="Appearance_MetaTierT1" xml:space="preserve">
+    <value>T1 Composition</value>
+  </data>
+  <data name="MatCardLiquidLabel.Text" xml:space="preserve">
+    <value>Liquid Glass</value>
+  </data>
+  <data name="Appearance_MetaSourceAccent" xml:space="preserve">
+    <value>System Accent</value>
+  </data>
+  <data name="Material_Desc_Mica" xml:space="preserve">
+    <value>Subtle Windows 11 desktop-wallpaper Mica surface.</value>
+  </data>
+  <data name="Appearance_MetaSourceOffline" xml:space="preserve">
+    <value>Offline</value>
+  </data>
+  <data name="Material_WinUiAcrylicName" xml:space="preserve">
+    <value>WinUI 3 Acrylic</value>
+  </data>
+  <data name="Appearance_AdaptiveSourcePending" xml:space="preserve">
+    <value>Analyzing wallpaper...</value>
+  </data>
+  <data name="Appearance_MonitorMetaFormat" xml:space="preserve">
+    <value>Monitor {0} · {1} · {2}</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceNeutral" xml:space="preserve">
+    <value>Neutral backdrop</value>
+  </data>
+  <data name="Material_WinUiBlurName" xml:space="preserve">
+    <value>WinUI 3 Blur</value>
+  </data>
+  <data name="Material_Desc_Blur" xml:space="preserve">
+    <value>Clean real-time backdrop blur without surface noise.</value>
+  </data>
+  <data name="MatCardAcrylicLabel.Text" xml:space="preserve">
+    <value>WinUI&#160;3 Acrylic</value>
+  </data>
+  <data name="MatCardMicaAltLabel.Text" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="Material_Desc_Solid" xml:space="preserve">
+    <value>Opaque solid color taskbar with custom tint support.</value>
+  </data>
+  <data name="AppearanceAdaptiveDesc.Text" xml:space="preserve">
+    <value>Adapts tint to desktop wallpaper</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceAccent" xml:space="preserve">
+    <value>System accent color</value>
   </data>
 </root>

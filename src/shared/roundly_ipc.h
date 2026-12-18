@@ -4,6 +4,8 @@
 
 #include <Windows.h>
 #include <sddl.h>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -40,6 +42,10 @@ enum class RoundlyIpcMsgType : uint32_t {
     SetSelectorProfile = 14,
     RoleHealth = 15,
     WallpaperChanged = 16,
+    GetWallpaperAnalysis = 17,     // daemon -> render: 12 B req, Ack + 72 B resp
+    SetMonitorAppearance = 18,     // daemon -> render/TAP AND TAP -> daemon (phase=Applied): 244 B req, Ack + 0 B
+    WallpaperAnalysisChanged = 19, // render -> daemon: 32 B req, Ack + 0 B
+    GetMonitorAppearance = 20,     // Settings -> daemon: 12 B req, Ack + 244 B resp
     Ack = 100,
     Error = 101
 };
@@ -85,6 +91,67 @@ inline constexpr uint32_t kCriticalRoleMask =
     kRoleBitBackgroundControl |
     kRoleBitBackgroundFill |
     kRoleBitItemsRepeater;
+
+inline constexpr uint32_t kAppearancePayloadVersion = 1u;
+
+enum class WallpaperColorSource : uint32_t {
+    Unavailable = 0,
+    StaticWallpaper = 1,
+    SolidDesktop = 2,
+    StaticWallpaperFallback = 3,
+    SystemAccent = 4,
+    NeutralFallback = 5
+};
+
+enum class AppearancePhase : uint32_t {
+    PrepareRender = 0,
+    ApplyTap = 1,
+    Applied = 2
+};
+
+enum class AppearanceFallbackReason : uint32_t {
+    None = 0,
+    LiveWallpaper = 1,
+    BatterySaver = 2,
+    SoftwareAdapter = 3,
+    GpuBudget = 4,
+    NoStaticImage = 5,
+    WallpaperBrushUnavailable = 6,
+    HostBackdropUnavailable = 7,
+    TransparencyDisabled = 8,
+    HighContrast = 9,
+    SurfaceUnavailable = 10,
+    LegacyComponent = 11,
+    DeviceLost = 12,
+    AnalysisUnavailable = 13
+};
+
+inline constexpr uint32_t kAnalysisValid    = 1u << 0;
+inline constexpr uint32_t kAnalysisHasHue   = 1u << 1;
+inline constexpr uint32_t kAnalysisLive     = 1u << 2;
+inline constexpr uint32_t kAnalysisSolid    = 1u << 3;
+inline constexpr uint32_t kAnalysisHasStrip = 1u << 4;
+inline constexpr uint32_t kAnalysisHasMica  = 1u << 5;
+inline constexpr uint32_t kAnalysisSoftware = 1u << 6;
+inline constexpr uint32_t kAnalysisHasLuma  = 1u << 7;
+
+inline constexpr uint32_t kAppearanceAdaptive        = 1u << 0;
+inline constexpr uint32_t kAppearanceLight           = 1u << 1;
+inline constexpr uint32_t kAppearanceHighContrast    = 1u << 2;
+inline constexpr uint32_t kAppearanceTransparencyOff = 1u << 3;
+inline constexpr uint32_t kAppearanceSaver           = 1u << 4;
+inline constexpr uint32_t kAppearanceTintApplied     = 1u << 5;
+inline constexpr uint32_t kAppearanceNativeMica      = 1u << 6;
+inline constexpr uint32_t kAppearanceSurfaceReady    = 1u << 7;
+inline constexpr uint32_t kAppearanceApplied         = 1u << 8;
+inline constexpr uint32_t kAppearanceCustom          = 1u << 9;
+inline constexpr uint32_t kAppearanceDisabled        = 1u << 10;
+
+inline constexpr uint32_t kWallpaperImageChanged   = 1u << 0;
+inline constexpr uint32_t kWallpaperLayoutChanged  = 1u << 1;
+inline constexpr uint32_t kWallpaperLiveChanged    = 1u << 2;
+inline constexpr uint32_t kWallpaperDeviceChanged  = 1u << 3;
+inline constexpr uint32_t kWallpaperMonitorRemoved = 1u << 4;
 
 #pragma pack(push, 4)
 struct RoundlyIpcHeader {
@@ -154,7 +221,130 @@ struct RoundlySurfaceRequestPayload {
     uint32_t heightPx;
 };
 static_assert(sizeof(RoundlySurfaceRequestPayload) == 16, "RoundlySurfaceRequestPayload size mismatch");
+
+struct RoundlyMonitorQueryPayload {
+    uint32_t version;          // 0
+    uint32_t sizeBytes;        // 4
+    uint32_t monitorKey;       // 8 (0 = primary in request; canonical >=64 in response)
+};
+static_assert(sizeof(RoundlyMonitorQueryPayload) == 12, "RoundlyMonitorQueryPayload size mismatch");
+
+struct RoundlyWallpaperAnalysisPayload {
+    uint32_t version;          // 0
+    uint32_t sizeBytes;        // 4
+    uint32_t monitorKey;       // 8
+    uint32_t flags;            // 12
+    uint64_t workerEpoch;      // 16 (Windows FILETIME of worker start)
+    uint64_t generation;       // 24
+    uint32_t colorSource;      // 32 (WallpaperColorSource)
+    uint32_t edge;             // 36 (TaskbarEdge)
+    float dominantL;           // 40 (OKLab L)
+    float dominantA;           // 44 (OKLab a)
+    float dominantB;           // 48 (OKLab b)
+    float confidence;          // 52
+    float stripLumaP10;        // 56
+    float stripLumaP50;        // 60
+    float stripLumaP90;        // 64
+    float startupGpuMs;        // 68
+};
+static_assert(sizeof(RoundlyWallpaperAnalysisPayload) == 72, "RoundlyWallpaperAnalysisPayload size mismatch");
+static_assert(offsetof(RoundlyWallpaperAnalysisPayload, workerEpoch) == 16, "workerEpoch offset mismatch");
+static_assert(offsetof(RoundlyWallpaperAnalysisPayload, dominantL) == 40, "dominantL offset mismatch");
+
+struct RoundlyMonitorAppearancePayload {
+    uint32_t version;          // 0
+    uint32_t sizeBytes;        // 4
+    uint64_t daemonEpoch;      // 8 (Windows FILETIME of daemon start)
+    uint64_t serial;           // 16
+    uint32_t configRevision;   // 24
+    uint32_t activeState;      // 28
+    uint32_t effectiveTier;    // 32
+    uint32_t flags;            // 36
+    uint32_t fallbackReason;   // 40 (AppearanceFallbackReason)
+    uint32_t phase;            // 44 (AppearancePhase)
+    RoundlyWallpaperAnalysisPayload analysis; // 48
+    GlassMaterialParams material;             // 120
+    float tintR;               // 196
+    float tintG;               // 200
+    float tintB;               // 204
+    float tintOpacity;         // 208
+    float luminosityOpacity;   // 212
+    float noiseOpacity;        // 216
+    float strokeR;             // 220
+    float strokeG;             // 224
+    float strokeB;             // 228
+    float strokeOpacity;       // 232
+    float minBackgroundY;      // 236
+    float maxBackgroundY;      // 240
+};
+static_assert(sizeof(RoundlyMonitorAppearancePayload) == 244, "RoundlyMonitorAppearancePayload size mismatch");
+static_assert(offsetof(RoundlyMonitorAppearancePayload, analysis) == 48, "analysis offset mismatch");
+static_assert(offsetof(RoundlyMonitorAppearancePayload, material) == 120, "material offset mismatch");
+static_assert(offsetof(RoundlyMonitorAppearancePayload, tintR) == 196, "tintR offset mismatch");
+static_assert(offsetof(RoundlyMonitorAppearancePayload, maxBackgroundY) == 240, "maxBackgroundY offset mismatch");
+
+struct RoundlyWallpaperAnalysisChangedPayload {
+    uint32_t version;          // 0
+    uint32_t sizeBytes;        // 4
+    uint32_t monitorKey;       // 8
+    uint32_t changeFlags;      // 12
+    uint64_t workerEpoch;      // 16
+    uint64_t generation;       // 24
+};
+static_assert(sizeof(RoundlyWallpaperAnalysisChangedPayload) == 32, "RoundlyWallpaperAnalysisChangedPayload size mismatch");
 #pragma pack(pop)
+
+inline bool is_valid_wallpaper_analysis_payload(const RoundlyWallpaperAnalysisPayload& p) noexcept {
+    if (p.version != kAppearancePayloadVersion ||
+        p.sizeBytes != sizeof(RoundlyWallpaperAnalysisPayload) ||
+        p.colorSource > static_cast<uint32_t>(WallpaperColorSource::NeutralFallback) ||
+        p.edge > static_cast<uint32_t>(TaskbarEdge::Bottom)) {
+        return false;
+    }
+    if (!std::isfinite(p.dominantL) ||
+        !std::isfinite(p.dominantA) ||
+        !std::isfinite(p.dominantB) ||
+        !std::isfinite(p.confidence) ||
+        !std::isfinite(p.stripLumaP10) ||
+        !std::isfinite(p.stripLumaP50) ||
+        !std::isfinite(p.stripLumaP90) ||
+        !std::isfinite(p.startupGpuMs)) {
+        return false;
+    }
+    if (p.confidence < 0.0f || p.confidence > 1.0f ||
+        p.stripLumaP10 > p.stripLumaP50 ||
+        p.stripLumaP50 > p.stripLumaP90) {
+        return false;
+    }
+    return true;
+}
+
+inline bool is_valid_monitor_appearance_payload(const RoundlyMonitorAppearancePayload& p) noexcept {
+    if (p.version != kAppearancePayloadVersion ||
+        p.sizeBytes != sizeof(RoundlyMonitorAppearancePayload) ||
+        !is_valid_wallpaper_analysis_payload(p.analysis)) {
+        return false;
+    }
+    const GlassMaterialParams& m = p.material;
+    if (!std::isfinite(m.refraction) || !std::isfinite(m.edgeWidth) || !std::isfinite(m.dispersion) ||
+        !std::isfinite(m.blur) || !std::isfinite(m.saturation) || !std::isfinite(m.smoothK) ||
+        !std::isfinite(m.tintR) || !std::isfinite(m.tintG) || !std::isfinite(m.tintB) ||
+        !std::isfinite(m.tintOpacity) || !std::isfinite(m.rimDarkening) ||
+        !std::isfinite(m.specularIntensity) || !std::isfinite(m.specularSharpness) ||
+        !std::isfinite(m.fresnel) || !std::isfinite(m.lightDirX) || !std::isfinite(m.lightDirY)) {
+        return false;
+    }
+    if (!std::isfinite(p.tintR) || !std::isfinite(p.tintG) || !std::isfinite(p.tintB) ||
+        !std::isfinite(p.tintOpacity) || !std::isfinite(p.luminosityOpacity) || !std::isfinite(p.noiseOpacity) ||
+        !std::isfinite(p.strokeR) || !std::isfinite(p.strokeG) || !std::isfinite(p.strokeB) ||
+        !std::isfinite(p.strokeOpacity) || !std::isfinite(p.minBackgroundY) || !std::isfinite(p.maxBackgroundY)) {
+        return false;
+    }
+    if (p.minBackgroundY > p.maxBackgroundY) {
+        return false;
+    }
+    return true;
+}
 
 inline uint32_t compute_monitor_rect_key(const RECT& rc) noexcept {
     // FNV-1a 32-bit hash of (left, top, right, bottom); guaranteed >= 64 so small indices 0..63 remain legacy indices

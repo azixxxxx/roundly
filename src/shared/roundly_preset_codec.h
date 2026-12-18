@@ -4,16 +4,20 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "roundly_types.h"
+
 namespace roundly {
 
-// Permanent Theme IDs (sparse explicit set {0, 2, 3, 4, 5, 6}; ID 1 is permanently reserved).
-enum class ThemeId : uint32_t {
-    LiquidGlass   = 0u,
-    ChromeOsPill  = 2u,
-    LinuxIslands  = 3u,
-    LinuxCircles  = 4u,
-    ClearMinimal  = 5u,
-    FluentAcrylic = 6u
+// Material-First Schema v4 material identifiers stored in bits 7..0 of activePresetIndex.
+// Note: numeric ID 1 is permanently reserved (removed legacy slot).
+enum class MaterialId : uint32_t {
+    LiquidGlass = 0u,
+    Clear       = 5u,
+    Acrylic     = 6u,
+    Blur        = 7u,
+    Mica        = 8u,
+    MicaAlt     = 9u,
+    Solid       = 10u
 };
 
 enum class CompactDockPref : uint32_t {
@@ -27,53 +31,59 @@ inline constexpr uint32_t kPresetSchemaLegacy         = 0u;
 inline constexpr uint32_t kPresetSchemaV1             = 1u;
 inline constexpr uint32_t kPresetSchemaV2             = 2u;
 inline constexpr uint32_t kPresetSchemaV3             = 3u;
+inline constexpr uint32_t kPresetSchemaV4             = 4u;
 inline constexpr uint32_t kReservedRemovedAeroThemeId = 1u;
 
-inline constexpr uint32_t kThemeCount = 6u;
-inline constexpr std::array<uint32_t, 6> kOrderedThemeIds = { 0u, 2u, 3u, 4u, 5u, 6u };
+inline constexpr std::array<MaterialId, 5> kPrimaryMaterials = {
+    MaterialId::LiquidGlass,
+    MaterialId::Mica,
+    MaterialId::MicaAlt,
+    MaterialId::Acrylic,
+    MaterialId::Blur
+};
 
 inline constexpr uint32_t kVariantDefault    = 0u;
 inline constexpr uint32_t kVariantCustom     = 0xFFu;
 inline constexpr uint32_t kLiquidFrostMax    = 100u;
-inline constexpr uint32_t kLinuxPaletteCount = 12u;
 
 inline constexpr uint32_t kPresetSchemaShift      = 24u;
 inline constexpr uint32_t kPresetSchemaMask       = 0xFF000000u;
+inline constexpr uint32_t kPresetReservedMask     = 0x00F80000u;
+inline constexpr uint32_t kPresetAdaptiveShift    = 18u;
+inline constexpr uint32_t kPresetAdaptiveMask     = 0x00040000u;
 inline constexpr uint32_t kPresetCompactPrefShift = 16u;
 inline constexpr uint32_t kPresetCompactPrefMask  = 0x00030000u;
 inline constexpr uint32_t kPresetVariantShift     = 8u;
 inline constexpr uint32_t kPresetVariantMask      = 0x0000FF00u;
 inline constexpr uint32_t kPresetThemeIdMask      = 0x000000FFu;
 
-struct DecodedPresetCode {
-    uint32_t schema = kPresetSchemaV3;
-    uint32_t themeId = 0u;
-    uint32_t variant = 0u;
+struct DecodedMaterialCode {
+    uint32_t schema = kPresetSchemaV4;
+    MaterialId materialId = MaterialId::LiquidGlass;
+    uint32_t variant = kVariantDefault;
     CompactDockPref compactPref = CompactDockPref::ThemeDefault;
-    bool validThemeId = true;
+    bool adaptiveWallpaperColor = false;
+    bool valid = true;
     bool isFutureSchema = false;
 };
 
-inline constexpr bool is_valid_theme_id(uint32_t id) noexcept {
-    for (uint32_t candidate : kOrderedThemeIds) {
-        if (id == candidate) {
+inline constexpr bool is_valid_material_id(uint32_t id) noexcept {
+    switch (id) {
+        case static_cast<uint32_t>(MaterialId::LiquidGlass):
+        case static_cast<uint32_t>(MaterialId::Clear):
+        case static_cast<uint32_t>(MaterialId::Acrylic):
+        case static_cast<uint32_t>(MaterialId::Blur):
+        case static_cast<uint32_t>(MaterialId::Mica):
+        case static_cast<uint32_t>(MaterialId::MicaAlt):
+        case static_cast<uint32_t>(MaterialId::Solid):
             return true;
-        }
+        default:
+            return false;
     }
-    return false;
 }
 
-inline constexpr uint32_t sanitize_theme_id(uint32_t id) noexcept {
-    return is_valid_theme_id(id) ? id : 0u;
-}
-
-inline constexpr int theme_catalog_index(uint32_t id) noexcept {
-    for (size_t i = 0; i < kOrderedThemeIds.size(); ++i) {
-        if (kOrderedThemeIds[i] == id) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+inline constexpr bool is_valid_material_id(MaterialId id) noexcept {
+    return is_valid_material_id(static_cast<uint32_t>(id));
 }
 
 inline constexpr CompactDockPref sanitize_compact_pref(uint32_t rawBits) noexcept {
@@ -83,168 +93,308 @@ inline constexpr CompactDockPref sanitize_compact_pref(uint32_t rawBits) noexcep
         : static_cast<CompactDockPref>(bits);
 }
 
-inline constexpr bool default_compact_for_theme(uint32_t id) noexcept {
-    switch (sanitize_theme_id(id)) {
-        case 0u: // Liquid Glass
-        case 3u: // Linux Islands
-        case 4u: // Linux Floating Circles
-        case 6u: // Fluent Acrylic
-            return true;
-        case 2u: // ChromeOS Pill
-        case 5u: // Clear Minimal
-            return false;
-        default:
-            return true;
-    }
-}
-
-inline constexpr uint32_t encode_preset_schema3(
-    uint32_t id,
-    uint32_t variant = 0u,
-    CompactDockPref compactPref = CompactDockPref::ThemeDefault) noexcept {
-    const uint32_t safeId = sanitize_theme_id(id);
-    const uint32_t cp = static_cast<uint32_t>(sanitize_compact_pref(static_cast<uint32_t>(compactPref)));
-    return (kPresetSchemaV3 << kPresetSchemaShift)
-         | (cp << kPresetCompactPrefShift)
-         | ((variant & 0xFFu) << kPresetVariantShift)
-         | safeId;
-}
-
 inline constexpr bool is_legacy_preset(uint32_t v) noexcept {
     return (v >> kPresetSchemaShift) == 0u && v <= 7u;
 }
 
-inline constexpr uint32_t legacy_preset_to_theme(uint32_t v) noexcept {
-    switch (v) {
-        case 0u: return 0u; // Liquid 0%
-        case 1u: return 0u; // Liquid 100%
-        case 2u: return 6u; // Legacy Aero7 -> Fluent Acrylic
-        case 3u: return 2u; // ChromeOS Pill
-        case 4u: return 3u; // Linux Islands
-        case 5u: return 4u; // Linux Floating Circles
-        case 6u: return 5u; // Clear Minimal
-        case 7u: return 6u; // Fluent Acrylic
-        default: return 0u;
+inline constexpr bool default_compact_for_layout(LayoutMode mode) noexcept {
+    switch (mode) {
+        case LayoutMode::Islands:
+        case LayoutMode::IndividualElements:
+            return true;
+        case LayoutMode::Docked:
+        case LayoutMode::ChromebookPill:
+        default:
+            return false;
     }
 }
 
-inline constexpr uint32_t legacy_preset_to_variant(uint32_t v) noexcept {
-    return (v == 1u) ? kLiquidFrostMax : kVariantDefault;
+inline constexpr uint32_t encode_preset_schema4(
+    MaterialId id,
+    uint32_t variant = kVariantDefault,
+    CompactDockPref compactPref = CompactDockPref::ThemeDefault,
+    bool adaptiveWallpaperColor = false) noexcept {
+    const uint32_t safeId = is_valid_material_id(id)
+        ? static_cast<uint32_t>(id)
+        : static_cast<uint32_t>(MaterialId::LiquidGlass);
+    const uint32_t safeVar =
+        (safeId == static_cast<uint32_t>(MaterialId::LiquidGlass) &&
+         variant != kVariantCustom &&
+         variant > kLiquidFrostMax)
+            ? kLiquidFrostMax
+            : (variant & 0xFFu);
+    const CompactDockPref safeCompact = sanitize_compact_pref(static_cast<uint32_t>(compactPref));
+    const uint32_t adaptBit = adaptiveWallpaperColor ? kPresetAdaptiveMask : 0u;
+    return (kPresetSchemaV4 << kPresetSchemaShift)
+         | adaptBit
+         | (static_cast<uint32_t>(safeCompact) << kPresetCompactPrefShift)
+         | (safeVar << kPresetVariantShift)
+         | safeId;
 }
 
-inline constexpr uint32_t schema12_low_byte_to_theme(uint32_t lowByte) noexcept {
-    switch (lowByte) {
-        case 0u: return 0u;
-        case 1u: return 6u; // Schema 1/2 Aero7 -> Fluent Acrylic
-        case 2u: return 2u;
-        case 3u: return 3u;
-        case 4u: return 4u;
-        case 5u: return 5u;
-        case 6u: return 6u;
-        default: return 0u;
-    }
-}
-
-inline constexpr DecodedPresetCode decode_preset_code(uint32_t code) noexcept {
-    DecodedPresetCode d{};
+inline constexpr DecodedMaterialCode decode_material_code(uint32_t code) noexcept {
+    DecodedMaterialCode d{};
     d.schema = (code >> kPresetSchemaShift) & 0xFFu;
-    if (d.schema > kPresetSchemaV3) {
+    if (d.schema > kPresetSchemaV4) {
         const uint32_t rawId = code & kPresetThemeIdMask;
         d.isFutureSchema = true;
-        d.validThemeId = is_valid_theme_id(rawId);
-        d.themeId = d.validThemeId ? rawId : 0u;
+        d.valid = is_valid_material_id(rawId);
+        d.materialId = d.valid ? static_cast<MaterialId>(rawId) : MaterialId::LiquidGlass;
         d.variant = (code >> kPresetVariantShift) & 0xFFu;
         d.compactPref = sanitize_compact_pref((code >> kPresetCompactPrefShift) & 0x3u);
+        d.adaptiveWallpaperColor = (code & kPresetAdaptiveMask) != 0u;
         return d;
     }
-    if (d.schema == kPresetSchemaV3) {
+    if (d.schema == kPresetSchemaV4) {
         const uint32_t rawId = code & kPresetThemeIdMask;
-        d.validThemeId = is_valid_theme_id(rawId);
-        d.themeId = d.validThemeId ? rawId : 0u;
+        d.valid = is_valid_material_id(rawId);
+        d.materialId = d.valid ? static_cast<MaterialId>(rawId) : MaterialId::LiquidGlass;
         d.variant = (code >> kPresetVariantShift) & 0xFFu;
         d.compactPref = sanitize_compact_pref((code >> kPresetCompactPrefShift) & 0x3u);
+        d.adaptiveWallpaperColor = (code & kPresetAdaptiveMask) != 0u;
+        return d;
+    }
+
+    d.adaptiveWallpaperColor = false;
+    if (d.schema == kPresetSchemaV3) {
+        const uint32_t rawId = code & kPresetThemeIdMask;
+        const uint32_t rawVar = (code >> kPresetVariantShift) & 0xFFu;
+        d.valid = (rawId == 0u || (rawId >= 2u && rawId <= 6u));
+        d.compactPref = sanitize_compact_pref((code >> kPresetCompactPrefShift) & 0x3u);
+        switch (rawId) {
+            case 0u:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = (rawVar == kVariantCustom || rawVar <= kLiquidFrostMax) ? rawVar : kLiquidFrostMax;
+                break;
+            case 2u:
+            case 3u:
+            case 6u:
+                d.materialId = MaterialId::Acrylic;
+                d.variant = (rawVar == kVariantCustom) ? kVariantCustom : kVariantDefault;
+                break;
+            case 4u:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = (rawVar == kVariantCustom) ? kVariantCustom : kVariantDefault;
+                break;
+            case 5u:
+                d.materialId = MaterialId::Clear;
+                d.variant = (rawVar == kVariantCustom) ? kVariantCustom : kVariantDefault;
+                break;
+            default:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = kVariantDefault;
+                break;
+        }
         return d;
     }
     if (d.schema == kPresetSchemaV1 || d.schema == kPresetSchemaV2) {
         const uint32_t rawId = code & kPresetThemeIdMask;
-        d.validThemeId = (rawId <= 6u);
-        d.themeId = schema12_low_byte_to_theme(rawId);
-        d.variant = (code >> kPresetVariantShift) & 0xFFu;
+        const uint32_t rawVar = (code >> kPresetVariantShift) & 0xFFu;
+        d.valid = (rawId <= 6u);
         d.compactPref = CompactDockPref::ThemeDefault;
+        switch (rawId) {
+            case 0u:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = (rawVar == kVariantCustom || rawVar <= kLiquidFrostMax) ? rawVar : kLiquidFrostMax;
+                break;
+            case 1u:
+            case 2u:
+            case 3u:
+            case 6u:
+                d.materialId = MaterialId::Acrylic;
+                d.variant = (rawVar == kVariantCustom) ? kVariantCustom : kVariantDefault;
+                break;
+            case 4u:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = (rawVar == kVariantCustom) ? kVariantCustom : kVariantDefault;
+                break;
+            case 5u:
+                d.materialId = MaterialId::Clear;
+                d.variant = (rawVar == kVariantCustom) ? kVariantCustom : kVariantDefault;
+                break;
+            default:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = kVariantCustom;
+                break;
+        }
         return d;
     }
-    if (code <= 7u) {
-        d.validThemeId = true;
-        d.themeId = legacy_preset_to_theme(code);
-        d.variant = legacy_preset_to_variant(code);
-        d.compactPref = CompactDockPref::ThemeDefault;
-        return d;
-    }
-    const uint32_t rawId = code & kPresetThemeIdMask;
-    d.validThemeId = false;
-    d.themeId = sanitize_theme_id(rawId);
-    d.variant = kVariantCustom;
+
     d.compactPref = CompactDockPref::ThemeDefault;
+    if (code <= 7u) {
+        d.valid = true;
+        switch (code) {
+            case 0u:
+            case 5u:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = 0u;
+                break;
+            case 1u:
+                d.materialId = MaterialId::LiquidGlass;
+                d.variant = kLiquidFrostMax;
+                break;
+            case 6u:
+                d.materialId = MaterialId::Clear;
+                d.variant = kVariantDefault;
+                break;
+            case 2u:
+            case 3u:
+            case 4u:
+            case 7u:
+            default:
+                d.materialId = MaterialId::Acrylic;
+                d.variant = kVariantDefault;
+                break;
+        }
+        return d;
+    }
+    d.valid = false;
+    d.materialId = MaterialId::LiquidGlass;
+    d.variant = kVariantCustom;
     return d;
 }
 
-inline constexpr bool resolve_compact_dock_enabled(uint32_t activePresetIndex) noexcept {
-    const DecodedPresetCode d = decode_preset_code(activePresetIndex);
+inline constexpr bool resolve_compact_dock_enabled(uint32_t activePresetIndex, LayoutMode mode) noexcept {
+    const uint32_t schema = (activePresetIndex >> kPresetSchemaShift) & 0xFFu;
+    if (schema == kPresetSchemaV3) {
+        const CompactDockPref cp = sanitize_compact_pref((activePresetIndex >> kPresetCompactPrefShift) & 0x3u);
+        if (cp == CompactDockPref::ExplicitOff) {
+            return false;
+        }
+        if (cp == CompactDockPref::ExplicitOn) {
+            return true;
+        }
+        const uint32_t rawId = activePresetIndex & kPresetThemeIdMask;
+        return (rawId == 0u || rawId == 3u || rawId == 4u || rawId == 6u);
+    }
+    if (schema == kPresetSchemaV1 || schema == kPresetSchemaV2) {
+        const uint32_t rawId = activePresetIndex & kPresetThemeIdMask;
+        return (rawId != 2u && rawId != 5u);
+    }
+    if (schema == kPresetSchemaLegacy) {
+        if (activePresetIndex <= 7u) {
+            return (activePresetIndex != 3u && activePresetIndex != 6u);
+        }
+        return default_compact_for_layout(mode);
+    }
+    const DecodedMaterialCode d = decode_material_code(activePresetIndex);
     if (d.compactPref == CompactDockPref::ExplicitOff) {
         return false;
     }
     if (d.compactPref == CompactDockPref::ExplicitOn) {
         return true;
     }
-    return default_compact_for_theme(d.themeId);
+    return default_compact_for_layout(mode);
+}
+
+inline constexpr bool is_valid_apply_preset_code(uint32_t rawCode) noexcept {
+    const DecodedMaterialCode dm = decode_material_code(rawCode);
+    if (dm.isFutureSchema || !dm.valid) {
+        return false;
+    }
+    if ((dm.schema == kPresetSchemaV1 || dm.schema == kPresetSchemaV2) &&
+        (rawCode & kPresetThemeIdMask) == kReservedRemovedAeroThemeId) {
+        return false;
+    }
+    if (dm.schema == kPresetSchemaLegacy && rawCode > 7u) {
+        return false;
+    }
+    return true;
+}
+
+inline constexpr LayoutMode legacy_preset_default_layout(uint32_t rawCode) noexcept {
+    const uint32_t schema = (rawCode >> kPresetSchemaShift) & 0xFFu;
+    if (schema == kPresetSchemaLegacy) {
+        switch (rawCode) {
+            case 3u: return LayoutMode::ChromebookPill;
+            case 5u: return LayoutMode::IndividualElements;
+            case 6u: return LayoutMode::Docked;
+            default: return LayoutMode::Islands;
+        }
+    }
+    if (schema >= kPresetSchemaV1 && schema <= kPresetSchemaV3) {
+        switch (rawCode & kPresetThemeIdMask) {
+            case 2u: return LayoutMode::ChromebookPill;
+            case 4u: return LayoutMode::IndividualElements;
+            case 5u: return LayoutMode::Docked;
+            default: return LayoutMode::Islands;
+        }
+    }
+    return LayoutMode::Islands;
+}
+
+inline constexpr uint32_t with_adaptive_wallpaper_color(uint32_t code, bool adaptive) noexcept {
+    const DecodedMaterialCode d = decode_material_code(code);
+    if (d.isFutureSchema) {
+        return code;
+    }
+    return encode_preset_schema4(d.materialId, d.variant, d.compactPref, adaptive);
+}
+
+inline constexpr uint32_t with_material(
+    uint32_t code,
+    MaterialId id,
+    uint32_t variant = kVariantDefault) noexcept {
+    const DecodedMaterialCode d = decode_material_code(code);
+    if (d.isFutureSchema) {
+        return code;
+    }
+    return encode_preset_schema4(id, variant, d.compactPref, d.adaptiveWallpaperColor);
+}
+
+inline constexpr uint32_t with_compact_pref_v4(uint32_t code, CompactDockPref pref) noexcept {
+    const DecodedMaterialCode d = decode_material_code(code);
+    if (d.isFutureSchema) {
+        return code;
+    }
+    return encode_preset_schema4(d.materialId, d.variant, pref, d.adaptiveWallpaperColor);
 }
 
 inline constexpr uint32_t preset_schema(uint32_t v) noexcept {
     return (v >> kPresetSchemaShift) & 0xFFu;
 }
 
-inline constexpr uint32_t preset_theme(uint32_t v) noexcept {
-    return decode_preset_code(v).themeId;
-}
-
 inline constexpr uint32_t preset_variant(uint32_t v) noexcept {
-    return decode_preset_code(v).variant;
+    return decode_material_code(v).variant;
 }
 
 inline constexpr CompactDockPref preset_compact_pref(uint32_t v) noexcept {
-    return decode_preset_code(v).compactPref;
+    return decode_material_code(v).compactPref;
 }
 
 inline constexpr uint32_t with_compact_pref(uint32_t code, CompactDockPref pref) noexcept {
-    const DecodedPresetCode d = decode_preset_code(code);
-    if (d.isFutureSchema) {
-        return code;
-    }
-    return encode_preset_schema3(d.themeId, d.variant, pref);
+    return with_compact_pref_v4(code, pref);
 }
 
-inline constexpr uint32_t normalize_preset_to_schema3(uint32_t code) noexcept {
-    const DecodedPresetCode d = decode_preset_code(code);
-    if (d.isFutureSchema) {
-        return code;
-    }
-    return encode_preset_schema3(d.themeId, d.variant, d.compactPref);
-}
-
-static_assert(kThemeCount == 6u, "Catalog must contain exactly 6 active themes");
-static_assert(!is_valid_theme_id(1u), "Theme ID 1 must remain permanently reserved");
-static_assert(encode_preset_schema3(0u, 0u) == 0x03000000u, "Liquid Glass base code mismatch");
-static_assert(encode_preset_schema3(2u, 0u) == 0x03000002u, "ChromeOS Pill base code mismatch");
-static_assert(encode_preset_schema3(3u, 0u) == 0x03000003u, "Linux Islands base code mismatch");
-static_assert(encode_preset_schema3(4u, 0u) == 0x03000004u, "Linux Circles base code mismatch");
-static_assert(encode_preset_schema3(5u, 0u) == 0x03000005u, "Clear Minimal base code mismatch");
-static_assert(encode_preset_schema3(6u, 0u) == 0x03000006u, "Fluent Acrylic base code mismatch");
-static_assert(resolve_compact_dock_enabled(0x03000000u) == true, "Liquid Glass default compact ON");
-static_assert(resolve_compact_dock_enabled(0x03000002u) == false, "ChromeOS Pill default compact OFF");
-static_assert(resolve_compact_dock_enabled(0x03000005u) == false, "Clear Minimal default compact OFF");
-static_assert(resolve_compact_dock_enabled(0x03010000u) == false, "ExplicitOff must override Liquid Glass");
-static_assert(resolve_compact_dock_enabled(0x03020002u) == true, "ExplicitOn must override ChromeOS Pill");
-static_assert(resolve_compact_dock_enabled(0x03030002u) == false, "Reserved 11 must decode as ThemeDefault");
-static_assert(decode_preset_code(0x02000005u).themeId == 5u, "Schema 2 ID 5 must preserve Clear Minimal");
+// Compile-time Schema v4 bit-packing & decoding golden vectors.
+static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 0u, CompactDockPref::ThemeDefault, false) == 0x04000000u);
+static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 50u, CompactDockPref::ThemeDefault, true) == 0x04043200u);
+static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 50u, CompactDockPref::ExplicitOn, true) == 0x04063200u);
+static_assert(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ThemeDefault, false) == 0x04000008u);
+static_assert(encode_preset_schema4(MaterialId::MicaAlt, 0u, CompactDockPref::ThemeDefault, true) == 0x04040009u);
+static_assert(encode_preset_schema4(MaterialId::Blur, 0u, CompactDockPref::ExplicitOff, false) == 0x04010007u);
+static_assert(encode_preset_schema4(MaterialId::Acrylic, kVariantCustom, CompactDockPref::ThemeDefault, false) == 0x0400FF06u);
+static_assert(decode_material_code(0x04063200u).materialId == MaterialId::LiquidGlass &&
+              decode_material_code(0x04063200u).variant == 50u &&
+              decode_material_code(0x04063200u).compactPref == CompactDockPref::ExplicitOn &&
+              decode_material_code(0x04063200u).adaptiveWallpaperColor == true);
+static_assert(resolve_compact_dock_enabled(0x04000008u, LayoutMode::Islands) == true);
+static_assert(resolve_compact_dock_enabled(0x04000008u, LayoutMode::Docked) == false);
+static_assert(resolve_compact_dock_enabled(0x04010007u, LayoutMode::Islands) == false);
+static_assert(resolve_compact_dock_enabled(0x04063200u, LayoutMode::Docked) == true);
+static_assert(decode_material_code(0x05000000u).isFutureSchema == true);
+static_assert(with_compact_pref_v4(0x05000000u, CompactDockPref::ExplicitOn) == 0x05000000u);
+static_assert(with_adaptive_wallpaper_color(0x05000000u, true) == 0x05000000u);
+static_assert(with_material(0x05000000u, MaterialId::Mica, 0u) == 0x05000000u);
+static_assert(is_valid_apply_preset_code(0x04000000u));
+static_assert(is_valid_apply_preset_code(0x03000005u));
+static_assert(!is_valid_apply_preset_code(0x01000001u));
+static_assert(!is_valid_apply_preset_code(0x02000001u));
+static_assert(!is_valid_apply_preset_code(0x03000001u));
+static_assert(!is_valid_apply_preset_code(0x00000008u));
+static_assert(!is_valid_apply_preset_code(0x05000000u));
+static_assert(legacy_preset_default_layout(3u) == LayoutMode::ChromebookPill);
+static_assert(legacy_preset_default_layout(0x03000004u) == LayoutMode::IndividualElements);
+static_assert(legacy_preset_default_layout(0x02000005u) == LayoutMode::Docked);
 
 } // namespace roundly

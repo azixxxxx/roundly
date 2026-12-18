@@ -1,7 +1,9 @@
 #pragma once
 
-#include "roundly_types.h"
+#include "roundly_appearance.h"
+#include "roundly_preset_codec.h"
 #include "roundly_presets.h"
+#include "roundly_types.h"
 #include "wallpaper_baker.h"
 
 #include <Windows.h>
@@ -21,8 +23,13 @@ struct alignas(16) GlassShapeGpu {
     float squircleExp;
     float groupId;
     float flags;
+    float center[2];
+    float innerHalf[2];
+    float invSize[2];
+    float orbMask;
+    float minSide;
 };
-static_assert(sizeof(GlassShapeGpu) == 32, "GlassShapeGpu size mismatch");
+static_assert(sizeof(GlassShapeGpu) == 64, "GlassShapeGpu size mismatch");
 
 struct alignas(16) GlassParamsGpu {
     float viewportSize[2];
@@ -42,14 +49,20 @@ struct alignas(16) GlassParamsGpu {
     float fresnel;
     float lightDir[2];
     float timeSec;
-    int32_t aeroReflections;
+    float dpiScale;
     float backdropUvRect[4];
     float backdropBgColor[4];
     float prevBackdropUvRect[4];
     float crossfadeParams[4];
     float shadowParams[4];
+    float resolvedTint[4];
+    float resolvedStroke[4];
+    float materialOptics[4];
+    float appearanceFlags[4];
+    float micaUvRect[4];
+    float prevMicaUvRect[4];
 };
-static_assert(sizeof(GlassParamsGpu) == 176, "GlassParamsGpu size mismatch");
+static_assert(sizeof(GlassParamsGpu) == 272, "GlassParamsGpu size mismatch");
 
 enum class RenderTargetMode : uint32_t {
     None = 0,
@@ -126,26 +139,36 @@ public:
 
     void SetMaterial(const GlassMaterialParams& material);
     void SetCursor(float x, float y);
+    void SetDpi(uint32_t dpi) noexcept;
     void SetShapes(const RoundlyShapeRect* shapes, uint32_t count);
     void SetLayoutFrame(const RoundlyLayoutFrame& frame);
     void SetPreviewEdge(TaskbarEdge edge);
     void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
+    void SetPreviewSystemLight(bool light) noexcept;
+    void SetAppearance(const RoundlyMonitorAppearancePayload& appearance) noexcept;
+    void ClearAppearance() noexcept;
 
     // Backdrop management
     HRESULT LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge);
     HRESULT LoadDesktopWallpaperStripForRect(const RECT& monRect, TaskbarEdge edge, uint32_t blurMarginPx = 48u);
     HRESULT LoadSyntheticBackdrop();
+    void SetBakedWallpaper(BakedWallpaper&& wp, TaskbarEdge edge = TaskbarEdge::Bottom) noexcept;
     void SetCustomBackdrop(
         ID3D11ShaderResourceView* srv,
         const UvRect& uvRect,
         COLORREF bgColor,
         bool isTiled,
-        ID3D11ShaderResourceView* blurredSrv = nullptr);
+        ID3D11ShaderResourceView* blurredSrv = nullptr,
+        ID3D11ShaderResourceView* micaSrv = nullptr,
+        const UvRect& micaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
     void SetCrossfadeBackdrop(
         ID3D11ShaderResourceView* prevSrv,
         const UvRect& prevUv,
         bool prevTiled,
-        float alpha);
+        float alpha,
+        ID3D11ShaderResourceView* prevBlurredSrv = nullptr,
+        ID3D11ShaderResourceView* prevMicaSrv = nullptr,
+        const UvRect& prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
     void ClearCrossfade();
 
     // Renders a single frame and presents (if backed by a swapchain).
@@ -175,6 +198,8 @@ public:
     const std::wstring& AdapterName() const { return m_adapterName; }
     const std::wstring& ShaderSource() const { return m_shaderSource; }
     const BakedWallpaper& CurrentWallpaper() const { return m_wallpaper; }
+    const roundly::WallpaperAnalysis& CurrentWallpaperAnalysis() const noexcept { return m_wallpaper.analysis; }
+    const roundly::ResolvedMaterialAppearance& ResolvedAppearance() const noexcept { return m_resolvedAppearance; }
 
     static bool IsDeviceLostHr(HRESULT hr) noexcept;
     bool IsDeviceLost() const noexcept { return m_deviceLost; }
@@ -187,13 +212,14 @@ public:
     // Evaluates active RenderTier policy (WARP / >2.0 ms / live wallpaper / Battery Saver -> T1_CompositionLive).
     static RenderTier EvaluateAutoTierPolicy(const AutoTierInput& in) noexcept;
 
-    // Builds preview shapes matching a RoundlyConfigSnapshot layout mode across all 4 taskbar edges.
+    // Builds preview shapes matching a RoundlyConfigSnapshot layout mode across all 4 taskbar edges in DIPs.
     static void BuildPreviewShapes(
         const RoundlyConfigSnapshot& cfg,
         uint32_t widthPx,
         uint32_t heightPx,
         std::vector<RoundlyShapeRect>& outShapes,
-        TaskbarEdge edge = TaskbarEdge::Bottom);
+        TaskbarEdge edge = TaskbarEdge::Bottom,
+        uint32_t dpi = 96u);
 
 private:
     static constexpr uint32_t kQuerySlots = 4;
@@ -212,6 +238,8 @@ private:
     HRESULT CreateOffscreenTarget(uint32_t widthPx, uint32_t heightPx);
     bool CollectQuerySlot(QuerySlot& slot, double& outMs, bool blockUntilReady);
     void RecordIfDeviceLost(HRESULT hr) noexcept;
+    void RecomputeLocalAppearance() noexcept;
+    void RefreshPreviewUvRect() noexcept;
 
     RenderTargetMode m_mode = RenderTargetMode::None;
     uint32_t m_width = 0;
@@ -239,11 +267,16 @@ private:
     BakedWallpaper m_wallpaper;
     winrt::com_ptr<ID3D11ShaderResourceView> m_activeBackdropSrv;
     winrt::com_ptr<ID3D11ShaderResourceView> m_activeBlurredSrv;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_activeMicaSrv;
     UvRect m_backdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    UvRect m_micaUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     COLORREF m_backdropBgColor = RGB(18, 22, 30);
     bool m_backdropTiled = false;
     winrt::com_ptr<ID3D11ShaderResourceView> m_prevBackdropSrv;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_prevBlurredSrv;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_prevMicaSrv;
     UvRect m_prevBackdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    UvRect m_prevMicaUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     bool m_prevBackdropTiled = false;
     float m_crossfadeAlpha = 1.0f;
 
@@ -252,7 +285,14 @@ private:
     bool m_shapesDirty = true;
     bool m_hasPreviewConfig = false;
     TaskbarEdge m_previewEdge = TaskbarEdge::Bottom;
-    RoundlyConfigSnapshot m_previewConfig = make_preset_config(0);
+    RoundlyConfigSnapshot m_previewConfig = make_default_config();
+
+    bool m_systemLight = false;
+    bool m_adaptiveColor = false;
+    bool m_customOverride = false;
+    bool m_hasDaemonAppearance = false;
+    RoundlyMonitorAppearancePayload m_daemonAppearance{};
+    roundly::ResolvedMaterialAppearance m_resolvedAppearance{};
 
     float m_cursorX = 0.0f;
     float m_cursorY = 0.0f;

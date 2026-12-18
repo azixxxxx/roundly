@@ -21,9 +21,11 @@
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 
 #include <windows.ui.composition.interop.h>
 
+#include "roundly_appearance.h"
 #include "roundly_ipc.h"
 #include "roundly_preset_codec.h"
 #include "roundly_presets.h"
@@ -32,6 +34,7 @@
 #include "compact_dock_controller.h"
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
+#include "fitcheck_settle.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
 #include "roundly_chrome_fit.h"
@@ -52,7 +55,7 @@
 #include <mutex>
 
 #ifndef ROUNDLY_VERSION_STR
-#define ROUNDLY_VERSION_STR "1.0.0.0"
+#define ROUNDLY_VERSION_STR "1.1.0.0"
 #endif
 #include <optional>
 #include <string>
@@ -80,6 +83,20 @@ uint64_t make_synthetic_handle(const void* comId) noexcept {
 
 bool is_synthetic_handle(uint64_t h) noexcept {
     return (h & kSyntheticHandleBit) != 0;
+}
+
+bool query_system_uses_light_theme() noexcept {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    const LONG rc = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &val,
+        &cb);
+    return (rc == ERROR_SUCCESS) && (val != 0);
 }
 
 const void* com_identity(const wux::DependencyObject& obj) noexcept {
@@ -275,7 +292,7 @@ public:
     RoundlyTapSite()
         : m_rollback(&m_xamlBackend) {
         g_dllRefCount.fetch_add(1, std::memory_order_relaxed);
-        m_config = make_preset_config(0);
+        m_config = make_default_config();
         m_config.enabled = 0; // Stay passive until daemon sends active config
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_sendEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -671,6 +688,7 @@ private:
                            uMsg == WM_SETTINGCHANGE ||
                            (uMsg == WM_POWERBROADCAST &&
                             (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND))) {
+                    self->m_needRefreshWallpaperBrush.store(true, std::memory_order_release);
                     self->schedule_layout_refresh(120);
                 }
             }
@@ -855,8 +873,64 @@ private:
         m_loggedUnconfirmedRoots.clear();
         m_lastStateLogByMonitor.clear();
         m_fitSettleByMonitor.clear();
+        {
+            std::lock_guard<std::mutex> alock(m_appearanceMutex);
+            m_appearanceByMonitor.clear();
+            m_appearanceWatermarks.clear();
+            m_maxAppearanceDaemonEpoch = 0;
+        }
+        {
+            std::lock_guard<std::mutex> olock(m_outboundMutex);
+            m_pendingAppliedAppearances.clear();
+            m_lastQueuedAppliedByMonitor.clear();
+        }
         m_xamlBackend.clear_elements();
         close_external_surface_handle();
+    }
+
+    void queue_applied_appearance_if_changed(const RoundlyMonitorAppearancePayload& payload) noexcept {
+        try {
+            const uint32_t monKey = payload.analysis.monitorKey;
+            bool shouldWake = false;
+            {
+                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                auto it = m_lastQueuedAppliedByMonitor.find(monKey);
+                if (it != m_lastQueuedAppliedByMonitor.end() &&
+                    it->second.daemonEpoch == payload.daemonEpoch &&
+                    it->second.serial == payload.serial &&
+                    it->second.tier == payload.effectiveTier &&
+                    it->second.flags == payload.flags &&
+                    it->second.reason == payload.fallbackReason) {
+                    return;
+                }
+                m_lastQueuedAppliedByMonitor[monKey] = SentAppliedKey{
+                    payload.daemonEpoch,
+                    payload.serial,
+                    payload.effectiveTier,
+                    payload.flags,
+                    payload.fallbackReason
+                };
+                bool replaced = false;
+                for (auto& queued : m_pendingAppliedAppearances) {
+                    if (queued.analysis.monitorKey == monKey) {
+                        queued = payload;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    if (m_pendingAppliedAppearances.size() >= 16) {
+                        m_pendingAppliedAppearances.pop_front();
+                    }
+                    m_pendingAppliedAppearances.push_back(payload);
+                }
+                shouldWake = true;
+            }
+            if (shouldWake && m_sendEvent) {
+                SetEvent(m_sendEvent);
+            }
+        } catch (...) {
+        }
     }
 
     void queue_tap_log(const std::string& line) noexcept {
@@ -1163,6 +1237,15 @@ private:
             m_loggedUnconfirmedRoots.clear();
             m_lastStateLogByMonitor.clear();
             m_fitSettleByMonitor.clear();
+            {
+                std::lock_guard<std::mutex> alock(m_appearanceMutex);
+                m_appearanceByMonitor.clear();
+            }
+            {
+                std::lock_guard<std::mutex> olock(m_outboundMutex);
+                m_pendingAppliedAppearances.clear();
+                m_lastQueuedAppliedByMonitor.clear();
+            }
             restore_all_window_rgns();
         } catch (...) {
         }
@@ -1301,6 +1384,29 @@ private:
             dump_role("ControlCenter", TaskbarNodeRole::ControlCenterButton, true, 2, 1);
             dump_role("NotificationCenter", TaskbarNodeRole::NotificationCenterButton, true, 3, 1);
             dump_role("ShowDesktop", TaskbarNodeRole::ShowDesktopButton, false, 0, 0);
+            if (auto bgFillIt = rolesMap.find(TaskbarNodeRole::BackgroundFill);
+                bgFillIt != rolesMap.end()) {
+                for (uint64_t h : bgFillIt->second) {
+                    auto oit = liveSnap.find(h);
+                    if (oit == liveSnap.end() || !oit->second) continue;
+                    std::string elemType = narrow(std::wstring(winrt::get_class_name(oit->second)));
+                    std::string brushType = "<none>";
+                    if (auto shape = oit->second.try_as<wux::Shapes::Shape>()) {
+                        auto fill = shape.Fill();
+                        brushType = fill ? narrow(std::wstring(winrt::get_class_name(fill))) : "<null>";
+                    } else if (auto border = oit->second.try_as<wux::Controls::Border>()) {
+                        auto bg = border.Background();
+                        brushType = bg ? narrow(std::wstring(winrt::get_class_name(bg))) : "<null>";
+                    } else if (auto panel = oit->second.try_as<wux::Controls::Panel>()) {
+                        auto bg = panel.Background();
+                        brushType = bg ? narrow(std::wstring(winrt::get_class_name(bg))) : "<null>";
+                    }
+                    queue_tap_log("[TAPDUMP] BackgroundFill h=" + std::to_string(h) +
+                        " type=" + elemType + " fill=" + brushType);
+                }
+            } else {
+                queue_tap_log("[TAPDUMP] BackgroundFill: <none>");
+            }
         } catch (...) {
             queue_tap_log("[TAPDUMP] exception during snapshot");
         }
@@ -1481,13 +1587,18 @@ private:
 
             const auto sizeMode = static_cast<TaskbarSizeMode>(cfg.baseLayout.sizeMode);
             const auto mode = static_cast<LayoutMode>(cfg.baseLayout.mode);
-            const bool suppressNativeChrome = (cfg.enabled != 0);
             const bool autoHideActive = detect_auto_hide_active();
             const bool batterySaverActive = query_battery_saver_active();
             const bool animEnabled = should_enable_implicit_animations(
                 query_system_animations_enabled(),
                 batterySaverActive);
-            const bool compactRequested = resolve_compact_dock_enabled(cfg.activePresetIndex);
+            const bool compactRequested = resolve_compact_dock_enabled(cfg.activePresetIndex, mode);
+            if (m_needRefreshWallpaperBrush.exchange(false, std::memory_order_acq_rel)) {
+                for (auto& [treeH, treeSlot] : m_persistentTrees) {
+                    (void)treeH;
+                    treeSlot.tree.refresh_wallpaper_brush_on_resume();
+                }
+            }
 
             std::unordered_map<const void*, uint64_t> comIdToRealHandle;
             comIdToRealHandle.reserve(liveSnap.size());
@@ -1589,6 +1700,24 @@ private:
                         monitorKey = compute_monitor_rect_key(mi.rcMonitor);
                     }
                 }
+
+                std::optional<RoundlyMonitorAppearancePayload> optApp;
+                {
+                    std::lock_guard<std::mutex> alock(m_appearanceMutex);
+                    auto ait = m_appearanceByMonitor.find(monitorKey);
+                    if (ait == m_appearanceByMonitor.end() && isPrimary) {
+                        ait = m_appearanceByMonitor.find(0u);
+                    }
+                    if (ait != m_appearanceByMonitor.end()) {
+                        const auto& cand = ait->second;
+                        if (cand.configRevision == 0u || cfg.revision == 0u || cand.configRevision >= cfg.revision) {
+                            optApp = cand;
+                        }
+                    }
+                }
+                const bool rootEffectsDisabled = (cfg.enabled == 0) ||
+                    (optApp.has_value() && ((optApp->flags & kAppearanceDisabled) != 0u));
+                const bool suppressNativeChrome = !rootEffectsDisabled;
 
                 const TaskbarEdge edge = detect_taskbar_edge(tbHwnd);
                 const bool vertical = RgnCalculator::is_vertical_edge(edge);
@@ -2237,16 +2366,35 @@ private:
                     m_rgnDedup.apply_rgn(tbHwnd, rgn);
                 }
 
-                // 5. Attach Composition backdrop visual under this taskbar's BackgroundControl
-                wuc::ICompositionSurface extSurface = get_bound_surface_for_monitor(monitorKey, isPrimary);
-                const auto prefTier = static_cast<RenderTier>(cfg.baseMaterial.preferredTier);
-                const bool useExternalSurface = extSurface &&
-                    (prefTier == RenderTier::Auto || prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact);
+                // 5. Bind pending external surfaces FIRST, then attach Composition backdrop visual
+                wuc::ICompositionSurface extSurface{ nullptr };
+                const GlassMaterialParams& effMaterial = optApp ? optApp->material : cfg.baseMaterial;
+                const auto prefTier = static_cast<RenderTier>(effMaterial.preferredTier);
+                const auto appReqTier = optApp ? static_cast<RenderTier>(optApp->effectiveTier) : prefTier;
+                bool useExternalSurface = false;
+                bool nativeMicaActive = false;
 
                 if (bgControl) {
                     auto elemVis = wux::Hosting::ElementCompositionPreview::GetElementVisual(bgControl);
                     auto compositor = elemVis.Compositor();
                     bind_pending_external_surfaces(compositor);
+
+                    extSurface = get_bound_surface_for_monitor(monitorKey, isPrimary);
+                    if (rootEffectsDisabled) {
+                        useExternalSurface = false;
+                    } else if (optApp.has_value()) {
+                        if (appReqTier == RenderTier::T0_Static || appReqTier == RenderTier::T1_CompositionLive) {
+                            useExternalSurface = false;
+                        } else if (appReqTier == RenderTier::T2_BakedExact || appReqTier == RenderTier::T3_LiveExact) {
+                            useExternalSurface = (extSurface != nullptr);
+                        } else {
+                            useExternalSurface = (extSurface != nullptr) &&
+                                (prefTier == RenderTier::Auto || prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact);
+                        }
+                    } else {
+                        useExternalSurface = (extSurface != nullptr) &&
+                            (prefTier == RenderTier::Auto || prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact);
+                    }
 
                     const float widthDips = bgWidthPx / dpiScale;
                     const float heightDips = bgHeightPx / dpiScale;
@@ -2269,16 +2417,9 @@ private:
                         });
                     }
 
-                    const auto matKind = static_cast<MaterialKind>(cfg.baseMaterial.material);
+                    const auto matKind = static_cast<MaterialKind>(effMaterial.material);
                     const bool isSolid = (matKind == MaterialKind::Solid);
-                    const float tintAlpha = (isSolid && cfg.baseMaterial.tintOpacity <= 0.0f)
-                        ? 1.0f : cfg.baseMaterial.tintOpacity;
-                    const winrt::Windows::UI::Color tintCol{
-                        float_to_byte(tintAlpha),
-                        float_to_byte(cfg.baseMaterial.tintR),
-                        float_to_byte(cfg.baseMaterial.tintG),
-                        float_to_byte(cfg.baseMaterial.tintB)
-                    };
+                    const bool isMica = (matKind == MaterialKind::MicaEmulated || matKind == MaterialKind::MicaAltEmulated);
 
                     PersistentTreeSlot& slot = m_persistentTrees[bgHandle];
                     if (slot.tree.ensure_initialized(compositor)) {
@@ -2287,16 +2428,6 @@ private:
                             slot.childVisualAttached = true;
                         }
 
-                        const bool hoverEligible = !useExternalSurface &&
-                            matKind != MaterialKind::Clear &&
-                            matKind != MaterialKind::Solid &&
-                            cfg.baseMaterial.specularIntensity > 0.01f &&
-                            !batterySaverActive;
-
-                        slot.lastSpecular = cfg.baseMaterial.specularIntensity;
-                        slot.lastAnimEnabled = animEnabled;
-                        slot.hoverEligible = hoverEligible;
-
                         VisualUpdateParams vp{};
                         vp.widthDips = widthDips;
                         vp.heightDips = heightDips;
@@ -2304,24 +2435,125 @@ private:
                         vp.useExternalSurface = useExternalSurface;
                         vp.externalSurface = extSurface;
                         vp.materialKind = matKind;
-                        vp.tintColor = tintCol;
-                        vp.tintOpacity = cfg.baseMaterial.tintOpacity;
-                        vp.rimDarkening = cfg.baseMaterial.rimDarkening;
-                        vp.specularIntensity = cfg.baseMaterial.specularIntensity;
-                        vp.fresnel = cfg.baseMaterial.fresnel;
-                        vp.lightDirX = cfg.baseMaterial.lightDirX;
-                        vp.lightDirY = cfg.baseMaterial.lightDirY;
+                        if (optApp.has_value()) {
+                            vp.tintColor = winrt::Windows::UI::Color{
+                                float_to_byte(optApp->tintOpacity),
+                                float_to_byte(optApp->tintR),
+                                float_to_byte(optApp->tintG),
+                                float_to_byte(optApp->tintB)
+                            };
+                            vp.tintOpacity = optApp->tintOpacity;
+                            vp.luminosityOpacity = optApp->luminosityOpacity;
+                            vp.noiseOpacity = optApp->noiseOpacity;
+                            vp.strokeColor = winrt::Windows::UI::Color{
+                                float_to_byte(optApp->strokeOpacity),
+                                float_to_byte(optApp->strokeR),
+                                float_to_byte(optApp->strokeG),
+                                float_to_byte(optApp->strokeB)
+                            };
+                            vp.strokeOpacity = optApp->strokeOpacity;
+                            vp.appearanceFlags = optApp->flags;
+                            const bool isLight = ((optApp->flags & kAppearanceLight) != 0u);
+                            float minBgY = std::isfinite(optApp->minBackgroundY)
+                                ? std::clamp(optApp->minBackgroundY, 0.0f, 1.0f)
+                                : (isLight ? 0.195f : 0.0f);
+                            float maxBgY = std::isfinite(optApp->maxBackgroundY)
+                                ? std::clamp(optApp->maxBackgroundY, 0.0f, 1.0f)
+                                : (isLight ? 1.0f : 0.165f);
+                            if (minBgY > maxBgY) {
+                                minBgY = isLight ? 0.195f : 0.0f;
+                                maxBgY = isLight ? 1.0f : 0.165f;
+                            }
+                            vp.minBackgroundY = minBgY;
+                            vp.maxBackgroundY = maxBgY;
+                            vp.hasResolvedAppearance = true;
+                        } else {
+                            const bool sysLight = query_system_uses_light_theme();
+                            const float tintAlpha = (isSolid && effMaterial.tintOpacity <= 0.0f)
+                                ? 1.0f : effMaterial.tintOpacity;
+                            vp.tintColor = winrt::Windows::UI::Color{
+                                float_to_byte(tintAlpha),
+                                float_to_byte(effMaterial.tintR),
+                                float_to_byte(effMaterial.tintG),
+                                float_to_byte(effMaterial.tintB)
+                            };
+                            vp.tintOpacity = effMaterial.tintOpacity;
+                            vp.luminosityOpacity = -1.0f;
+                            vp.noiseOpacity = -1.0f;
+                            vp.strokeOpacity = -1.0f;
+                            vp.appearanceFlags = (rootEffectsDisabled ? kAppearanceDisabled : 0u) |
+                                (sysLight ? kAppearanceLight : 0u);
+                            vp.minBackgroundY = sysLight ? 0.195f : 0.0f;
+                            vp.maxBackgroundY = sysLight ? 1.0f : 0.165f;
+                            vp.hasResolvedAppearance = false;
+                        }
+                        if (rootEffectsDisabled) {
+                            vp.appearanceFlags |= kAppearanceDisabled;
+                        }
+                        const bool isOpaqueFlag = ((vp.appearanceFlags & (kAppearanceHighContrast | kAppearanceTransparencyOff | kAppearanceDisabled)) != 0u);
+                        const bool hoverEligible = !useExternalSurface &&
+                            !isOpaqueFlag &&
+                            matKind != MaterialKind::Clear &&
+                            !isSolid &&
+                            !isMica &&
+                            effMaterial.specularIntensity > 0.01f &&
+                            !batterySaverActive;
+
+                        slot.lastSpecular = effMaterial.specularIntensity;
+                        slot.lastAnimEnabled = animEnabled;
+                        slot.hoverEligible = hoverEligible;
+
+                        vp.rimDarkening = effMaterial.rimDarkening;
+                        vp.specularIntensity = effMaterial.specularIntensity;
+                        vp.fresnel = effMaterial.fresnel;
+                        vp.lightDirX = effMaterial.lightDirX;
+                        vp.lightDirY = effMaterial.lightDirY;
                         vp.clipEnabled = (!clipRects.empty() && mode != LayoutMode::Docked);
                         vp.disableShadow = !anyCanBleed;
                         vp.clipRects = std::move(clipRects);
                         vp.animationsEnabled = animEnabled;
                         vp.hoverEligible = hoverEligible;
                         vp.isDocked = (mode == LayoutMode::Docked);
-                        vp.blurDips = cfg.baseMaterial.blur;
+                        vp.blurDips = effMaterial.blur;
 
                         slot.tree.update(vp);
+                        nativeMicaActive = slot.tree.native_mica_active();
                         if (!m_loggedT1Caps.exchange(true, std::memory_order_acq_rel)) {
                             queue_tap_log("T1 capabilities mask=" + std::to_string(slot.tree.capabilities_mask()));
+                        }
+
+                        if (optApp.has_value()) {
+                            RoundlyMonitorAppearancePayload applied = *optApp;
+                            applied.version = kAppearancePayloadVersion;
+                            applied.sizeBytes = sizeof(RoundlyMonitorAppearancePayload);
+                            applied.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+                            applied.analysis.monitorKey = (optApp->analysis.monitorKey != 0u) ? optApp->analysis.monitorKey : monitorKey;
+                            applied.flags |= kAppearanceApplied;
+                            applied.flags &= ~(kAppearanceNativeMica | kAppearanceSurfaceReady);
+                            if (extSurface != nullptr) {
+                                applied.flags |= kAppearanceSurfaceReady;
+                            }
+                            if (isOpaqueFlag || matKind == MaterialKind::Clear || isSolid) {
+                                applied.effectiveTier = static_cast<uint32_t>(RenderTier::T0_Static);
+                            } else if (useExternalSurface) {
+                                applied.effectiveTier = (appReqTier == RenderTier::T3_LiveExact)
+                                    ? static_cast<uint32_t>(RenderTier::T3_LiveExact)
+                                    : static_cast<uint32_t>(RenderTier::T2_BakedExact);
+                                applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::None);
+                            } else {
+                                applied.effectiveTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+                                if (isMica) {
+                                    if (nativeMicaActive) {
+                                        applied.flags |= kAppearanceNativeMica;
+                                        applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::None);
+                                    } else {
+                                        applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::WallpaperBrushUnavailable);
+                                    }
+                                } else if (appReqTier == RenderTier::T2_BakedExact || appReqTier == RenderTier::T3_LiveExact) {
+                                    applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+                                }
+                            }
+                            queue_applied_appearance_if_changed(applied);
                         }
 
                         // Attach compositor-side hover ExpressionAnimation handlers once per TaskbarFrame
@@ -2395,11 +2627,14 @@ private:
 
                 // Log active render tier / external surface / Compact Dock offsets on state transitions
                 {
+                    const RenderTier effectiveShowTier = optApp ? appReqTier : prefTier;
                     const char* tierName = "T1";
-                    if (prefTier == RenderTier::T0_Static) tierName = "T0_Static";
+                    if (rootEffectsDisabled) tierName = "Disabled";
+                    else if (effectiveShowTier == RenderTier::T0_Static) tierName = "T0_Static";
                     else if (useExternalSurface) tierName = "T2_Ext";
-                    else if (prefTier == RenderTier::T2_BakedExact) tierName = "T2->T1";
-                    else if (prefTier == RenderTier::T3_LiveExact) tierName = "T3->T1";
+                    else if (nativeMicaActive) tierName = "T1_Mica";
+                    else if (effectiveShowTier == RenderTier::T2_BakedExact) tierName = "T2->T1";
+                    else if (effectiveShowTier == RenderTier::T3_LiveExact) tierName = "T3->T1";
 
                     const char* reasonName = cdRes.active
                         ? "Active"
@@ -2409,6 +2644,7 @@ private:
                         " tier=" + tierName +
                         " hasExt=" + std::to_string(extSurface ? 1 : 0) +
                         " useExt=" + std::to_string(useExternalSurface ? 1 : 0) +
+                        " mica=" + std::to_string(nativeMicaActive ? 1 : 0) +
                         " cd=" + std::to_string(cdRes.active ? 1 : 0) +
                         " reason=" + reasonName +
                         " appsOff=" + std::to_string(cdRes.appliedAppsOffsetPx) +
@@ -3208,7 +3444,8 @@ private:
                             retrySt.unarrangedRetryCount = 0;
                         }
                     }
-                    if (!cdRes.needStabilizationCheck && (cdRes.transformsWritten || anyLayoutPropWritten)) {
+                    if (mode == LayoutMode::Docked && !cdRes.needStabilizationCheck &&
+                        (cdRes.transformsWritten || anyLayoutPropWritten)) {
                         schedule_layout_refresh(24);
                     }
                 } else {
@@ -3235,16 +3472,8 @@ private:
                 // Emit only once XAML Arrange & implicit transitions have settled after property writes.
                 if (mode != LayoutMode::Docked) {
                     std::string boxSig;
-                    boxSig.reserve(512);
-                    for (const auto& me : bgCalcInput.elements) {
-                        if (me.kind == TaskbarElementKind::ShowDesktop || !me.chrome.valid()) continue;
-                        char sbuf[48]{};
-                        std::snprintf(sbuf, sizeof(sbuf), "c%d:%ld,%ld,%ld,%ld;",
-                            static_cast<int>(me.kind),
-                            std::lround(me.chrome.x), std::lround(me.chrome.y),
-                            std::lround(me.chrome.w), std::lround(me.chrome.h));
-                        boxSig += sbuf;
-                    }
+                    boxSig.reserve(1024);
+                    append_fit_elements_sig(boxSig, bgCalcInput.elements, TaskbarElementKind::ShowDesktop);
                     for (const auto& pipTarget : runningIndicatorTargets) {
                         const auto& fe = pipTarget.fe;
                         if (!is_effectively_visible(fe)) continue;
@@ -3257,26 +3486,18 @@ private:
                         boxSig += sbuf;
                     }
                     FitSettleState& fitSettle = m_fitSettleByMonitor[monitorKey];
-                    const uint32_t modeU32 = static_cast<uint32_t>(mode);
-                    if (fitSettle.configRev != configRev || fitSettle.mode != modeU32) {
-                        fitSettle.configRev = configRev;
-                        fitSettle.mode = modeU32;
-                        fitSettle.lastBoxSig.clear();
-                        fitSettle.retriesRemaining = 6;
+                    FitSettleInput settleIn{};
+                    settleIn.configRev = configRev;
+                    settleIn.mode = static_cast<uint32_t>(mode);
+                    settleIn.shapeCount = layoutFrame.shapeCount;
+                    settleIn.mutatingState = cdRes.transformsWritten || anyLayoutPropWritten || cdRes.needStabilizationCheck;
+                    settleIn.nowTickMs = static_cast<uint64_t>(GetTickCount64());
+                    settleIn.boxSig = std::move(boxSig);
+                    const FitSettleDecision settleDec = evaluate_fitcheck_settle(fitSettle, settleIn);
+                    if (settleDec.needRefresh && !cdRes.needStabilizationCheck) {
+                        schedule_layout_refresh(settleDec.refreshDelayMs);
                     }
-                    bool readyForFitcheck = false;
-                    if (cdRes.transformsWritten || anyLayoutPropWritten || cdRes.needStabilizationCheck) {
-                        fitSettle.lastBoxSig = boxSig;
-                        fitSettle.retriesRemaining = 6;
-                    } else if (boxSig != fitSettle.lastBoxSig && fitSettle.retriesRemaining > 0) {
-                        --fitSettle.retriesRemaining;
-                        fitSettle.lastBoxSig = boxSig;
-                        schedule_layout_refresh(32);
-                    } else {
-                        fitSettle.lastBoxSig = boxSig;
-                        fitSettle.retriesRemaining = 0;
-                        readyForFitcheck = true;
-                    }
+                    const bool readyForFitcheck = settleDec.readyForFitcheck;
                     if (readyForFitcheck) {
                     int viol = 0;
                     int vsmBorderOverride = 0;
@@ -3666,6 +3887,7 @@ private:
             while (!m_stopping.load(std::memory_order_acquire)) {
                 bool sendHb = false;
                 std::vector<RoundlyLayoutFrame> toSendLayouts;
+                std::vector<RoundlyMonitorAppearancePayload> toSendApplied;
                 std::optional<RoundlyRoleHealthPayload> toSendHealth;
                 std::vector<std::string> logChunks;
                 {
@@ -3677,6 +3899,10 @@ private:
                     while (!m_pendingLayoutFrames.empty()) {
                         toSendLayouts.push_back(m_pendingLayoutFrames.front());
                         m_pendingLayoutFrames.pop_front();
+                    }
+                    while (!m_pendingAppliedAppearances.empty()) {
+                        toSendApplied.push_back(m_pendingAppliedAppearances.front());
+                        m_pendingAppliedAppearances.pop_front();
                     }
                     if (m_hasPendingRoleHealth) {
                         toSendHealth = m_pendingRoleHealth;
@@ -3699,7 +3925,7 @@ private:
                     }
                 }
 
-                if (!sendHb && toSendLayouts.empty() && !toSendHealth.has_value() && logChunks.empty()) {
+                if (!sendHb && toSendLayouts.empty() && toSendApplied.empty() && !toSendHealth.has_value() && logChunks.empty()) {
                     DWORD wr = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
                     if (wr == WAIT_OBJECT_0) break;
                     continue;
@@ -3717,6 +3943,9 @@ private:
                 }
                 if (toSendHealth.has_value()) {
                     send_one_daemon_request(pipeName, RoundlyIpcMsgType::RoleHealth, &(*toSendHealth), sizeof(RoundlyRoleHealthPayload));
+                }
+                for (const auto& ap : toSendApplied) {
+                    send_one_daemon_request(pipeName, RoundlyIpcMsgType::SetMonitorAppearance, &ap, sizeof(RoundlyMonitorAppearancePayload));
                 }
                 for (const auto& frame : toSendLayouts) {
                     if (send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(RoundlyLayoutFrame))) {
@@ -3815,17 +4044,82 @@ private:
                     if (payload.size() == sizeof(uint32_t)) {
                         uint32_t idx = 0;
                         std::memcpy(&idx, payload.data(), sizeof(idx));
-                        const bool isLegacyValid = is_legacy_preset(idx);
-                        const bool isEncodedValid = ((idx >> kPresetSchemaShift) != 0u) && decode_preset_code(idx).validThemeId;
-                        if (isLegacyValid || isEncodedValid) {
+                        if (is_valid_apply_preset_code(idx)) {
+                            const uint32_t schema = preset_schema(idx);
+                            const DecodedMaterialCode dm = decode_material_code(idx);
                             {
                                 std::lock_guard<std::mutex> lock(m_configMutex);
-                                m_config = make_preset_config(idx);
+                                LayoutMode targetMode = LayoutMode::Islands;
+                                if (schema >= kPresetSchemaV4) {
+                                    if (m_config.protocolVersion == kProtocolVersion && m_config.enabled != 0u) {
+                                        targetMode = static_cast<LayoutMode>(m_config.baseLayout.mode);
+                                    }
+                                } else {
+                                    targetMode = legacy_preset_default_layout(idx);
+                                }
+                                m_config = make_material_config(dm.materialId, targetMode, dm.variant, dm.compactPref, dm.adaptiveWallpaperColor);
                                 ++m_configRevision;
+                            }
+                            {
+                                std::lock_guard<std::mutex> alock(m_appearanceMutex);
+                                m_appearanceByMonitor.clear();
                             }
                             dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
                             return;
+                        }
+                    }
+                    ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                    break;
+
+                case RoundlyIpcMsgType::SetMonitorAppearance:
+                    if (payload.size() == sizeof(RoundlyMonitorAppearancePayload)) {
+                        RoundlyMonitorAppearancePayload incoming{};
+                        std::memcpy(&incoming, payload.data(), sizeof(incoming));
+
+                        ULONG clientPid = 0;
+                        const bool gotClientPid = (GetNamedPipeClientProcessId(pipe, &clientPid) != FALSE);
+                        DWORD expectedDaemon = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(m_daemonMutex);
+                            expectedDaemon = m_daemonPid;
+                        }
+                        const bool callerAuthorized =
+                            (expectedDaemon == 0) || (gotClientPid && clientPid == expectedDaemon);
+
+                        if (callerAuthorized &&
+                            is_valid_monitor_appearance_payload(incoming) &&
+                            incoming.phase == static_cast<uint32_t>(AppearancePhase::ApplyTap) &&
+                            incoming.daemonEpoch != 0ull &&
+                            incoming.serial != 0ull) {
+                            bool accepted = false;
+                            {
+                                std::lock_guard<std::mutex> alock(m_appearanceMutex);
+                                if (incoming.daemonEpoch > m_maxAppearanceDaemonEpoch) {
+                                    m_maxAppearanceDaemonEpoch = incoming.daemonEpoch;
+                                    m_appearanceWatermarks.clear();
+                                    m_appearanceWatermarks[incoming.analysis.monitorKey] = AppearanceWatermark{
+                                        incoming.daemonEpoch, incoming.serial
+                                    };
+                                    m_appearanceByMonitor[incoming.analysis.monitorKey] = incoming;
+                                    accepted = true;
+                                } else if (incoming.daemonEpoch == m_maxAppearanceDaemonEpoch) {
+                                    auto wit = m_appearanceWatermarks.find(incoming.analysis.monitorKey);
+                                    if (wit == m_appearanceWatermarks.end() ||
+                                        incoming.serial > wit->second.serial) {
+                                        m_appearanceWatermarks[incoming.analysis.monitorKey] = AppearanceWatermark{
+                                            incoming.daemonEpoch, incoming.serial
+                                        };
+                                        m_appearanceByMonitor[incoming.analysis.monitorKey] = incoming;
+                                        accepted = true;
+                                    }
+                                }
+                            }
+                            if (accepted) {
+                                dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
+                                ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                                return;
+                            }
                         }
                     }
                     ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
@@ -3972,6 +4266,16 @@ private:
     std::atomic<bool> m_loggedVisualDump{ false };
     std::atomic<bool> m_loggedT1Caps{ false };
     std::atomic<bool> m_needResyncLiveObjects{ false };
+    std::atomic<bool> m_needRefreshWallpaperBrush{ false };
+
+    struct AppearanceWatermark {
+        uint64_t daemonEpoch = 0;
+        uint64_t serial = 0;
+    };
+    std::mutex m_appearanceMutex;
+    uint64_t m_maxAppearanceDaemonEpoch = 0;
+    std::unordered_map<uint32_t, AppearanceWatermark> m_appearanceWatermarks;
+    std::unordered_map<uint32_t, RoundlyMonitorAppearancePayload> m_appearanceByMonitor;
 
     XamlPropertyRollbackBackend m_xamlBackend;
     PropertyRollbackJournal m_rollback;
@@ -4022,15 +4326,16 @@ private:
     std::mutex m_outboundMutex;
     bool m_sendHeartbeat = false;
     std::deque<RoundlyLayoutFrame> m_pendingLayoutFrames;
-    std::unordered_map<uint32_t, RoundlyLayoutFrame> m_lastSentLayoutsByMonitor;
-    struct FitSettleState {
-        uint32_t configRev = 0;
-        uint32_t mode = 0;
-        std::string lastBoxSig;
-        uint8_t retriesRemaining = 0;
-        uint8_t pipRetryCount = 0;
-        uint8_t unarrangedRetryCount = 0;
+    std::deque<RoundlyMonitorAppearancePayload> m_pendingAppliedAppearances;
+    struct SentAppliedKey {
+        uint64_t daemonEpoch = 0;
+        uint64_t serial = 0;
+        uint32_t tier = 0;
+        uint32_t flags = 0;
+        uint32_t reason = 0;
     };
+    std::unordered_map<uint32_t, SentAppliedKey> m_lastQueuedAppliedByMonitor;
+    std::unordered_map<uint32_t, RoundlyLayoutFrame> m_lastSentLayoutsByMonitor;
     std::unordered_map<uint32_t, FitSettleState> m_fitSettleByMonitor;
     std::unordered_map<uint32_t, std::string> m_lastFitcheckByMonitor;
     std::unordered_map<uint32_t, std::string> m_lastStateLogByMonitor;

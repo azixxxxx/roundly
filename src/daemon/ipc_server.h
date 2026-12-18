@@ -25,6 +25,9 @@ struct DaemonIpcHandlers {
     std::function<bool()> onExitSafeMode;
     std::function<void(const std::string&)> onLogBatch;
     std::function<bool(const RoundlyRoleHealthPayload&)> onRoleHealth;
+    std::function<bool(const RoundlyMonitorAppearancePayload&)> onSetMonitorAppearance;
+    std::function<bool(const RoundlyWallpaperAnalysisChangedPayload&)> onWallpaperAnalysisChanged;
+    std::function<bool(const RoundlyMonitorQueryPayload& query, RoundlyMonitorAppearancePayload& outAppearance, std::string& outError)> onGetMonitorAppearance;
 };
 
 class DaemonIpcServer {

@@ -343,6 +343,60 @@ void DaemonIpcServer::handle_client(HANDLE pipe) {
                 send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
                 break;
             }
+            case RoundlyIpcMsgType::SetMonitorAppearance: {
+                bool ok = false;
+                if (handlers_.onSetMonitorAppearance && reqPayload.size() == sizeof(RoundlyMonitorAppearancePayload)) {
+                    RoundlyMonitorAppearancePayload appearance{};
+                    std::memcpy(&appearance, reqPayload.data(), sizeof(appearance));
+                    if (is_valid_monitor_appearance_payload(appearance)) {
+                        ok = handlers_.onSetMonitorAppearance(appearance);
+                    }
+                }
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                break;
+            }
+            case RoundlyIpcMsgType::WallpaperAnalysisChanged: {
+                bool ok = false;
+                if (handlers_.onWallpaperAnalysisChanged && reqPayload.size() == sizeof(RoundlyWallpaperAnalysisChangedPayload)) {
+                    RoundlyWallpaperAnalysisChangedPayload changed{};
+                    std::memcpy(&changed, reqPayload.data(), sizeof(changed));
+                    if (changed.version == kAppearancePayloadVersion &&
+                        changed.sizeBytes == sizeof(RoundlyWallpaperAnalysisChangedPayload)) {
+                        ok = handlers_.onWallpaperAnalysisChanged(changed);
+                    }
+                }
+                send_msg_ov(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
+                break;
+            }
+            case RoundlyIpcMsgType::GetMonitorAppearance: {
+                RoundlyMonitorAppearancePayload resp{};
+                std::string errCode = "INVALID_REQUEST";
+                bool ok = false;
+                if (handlers_.onGetMonitorAppearance && reqPayload.size() == sizeof(RoundlyMonitorQueryPayload)) {
+                    RoundlyMonitorQueryPayload query{};
+                    std::memcpy(&query, reqPayload.data(), sizeof(query));
+                    if (query.version == kAppearancePayloadVersion &&
+                        query.sizeBytes == sizeof(RoundlyMonitorQueryPayload)) {
+                        errCode.clear();
+                        ok = handlers_.onGetMonitorAppearance(query, resp, errCode);
+                        if (!ok && errCode.empty()) {
+                            errCode = "MONITOR_NOT_FOUND";
+                        }
+                    }
+                }
+                if (ok) {
+                    send_msg_ov(pipe, RoundlyIpcMsgType::Ack, &resp, sizeof(resp), stopEvent_, ioEvent);
+                } else {
+                    send_msg_ov(
+                        pipe,
+                        RoundlyIpcMsgType::Error,
+                        errCode.empty() ? nullptr : errCode.data(),
+                        static_cast<uint32_t>(errCode.size()),
+                        stopEvent_,
+                        ioEvent);
+                }
+                break;
+            }
             default: {
                 send_msg_ov(pipe, RoundlyIpcMsgType::Error, nullptr, 0, stopEvent_, ioEvent);
                 break;

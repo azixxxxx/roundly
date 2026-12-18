@@ -208,6 +208,7 @@ if ($RunTests) {
         Write-Host "=== Running Roundly Tests ($Arch) ==="
         $renderExePath = Join-Path $buildDir 'tests\render_tests\roundly_render_tests.exe'
         $testEntries = @(
+            @{ Path = (Join-Path $buildDir 'tests\contracts_tests\roundly_contracts_tests.exe'); Args = @() },
             @{ Path = $renderExePath; Args = $(if ($AllowWarp) { @('--allow-warp') } else { @() }) },
             @{ Path = (Join-Path $buildDir 'tests\tap_tests\roundly_tap_tests.exe'); Args = @() },
             @{ Path = (Join-Path $buildDir 'tests\daemon_tests\roundly_daemon_tests.exe'); Args = @() },

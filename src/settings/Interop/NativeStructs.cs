@@ -11,12 +11,84 @@ public static class RoundlyProtocol
     public const uint MaxStates = 8;
     public const int DynamicStateCount = 7;
     public const uint MaxProfileSelectorRules = 32;
+    public const uint AppearancePayloadVersion = 1;
 
     public const uint IpcMagic = 0x524E4459u; // "RNDY"
     public const uint MaxIpcPayloadBytes = 1024u * 1024u;
 
     public const string DaemonPipeName = "RoundlyDaemonIpc";
     public const string DaemonPipeFullPath = @"\\.\pipe\RoundlyDaemonIpc";
+}
+
+public enum WallpaperColorSource : uint
+{
+    Unavailable = 0,
+    StaticWallpaper = 1,
+    SolidDesktop = 2,
+    StaticWallpaperFallback = 3,
+    SystemAccent = 4,
+    NeutralFallback = 5
+}
+
+public enum AppearancePhase : uint
+{
+    PrepareRender = 0,
+    ApplyTap = 1,
+    Applied = 2
+}
+
+public enum AppearanceFallbackReason : uint
+{
+    None = 0,
+    LiveWallpaper = 1,
+    BatterySaver = 2,
+    SoftwareAdapter = 3,
+    GpuBudget = 4,
+    NoStaticImage = 5,
+    WallpaperBrushUnavailable = 6,
+    HostBackdropUnavailable = 7,
+    TransparencyDisabled = 8,
+    HighContrast = 9,
+    SurfaceUnavailable = 10,
+    LegacyComponent = 11,
+    DeviceLost = 12,
+    AnalysisUnavailable = 13
+}
+
+public static class WallpaperAnalysisFlags
+{
+    public const uint Valid = 1u << 0;
+    public const uint HasHue = 1u << 1;
+    public const uint Live = 1u << 2;
+    public const uint Solid = 1u << 3;
+    public const uint HasStrip = 1u << 4;
+    public const uint HasMica = 1u << 5;
+    public const uint Software = 1u << 6;
+    public const uint HasLuma = 1u << 7;
+}
+
+public static class AppearanceFlags
+{
+    public const uint Adaptive = 1u << 0;
+    public const uint Light = 1u << 1;
+    public const uint HighContrast = 1u << 2;
+    public const uint TransparencyOff = 1u << 3;
+    public const uint Saver = 1u << 4;
+    public const uint TintApplied = 1u << 5;
+    public const uint NativeMica = 1u << 6;
+    public const uint SurfaceReady = 1u << 7;
+    public const uint Applied = 1u << 8;
+    public const uint Custom = 1u << 9;
+    public const uint Disabled = 1u << 10;
+}
+
+public static class WallpaperChangeFlags
+{
+    public const uint ImageChanged = 1u << 0;
+    public const uint LayoutChanged = 1u << 1;
+    public const uint LiveChanged = 1u << 2;
+    public const uint DeviceChanged = 1u << 3;
+    public const uint MonitorRemoved = 1u << 4;
 }
 
 public enum MaterialKind : uint
@@ -104,6 +176,10 @@ public enum RoundlyIpcMsgType : uint
     SetSelectorProfile = 14,
     RoleHealth = 15,
     WallpaperChanged = 16,
+    GetWallpaperAnalysis = 17,
+    SetMonitorAppearance = 18,
+    WallpaperAnalysisChanged = 19,
+    GetMonitorAppearance = 20,
     Ack = 100,
     Error = 101
 }
@@ -461,6 +537,75 @@ public struct RoundlySurfaceRequestPayload
     public uint HeightPx;
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyMonitorQueryPayload
+{
+    public uint Version;
+    public uint SizeBytes;
+    public uint MonitorKey;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyWallpaperAnalysisPayload
+{
+    public uint Version;
+    public uint SizeBytes;
+    public uint MonitorKey;
+    public uint Flags;
+    public ulong WorkerEpoch;
+    public ulong Generation;
+    public uint ColorSource;
+    public uint Edge;
+    public float DominantL;
+    public float DominantA;
+    public float DominantB;
+    public float Confidence;
+    public float StripLumaP10;
+    public float StripLumaP50;
+    public float StripLumaP90;
+    public float StartupGpuMs;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyMonitorAppearancePayload
+{
+    public uint Version;
+    public uint SizeBytes;
+    public ulong DaemonEpoch;
+    public ulong Serial;
+    public uint ConfigRevision;
+    public uint ActiveState;
+    public uint EffectiveTier;
+    public uint Flags;
+    public uint FallbackReason;
+    public uint Phase;
+    public RoundlyWallpaperAnalysisPayload Analysis;
+    public GlassMaterialParams Material;
+    public float TintR;
+    public float TintG;
+    public float TintB;
+    public float TintOpacity;
+    public float LuminosityOpacity;
+    public float NoiseOpacity;
+    public float StrokeR;
+    public float StrokeG;
+    public float StrokeB;
+    public float StrokeOpacity;
+    public float MinBackgroundY;
+    public float MaxBackgroundY;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct RoundlyWallpaperAnalysisChangedPayload
+{
+    public uint Version;
+    public uint SizeBytes;
+    public uint MonitorKey;
+    public uint ChangeFlags;
+    public ulong WorkerEpoch;
+    public ulong Generation;
+}
+
 public sealed record StructSizeCheckItem(string Name, int ExpectedBytes, int MarshalSize, int UnsafeSize)
 {
     public bool Passed => MarshalSize == ExpectedBytes && UnsafeSize == ExpectedBytes;
@@ -491,7 +636,7 @@ public static class NativeStructs
 {
     public static unsafe StructVerificationReport VerifyStructSizes(bool throwOnMismatch = true)
     {
-        var items = new List<StructSizeCheckItem>(15)
+        var items = new List<StructSizeCheckItem>(19)
         {
             Check<GlassMaterialParams>(nameof(GlassMaterialParams), 76, sizeof(GlassMaterialParams)),
             Check<ElementStyleParams>(nameof(ElementStyleParams), 24, sizeof(ElementStyleParams)),
@@ -508,6 +653,10 @@ public static class NativeStructs
             Check<RoundlySelectorProfile>(nameof(RoundlySelectorProfile), 11644, sizeof(RoundlySelectorProfile)),
             Check<RoundlyRoleHealthPayload>(nameof(RoundlyRoleHealthPayload), 56, sizeof(RoundlyRoleHealthPayload)),
             Check<RoundlySurfaceRequestPayload>(nameof(RoundlySurfaceRequestPayload), 16, sizeof(RoundlySurfaceRequestPayload)),
+            Check<RoundlyMonitorQueryPayload>(nameof(RoundlyMonitorQueryPayload), 12, sizeof(RoundlyMonitorQueryPayload)),
+            Check<RoundlyWallpaperAnalysisPayload>(nameof(RoundlyWallpaperAnalysisPayload), 72, sizeof(RoundlyWallpaperAnalysisPayload)),
+            Check<RoundlyMonitorAppearancePayload>(nameof(RoundlyMonitorAppearancePayload), 244, sizeof(RoundlyMonitorAppearancePayload)),
+            Check<RoundlyWallpaperAnalysisChangedPayload>(nameof(RoundlyWallpaperAnalysisChangedPayload), 32, sizeof(RoundlyWallpaperAnalysisChangedPayload)),
         };
 
         bool allPassed = true;

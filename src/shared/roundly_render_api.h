@@ -1,5 +1,6 @@
 #pragma once
 
+#include "roundly_ipc.h"
 #include "roundly_types.h"
 #include <Windows.h>
 #include <cstdint>
@@ -34,5 +35,10 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyWallpaper_ComputeCropRect(
     float* outV0,
     float* outU1,
     float* outV1);
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetMonitor(RoundlyPreviewHandle h, uint32_t monitorKey);
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetDpi(RoundlyPreviewHandle h, uint32_t dpi);
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetAppearance(RoundlyPreviewHandle h, const roundly::RoundlyMonitorAppearancePayload* appearance);
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_ReloadBackdrop(RoundlyPreviewHandle h);
 
 } // extern "C"

@@ -1,11 +1,15 @@
 #include "state_engine.h"
+#include "roundly_appearance.h"
 #include "roundly_live_wallpaper.h"
+#include "roundly_preset_codec.h"
+#include "roundly_presets.h"
 
 #include <dwmapi.h>
 #include <powrprof.h>
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cwctype>
 #include <string>
@@ -147,6 +151,29 @@ bool query_initial_battery_saver() noexcept {
     return false;
 }
 
+bool query_high_contrast() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)) {
+        return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    return false;
+}
+
+bool read_reg_dword(HKEY key, const wchar_t* valueName, DWORD& outVal) noexcept {
+    if (!key || !valueName) return false;
+    DWORD type = 0;
+    DWORD val = 0;
+    DWORD sz = sizeof(val);
+    if (RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
+        type == REG_DWORD &&
+        sz == sizeof(DWORD)) {
+        outVal = val;
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 DynamicStateId resolve_dynamic_state(const StateSignals& signals) noexcept {
@@ -196,16 +223,58 @@ bool detect_live_wallpaper() noexcept {
     return roundly::detect_live_wallpaper_host();
 }
 
+ShellThemeSignals query_personalize_key_signals(HKEY personalizeKey) noexcept {
+    ShellThemeSignals out{};
+    out.highContrast = query_high_contrast();
+    if (!personalizeKey) {
+        return out;
+    }
+
+    // Intentionally read SystemUsesLightTheme (shell/taskbar), NEVER AppsUseLightTheme.
+    DWORD systemLight = 0;
+    if (read_reg_dword(personalizeKey, L"SystemUsesLightTheme", systemLight)) {
+        out.systemUsesLightTheme = (systemLight != 0);
+    }
+
+    DWORD enableTransparency = 1;
+    if (read_reg_dword(personalizeKey, L"EnableTransparency", enableTransparency)) {
+        out.transparencyEnabled = (enableTransparency != 0);
+    }
+    return out;
+}
+
+ShellThemeSignals query_shell_theme_signals() noexcept {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            0,
+            KEY_READ,
+            &hKey) == ERROR_SUCCESS) {
+        ShellThemeSignals out = query_personalize_key_signals(hKey);
+        RegCloseKey(hKey);
+        return out;
+    }
+    ShellThemeSignals fallback{};
+    fallback.highContrast = query_high_contrast();
+    return fallback;
+}
+
 namespace {
 
 StateSignals collect_signals_impl(
     bool batterySaverActive,
-    bool refreshLiveWallpaper,
-    bool cachedLiveWallpaper) noexcept {
+    bool refreshEnvironment,
+    bool cachedLiveWallpaper,
+    const ShellThemeSignals& cachedTheme) noexcept {
     StateSignals s{};
     s.batterySaver = batterySaverActive;
     s.taskbarEdge = query_taskbar_edge();
-    s.liveWallpaperDetected = refreshLiveWallpaper ? detect_live_wallpaper() : cachedLiveWallpaper;
+    s.liveWallpaperDetected = refreshEnvironment ? detect_live_wallpaper() : cachedLiveWallpaper;
+    const ShellThemeSignals theme = refreshEnvironment ? query_shell_theme_signals() : cachedTheme;
+    s.systemUsesLightTheme = theme.systemUsesLightTheme;
+    s.transparencyEnabled = theme.transparencyEnabled;
+    s.highContrast = theme.highContrast;
 
     // Check foreground window for Start / Search / Fullscreen
     HWND fg = GetForegroundWindow();
@@ -244,7 +313,7 @@ StateSignals collect_signals_impl(
 } // namespace
 
 StateSignals collect_current_state_signals(bool batterySaverActive) noexcept {
-    return collect_signals_impl(batterySaverActive, true, false);
+    return collect_signals_impl(batterySaverActive, true, false, ShellThemeSignals{});
 }
 
 EventDrivenStateMonitor* EventDrivenStateMonitor::activeInstance_ = nullptr;
@@ -275,6 +344,7 @@ bool EventDrivenStateMonitor::start(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         batterySaver_ = query_initial_battery_saver();
+        cachedTheme_ = query_shell_theme_signals();
     }
 
     activeInstance_ = this;
@@ -385,6 +455,10 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
                 return true;
             }
         } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                batterySaver_ = query_initial_battery_saver();
+            }
             evaluate_and_notify(true, true);
             if (onWallpaperChanged_) {
                 onWallpaperChanged_();
@@ -410,6 +484,17 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
             }
         }
         return false; // Allow other handlers (e.g. main WndProc) to see it too
+    }
+
+    if (msg == WM_THEMECHANGED
+#ifdef WM_DWMCOLORIZATIONCOLORCHANGED
+        || msg == WM_DWMCOLORIZATIONCOLORCHANGED
+#else
+        || msg == 0x0320u
+#endif
+    ) {
+        evaluate_and_notify(false, true);
+        return false;
     }
 
     return false;
@@ -446,23 +531,28 @@ void EventDrivenStateMonitor::on_win_event(DWORD /*event*/, HWND /*hwnd*/, LONG 
     evaluate_and_notify(false, false);
 }
 
-void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refreshLiveWallpaper) {
+void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refreshEnvironment) {
     bool batterySaver = false;
     bool cachedLive = false;
+    ShellThemeSignals cachedTheme{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         batterySaver = batterySaver_;
         cachedLive = cachedLiveWallpaper_;
+        cachedTheme = cachedTheme_;
     }
 
-    StateSignals nextSignals = collect_signals_impl(batterySaver, refreshLiveWallpaper, cachedLive);
+    StateSignals nextSignals = collect_signals_impl(batterySaver, refreshEnvironment, cachedLive, cachedTheme);
     DynamicStateId nextState = resolve_dynamic_state(nextSignals);
 
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (refreshLiveWallpaper) {
+        if (refreshEnvironment) {
             cachedLiveWallpaper_ = nextSignals.liveWallpaperDetected;
+            cachedTheme_.systemUsesLightTheme = nextSignals.systemUsesLightTheme;
+            cachedTheme_.transparencyEnabled = nextSignals.transparencyEnabled;
+            cachedTheme_.highContrast = nextSignals.highContrast;
         }
         if (!initialized_ || forceNotify || nextSignals != lastSignals_ || nextState != lastState_) {
             lastSignals_ = nextSignals;
@@ -475,6 +565,650 @@ void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refresh
     if (changed && onStateChanged_) {
         onStateChanged_(nextSignals, nextState);
     }
+}
+
+namespace {
+
+bool material_tint_differs(const GlassMaterialParams& a, const GlassMaterialParams& b) noexcept {
+    constexpr float kEps = 0.002f;
+    return std::fabs(a.tintR - b.tintR) > kEps ||
+           std::fabs(a.tintG - b.tintG) > kEps ||
+           std::fabs(a.tintB - b.tintB) > kEps ||
+           std::fabs(a.tintOpacity - b.tintOpacity) > kEps;
+}
+
+struct TierRoutingOutcome {
+    RenderTier effectiveTier = RenderTier::T0_Static;
+    AppearanceFallbackReason fallbackReason = AppearanceFallbackReason::None;
+    bool needsRenderPrep = false;
+    bool tryNativeMica = false;
+};
+
+TierRoutingOutcome route_material_tier(
+    const GlassMaterialParams& material,
+    const RoundlyWallpaperAnalysisPayload& analysis,
+    const StateSignals& signals,
+    bool effectiveEffectsEnabled,
+    bool liveWallpaper,
+    bool sessionMicaBrushUnavailable) noexcept {
+    TierRoutingOutcome out{};
+    if (!effectiveEffectsEnabled) {
+        out.effectiveTier = RenderTier::T0_Static;
+        out.fallbackReason = AppearanceFallbackReason::None;
+        return out;
+    }
+    if (signals.highContrast) {
+        out.effectiveTier = RenderTier::T0_Static;
+        out.fallbackReason = AppearanceFallbackReason::HighContrast;
+        return out;
+    }
+    if (!signals.transparencyEnabled) {
+        out.effectiveTier = RenderTier::T0_Static;
+        out.fallbackReason = AppearanceFallbackReason::TransparencyDisabled;
+        return out;
+    }
+
+    const MaterialKind kind = static_cast<MaterialKind>(material.material);
+    const RenderTier prefTier = static_cast<RenderTier>(material.preferredTier);
+    const bool hasStaticMicaTex = ((analysis.flags & kAnalysisHasMica) != 0u) ||
+                                  ((analysis.flags & kAnalysisValid) != 0u);
+
+    switch (kind) {
+        case MaterialKind::Clear:
+        case MaterialKind::Solid:
+            out.effectiveTier = RenderTier::T0_Static;
+            out.fallbackReason = AppearanceFallbackReason::None;
+            return out;
+
+        case MaterialKind::LiquidGlassIos26:
+        case MaterialKind::LiquidGlassIos27:
+            if (prefTier == RenderTier::T0_Static) {
+                out.effectiveTier = RenderTier::T0_Static;
+                return out;
+            }
+            if (prefTier == RenderTier::T1_CompositionLive) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                return out;
+            }
+            if (liveWallpaper) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                return out;
+            }
+            if (signals.batterySaver) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::BatterySaver;
+                return out;
+            }
+            out.effectiveTier = (prefTier == RenderTier::T3_LiveExact)
+                ? RenderTier::T3_LiveExact
+                : RenderTier::T2_BakedExact;
+            out.needsRenderPrep = true;
+            return out;
+
+        case MaterialKind::MicaEmulated:
+        case MaterialKind::MicaAltEmulated:
+            if (prefTier == RenderTier::T0_Static) {
+                out.effectiveTier = RenderTier::T0_Static;
+                return out;
+            }
+            if (prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact) {
+                if (signals.batterySaver) {
+                    out.effectiveTier = RenderTier::T1_CompositionLive;
+                    out.fallbackReason = AppearanceFallbackReason::BatterySaver;
+                    return out;
+                }
+                if (liveWallpaper) {
+                    out.effectiveTier = RenderTier::T1_CompositionLive;
+                    out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                    return out;
+                }
+                if (!hasStaticMicaTex) {
+                    out.effectiveTier = RenderTier::T1_CompositionLive;
+                    out.fallbackReason = AppearanceFallbackReason::NoStaticImage;
+                    return out;
+                }
+                out.effectiveTier = RenderTier::T2_BakedExact;
+                out.needsRenderPrep = true;
+                return out;
+            }
+            if (sessionMicaBrushUnavailable) {
+                if (!signals.batterySaver && !liveWallpaper && hasStaticMicaTex) {
+                    out.effectiveTier = RenderTier::T2_BakedExact;
+                    out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
+                    out.needsRenderPrep = true;
+                    return out;
+                }
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
+                return out;
+            }
+            out.effectiveTier = RenderTier::T1_CompositionLive;
+            out.tryNativeMica = true;
+            return out;
+
+        case MaterialKind::Acrylic:
+        case MaterialKind::WindowsBlur:
+        case MaterialKind::Aero7:
+        default:
+            if (prefTier == RenderTier::T0_Static) {
+                out.effectiveTier = RenderTier::T0_Static;
+                return out;
+            }
+            if (prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact) {
+                if (signals.batterySaver) {
+                    out.effectiveTier = RenderTier::T1_CompositionLive;
+                    out.fallbackReason = AppearanceFallbackReason::BatterySaver;
+                    return out;
+                }
+                if (liveWallpaper) {
+                    out.effectiveTier = RenderTier::T1_CompositionLive;
+                    out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                    return out;
+                }
+                out.effectiveTier = RenderTier::T2_BakedExact;
+                out.needsRenderPrep = true;
+                return out;
+            }
+            out.effectiveTier = RenderTier::T1_CompositionLive;
+            return out;
+    }
+}
+
+} // namespace
+
+uint32_t query_primary_monitor_key() noexcept {
+    HMONITOR hPrimary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if (!hPrimary) {
+        return 0;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hPrimary, &mi)) {
+        return 0;
+    }
+    return roundly::compute_monitor_rect_key(mi.rcMonitor);
+}
+
+MonitorAppearanceCoordinator::MonitorAppearanceCoordinator(uint64_t daemonEpoch) noexcept
+    : daemonEpoch_(daemonEpoch != 0 ? daemonEpoch : 1) {}
+
+void MonitorAppearanceCoordinator::set_daemon_epoch(uint64_t epoch) noexcept {
+    daemonEpoch_ = (epoch != 0) ? epoch : 1;
+}
+
+void MonitorAppearanceCoordinator::reset_all(bool clearSessionMicaFallback) noexcept {
+    entries_.clear();
+    primaryMonitorKey_ = 0;
+    if (clearSessionMicaFallback) {
+        sessionMicaBrushUnavailable_ = false;
+    }
+}
+
+void MonitorAppearanceCoordinator::on_explorer_session_changed() noexcept {
+    sessionMicaBrushUnavailable_ = false;
+    for (auto& [key, entry] : entries_) {
+        entry.surfaceTransferred = false;
+        entry.surfaceRetryUsedForRevision = false;
+        entry.lastSurfaceRetryRevision = 0;
+        if (entry.hasRequestedAppearance) {
+            entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
+        }
+    }
+}
+
+void MonitorAppearanceCoordinator::on_theme_or_transparency_changed(
+    const StateSignals& prevSignals,
+    const StateSignals& nextSignals) noexcept {
+    if (prevSignals.transparencyEnabled != nextSignals.transparencyEnabled ||
+        prevSignals.highContrast != nextSignals.highContrast) {
+        sessionMicaBrushUnavailable_ = false;
+    }
+}
+
+bool MonitorAppearanceCoordinator::note_layout_frame(
+    uint32_t monitorKey,
+    uint32_t widthPx,
+    uint32_t heightPx) noexcept {
+    if (monitorKey == 0) {
+        return false;
+    }
+    auto& entry = entries_[monitorKey];
+    entry.monitorKey = monitorKey;
+    const bool sizeChanged = entry.hasLayoutSize &&
+                             (entry.widthPx != widthPx || entry.heightPx != heightPx);
+    entry.widthPx = widthPx;
+    entry.heightPx = heightPx;
+    entry.hasLayoutSize = true;
+    if (sizeChanged && entry.surfaceTransferred) {
+        entry.surfaceTransferred = false;
+        if (entry.hasRequestedAppearance) {
+            entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
+        }
+        return true;
+    }
+    return false;
+}
+
+void MonitorAppearanceCoordinator::mark_surface_transferred(uint32_t monitorKey, bool transferred) noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end()) {
+        return;
+    }
+    it->second.surfaceTransferred = transferred;
+    if (it->second.hasRequestedAppearance) {
+        if (transferred) {
+            it->second.requestedAppearance.flags |= kAppearanceSurfaceReady;
+        } else {
+            it->second.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
+        }
+    }
+}
+
+void MonitorAppearanceCoordinator::remove_monitor(uint32_t monitorKey) noexcept {
+    if (monitorKey == 0) {
+        return;
+    }
+    entries_.erase(monitorKey);
+    if (primaryMonitorKey_ == monitorKey) {
+        primaryMonitorKey_ = 0;
+    }
+}
+
+bool MonitorAppearanceCoordinator::record_wallpaper_analysis(
+    const RoundlyWallpaperAnalysisPayload& payload,
+    bool requestedAsPrimary) noexcept {
+    if (!roundly::is_valid_wallpaper_analysis_payload(payload) || payload.monitorKey == 0) {
+        return false;
+    }
+    auto& entry = entries_[payload.monitorKey];
+    bool epochChanged = false;
+    if (entry.hasAnalysis) {
+        if (payload.workerEpoch < entry.analysis.workerEpoch) {
+            return false;
+        }
+        if (payload.workerEpoch > entry.analysis.workerEpoch) {
+            epochChanged = true;
+        } else if (payload.generation < entry.analysis.generation) {
+            return false;
+        }
+    }
+    entry.monitorKey = payload.monitorKey;
+    entry.analysis = payload;
+    entry.hasAnalysis = true;
+    if (epochChanged || payload.generation >= entry.expectedMinGeneration) {
+        entry.analysisDirty = false;
+        entry.expectedMinGeneration = 0;
+    }
+    if (requestedAsPrimary) {
+        primaryMonitorKey_ = payload.monitorKey;
+    }
+    return true;
+}
+
+void MonitorAppearanceCoordinator::mark_analysis_dirty(
+    uint32_t monitorKey,
+    uint64_t minGeneration) noexcept {
+    if (monitorKey == 0) {
+        for (auto& [key, entry] : entries_) {
+            entry.analysisDirty = true;
+            if (minGeneration > entry.expectedMinGeneration) {
+                entry.expectedMinGeneration = minGeneration;
+            }
+        }
+        return;
+    }
+    auto& entry = entries_[monitorKey];
+    entry.monitorKey = monitorKey;
+    entry.analysisDirty = true;
+    if (minGeneration > entry.expectedMinGeneration) {
+        entry.expectedMinGeneration = minGeneration;
+    }
+}
+
+bool MonitorAppearanceCoordinator::needs_analysis_sync(uint32_t monitorKey) const noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return true;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end() || !it->second.hasAnalysis) {
+        return true;
+    }
+    return it->second.analysisDirty;
+}
+
+bool MonitorAppearanceCoordinator::has_analysis(uint32_t monitorKey) const noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return false;
+    }
+    auto it = entries_.find(targetKey);
+    return it != entries_.end() && it->second.hasAnalysis;
+}
+
+std::vector<uint32_t> MonitorAppearanceCoordinator::analyzed_monitor_keys() const {
+    std::vector<uint32_t> keys;
+    keys.reserve(entries_.size());
+    for (const auto& [key, entry] : entries_) {
+        if (entry.hasAnalysis) {
+            keys.push_back(key);
+        }
+    }
+    return keys;
+}
+
+MonitorRoutingDecision MonitorAppearanceCoordinator::evaluate_monitor(
+    uint32_t monitorKey,
+    const RoundlyConfigSnapshot& cfg,
+    const StateSignals& signals,
+    bool globalEnabled) noexcept {
+    MonitorRoutingDecision decision{};
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return decision;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end() || !it->second.hasAnalysis) {
+        return decision;
+    }
+
+    MonitorAppearanceEntry& entry = it->second;
+    const EffectiveConfig eff = resolve_effective_config(cfg, signals);
+    const bool effectiveEffectsEnabled = eff.enabled && globalEnabled;
+    const bool liveWallpaper = signals.liveWallpaperDetected || ((entry.analysis.flags & kAnalysisLive) != 0u);
+
+    const TierRoutingOutcome tierOutcome = route_material_tier(
+        eff.material,
+        entry.analysis,
+        signals,
+        effectiveEffectsEnabled,
+        liveWallpaper,
+        sessionMicaBrushUnavailable_);
+
+    const roundly::DecodedMaterialCode codeDec = roundly::decode_material_code(cfg.activePresetIndex);
+    const MaterialKind effKind = static_cast<MaterialKind>(eff.material.material);
+    const MaterialId effMatId = roundly::material_id_from_kind(effKind);
+    const uint32_t refVariant = (effMatId == codeDec.materialId)
+        ? codeDec.variant
+        : roundly::kVariantDefault;
+    const GlassMaterialParams factoryRef = roundly::make_material(effMatId, refVariant);
+    const bool customOverride =
+        (codeDec.variant == roundly::kVariantCustom) ||
+        (effKind != MaterialKind::Clear && material_tint_differs(eff.material, factoryRef));
+
+    roundly::AppearanceContext ctx{};
+    ctx.systemLight = signals.systemUsesLightTheme;
+    ctx.adaptiveWallpaperColor = codeDec.adaptiveWallpaperColor;
+    ctx.highContrast = signals.highContrast;
+    ctx.transparencyEnabled = signals.transparencyEnabled;
+    ctx.batterySaver = signals.batterySaver;
+    ctx.liveWallpaper = liveWallpaper;
+    ctx.configRevision = cfg.revision;
+    ctx.activeState = static_cast<uint32_t>(eff.state);
+    ctx.effectiveTier = static_cast<uint32_t>(tierOutcome.effectiveTier);
+    ctx.fallbackReason = static_cast<uint32_t>(tierOutcome.fallbackReason);
+    ctx.customOverride = customOverride;
+    ctx.effectsDisabled = !effectiveEffectsEnabled;
+    ctx.nativeMica = tierOutcome.tryNativeMica;
+    ctx.surfaceReady = entry.surfaceTransferred;
+
+    const roundly::WallpaperAnalysis analysisView = roundly::analysis_from_payload(entry.analysis);
+    const roundly::ResolvedMaterialAppearance resolved =
+        roundly::resolve_material_appearance(eff.material, analysisView, ctx);
+
+    RoundlyMonitorAppearancePayload payload{};
+    payload.version = roundly::kAppearancePayloadVersion;
+    payload.sizeBytes = sizeof(RoundlyMonitorAppearancePayload);
+    payload.daemonEpoch = daemonEpoch_;
+    payload.serial = ++nextSerial_;
+    payload.configRevision = cfg.revision;
+    payload.activeState = static_cast<uint32_t>(eff.state);
+    payload.effectiveTier = static_cast<uint32_t>(tierOutcome.effectiveTier);
+    payload.flags = resolved.flags;
+    payload.fallbackReason = static_cast<uint32_t>(tierOutcome.fallbackReason);
+    payload.phase = static_cast<uint32_t>(
+        tierOutcome.needsRenderPrep ? AppearancePhase::PrepareRender : AppearancePhase::ApplyTap);
+    payload.analysis = entry.analysis;
+    payload.material = eff.material;
+    payload.tintR = resolved.tint.r;
+    payload.tintG = resolved.tint.g;
+    payload.tintB = resolved.tint.b;
+    payload.tintOpacity = resolved.tintOpacity;
+    payload.luminosityOpacity = resolved.luminosityOpacity;
+    payload.noiseOpacity = resolved.noiseOpacity;
+    payload.strokeR = resolved.stroke.r;
+    payload.strokeG = resolved.stroke.g;
+    payload.strokeB = resolved.stroke.b;
+    payload.strokeOpacity = resolved.strokeOpacity;
+    payload.minBackgroundY = resolved.minBackgroundY;
+    payload.maxBackgroundY = resolved.maxBackgroundY;
+
+    entry.requestedAppearance = payload;
+    entry.hasRequestedAppearance = true;
+
+    decision.valid = true;
+    decision.needsRenderPrep = tierOutcome.needsRenderPrep;
+    decision.needSurfaceTransfer = tierOutcome.needsRenderPrep && !entry.surfaceTransferred;
+    decision.monitorKey = entry.monitorKey;
+    decision.widthPx = entry.widthPx;
+    decision.heightPx = entry.heightPx;
+    decision.payload = payload;
+    return decision;
+}
+
+AppliedAppearanceAction MonitorAppearanceCoordinator::on_tap_applied(
+    const RoundlyMonitorAppearancePayload& applied) noexcept {
+    AppliedAppearanceAction action{};
+    if (!roundly::is_valid_monitor_appearance_payload(applied)) {
+        return action;
+    }
+    if (applied.phase != static_cast<uint32_t>(AppearancePhase::Applied)) {
+        return action;
+    }
+    if (applied.daemonEpoch != daemonEpoch_) {
+        return action;
+    }
+
+    auto it = entries_.find(applied.analysis.monitorKey);
+    if (it == entries_.end()) {
+        return action;
+    }
+
+    MonitorAppearanceEntry& entry = it->second;
+    if (entry.hasAppliedAppearance && applied.serial < entry.appliedAppearance.serial) {
+        return action;
+    }
+
+    entry.appliedAppearance = applied;
+    entry.hasAppliedAppearance = true;
+    action.accepted = true;
+    action.monitorKey = entry.monitorKey;
+
+    const bool matchesLatestRequest =
+        entry.hasRequestedAppearance && (applied.serial >= entry.requestedAppearance.serial);
+    const MaterialKind kind = static_cast<MaterialKind>(applied.material.material);
+    const bool isMicaFamily =
+        (kind == MaterialKind::MicaEmulated || kind == MaterialKind::MicaAltEmulated);
+
+    if (matchesLatestRequest &&
+        isMicaFamily &&
+        applied.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::WallpaperBrushUnavailable) &&
+        !sessionMicaBrushUnavailable_) {
+        sessionMicaBrushUnavailable_ = true;
+        action.rerouteMonitorToT2 = true;
+    }
+
+    const bool requestedT2 =
+        entry.hasRequestedAppearance &&
+        (entry.requestedAppearance.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact) ||
+         entry.requestedAppearance.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+    if (matchesLatestRequest &&
+        requestedT2 &&
+        applied.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable)) {
+        entry.surfaceTransferred = false;
+        if (entry.hasRequestedAppearance) {
+            entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
+        }
+        if (!entry.surfaceRetryUsedForRevision || entry.lastSurfaceRetryRevision != applied.configRevision) {
+            entry.lastSurfaceRetryRevision = applied.configRevision;
+            entry.surfaceRetryUsedForRevision = true;
+            action.retrySurfaceTransfer = true;
+        }
+    }
+    return action;
+}
+
+bool MonitorAppearanceCoordinator::query_monitor_appearance(
+    uint32_t requestedMonitorKey,
+    uint32_t osPrimaryMonitorKey,
+    RoundlyMonitorAppearancePayload& outAppearance,
+    std::string& outError) const {
+    outError.clear();
+    if (entries_.empty()) {
+        outError = "MONITOR_NOT_FOUND";
+        return false;
+    }
+
+    const MonitorAppearanceEntry* target = nullptr;
+    if (requestedMonitorKey == 0) {
+        if (primaryMonitorKey_ != 0) {
+            if (auto it = entries_.find(primaryMonitorKey_); it != entries_.end()) {
+                target = &it->second;
+            }
+        }
+        if (!target && osPrimaryMonitorKey != 0) {
+            if (auto it = entries_.find(osPrimaryMonitorKey); it != entries_.end()) {
+                target = &it->second;
+            }
+        }
+        if (!target && entries_.size() == 1) {
+            target = &entries_.begin()->second;
+        }
+    } else {
+        if (auto it = entries_.find(requestedMonitorKey); it != entries_.end()) {
+            target = &it->second;
+        }
+    }
+
+    if (!target) {
+        outError = "MONITOR_NOT_FOUND";
+        return false;
+    }
+    if (!target->hasAnalysis || (!target->hasRequestedAppearance && !target->hasAppliedAppearance)) {
+        outError = "ANALYSIS_PENDING";
+        return false;
+    }
+
+    if (target->hasAppliedAppearance &&
+        (!target->hasRequestedAppearance || target->appliedAppearance.serial >= target->requestedAppearance.serial)) {
+        outAppearance = target->appliedAppearance;
+    } else {
+        outAppearance = target->requestedAppearance;
+    }
+    return true;
+}
+
+uint32_t MonitorAppearanceCoordinator::resolve_target_key(uint32_t monitorKey) const noexcept {
+    if (monitorKey != 0) {
+        return monitorKey;
+    }
+    if (primaryMonitorKey_ != 0) {
+        return primaryMonitorKey_;
+    }
+    const uint32_t osPrimary = query_primary_monitor_key();
+    if (osPrimary != 0 && entries_.find(osPrimary) != entries_.end()) {
+        return osPrimary;
+    }
+    if (entries_.size() == 1) {
+        return entries_.begin()->second.monitorKey;
+    }
+    return 0;
+}
+
+bool MonitorAnalysisRetryTracker::schedule_retry(
+    uint32_t monitorKey,
+    uint64_t resetEpoch,
+    uint32_t nextAttemptIndex,
+    std::chrono::steady_clock::time_point now) noexcept {
+    purge_stale_epochs(resetEpoch);
+    if (nextAttemptIndex == 0u || nextAttemptIndex > maxRetries_) {
+        pending_.erase(monitorKey);
+        return false;
+    }
+    if (pending_.find(monitorKey) != pending_.end()) {
+        return true;
+    }
+    PendingAnalysisRetry entry{};
+    entry.monitorKey = monitorKey;
+    entry.resetEpoch = resetEpoch;
+    entry.nextAttemptIndex = nextAttemptIndex;
+    entry.nextAttemptAt = now + interval_;
+    pending_.emplace(monitorKey, entry);
+    return true;
+}
+
+bool MonitorAnalysisRetryTracker::has_pending(uint32_t monitorKey, uint64_t currentEpoch) const noexcept {
+    auto it = pending_.find(monitorKey);
+    return it != pending_.end() && it->second.resetEpoch == currentEpoch;
+}
+
+void MonitorAnalysisRetryTracker::cancel_for_monitor(
+    uint32_t monitorKey,
+    bool alsoCancelPrimaryWildcard) noexcept {
+    pending_.erase(monitorKey);
+    if (alsoCancelPrimaryWildcard && monitorKey != 0u) {
+        pending_.erase(0u);
+    }
+}
+
+void MonitorAnalysisRetryTracker::cancel_all() noexcept {
+    pending_.clear();
+}
+
+void MonitorAnalysisRetryTracker::purge_stale_epochs(uint64_t currentEpoch) noexcept {
+    for (auto it = pending_.begin(); it != pending_.end(); ) {
+        if (it->second.resetEpoch != currentEpoch) {
+            it = pending_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::optional<std::chrono::steady_clock::time_point> MonitorAnalysisRetryTracker::next_due_time(
+    uint64_t currentEpoch) noexcept {
+    purge_stale_epochs(currentEpoch);
+    if (pending_.empty()) {
+        return std::nullopt;
+    }
+    auto earliest = pending_.begin()->second.nextAttemptAt;
+    for (const auto& [key, entry] : pending_) {
+        if (entry.nextAttemptAt < earliest) {
+            earliest = entry.nextAttemptAt;
+        }
+    }
+    return earliest;
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> MonitorAnalysisRetryTracker::pop_due(
+    uint64_t currentEpoch,
+    std::chrono::steady_clock::time_point now) {
+    purge_stale_epochs(currentEpoch);
+    std::vector<std::pair<uint32_t, uint32_t>> due;
+    for (auto it = pending_.begin(); it != pending_.end(); ) {
+        if (it->second.nextAttemptAt <= now) {
+            due.emplace_back(it->second.monitorKey, it->second.nextAttemptIndex);
+            it = pending_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return due;
 }
 
 } // namespace roundly::daemon

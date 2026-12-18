@@ -66,8 +66,8 @@
 
 ## 5. Выпуск хотфикса
 
-1. Обновите версию в файле `VERSION` (например, `1.0.1.0`) и добавьте записи в манифесты `packaging/winget/`.
-2. После прохождения всех тестов и живого прогона создайте тег `v1.0.1.0`:
-   - workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) соберёт пакеты `.msix`, `.appxsym` и `_portable.zip` для `x64` и `arm64`, сформирует единый `SHA256SUMS.txt` и создаст GitHub Release;
-   - обновите хеши `InstallerSha256` в `packaging/winget/` по `SHA256SUMS.txt` и откройте PR в `microsoft/winget-pkgs`;
-   - при наличии изменений кода или манифеста загрузите обновленный `.msix` и `.appxsym` в Microsoft Partner Center.
+1. Обновите версию в файле `VERSION` (например, `1.1.1.0`) и проверьте, что манифесты и метаданные обновлены синхронно.
+2. После прохождения всех тестов и живого прогона соберите релизный артефакт (`.\scripts\verify_x64_release.ps1` и/или публичный CI по тегу `v*`):
+   - проверьте `SHA256SUMS.txt` и `0` PDB внутри `packaging/out/portable_x64/`;
+   - опубликуйте GitHub Release по тегу `v*` (CI прикладывает portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`) и обновите манифест `azixxxxx.Roundly` в `microsoft/winget-pkgs`;
+   - при публикации MSIX в Microsoft Partner Center загрузите обновлённые `.msix` и `.appxsym`.

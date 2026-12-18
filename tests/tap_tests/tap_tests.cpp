@@ -2,6 +2,8 @@
 #include <Windows.h>
 #include <DispatcherQueue.h>
 #include <d2d1_1.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <ocidl.h>
 #include <oleauto.h>
 #include <xamlom.h>
@@ -10,11 +12,14 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <windows.graphics.interop.h>
+#include <windows.ui.composition.interop.h>
 
+#include "roundly_appearance.h"
 #include "roundly_chrome_fit.h"
 #include "roundly_ipc.h"
 #include "roundly_preset_codec.h"
@@ -26,6 +31,7 @@
 #include "compact_dock_controller.h"
 #include "compact_dock_solver.h"
 #include "composition_tree.h"
+#include "fitcheck_settle.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
 #include "selector_engine.h"
@@ -1099,6 +1105,111 @@ void test_tap_dll_com_exports() {
                 CHECK(sawHealthyObserve);
             }
 
+            // 5b-W2. Wave 2 IPC 18 SetMonitorAppearance (ApplyTap validation + stale epoch/serial rejection)
+            {
+                auto make_apply_tap = [](uint32_t monKey, uint64_t epoch, uint64_t serial) {
+                    RoundlyMonitorAppearancePayload ap{};
+                    ap.version = kAppearancePayloadVersion;
+                    ap.sizeBytes = sizeof(RoundlyMonitorAppearancePayload);
+                    ap.daemonEpoch = epoch;
+                    ap.serial = serial;
+                    ap.configRevision = 1u;
+                    ap.activeState = 0u;
+                    ap.effectiveTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+                    ap.flags = kAppearanceAdaptive;
+                    ap.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::None);
+                    ap.phase = static_cast<uint32_t>(AppearancePhase::ApplyTap);
+                    ap.analysis.version = kAppearancePayloadVersion;
+                    ap.analysis.sizeBytes = sizeof(RoundlyWallpaperAnalysisPayload);
+                    ap.analysis.monitorKey = monKey;
+                    ap.analysis.flags = kAnalysisValid | kAnalysisHasLuma;
+                    ap.analysis.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+                    ap.analysis.edge = static_cast<uint32_t>(TaskbarEdge::Left);
+                    ap.analysis.confidence = 0.8f;
+                    ap.analysis.stripLumaP10 = 0.1f;
+                    ap.analysis.stripLumaP50 = 0.2f;
+                    ap.analysis.stripLumaP90 = 0.4f;
+                    ap.material = make_material(MaterialId::Mica);
+                    ap.tintR = 0.13f;
+                    ap.tintG = 0.14f;
+                    ap.tintB = 0.16f;
+                    ap.tintOpacity = 0.80f;
+                    ap.luminosityOpacity = 1.00f;
+                    ap.noiseOpacity = 0.0f;
+                    ap.strokeR = 1.0f;
+                    ap.strokeG = 1.0f;
+                    ap.strokeB = 1.0f;
+                    ap.strokeOpacity = 0.08f;
+                    ap.minBackgroundY = 0.0f;
+                    ap.maxBackgroundY = 0.183f;
+                    return ap;
+                };
+
+                const uint32_t mkTest = compute_monitor_rect_key(RECT{ 0, 0, 2560, 1440 });
+                RoundlyIpcHeader respH{};
+                std::vector<uint8_t> respP;
+
+                // Malformed size -> Error
+                uint32_t tiny = 0u;
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &tiny, sizeof(tiny), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                // Wrong phase (PrepareRender) -> Error
+                auto badPhase = make_apply_tap(mkTest, 1000ull, 1ull);
+                badPhase.phase = static_cast<uint32_t>(AppearancePhase::PrepareRender);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &badPhase, sizeof(badPhase), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                // Zero epoch/serial -> Error
+                auto zeroEpoch = make_apply_tap(mkTest, 0ull, 1ull);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &zeroEpoch, sizeof(zeroEpoch), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                // Valid initial ApplyTap -> Ack
+                auto ap1 = make_apply_tap(mkTest, 1000ull, 1ull);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &ap1, sizeof(ap1), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+                // Duplicate/stale serial in same epoch -> Error
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &ap1, sizeof(ap1), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                // Stale earlier daemonEpoch -> Error
+                auto staleEpoch = make_apply_tap(mkTest, 999ull, 999ull);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &staleEpoch, sizeof(staleEpoch), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                // Monotonic next serial -> Ack
+                auto ap2 = make_apply_tap(mkTest, 1000ull, 2ull);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &ap2, sizeof(ap2), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+                // Newer daemon restart epoch resets serial watermark -> Ack, then older epoch rejected
+                auto newEpoch = make_apply_tap(mkTest, 2000ull, 1ull);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &newEpoch, sizeof(newEpoch), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                auto oldAfterRestart = make_apply_tap(mkTest, 1000ull, 999ull);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::SetMonitorAppearance, &oldAfterRestart, sizeof(oldAfterRestart), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                // ApplyPreset Wave 2C: Schema v4 + valid legacy/v3 codes -> Ack; reserved ID 1 & future schema -> Error
+                const uint32_t v4Mica = encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ThemeDefault, true);
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::ApplyPreset, &v4Mica, sizeof(v4Mica), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                const uint32_t legacyZero = 0u;
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::ApplyPreset, &legacyZero, sizeof(legacyZero), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                const uint32_t v3Hex = 0x03000003u;
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::ApplyPreset, &v3Hex, sizeof(v3Hex), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                const uint32_t reservedAero = 0x02000001u;
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::ApplyPreset, &reservedAero, sizeof(reservedAero), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+                const uint32_t futureSchema = 0x05000000u;
+                CHECK(tap_req(kProtocolVersion, RoundlyIpcMsgType::ApplyPreset, &futureSchema, sizeof(futureSchema), respH, respP));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+            }
+
             // 5c. D6 Version-agnostic Detach (hdr.version = 999) must reply Ack and shut down mockTapPipe
             {
                 RoundlyIpcHeader respH{};
@@ -1290,7 +1401,7 @@ void test_m4_persistent_composition_tree() {
     dedupVp.animationsEnabled = true;
     dedupVp.hoverEligible = true;
     tree.update(dedupVp);
-    CHECK(tree.body_shape_count() == dedupVp.clipRects.size() * 2u);
+    CHECK(tree.body_shape_count() == 5u);
     const uint32_t clipsBefore = tree.clip_update_count();
     dedupVp.clipRects = clipsSame;
     tree.update(dedupVp);
@@ -1333,7 +1444,7 @@ void test_geometry_invariants() {
         in.widthPx = 96;
         in.heightPx = 1800;
         in.shadowExpandPx = 4.0f;
-        in.layout = make_preset_config(0).baseLayout; // Islands (iOS 26)
+        in.layout = make_default_layout(LayoutMode::Islands);
         in.layout.clickThroughBetweenIslands = 1;
         in.layout.fittsEdgeExtend = 0;
 
@@ -1451,7 +1562,7 @@ void test_geometry_invariants() {
         indIn.dpi = 192;
         indIn.widthPx = 96;
         indIn.heightPx = 1800;
-        indIn.layout = make_preset_config(static_cast<uint32_t>(ThemeId::LinuxCircles)).baseLayout; // IndividualElements (Circles)
+        indIn.layout = make_material_config(MaterialId::LiquidGlass, LayoutMode::IndividualElements).baseLayout;
 
         MeasuredElement s{};
         s.kind = TaskbarElementKind::StartButton;
@@ -1500,7 +1611,7 @@ void test_geometry_invariants() {
             ei.dpi = 96;
             ei.widthPx = RgnCalculator::is_vertical_edge(e) ? 48u : 1200u;
             ei.heightPx = RgnCalculator::is_vertical_edge(e) ? 900u : 48u;
-            ei.layout = make_preset_config(0).baseLayout;
+            ei.layout = make_default_layout(LayoutMode::Islands);
             MeasuredElement me{};
             me.kind = TaskbarElementKind::AppButton;
             me.x = RgnCalculator::is_vertical_edge(e) ? 0.0f : 560.0f;
@@ -1577,22 +1688,33 @@ void test_geometry_invariants() {
 }
 
 void test_f1_f12_live_tapdump_contract() {
-    std::printf("--- test_f1_f12_live_tapdump_contract (F1-F12 across presets x DPI x edges) ---\n");
+    std::printf("--- test_f1_f12_live_tapdump_contract (F1-F12 across Schema v4 configs x DPI x edges) ---\n");
 
-    const uint32_t presets[] = {
-        0u,
-        encode_preset_schema3(0u, 100u),
-        2u,
-        3u,
-        4u,
-        5u,
-        6u
-    };
+    std::vector<RoundlyConfigSnapshot> configs;
+    configs.push_back(make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 0u));
+    configs.push_back(make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 100u));
+    configs.push_back(make_material_config(MaterialId::Acrylic, LayoutMode::ChromebookPill));
+    {
+        RoundlyConfigSnapshot tightIslands = make_material_config(MaterialId::Acrylic, LayoutMode::Islands);
+        tightIslands.baseLayout.capsuleCornerRadius = 7.0f;
+        tightIslands.baseLayout.squircleExp = 4.5f;
+        tightIslands.baseLayout.islandGap = 9.0f;
+        configs.push_back(tightIslands);
+    }
+    configs.push_back(make_material_config(MaterialId::LiquidGlass, LayoutMode::IndividualElements));
+    configs.push_back(make_material_config(MaterialId::Clear, LayoutMode::Docked));
+    {
+        RoundlyConfigSnapshot roundedPill = make_material_config(MaterialId::Acrylic, LayoutMode::ChromebookPill);
+        roundedPill.baseLayout.capsuleCornerRadius = 9.0f;
+        roundedPill.baseLayout.squircleExp = 3.2f;
+        roundedPill.baseLayout.islandGap = 12.0f;
+        configs.push_back(roundedPill);
+    }
+
     const uint32_t dpis[] = { 96u, 144u, 192u };
     const TaskbarEdge edges[] = { TaskbarEdge::Left, TaskbarEdge::Top, TaskbarEdge::Right, TaskbarEdge::Bottom };
 
-    for (uint32_t presetIdx : presets) {
-        const RoundlyConfigSnapshot cfg = make_preset_config(presetIdx);
+    for (const RoundlyConfigSnapshot& cfg : configs) {
         for (uint32_t dpi : dpis) {
             const float s = static_cast<float>(dpi) / 96.0f;
             for (TaskbarEdge edge : edges) {
@@ -1702,10 +1824,9 @@ void test_f1_f12_live_tapdump_contract() {
                     CHECK(cClk.x >= sSys.x && cClk.x + cClk.w <= sSys.x + sSys.w);
                     CHECK(cClk.y >= sSys.y && cClk.y + cClk.h <= sSys.y + sSys.h);
                 } else if (mode == LayoutMode::ChromebookPill) {
-                    // F3: ChromeOS Pill uses 50% stadium radius; Fluent Acrylic uses 9 DIP rounded-rect radius
+                    // F3: Explicit capsuleCornerRadius (< half thickness) honors 9 DIP rounded-rect; 999 gets 50% stadium radius
                     CHECK(frame.shapeCount == 1);
-                    const uint32_t theme = preset_theme(cfg.activePresetIndex);
-                    if (theme == static_cast<uint32_t>(ThemeId::FluentAcrylic)) {
+                    if (cfg.baseLayout.capsuleCornerRadius < static_cast<float>(plan.pillRadiusPx) / s) {
                         const float expR = static_cast<float>(std::lround(cfg.baseLayout.capsuleCornerRadius * s));
                         CHECK(std::fabs(frame.shapes[0].cornerRadius - expR) <= 1.0f);
                         CHECK(frame.shapes[0].cornerRadius < static_cast<float>(plan.pillRadiusPx));
@@ -1906,7 +2027,7 @@ void test_compact_dock_solver_and_controller() {
             0, 0, 0, 1920, 48, HWND_MESSAGE, nullptr, nullptr, nullptr);
         CHECK(dummyHwnd != nullptr);
         if (dummyHwnd) {
-            const RoundlyConfigSnapshot cfg = make_preset_config(0u);
+            const RoundlyConfigSnapshot cfg = make_default_config();
             const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
             PropertyRollbackJournal journal;
             CompactDockController ctrl;
@@ -2091,7 +2212,7 @@ void test_compact_dock_solver_and_controller() {
             0, 0, 0, 48, 1440, HWND_MESSAGE, nullptr, nullptr, nullptr);
         CHECK(dummyHwnd != nullptr);
         if (dummyHwnd) {
-            const RoundlyConfigSnapshot cfg = make_preset_config(0u);
+            const RoundlyConfigSnapshot cfg = make_default_config();
             const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
             PropertyRollbackJournal journal;
             CompactDockController ctrl;
@@ -2230,6 +2351,114 @@ void test_compact_dock_solver_and_controller() {
             DestroyWindow(dummyHwnd);
         }
     }
+
+    // 8. Left 48 DIP Islands TrayChevron capClear (4 px) preservation: Apps <-> Tray gap must stay >= 8 px
+    {
+        HWND dummyHwnd = CreateWindowExW(
+            0, L"STATIC", L"RoundlyIslandsTrayGapTest",
+            0, 0, 0, 48, 1440, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        CHECK(dummyHwnd != nullptr);
+        if (dummyHwnd) {
+            RoundlyConfigSnapshot cfg = make_default_config();
+            cfg.baseLayout.mode = static_cast<uint32_t>(LayoutMode::Islands);
+            cfg.baseLayout.islandGap = 8.0f;
+            cfg.baseLayout.outerMarginEnds = 8.0f;
+            cfg.baseLayout.trayArea.shape = static_cast<uint32_t>(ElementShapeKind::Squircle);
+            cfg.baseLayout.trayArea.padding = 0.0f;
+
+            LayoutCalcInput planIn{};
+            planIn.edge = TaskbarEdge::Left;
+            planIn.dpi = 96u;
+            planIn.widthPx = 48u;
+            planIn.heightPx = 1440u;
+            planIn.layout = cfg.baseLayout;
+            const ChromeFitPlan plan = RgnCalculator::compute_chrome_fit_plan(planIn);
+
+            XamlTreeIndex tree;
+            auto add_node = [&](uint64_t h, uint64_t parent, const wchar_t* type, const wchar_t* name) {
+                XamlNodeInfo n{};
+                n.handle = h;
+                n.parentHandle = parent;
+                n.type = type;
+                n.name = name;
+                n.visible = true;
+                tree.upsert(n);
+            };
+            add_node(1001, 0, L"Taskbar.TaskbarFrame", L"TaskbarFrame");
+            add_node(50, 1001, L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"TaskbarFrameRepeater");
+            add_node(11, 50, L"Taskbar.ExperienceToggleButton", L"LaunchListButton");
+            add_node(12, 50, L"Taskbar.TaskListButton", L"TaskListButton");
+            add_node(13, 50, L"Taskbar.TaskListButton", L"TaskListButton");
+            add_node(60, 1001, L"SystemTray.SystemTrayFrame", L"SystemTrayFrame");
+            add_node(61, 60, L"SystemTray.ChevronIconView", L"");
+            add_node(62, 60, L"SystemTray.OmniButton", L"ControlCenterButton");
+            add_node(63, 60, L"SystemTray.OmniButton", L"NotificationCenterButton");
+
+            auto make_el = [&](uint64_t handle, TaskbarElementKind kind, float y, float h, float cyOff, float ch) {
+                MeasuredElement el{};
+                el.handle = handle;
+                el.kind = kind;
+                el.visible = true;
+                el.x = 0.0f; el.y = y; el.w = 48.0f; el.h = h;
+                el.chrome = { 5.0f, y + cyOff, 38.0f, ch };
+                el.content = { 12.0f, y + h * 0.5f - 10.0f, 24.0f, 20.0f };
+                return el;
+            };
+
+            MeasuredElement chevron = make_el(61, TaskbarElementKind::TrayChevron, 1260.0f, 28.0f, 0.0f, 28.0f);
+            const auto chevSpan = RgnCalculator::compute_protected_main_span(chevron, cfg.baseLayout, plan, true);
+            CHECK(std::fabs(chevSpan.first - 1256.0f) <= 0.1f); // 1260 - ceil(4 * 1.0) capClear
+
+            std::vector<MeasuredElement> elements{
+                make_el(11, TaskbarElementKind::StartButton, 0.0f, 55.0f, 8.0f, 38.0f),
+                make_el(12, TaskbarElementKind::AppButton, 55.0f, 44.0f, 6.0f, 32.0f),
+                make_el(13, TaskbarElementKind::AppButton, 99.0f, 44.0f, 6.0f, 32.0f),
+                chevron,
+                make_el(62, TaskbarElementKind::TrayArea, 1288.0f, 84.0f, 4.0f, 76.0f),
+                make_el(63, TaskbarElementKind::Clock, 1372.0f, 64.0f, 4.0f, 56.0f)
+            };
+
+            PropertyRollbackJournal journal;
+            CompactDockController ctrl;
+            CompactDockRootRequest req{};
+            req.rootH = 1001;
+            req.tbHwnd = dummyHwnd;
+            req.hasConfirmedHwndBinding = true;
+            req.monitorKey = 1;
+            req.edge = TaskbarEdge::Left;
+            req.dpi = 96;
+            req.dpiScale = 1.0f;
+            req.windowMainPx = 1440.0f;
+            req.windowCrossPx = 48.0f;
+            req.compactRequested = true;
+            req.configRevision = cfg.revision;
+            req.config = &cfg;
+            req.fitPlan = &plan;
+            req.repeaterHandle = 50;
+            req.trayFrameHandle = 60;
+            req.treeIndex = &tree;
+            req.inRepeaterHandles = { 11, 12, 13 };
+            req.elements = &elements;
+
+            CompactDockEvalResult eval{};
+            ctrl.evaluate_and_apply(req, journal, eval);
+            CHECK(eval.active && !eval.inFallback);
+
+            LayoutCalcInput frameIn = planIn;
+            frameIn.compactDockActive = eval.active;
+            frameIn.elements = elements;
+            const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(frameIn);
+            CHECK(frame.shapeCount == 3u);
+            if (frame.shapeCount >= 3u) {
+                const float gap01 = frame.shapes[1].y - (frame.shapes[0].y + frame.shapes[0].h);
+                const float gap12 = frame.shapes[2].y - (frame.shapes[1].y + frame.shapes[1].h);
+                CHECK(gap01 >= 8.0f);
+                CHECK(gap12 >= 8.0f);
+            }
+
+            DestroyWindow(dummyHwnd);
+        }
+    }
 }
 
 void test_tap_geometry_and_isolation() {
@@ -2337,7 +2566,7 @@ void test_tap_geometry_and_isolation() {
             in.dpi = 96;
             in.widthPx = 48;
             in.heightPx = 1440;
-            in.layout = make_preset_config(3u).baseLayout; // Linux Islands (band=38)
+            in.layout = make_default_layout(LayoutMode::Islands); // band=38
 
             MeasuredElement st{};
             st.kind = TaskbarElementKind::StartButton;
@@ -2365,7 +2594,7 @@ void test_tap_geometry_and_isolation() {
     {
         for (uint32_t dpi : { 96u, 144u, 192u }) {
             const float s = static_cast<float>(dpi) / 96.0f;
-            const RoundlyConfigSnapshot islandsCfg = make_preset_config(3u); // Linux Islands
+            const RoundlyConfigSnapshot islandsCfg = make_material_config(MaterialId::Acrylic, LayoutMode::Islands);
             const ChromeFitPlan plan = compute_chrome_fit(islandsCfg.baseLayout, dpi, static_cast<int>(std::lround(48.0f * s)), 24.0f * s, 18.0f * s);
             CHECK(plan.chevronChromePx >= static_cast<int>(std::floor(kTrayChevronDiameterDips * s)));
             CHECK(plan.chevronChromePx <= plan.chromePx);
@@ -2377,7 +2606,7 @@ void test_tap_geometry_and_isolation() {
             in.widthPx = static_cast<uint32_t>(std::lround(1400.0f * s));
             in.heightPx = static_cast<uint32_t>(std::lround(48.0f * s));
             const float hPx = static_cast<float>(in.heightPx);
-            in.layout = make_preset_config(2u).baseLayout; // ChromeOS Pill
+            in.layout = make_material_config(MaterialId::Acrylic, LayoutMode::ChromebookPill).baseLayout;
             MeasuredElement chev{};
             chev.kind = TaskbarElementKind::TrayChevron;
             chev.visible = true;
@@ -2401,14 +2630,16 @@ void test_tap_geometry_and_isolation() {
             CHECK(pillFrame.shapes[0].w > (clk.x + clk.w - chev.x));
         }
 
-        // Working islandGap: respects tray padding clearance & horizontal Linux Clock split threshold
+        // Working islandGap: respects tray padding clearance & horizontal Clock split threshold
         auto build_gap_frame = [](float gapDips) {
             LayoutCalcInput in{};
             in.edge = TaskbarEdge::Bottom;
             in.dpi = 96;
             in.widthPx = 1200;
             in.heightPx = 48;
-            in.layout = make_preset_config(3u).baseLayout; // Linux Islands (capsuleCornerRadius=8, squircleExp=4.4)
+            in.layout = make_material_config(MaterialId::Acrylic, LayoutMode::Islands).baseLayout;
+            in.layout.capsuleCornerRadius = 8.0f;
+            in.layout.squircleExp = 4.4f;
             in.layout.islandGap = gapDips;
             in.layout.trayArea.padding = 12.0f;
             MeasuredElement st{}; st.kind = TaskbarElementKind::StartButton; st.x = 200; st.y = 0; st.w = 48; st.h = 48; st.content = { 212, 12, 24, 24 };
@@ -2433,7 +2664,7 @@ void test_tap_geometry_and_isolation() {
         cdDocked.dpi = 96;
         cdDocked.widthPx = 1920;
         cdDocked.heightPx = 48;
-        cdDocked.layout = make_preset_config(5u).baseLayout; // Docked (Clear Minimal)
+        cdDocked.layout = make_default_layout(LayoutMode::Docked);
         cdDocked.layout.clickThroughBetweenIslands = 1;
         cdDocked.compactDockActive = true;
         MeasuredElement st{}; st.kind = TaskbarElementKind::StartButton; st.x = 760; st.y = 0; st.w = 48; st.h = 48; st.content = { 772, 12, 24, 24 };
@@ -2579,6 +2810,517 @@ void test_tap_geometry_and_isolation() {
     }
 }
 
+void test_wave2_material_first() {
+    std::printf("--- test_wave2_material_first (Clock split, Schema v4 compact dock, T1 Mica/Acrylic/Blur/Liquid, T2 hide) ---\n");
+
+    // 1. should_split_clock_island invariance across ALL 5 primary materials + layout contract
+    {
+        for (MaterialId matId : kPrimaryMaterials) {
+            RoundlyConfigSnapshot cfg = make_material_config(matId, LayoutMode::Islands);
+            CHECK(!roundly::should_split_clock_island(cfg.baseLayout, TaskbarEdge::Bottom)); // default 10/3.8 stays unified
+
+            LayoutCalcInput in{};
+            in.edge = TaskbarEdge::Bottom;
+            in.dpi = 96;
+            in.widthPx = 1920;
+            in.heightPx = 48;
+            in.layout = cfg.baseLayout;
+
+            cfg.baseLayout.capsuleCornerRadius = 7.0f;
+            cfg.baseLayout.squircleExp = 4.5f;
+            CHECK(roundly::should_split_clock_island(cfg.baseLayout, TaskbarEdge::Bottom));
+            CHECK(roundly::should_split_clock_island(cfg.baseLayout, TaskbarEdge::Top));
+            CHECK(!roundly::should_split_clock_island(cfg.baseLayout, TaskbarEdge::Left));
+            CHECK(!roundly::should_split_clock_island(cfg.baseLayout, TaskbarEdge::Right));
+
+            MeasuredElement s{ TaskbarElementKind::StartButton, 700, 0, 48, 48, true, false, false, { 704, 4, 40, 40 }, { 712, 12, 24, 24 }, false, 1 };
+            MeasuredElement a{ TaskbarElementKind::AppButton,   748, 0, 48, 48, true, false, false, { 752, 4, 40, 40 }, { 760, 12, 24, 24 }, false, 2 };
+            MeasuredElement t{ TaskbarElementKind::TrayIcon,    1740, 0, 32, 48, true, false, false, { 1742, 4, 28, 40 }, { 1748, 16, 16, 16 }, false, 3 };
+            MeasuredElement c{ TaskbarElementKind::Clock,       1800, 0, 96, 48, true, false, false, { 1804, 4, 88, 40 }, { 1812, 10, 80, 28 }, true, 4 };
+            in.elements = { s, a, t, c };
+
+            const RoundlyLayoutFrame frameUnified = RgnCalculator::compute_layout_frame(in);
+            CHECK(frameUnified.shapeCount == 3u);
+
+            in.layout.capsuleCornerRadius = 7.0f;
+            in.layout.squircleExp = 4.5f;
+            const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+            CHECK(frame.shapeCount == 4u);
+            bool foundSplitClock = false;
+            for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                if (frame.shapes[i].groupId == 4u) {
+                    foundSplitClock = true;
+                }
+            }
+            CHECK(foundSplitClock);
+        }
+    }
+
+    // 2. 2-arg resolve_compact_dock_enabled across Schema v4 x 5 materials x 4 shapes
+    {
+        for (MaterialId matId : kPrimaryMaterials) {
+            const uint32_t autoCode = encode_preset_schema4(matId, 35u, CompactDockPref::ThemeDefault, true);
+            const uint32_t onCode   = encode_preset_schema4(matId, 35u, CompactDockPref::ExplicitOn, false);
+            const uint32_t offCode  = encode_preset_schema4(matId, 35u, CompactDockPref::ExplicitOff, true);
+
+            CHECK(resolve_compact_dock_enabled(autoCode, LayoutMode::Islands));
+            CHECK(resolve_compact_dock_enabled(autoCode, LayoutMode::IndividualElements));
+            CHECK(!resolve_compact_dock_enabled(autoCode, LayoutMode::ChromebookPill));
+            CHECK(!resolve_compact_dock_enabled(autoCode, LayoutMode::Docked));
+
+            CHECK(resolve_compact_dock_enabled(onCode, LayoutMode::Docked));
+            CHECK(resolve_compact_dock_enabled(onCode, LayoutMode::ChromebookPill));
+            CHECK(!resolve_compact_dock_enabled(offCode, LayoutMode::Islands));
+            CHECK(!resolve_compact_dock_enabled(offCode, LayoutMode::IndividualElements));
+        }
+    }
+
+    // 3. PersistentGlassVisualTree graphs across Mica, MicaAlt, Acrylic (shared once-per-compositor noise),
+    // Blur, Liquid T1, T2 external hide, and HighContrast/TransparencyOff/Disabled states.
+    {
+        winrt::Windows::System::DispatcherQueueController dqc{ nullptr };
+        if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
+            DispatcherQueueOptions dqOpt{ sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+            HRESULT hrDqc = CreateDispatcherQueueController(
+                dqOpt, reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(winrt::put_abi(dqc)));
+            CHECK(SUCCEEDED(hrDqc) && dqc != nullptr);
+        }
+
+        winrt::Windows::UI::Composition::Compositor compositor;
+        PersistentGlassVisualTree treeA;
+        PersistentGlassVisualTree treeB;
+        CHECK(treeA.ensure_initialized(compositor));
+        CHECK(treeB.ensure_initialized(compositor));
+        CHECK(treeA.noise_surface_ready());
+        CHECK(treeB.noise_surface_ready());
+        CHECK(treeA.backdrop_brush_ready());
+        CHECK(treeA.acrylic_effect_ready());
+        CHECK(treeA.blur_effect_ready());
+        if ((treeA.capabilities_mask() & kT1CapBlurredWallpaper) != 0u) {
+            CHECK(treeA.mica_effect_ready());
+        }
+        // Static tiled noise surface must be created ONCE per Compositor and shared across trees!
+        CHECK(treeA.noise_creation_count() == treeB.noise_creation_count());
+        CHECK(treeA.noise_visual() != nullptr);
+
+        const std::vector<SquircleRect> clips = {
+            { 12.0f, 6.0f, 160.0f, 36.0f, 10.0f, 3.8f },
+            { 400.0f, 6.0f, 120.0f, 36.0f, 10.0f, 3.8f }
+        };
+
+        auto make_vp = [&](MaterialKind mk) {
+            VisualUpdateParams vp{};
+            vp.widthDips = 1200.0f;
+            vp.heightDips = 48.0f;
+            vp.dpiScale = 1.5f;
+            vp.materialKind = mk;
+            vp.tintColor = winrt::Windows::UI::Color{ 204, 32, 32, 32 };
+            vp.tintOpacity = 0.80f;
+            vp.luminosityOpacity = 1.00f;
+            vp.noiseOpacity = 0.0f;
+            vp.strokeColor = winrt::Windows::UI::Color{ 20, 255, 255, 255 };
+            vp.strokeOpacity = 0.08f;
+            vp.specularIntensity = 0.45f;
+            vp.fresnel = 0.85f;
+            vp.clipEnabled = true;
+            vp.clipRects = clips;
+            vp.animationsEnabled = true;
+            vp.hoverEligible = false;
+            vp.hasResolvedAppearance = true;
+            return vp;
+        };
+
+        // 3a. Mica & Mica Alt: BlurredWallpaperBackdrop active when supported, zero noise, zero body/hover glare, 1 phys px rim
+        for (MaterialKind micaKind : { MaterialKind::MicaEmulated, MaterialKind::MicaAltEmulated }) {
+            VisualUpdateParams vp = make_vp(micaKind);
+            vp.hoverEligible = true; // even if caller sets hoverEligible, tree suppresses glare for Mica
+            if (micaKind == MaterialKind::MicaAltEmulated) {
+                vp.tintOpacity = 0.55f;
+                vp.luminosityOpacity = 0.88f;
+            }
+            treeA.update(vp);
+            CHECK(treeA.backdrop_visual().IsVisible());
+            CHECK(!treeA.noise_visual().IsVisible());
+            CHECK(!treeA.body_visual().IsVisible());
+            CHECK(treeA.rim_visual().IsVisible());
+            CHECK(!treeA.is_hovered());
+            CHECK(treeA.last_applied_blur_std_dev() == 0.0f);
+            CHECK(treeA.native_mica_attempted());
+            if ((treeA.capabilities_mask() & kT1CapBlurredWallpaper) != 0u) {
+                CHECK(treeA.mica_effect_ready());
+                CHECK(treeA.native_mica_active());
+                CHECK(!treeA.tint_visual().IsVisible());
+            }
+        }
+
+        // 3b. WinUI 3 Acrylic: Backdrop + GaussianBlur(22 default / clamp(blur*1.4,16,24)) + LinearTransfer + Composite(Tint) + static 2% noise
+        {
+            VisualUpdateParams vp = make_vp(MaterialKind::Acrylic);
+            vp.tintColor = winrt::Windows::UI::Color{ 38, 44, 44, 44 };
+            vp.tintOpacity = 0.15f;
+            vp.luminosityOpacity = 0.96f;
+            vp.noiseOpacity = 0.02f;
+            vp.strokeOpacity = 0.12f;
+            vp.minBackgroundY = 0.0f;
+            vp.maxBackgroundY = 0.165f;
+            treeA.update(vp);
+            CHECK(treeA.acrylic_effect_ready());
+            CHECK(std::fabs(treeA.last_applied_blur_std_dev() - 22.0f) < 0.01f);
+            CHECK(treeA.backdrop_visual().IsVisible());
+            CHECK(!treeA.tint_visual().IsVisible());
+            CHECK(treeA.noise_visual().IsVisible());
+            CHECK(std::fabs(treeA.noise_visual().Opacity() - 0.02f) < 0.002f);
+            CHECK(treeA.noise_visual().ImplicitAnimations() == nullptr);
+            CHECK(!treeA.body_visual().IsVisible());
+            CHECK(treeA.rim_visual().IsVisible());
+            CHECK(!treeA.native_mica_active());
+
+            vp.blurDips = 16.0f;
+            treeA.update(vp);
+            CHECK(std::fabs(treeA.last_applied_blur_std_dev() - 22.4f) < 0.01f);
+        }
+
+        // 3c. WinUI 3 Blur: Backdrop + GaussianBlur(11 default / clamp(blur*0.9,8,12)) + LinearTransfer + Composite(Tint), zero noise, zero body glare
+        {
+            VisualUpdateParams vp = make_vp(MaterialKind::WindowsBlur);
+            vp.tintColor = winrt::Windows::UI::Color{ 46, 32, 36, 42 };
+            vp.tintOpacity = 0.18f;
+            vp.luminosityOpacity = 0.0f;
+            vp.noiseOpacity = 0.0f;
+            vp.strokeOpacity = 0.10f;
+            vp.minBackgroundY = 0.0f;
+            vp.maxBackgroundY = 0.165f;
+            treeA.update(vp);
+            CHECK(treeA.blur_effect_ready());
+            CHECK(std::fabs(treeA.last_applied_blur_std_dev() - 11.0f) < 0.01f);
+            CHECK(treeA.backdrop_visual().IsVisible());
+            CHECK(!treeA.tint_visual().IsVisible());
+            CHECK(!treeA.noise_visual().IsVisible());
+            CHECK(!treeA.body_visual().IsVisible());
+            CHECK(treeA.rim_visual().IsVisible());
+            CHECK(!treeA.native_mica_active());
+        }
+
+        // 3d. Liquid Glass T1 (light mode with adaptive stroke): GaussianBlur(clamp(blur*1.4, 2, 16)) + Lin + Composite(Tint) + local per-endcap + inner arc, zero noise
+        {
+            VisualUpdateParams vp = make_vp(MaterialKind::LiquidGlassIos26);
+            vp.tintColor = winrt::Windows::UI::Color{ 46, 229, 239, 247 };
+            vp.tintOpacity = 0.18f;
+            vp.luminosityOpacity = 0.25f;
+            vp.noiseOpacity = 0.0f;
+            vp.blurDips = 4.5f;
+            vp.strokeColor = winrt::Windows::UI::Color{ 76, 82, 92, 108 };
+            vp.strokeOpacity = 0.30f;
+            vp.appearanceFlags = kAppearanceLight | kAppearanceAdaptive;
+            vp.minBackgroundY = 0.195f;
+            vp.maxBackgroundY = 1.0f;
+            treeA.update(vp);
+            CHECK(treeA.acrylic_effect_ready());
+            CHECK(std::fabs(treeA.last_applied_blur_std_dev() - 6.3f) < 0.05f);
+            CHECK(treeA.backdrop_visual().IsVisible());
+            CHECK(!treeA.tint_visual().IsVisible());
+            CHECK(!treeA.noise_visual().IsVisible());
+            CHECK(treeA.body_visual().IsVisible());
+            CHECK(treeA.body_shape_count() == clips.size() * 3u);
+            CHECK(treeA.rim_visual().IsVisible());
+            CHECK(treeA.rim_shape_count() == clips.size() * 5u);
+        }
+
+        // 3e. T2 external surface must strictly hide ALL T1 backdrop/noise/tint/body/rim/shadow while keeping clip
+        {
+            winrt::Windows::UI::Composition::ICompositionSurface dummyExtSurf{ nullptr };
+            winrt::Windows::UI::Composition::CompositionGraphicsDevice testGfxDev{ nullptr };
+            if (auto compInterop = compositor.try_as<ABI::Windows::UI::Composition::ICompositorInterop>()) {
+                HMODULE hD3d = GetModuleHandleW(L"d3d11.dll");
+                if (!hD3d) hD3d = LoadLibraryW(L"d3d11.dll");
+                auto pCreateDev = hD3d ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(hD3d, "D3D11CreateDevice")) : nullptr;
+                if (pCreateDev) {
+                    winrt::com_ptr<ID3D11Device> d3dDev;
+                    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+                    if (FAILED(pCreateDev(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, d3dDev.put(), &fl, nullptr))) {
+                        pCreateDev(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, d3dDev.put(), &fl, nullptr);
+                    }
+                    if (d3dDev) {
+                        auto dxgi = d3dDev.try_as<IDXGIDevice>();
+                        winrt::com_ptr<ID2D1Device> d2dDev;
+                        if (dxgi && SUCCEEDED(D2D1CreateDevice(dxgi.get(), nullptr, d2dDev.put()))) {
+                            winrt::com_ptr<ABI::Windows::UI::Composition::ICompositionGraphicsDevice> abiGfx;
+                            if (SUCCEEDED(compInterop->CreateGraphicsDevice(d2dDev.get(), abiGfx.put())) && abiGfx) {
+                                testGfxDev = abiGfx.as<winrt::Windows::UI::Composition::CompositionGraphicsDevice>();
+                                auto drawSurf = testGfxDev.CreateDrawingSurface(
+                                    winrt::Windows::Foundation::Size{ 64.0f, 16.0f },
+                                    winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                    winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
+                                dummyExtSurf = drawSurf.try_as<winrt::Windows::UI::Composition::ICompositionSurface>();
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(dummyExtSurf != nullptr);
+            if (dummyExtSurf) {
+                VisualUpdateParams vp = make_vp(MaterialKind::LiquidGlassIos26);
+                vp.useExternalSurface = true;
+                vp.externalSurface = dummyExtSurf;
+                treeA.update(vp);
+                CHECK(treeA.external_visual().IsVisible());
+                CHECK(!treeA.backdrop_visual().IsVisible());
+                CHECK(!treeA.noise_visual().IsVisible());
+                CHECK(!treeA.tint_visual().IsVisible());
+                CHECK(!treeA.body_visual().IsVisible());
+                CHECK(!treeA.rim_visual().IsVisible());
+                CHECK(!treeA.shadow_visual().IsVisible());
+                CHECK(treeA.glass_visual().Clip() != nullptr);
+                CHECK(!treeA.native_mica_active());
+            }
+        }
+
+        // 3f. Opaque HighContrast & Disabled states must turn off backdrop/noise cleanly
+        {
+            VisualUpdateParams vp = make_vp(MaterialKind::Acrylic);
+            vp.noiseOpacity = 0.02f;
+            vp.appearanceFlags = kAppearanceHighContrast;
+            vp.tintOpacity = 1.0f;
+            treeA.update(vp);
+            CHECK(!treeA.backdrop_visual().IsVisible());
+            CHECK(!treeA.noise_visual().IsVisible());
+            CHECK(treeA.tint_visual().IsVisible());
+            CHECK(treeA.rim_visual().IsVisible());
+
+            vp.appearanceFlags = kAppearanceDisabled;
+            treeA.update(vp);
+            CHECK(!treeA.external_visual().IsVisible());
+            CHECK(!treeA.backdrop_visual().IsVisible());
+            CHECK(!treeA.noise_visual().IsVisible());
+            CHECK(!treeA.tint_visual().IsVisible());
+            CHECK(!treeA.rim_visual().IsVisible());
+        }
+
+        // 3g. Wave 3B.1 e1_lin_anim contrast clamping (minBackgroundY / maxBackgroundY) & T1 Liquid Orbs vs Capsules
+        {
+            auto eval_bg_luma = [](float bg, float yInt, float slope, winrt::Windows::UI::Color t, float op) {
+                const float lin = std::clamp(yInt + slope * bg, 0.0f, 1.0f);
+                const float a = static_cast<float>(std::lround(std::clamp(op, 0.0f, 1.0f) * 255.0f)) / 255.0f;
+                auto to_lin = [](float c) {
+                    c = std::clamp(c, 0.0f, 1.0f);
+                    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                };
+                const float cR = (t.R / 255.0f) * a + lin * (1.0f - a);
+                const float cG = (t.G / 255.0f) * a + lin * (1.0f - a);
+                const float cB = (t.B / 255.0f) * a + lin * (1.0f - a);
+                return 0.2126f * to_lin(cR) + 0.7152f * to_lin(cG) + 0.0722f * to_lin(cB);
+            };
+            auto eval_bg_gray255 = [](float bg, float yInt, float slope, uint8_t t8, float op) {
+                const float lin = std::clamp(yInt + slope * bg, 0.0f, 1.0f);
+                const float a = static_cast<float>(std::lround(std::clamp(op, 0.0f, 1.0f) * 255.0f)) / 255.0f;
+                return ((t8 / 255.0f) * a + lin * (1.0f - a)) * 255.0f;
+            };
+
+            // Dark Mica & MicaAlt black-point separation and #FFF <= 0.165 contrast ceiling
+            VisualUpdateParams vpMica = make_vp(MaterialKind::MicaEmulated);
+            vpMica.tintColor = winrt::Windows::UI::Color{ 204, 32, 32, 32 };
+            vpMica.tintOpacity = 0.80f;
+            vpMica.minBackgroundY = 0.0f;
+            vpMica.maxBackgroundY = 0.165f;
+            treeA.update(vpMica);
+            const float micaBlack = eval_bg_gray255(0.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), 32, 0.80f);
+            const float micaWhiteY = eval_bg_luma(1.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpMica.tintColor, 0.80f);
+            CHECK(micaBlack >= 28.0f && micaBlack <= 36.0f);
+            CHECK(micaWhiteY <= 0.1655f);
+
+            VisualUpdateParams vpMicaAlt = make_vp(MaterialKind::MicaAltEmulated);
+            vpMicaAlt.tintColor = winrt::Windows::UI::Color{ 140, 10, 10, 10 };
+            vpMicaAlt.tintOpacity = 0.55f;
+            vpMicaAlt.minBackgroundY = 0.0f;
+            vpMicaAlt.maxBackgroundY = 0.165f;
+            treeA.update(vpMicaAlt);
+            const float micaAltBlack = eval_bg_gray255(0.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), 10, 0.55f);
+            const float micaAltWhiteY = eval_bg_luma(1.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpMicaAlt.tintColor, 0.55f);
+            CHECK(micaAltBlack >= 17.0f && micaAltBlack <= 25.0f);
+            CHECK(micaAltBlack < micaBlack - 4.0f);
+            CHECK(micaAltWhiteY <= 0.1655f);
+
+            // Dark Acrylic black/white bounds + custom bright tint maxBackgroundY clamp forwarding
+            VisualUpdateParams vpAcr = make_vp(MaterialKind::Acrylic);
+            vpAcr.tintColor = winrt::Windows::UI::Color{ 38, 44, 44, 44 };
+            vpAcr.tintOpacity = 0.15f;
+            vpAcr.noiseOpacity = 0.02f;
+            vpAcr.minBackgroundY = 0.0f;
+            vpAcr.maxBackgroundY = 0.165f;
+            treeA.update(vpAcr);
+            const float acrBlack = eval_bg_gray255(0.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), 44, 0.15f);
+            const float acrWhiteY = eval_bg_luma(1.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpAcr.tintColor, 0.15f);
+            CHECK(acrBlack >= 34.0f && acrBlack <= 48.0f);
+            CHECK(acrWhiteY <= 0.151f); // 0.165 - 0.015 noise headroom
+
+            vpAcr.tintColor = winrt::Windows::UI::Color{ 64, 180, 180, 180 };
+            vpAcr.tintOpacity = 0.25f;
+            vpAcr.noiseOpacity = 0.0f;
+            vpAcr.maxBackgroundY = 0.080f;
+            treeA.update(vpAcr);
+            const float clampedWhiteY = eval_bg_luma(1.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpAcr.tintColor, 0.25f);
+            CHECK(clampedWhiteY <= 0.081f);
+
+            // Light Liquid 0% minBackgroundY clamp forwarding
+            VisualUpdateParams vpLight = make_vp(MaterialKind::LiquidGlassIos26);
+            vpLight.appearanceFlags = kAppearanceLight;
+            vpLight.tintColor = winrt::Windows::UI::Color{ 20, 229, 239, 247 };
+            vpLight.tintOpacity = 0.08f;
+            vpLight.blurDips = 1.2f;
+            vpLight.minBackgroundY = 0.195f;
+            vpLight.maxBackgroundY = 1.0f;
+            treeA.update(vpLight);
+            const float lightBlackY1 = eval_bg_luma(0.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpLight.tintColor, 0.08f);
+            CHECK(lightBlackY1 >= 0.1945f);
+
+            vpLight.minBackgroundY = 0.300f;
+            treeA.update(vpLight);
+            const float lightBlackY2 = eval_bg_luma(0.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpLight.tintColor, 0.08f);
+            CHECK(lightBlackY2 >= 0.2995f);
+
+            // T1 Liquid Orbs vs Elongated Capsules shape structures (local endcaps + opposite inner arc)
+            VisualUpdateParams vpOrb = make_vp(MaterialKind::LiquidGlassIos26);
+            vpOrb.clipRects = { { 10.0f, 5.0f, 38.0f, 38.0f, 19.0f, 2.0f } };
+            vpOrb.blurDips = 2.0f;
+            vpOrb.tintOpacity = 0.12f;
+            vpOrb.minBackgroundY = 0.0f;
+            vpOrb.maxBackgroundY = 0.165f;
+            treeA.update(vpOrb);
+            CHECK(treeA.body_shape_count() == 2u);
+            CHECK(treeA.rim_shape_count() == 3u); // outer 1px + twin-pole rim (0.80 secondary) + inner opposite arc
+
+            VisualUpdateParams vpCap = vpOrb;
+            vpCap.clipRects = { { 10.0f, 4.0f, 420.0f, 40.0f, 20.0f, 3.8f } };
+            treeA.update(vpCap);
+            CHECK(treeA.body_shape_count() == 3u); // damped volume + pri endcap + sec endcap radial spotlights
+            CHECK(treeA.rim_shape_count() == 5u);  // outer 1px + baseline + pri endcap + sec endcap + inner opposite arc
+        }
+
+        treeA.reset();
+        treeB.reset();
+    }
+}
+
+void test_fitcheck_settle_window() {
+    std::printf("--- test_fitcheck_settle_window (Wave 4.0/4.1B n=5 & content slide-in settle) ---\n");
+
+    FitSettleState st{};
+    FitSettleDecision dec{};
+
+    // (a) Initial n=4 baseline settles after >= 3 matching ticks AND >= kFitSettleMinElapsedMs (600 ms)
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 4u, true, 100ull, "c3:5,631,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh && dec.refreshDelayMs == kFitSettleRefreshDelayMs);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 4u, false, 160ull, "c3:5,631,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 4u, false, 220ull, "c3:5,631,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh); // 3 stable ticks, but elapsed 120 < 600 ms
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 4u, false, 520ull, "c3:5,631,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh); // 420 < 600 ms
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 4u, false, 700ull, "c3:5,631,38,38" });
+    CHECK(dec.readyForFitcheck && !dec.needRefresh);
+
+    // (b) n=4 -> n=5 chrome spawn (same configRev & mode, shapeCount changes 4 -> 5):
+    // Early tick holding -7 must NOT fire premature viol=1;
+    // once entrance animation completes and settles at [5,678] for >= 3 ticks & >= 600 ms, FITCHECK runs clean.
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, true, 1000ull, "c3:-7,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh && dec.refreshDelayMs == 60u);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 1062ull, "c3:-7,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 1122ull, "c3:-7,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 1200ull, "c3:1,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 1260ull, "c3:5,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 1320ull, "c3:5,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 1600ull, "c3:5,678,38,38" });
+    CHECK(dec.readyForFitcheck && !dec.needRefresh);
+    CHECK(st.lastBoxSig == "c3:5,678,38,38");
+
+    // Repeated steady tick remains immediate without extra timer churn
+    dec = evaluate_fitcheck_settle(st, FitSettleInput{ 1u, 3u, 5u, false, 5000ull, "c3:5,678,38,38" });
+    CHECK(dec.readyForFitcheck && !dec.needRefresh);
+
+    // (b2) Islands (m=2) TaskListButton spawn: me.chrome sits fixed at x=5 while me.content slides
+    // from x=-2 -> 4 -> 10 -> 12 across >400 ms, plus content-only elements without chrome are still tracked.
+    auto make_m2_sig = [](float contentX) {
+        std::vector<MeasuredElement> elems;
+        MeasuredElement btn{};
+        btn.kind = TaskbarElementKind::AppButton;
+        btn.chrome = Box{ 5.0f, 678.0f, 38.0f, 38.0f };
+        btn.content = Box{ contentX, 684.0f, 24.0f, 24.0f };
+        elems.push_back(btn);
+
+        MeasuredElement clk{};
+        clk.kind = TaskbarElementKind::Clock;
+        clk.content = Box{ 8.0f, 1360.0f, 32.0f, 28.0f };
+        elems.push_back(clk);
+
+        MeasuredElement sd{};
+        sd.kind = TaskbarElementKind::ShowDesktop;
+        sd.chrome = Box{ 0.0f, 1430.0f, 48.0f, 10.0f };
+        sd.content = Box{ 0.0f, 1430.0f, 48.0f, 10.0f };
+        elems.push_back(sd);
+
+        std::string sig;
+        append_fit_elements_sig(sig, elems, TaskbarElementKind::ShowDesktop);
+        return sig;
+    };
+    const std::string sigInit = make_m2_sig(-2.0f);
+    const std::string sigMid1 = make_m2_sig(4.0f);
+    const std::string sigMid2 = make_m2_sig(10.0f);
+    const std::string sigFinal = make_m2_sig(12.0f);
+    CHECK(sigInit != sigFinal);
+    CHECK(sigInit.find("n8:8,1360,32,28;") != std::string::npos);
+    CHECK(sigInit.find("1430") == std::string::npos);
+
+    FitSettleState stContent{};
+    dec = evaluate_fitcheck_settle(stContent, FitSettleInput{ 4u, 2u, 3u, true, 2000ull, sigInit });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    for (int step = 1; step <= 7; ++step) {
+        dec = evaluate_fitcheck_settle(
+            stContent, FitSettleInput{ 4u, 2u, 3u, false, 2000ull + static_cast<uint64_t>(step * 60), sigInit });
+        CHECK(!dec.readyForFitcheck && dec.needRefresh); // Holds through +420 ms past the 394-403 ms window
+    }
+    dec = evaluate_fitcheck_settle(stContent, FitSettleInput{ 4u, 2u, 3u, false, 2480ull, sigMid1 });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(stContent, FitSettleInput{ 4u, 2u, 3u, false, 2540ull, sigMid2 });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    dec = evaluate_fitcheck_settle(stContent, FitSettleInput{ 4u, 2u, 3u, false, 2600ull, sigFinal });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh); // stableTicks=1
+    dec = evaluate_fitcheck_settle(stContent, FitSettleInput{ 4u, 2u, 3u, false, 2660ull, sigFinal });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh); // stableTicks=2
+    dec = evaluate_fitcheck_settle(stContent, FitSettleInput{ 4u, 2u, 3u, false, 2720ull, sigFinal });
+    CHECK(dec.readyForFitcheck && !dec.needRefresh);  // stableTicks=3 & elapsed=720 >= 600
+    CHECK(stContent.lastBoxSig == sigFinal);
+
+    // (c1) Genuine static misalignment still triggers readyForFitcheck = true after bounded settle
+    FitSettleState stBad{};
+    dec = evaluate_fitcheck_settle(stBad, FitSettleInput{ 2u, 3u, 5u, false, 2000ull, "c3:-7,678,38,38" });
+    CHECK(!dec.readyForFitcheck);
+    for (int step = 1; step <= 9; ++step) {
+        dec = evaluate_fitcheck_settle(
+            stBad, FitSettleInput{ 2u, 3u, 5u, false, 2000ull + static_cast<uint64_t>(step * 60), "c3:-7,678,38,38" });
+        CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    }
+    dec = evaluate_fitcheck_settle(stBad, FitSettleInput{ 2u, 3u, 5u, false, 2600ull, "c3:-7,678,38,38" });
+    CHECK(dec.readyForFitcheck && !dec.needRefresh);
+
+    // (c2) Genuine oscillating misalignment exhausts max retries and still forces FITCHECK evaluation
+    FitSettleState stJitter{};
+    dec = evaluate_fitcheck_settle(stJitter, FitSettleInput{ 3u, 3u, 5u, false, 3000ull, "c3:-7,678,38,38" });
+    CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    for (int r = 0; r < static_cast<int>(kFitSettleMaxRetries); ++r) {
+        const std::string sig = (r % 2 == 0) ? "c3:-6,678,38,38" : "c3:-7,678,38,38";
+        dec = evaluate_fitcheck_settle(
+            stJitter, FitSettleInput{ 3u, 3u, 5u, false, 3060ull + static_cast<uint64_t>(r * 60), sig });
+        CHECK(!dec.readyForFitcheck && dec.needRefresh);
+    }
+    dec = evaluate_fitcheck_settle(stJitter, FitSettleInput{ 3u, 3u, 5u, false, 4000ull, "c3:-6,678,38,38" });
+    CHECK(dec.readyForFitcheck && !dec.needRefresh);
+}
+
 } // namespace
 
 int wmain() {
@@ -2595,6 +3337,8 @@ int wmain() {
     test_f1_f12_live_tapdump_contract();
     test_compact_dock_solver_and_controller();
     test_tap_geometry_and_isolation();
+    test_wave2_material_first();
+    test_fitcheck_settle_window();
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -11,7 +11,10 @@ inline constexpr UINT kTrayCallbackMessage = WM_APP + 100;
 
 struct TrayCallbacks {
     std::function<void()> onOpenSettings;
-    std::function<void(uint32_t presetIndex)> onSelectPreset;
+    std::function<void(uint32_t materialId)> onSelectMaterial;
+    std::function<void(uint32_t layoutMode)> onSelectLayoutMode;
+    std::function<void(uint32_t compactPref)> onSelectCompactPref;
+    std::function<void(bool adaptiveEnabled)> onToggleAdaptiveColor;
     std::function<void()> onToggleEnabled;
     std::function<void()> onResetTaskbar;
     std::function<void()> onExitSafeMode;
@@ -22,6 +25,7 @@ struct TrayMenuState {
     bool enabled = true;
     bool safeMode = false;
     uint32_t activePresetIndex = 0;
+    uint32_t layoutMode = 2; // LayoutMode::Islands
     std::wstring statusTooltip = L"Roundly";
 };
 
@@ -40,6 +44,20 @@ bool launch_settings_app(const std::wstring& exeDir);
 
 class TrayIcon {
 public:
+    enum CommandId : UINT {
+        kCmdOpenSettings        = 1001,
+        kCmdMaterialBase        = 1100, // kCmdMaterialBase + static_cast<uint32_t>(MaterialId)
+        kCmdLayoutBase          = 1120, // kCmdLayoutBase + static_cast<uint32_t>(LayoutMode)
+        kCmdCompactAuto         = 1140,
+        kCmdCompactOn           = 1141,
+        kCmdCompactOff          = 1142,
+        kCmdToggleAdaptiveColor = 1150,
+        kCmdToggleEnable        = 1201,
+        kCmdResetTaskbar        = 1202,
+        kCmdExitSafeMode        = 1203,
+        kCmdExit                = 1299
+    };
+
     TrayIcon() = default;
     ~TrayIcon();
 
@@ -48,6 +66,9 @@ public:
 
     bool create(HWND hostHwnd, TrayCallbacks callbacks, const TrayMenuState& initialState = {});
     void destroy();
+
+    // Configure callbacks and menu state without registering a Shell_NotifyIcon (useful for tests).
+    void configure_menu(TrayCallbacks callbacks, const TrayMenuState& state);
 
     // Update tooltip and cached menu state.
     void update_state(const TrayMenuState& state);
@@ -58,19 +79,13 @@ public:
     // Call from host WndProc. Returns true if message was handled.
     bool handle_window_message(UINT msg, WPARAM wParam, LPARAM lParam);
 
-private:
-    enum CommandId : UINT {
-        kCmdOpenSettings = 1001,
-        kCmdPresetBase   = 1100, // kCmdPresetBase + themeId for themeId in {0, 2, 3, 4, 5, 6}
-        kCmdToggleEnable = 1201,
-        kCmdResetTaskbar = 1202,
-        kCmdExitSafeMode = 1203,
-        kCmdExit         = 1299
-    };
+    // Build localized context menu matching state_. Caller must call DestroyMenu().
+    HMENU build_context_menu(HMODULE resourceModule = nullptr) const;
+    void dispatch_command(UINT cmdId);
 
+private:
     bool add_notify_icon();
     void show_context_menu();
-    void dispatch_command(UINT cmdId);
     static HICON create_roundly_icon();
 
     HWND hostHwnd_ = nullptr;

@@ -1,4 +1,5 @@
 #include "rgn_calculator.h"
+#include "roundly_appearance.h"
 #include "roundly_chrome_fit.h"
 #include "roundly_visual_constants.h"
 
@@ -336,11 +337,7 @@ std::vector<IslandBox> build_islands(
             : kMinIslandGapDips;
     const float requestedGapPx = rawGapDips * plan.scale;
     const float minGap = kMinIslandGapDips * plan.scale;
-    const bool isLinuxIslands =
-        (!vertical) &&
-        (static_cast<LayoutMode>(input.layout.mode) == LayoutMode::Islands) &&
-        (input.layout.capsuleCornerRadius <= 8.5f) &&
-        (input.layout.squircleExp >= 4.2f);
+    const bool splitClockIsland = roundly::should_split_clock_island(input.layout, input.edge);
 
     struct GroupAcc {
         float minMain = std::numeric_limits<float>::max();
@@ -355,8 +352,8 @@ std::vector<IslandBox> build_islands(
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
         const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
         uint32_t gid = RgnCalculator::element_group_id(el.kind);
-        if (isLinuxIslands && el.kind == TaskbarElementKind::Clock) {
-            gid = 4u; // Split Clock into candidate separate island horizontally in Linux Islands
+        if (splitClockIsland && el.kind == TaskbarElementKind::Clock) {
+            gid = 4u; // Split Clock into candidate separate island horizontally when Islands contract allows
         }
         auto& g = groups[gid];
         g.minMain = std::min(g.minMain, pLo);
@@ -735,6 +732,14 @@ uint32_t RgnCalculator::element_group_id(TaskbarElementKind kind) noexcept {
         case TaskbarElementKind::ShowDesktop:      return 4;
         default:                                   return 2;
     }
+}
+
+std::pair<float, float> RgnCalculator::compute_protected_main_span(
+    const MeasuredElement& el,
+    const LayoutGeometryParams& layout,
+    const ChromeFitPlan& plan,
+    bool vertical) noexcept {
+    return protected_main_span(el, layout, plan, vertical);
 }
 
 RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& input) {

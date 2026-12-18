@@ -1,0 +1,63 @@
+{
+  "frostCurve": [
+    { "level": 0,   "materialKind": 6, "blur": 1.2,  "refraction": 1.00, "tintOpacity": 0.08, "dispersion": 0.55, "saturation": 1.08 },
+    { "level": 50,  "materialKind": 7, "blur": 4.5,  "refraction": 0.72, "tintOpacity": 0.18, "dispersion": 0.30, "saturation": 1.03 },
+    { "level": 100, "materialKind": 7, "blur": 10.0, "refraction": 0.32, "tintOpacity": 0.38, "dispersion": 0.08, "saturation": 1.00 }
+  ],
+  "colorExtraction": [
+    { "name": "sky_blue",    "r": 74,  "g": 144, "b": 226, "expectHue": true,  "minConfidence": 0.15 },
+    { "name": "light_sage",  "r": 182, "g": 203, "b": 181, "expectHue": true,  "minConfidence": 0.05 },
+    { "name": "pale_sage",   "r": 236, "g": 244, "b": 235, "expectHue": true,  "minConfidence": 0.50 },
+    { "name": "dark_forest", "r": 24,  "g": 58,  "b": 42,  "expectHue": true,  "minConfidence": 0.10 },
+    { "name": "warm_dusk",   "r": 212, "g": 106, "b": 76,  "expectHue": true,  "minConfidence": 0.15 },
+    { "name": "pure_black",  "r": 0,   "g": 0,   "b": 0,   "expectHue": false, "minConfidence": 0.0  },
+    { "name": "pure_white",  "r": 255, "g": 255, "b": 255, "expectHue": false, "minConfidence": 0.0  },
+    { "name": "mid_gray",    "r": 128, "g": 128, "b": 128, "expectHue": false, "minConfidence": 0.0  }
+  ],
+  "contrastBounds": {
+    "darkMaxBackgroundY": 0.165,
+    "darkMinBackgroundY": 0.0,
+    "lightMaxBackgroundY": 1.0,
+    "lightMinBackgroundY": 0.195
+  },
+  "recipes": [
+    { "materialKind": 4, "light": false, "hex": "#202020", "tintOpacity": 0.80, "luminosityOpacity": 1.00, "noiseOpacity": 0.00 },
+    { "materialKind": 4, "light": true,  "hex": "#F3F3F3", "tintOpacity": 0.50, "luminosityOpacity": 1.00, "noiseOpacity": 0.00 },
+    { "materialKind": 5, "light": false, "hex": "#121212", "tintOpacity": 0.55, "luminosityOpacity": 0.96, "noiseOpacity": 0.00 },
+    { "materialKind": 5, "light": true,  "hex": "#DADADA", "tintOpacity": 0.35, "luminosityOpacity": 0.90, "noiseOpacity": 0.00 },
+    { "materialKind": 2, "light": false, "hex": "#2C2C2C", "tintOpacity": 0.15, "luminosityOpacity": 0.96, "noiseOpacity": 0.02 },
+    { "materialKind": 2, "light": true,  "hex": "#FCFCFC", "tintOpacity": 0.00, "luminosityOpacity": 0.85, "noiseOpacity": 0.02 },
+    { "materialKind": 3, "light": false, "hex": "#20242A", "tintOpacity": 0.18, "luminosityOpacity": 0.00, "noiseOpacity": 0.00 },
+    { "materialKind": 3, "light": true,  "hex": "#F5F7FA", "tintOpacity": 0.15, "luminosityOpacity": 0.00, "noiseOpacity": 0.00 },
+    { "materialKind": 6, "light": false, "hex": "#26313B", "tintOpacity": 0.08, "luminosityOpacity": 0.08, "noiseOpacity": 0.00 },
+    { "materialKind": 6, "light": true,  "hex": "#E5EFF7", "tintOpacity": 0.08, "luminosityOpacity": 0.08, "noiseOpacity": 0.00 }
+  ],
+  "liquidLensShiftDip": {
+    "orb38": {
+      "minDimDip": 38.0,
+      "isOrb": true,
+      "opticalStrength": 1.0,
+      "refractionIndex": 1.48,
+      "samples": [
+        { "edgeDistDip": 0.5, "expectedShift": -2.267 },
+        { "edgeDistDip": 1.0, "expectedShift": -1.776 },
+        { "edgeDistDip": 2.0, "expectedShift": -1.081 },
+        { "edgeDistDip": 3.0, "expectedShift": -0.634 },
+        { "edgeDistDip": 5.0, "expectedShift": -0.137 }
+      ]
+    },
+    "capsule48": {
+      "minDimDip": 48.0,
+      "isOrb": false,
+      "opticalStrength": 1.0,
+      "refractionIndex": 1.48,
+      "samples": [
+        { "edgeDistDip": 0.5, "expectedShift": -3.350 },
+        { "edgeDistDip": 1.0, "expectedShift": -2.832 },
+        { "edgeDistDip": 2.0, "expectedShift": -1.985 },
+        { "edgeDistDip": 3.0, "expectedShift": -1.384 },
+        { "edgeDistDip": 5.0, "expectedShift": -0.611 }
+      ]
+    }
+  }
+}

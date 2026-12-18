@@ -244,14 +244,14 @@ internal sealed partial class RoundlyJsonContext : JsonSerializerContext
 
 public static class LocalConfigCache
 {
-    public const string PreSchema3BackupSuffix = ".bak-pre-schema3";
+    public const string PreSchema4BackupSuffix = ".bak-pre-schema4";
 
     public static string CacheFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Roundly",
         "settings_ui_cache.json");
 
-    public static string PreSchema3BackupFilePath => CacheFilePath + PreSchema3BackupSuffix;
+    public static string PreSchema4BackupFilePath => CacheFilePath + PreSchema4BackupSuffix;
 
     public static string MainDaemonConfigPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -276,7 +276,7 @@ public static class LocalConfigCache
                 if (dto != null)
                 {
                     RoundlyConfigSnapshot cfg = dto.ToNative();
-                    if (PresetCodec.GetSchema(cfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+                    if (PresetCodec.GetSchema(cfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
                     {
                         PresetCatalog.MigrateConfigSnapshot(ref cfg);
                     }
@@ -285,7 +285,7 @@ public static class LocalConfigCache
             }
             catch
             {
-                // Fall back to secondary cache or preset defaults
+                // Fall back to secondary cache or material defaults
             }
         }
         return null;
@@ -299,7 +299,7 @@ public static class LocalConfigCache
         try
         {
             uint targetSchema = PresetCodec.GetSchema(cfg.ActivePresetIndex);
-            if (targetSchema > PresetCodec.PresetSchemaV3)
+            if (targetSchema > PresetCodec.PresetSchemaV4)
             {
                 return;
             }
@@ -309,43 +309,42 @@ public static class LocalConfigCache
 
             if (!string.IsNullOrWhiteSpace(cachePath))
             {
-                bool hasDiskSchema = TryReadDiskSchema(cachePath, out uint diskSchema);
-                if (hasDiskSchema && diskSchema > PresetCodec.PresetSchemaV3)
-                {
-                    return;
-                }
-
-                if (File.Exists(cachePath) &&
-                    hasDiskSchema &&
-                    diskSchema < PresetCodec.PresetSchemaV3 &&
-                    targetSchema >= PresetCodec.PresetSchemaV3)
-                {
-                    string backupPath = cachePath + PreSchema3BackupSuffix;
-                    if (!File.Exists(backupPath))
-                    {
-                        byte[] originalBytes = File.ReadAllBytes(cachePath);
-                        WriteAtomicBytes(backupPath, originalBytes);
-                    }
-                }
-
-                WriteAtomic(cachePath, json);
+                WriteFileWithSchema4Guard(cachePath, json, targetSchema);
             }
 
             if (!string.IsNullOrWhiteSpace(mainConfigPath))
             {
-                if (TryReadDiskSchema(mainConfigPath, out uint mainDiskSchema) &&
-                    mainDiskSchema > PresetCodec.PresetSchemaV3)
-                {
-                    return;
-                }
-
-                WriteAtomic(mainConfigPath, json);
+                WriteFileWithSchema4Guard(mainConfigPath, json, targetSchema);
             }
         }
         catch
         {
             // Ignore local cache write failures
         }
+    }
+
+    private static void WriteFileWithSchema4Guard(string targetPath, string json, uint targetSchema)
+    {
+        bool hasDiskSchema = TryReadDiskSchema(targetPath, out uint diskSchema);
+        if (hasDiskSchema && diskSchema > PresetCodec.PresetSchemaV4)
+        {
+            return;
+        }
+
+        if (File.Exists(targetPath) &&
+            hasDiskSchema &&
+            diskSchema < PresetCodec.PresetSchemaV4 &&
+            targetSchema >= PresetCodec.PresetSchemaV4)
+        {
+            string backupPath = targetPath + PreSchema4BackupSuffix;
+            if (!File.Exists(backupPath))
+            {
+                byte[] originalBytes = File.ReadAllBytes(targetPath);
+                WriteAtomicBytes(backupPath, originalBytes);
+            }
+        }
+
+        WriteAtomic(targetPath, json);
     }
 
     private static bool TryReadDiskSchema(string filePath, out uint schema)

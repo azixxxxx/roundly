@@ -1,14 +1,17 @@
+using Roundly.Settings.Interop;
+
 namespace Roundly.Settings.Models;
 
-// Permanent Theme IDs (sparse explicit set {0, 2, 3, 4, 5, 6}; ID 1 is permanently reserved).
-public enum ThemeId : uint
+// Material-First Schema v4 material identifiers stored in bits 7..0 of activePresetIndex.
+public enum MaterialId : uint
 {
     LiquidGlass = 0u,
-    ChromeOsPill = 2u,
-    LinuxIslands = 3u,
-    LinuxCircles = 4u,
-    ClearMinimal = 5u,
-    FluentAcrylic = 6u
+    Clear = 5u,
+    Acrylic = 6u,
+    Blur = 7u,
+    Mica = 8u,
+    MicaAlt = 9u,
+    Solid = 10u
 }
 
 public enum CompactDockPref : uint
@@ -19,12 +22,13 @@ public enum CompactDockPref : uint
     Reserved = 3u      // 11 -> decode as ThemeDefault
 }
 
-public readonly record struct DecodedPresetCode(
+public readonly record struct DecodedMaterialCode(
     uint Schema,
-    uint ThemeId,
+    MaterialId MaterialId,
     uint Variant,
     CompactDockPref CompactPref,
-    bool ValidThemeId,
+    bool AdaptiveWallpaperColor,
+    bool Valid,
     bool IsFutureSchema);
 
 public static class PresetCodec
@@ -33,49 +37,46 @@ public static class PresetCodec
     public const uint PresetSchemaV1 = 1u;
     public const uint PresetSchemaV2 = 2u;
     public const uint PresetSchemaV3 = 3u;
+    public const uint PresetSchemaV4 = 4u;
     public const uint ReservedRemovedAeroThemeId = 1u;
 
-    public const uint ThemeCount = 6u;
-    public static IReadOnlyList<uint> OrderedThemeIds { get; } = [0u, 2u, 3u, 4u, 5u, 6u];
+    public static IReadOnlyList<MaterialId> PrimaryMaterials { get; } =
+    [
+        MaterialId.LiquidGlass,
+        MaterialId.Mica,
+        MaterialId.MicaAlt,
+        MaterialId.Acrylic,
+        MaterialId.Blur
+    ];
 
     public const uint VariantDefault = 0u;
     public const uint VariantCustom = 0xFFu;
     public const uint LiquidFrostMax = 100u;
-    public const uint LinuxPaletteCount = 12u;
 
     public const int PresetSchemaShift = 24;
     public const uint PresetSchemaMask = 0xFF000000u;
+    public const uint PresetReservedMask = 0x00F80000u;
+    public const int PresetAdaptiveShift = 18;
+    public const uint PresetAdaptiveMask = 0x00040000u;
     public const int PresetCompactPrefShift = 16;
     public const uint PresetCompactPrefMask = 0x00030000u;
     public const int PresetVariantShift = 8;
     public const uint PresetVariantMask = 0x0000FF00u;
     public const uint PresetThemeIdMask = 0x000000FFu;
 
-    public static bool IsValidThemeId(uint id)
+    public static bool IsValidMaterialId(uint id) => id switch
     {
-        foreach (uint candidate in OrderedThemeIds)
-        {
-            if (id == candidate)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+        (uint)MaterialId.LiquidGlass or
+        (uint)MaterialId.Clear or
+        (uint)MaterialId.Acrylic or
+        (uint)MaterialId.Blur or
+        (uint)MaterialId.Mica or
+        (uint)MaterialId.MicaAlt or
+        (uint)MaterialId.Solid => true,
+        _ => false
+    };
 
-    public static uint SanitizeThemeId(uint id) => IsValidThemeId(id) ? id : 0u;
-
-    public static int GetThemeCatalogIndex(uint id)
-    {
-        for (int i = 0; i < OrderedThemeIds.Count; i++)
-        {
-            if (OrderedThemeIds[i] == id)
-            {
-                return i;
-            }
-        }
-        return -1;
-    }
+    public static bool IsValidMaterialId(MaterialId id) => IsValidMaterialId((uint)id);
 
     public static CompactDockPref SanitizeCompactPref(uint rawBits)
     {
@@ -85,116 +86,166 @@ public static class PresetCodec
             : (CompactDockPref)bits;
     }
 
-    public static bool DefaultCompactForTheme(uint id) => SanitizeThemeId(id) switch
+    public static bool DefaultCompactForLayout(LayoutMode mode) => mode switch
     {
-        0u or 3u or 4u or 6u => true,
-        2u or 5u => false,
-        _ => true
+        LayoutMode.Islands or LayoutMode.IndividualElements => true,
+        LayoutMode.Docked or LayoutMode.ChromebookPill or _ => false
     };
 
-    public static uint EncodeSchema3(
-        uint id,
-        uint variant = 0u,
-        CompactDockPref compactPref = CompactDockPref.ThemeDefault)
+    private static bool IsValidLegacySlot(uint id) => id is 0u or 2u or 3u or 4u or 5u or 6u;
+
+    private static bool DefaultCompactForLegacyCode(uint code)
     {
-        uint safeId = SanitizeThemeId(id);
-        uint cp = (uint)SanitizeCompactPref((uint)compactPref);
-        return (PresetSchemaV3 << PresetSchemaShift)
-             | (cp << PresetCompactPrefShift)
-             | ((variant & 0xFFu) << PresetVariantShift)
+        uint schema = (code >> PresetSchemaShift) & 0xFFu;
+        uint slot = schema switch
+        {
+            PresetSchemaV3 => (code & PresetThemeIdMask) switch
+            {
+                0u or 2u or 3u or 4u or 5u or 6u => code & PresetThemeIdMask,
+                _ => 0u
+            },
+            PresetSchemaV1 or PresetSchemaV2 => (code & PresetThemeIdMask) switch
+            {
+                0u => 0u,
+                1u or 6u => 6u,
+                2u => 2u,
+                3u => 3u,
+                4u => 4u,
+                5u => 5u,
+                _ => 0u
+            },
+            _ => code switch
+            {
+                0u or 1u => 0u,
+                2u or 7u => 6u,
+                3u => 2u,
+                4u => 3u,
+                5u => 4u,
+                6u => 5u,
+                _ => IsValidLegacySlot(code & PresetThemeIdMask) ? (code & PresetThemeIdMask) : 0u
+            }
+        };
+        return slot is 0u or 3u or 4u or 6u;
+    }
+
+    public static uint EncodeSchema4(
+        MaterialId id,
+        uint variant = VariantDefault,
+        CompactDockPref compactPref = CompactDockPref.ThemeDefault,
+        bool adaptiveWallpaperColor = false)
+    {
+        uint safeId = IsValidMaterialId(id) ? (uint)id : (uint)MaterialId.LiquidGlass;
+        uint safeVar = (safeId == (uint)MaterialId.LiquidGlass &&
+                        variant != VariantCustom &&
+                        variant > LiquidFrostMax)
+            ? LiquidFrostMax
+            : (variant & 0xFFu);
+        CompactDockPref safeCompact = SanitizeCompactPref((uint)compactPref);
+        uint adaptBit = adaptiveWallpaperColor ? PresetAdaptiveMask : 0u;
+        return (PresetSchemaV4 << PresetSchemaShift)
+             | adaptBit
+             | ((uint)safeCompact << PresetCompactPrefShift)
+             | (safeVar << PresetVariantShift)
              | safeId;
     }
 
-    public static bool IsLegacy(uint value) => (value >> PresetSchemaShift) == 0u && value <= 7u;
-
-    public static uint LegacyToTheme(uint value) => value switch
-    {
-        0u => 0u,
-        1u => 0u,
-        2u => 6u,
-        3u => 2u,
-        4u => 3u,
-        5u => 4u,
-        6u => 5u,
-        7u => 6u,
-        _ => 0u
-    };
-
-    public static uint LegacyToVariant(uint value) => value == 1u ? LiquidFrostMax : VariantDefault;
-
-    public static uint Schema12LowByteToTheme(uint lowByte) => lowByte switch
-    {
-        0u => 0u,
-        1u => 6u,
-        2u => 2u,
-        3u => 3u,
-        4u => 4u,
-        5u => 5u,
-        6u => 6u,
-        _ => 0u
-    };
-
-    public static DecodedPresetCode DecodePresetCode(uint code)
+    public static DecodedMaterialCode DecodeMaterialCode(uint code)
     {
         uint schema = (code >> PresetSchemaShift) & 0xFFu;
-        if (schema > PresetSchemaV3)
+        if (schema > PresetSchemaV4)
         {
             uint rawId = code & PresetThemeIdMask;
-            bool valid = IsValidThemeId(rawId);
-            return new DecodedPresetCode(
+            bool valid = IsValidMaterialId(rawId);
+            return new DecodedMaterialCode(
                 schema,
-                valid ? rawId : 0u,
+                valid ? (MaterialId)rawId : MaterialId.LiquidGlass,
                 (code >> PresetVariantShift) & 0xFFu,
                 SanitizeCompactPref((code >> PresetCompactPrefShift) & 0x3u),
+                (code & PresetAdaptiveMask) != 0u,
                 valid,
                 IsFutureSchema: true);
         }
-        if (schema == PresetSchemaV3)
+
+        if (schema == PresetSchemaV4)
         {
             uint rawId = code & PresetThemeIdMask;
-            bool valid = IsValidThemeId(rawId);
-            return new DecodedPresetCode(
+            bool valid = IsValidMaterialId(rawId);
+            return new DecodedMaterialCode(
                 schema,
-                valid ? rawId : 0u,
+                valid ? (MaterialId)rawId : MaterialId.LiquidGlass,
                 (code >> PresetVariantShift) & 0xFFu,
                 SanitizeCompactPref((code >> PresetCompactPrefShift) & 0x3u),
+                (code & PresetAdaptiveMask) != 0u,
                 valid,
                 IsFutureSchema: false);
         }
+
+        if (schema == PresetSchemaV3)
+        {
+            uint rawId = code & PresetThemeIdMask;
+            uint rawVar = (code >> PresetVariantShift) & 0xFFu;
+            bool valid = IsValidLegacySlot(rawId);
+            CompactDockPref compact = SanitizeCompactPref((code >> PresetCompactPrefShift) & 0x3u);
+            var (mat, varOut) = rawId switch
+            {
+                0u => (MaterialId.LiquidGlass, (rawVar == VariantCustom || rawVar <= LiquidFrostMax) ? rawVar : LiquidFrostMax),
+                2u or 3u or 6u => (MaterialId.Acrylic, rawVar == VariantCustom ? VariantCustom : VariantDefault),
+                4u => (MaterialId.LiquidGlass, rawVar == VariantCustom ? VariantCustom : VariantDefault),
+                5u => (MaterialId.Clear, rawVar == VariantCustom ? VariantCustom : VariantDefault),
+                _ => (MaterialId.LiquidGlass, VariantDefault)
+            };
+            return new DecodedMaterialCode(schema, mat, varOut, compact, AdaptiveWallpaperColor: false, valid, IsFutureSchema: false);
+        }
+
         if (schema == PresetSchemaV1 || schema == PresetSchemaV2)
         {
             uint rawId = code & PresetThemeIdMask;
-            return new DecodedPresetCode(
-                schema,
-                Schema12LowByteToTheme(rawId),
-                (code >> PresetVariantShift) & 0xFFu,
-                CompactDockPref.ThemeDefault,
-                rawId <= 6u,
-                IsFutureSchema: false);
+            uint rawVar = (code >> PresetVariantShift) & 0xFFu;
+            bool valid = rawId <= 6u;
+            var (mat, varOut) = rawId switch
+            {
+                0u => (MaterialId.LiquidGlass, (rawVar == VariantCustom || rawVar <= LiquidFrostMax) ? rawVar : LiquidFrostMax),
+                1u or 2u or 3u or 6u => (MaterialId.Acrylic, rawVar == VariantCustom ? VariantCustom : VariantDefault),
+                4u => (MaterialId.LiquidGlass, rawVar == VariantCustom ? VariantCustom : VariantDefault),
+                5u => (MaterialId.Clear, rawVar == VariantCustom ? VariantCustom : VariantDefault),
+                _ => (MaterialId.LiquidGlass, VariantCustom)
+            };
+            return new DecodedMaterialCode(schema, mat, varOut, CompactDockPref.ThemeDefault, AdaptiveWallpaperColor: false, valid, IsFutureSchema: false);
         }
+
         if (code <= 7u)
         {
-            return new DecodedPresetCode(
-                schema,
-                LegacyToTheme(code),
-                LegacyToVariant(code),
-                CompactDockPref.ThemeDefault,
-                true,
-                IsFutureSchema: false);
+            var (mat, varOut) = code switch
+            {
+                0u or 5u => (MaterialId.LiquidGlass, 0u),
+                1u => (MaterialId.LiquidGlass, LiquidFrostMax),
+                6u => (MaterialId.Clear, VariantDefault),
+                _ => (MaterialId.Acrylic, VariantDefault)
+            };
+            return new DecodedMaterialCode(schema, mat, varOut, CompactDockPref.ThemeDefault, AdaptiveWallpaperColor: false, Valid: true, IsFutureSchema: false);
         }
-        uint fallbackId = code & PresetThemeIdMask;
-        return new DecodedPresetCode(
-            schema,
-            SanitizeThemeId(fallbackId),
-            VariantCustom,
-            CompactDockPref.ThemeDefault,
-            false,
-            IsFutureSchema: false);
+
+        return new DecodedMaterialCode(schema, MaterialId.LiquidGlass, VariantCustom, CompactDockPref.ThemeDefault, AdaptiveWallpaperColor: false, Valid: false, IsFutureSchema: false);
     }
 
-    public static bool ResolveCompactDockEnabled(uint activePresetIndex)
+    public static bool ResolveCompactDockEnabled(uint activePresetIndex, LayoutMode mode)
     {
-        DecodedPresetCode d = DecodePresetCode(activePresetIndex);
+        uint schema = (activePresetIndex >> PresetSchemaShift) & 0xFFu;
+        if (schema < PresetSchemaV4)
+        {
+            DecodedMaterialCode legacy = DecodeMaterialCode(activePresetIndex);
+            if (legacy.CompactPref == CompactDockPref.ExplicitOff)
+            {
+                return false;
+            }
+            if (legacy.CompactPref == CompactDockPref.ExplicitOn)
+            {
+                return true;
+            }
+            return DefaultCompactForLegacyCode(activePresetIndex);
+        }
+
+        DecodedMaterialCode d = DecodeMaterialCode(activePresetIndex);
         if (d.CompactPref == CompactDockPref.ExplicitOff)
         {
             return false;
@@ -203,34 +254,46 @@ public static class PresetCodec
         {
             return true;
         }
-        return DefaultCompactForTheme(d.ThemeId);
+        return DefaultCompactForLayout(mode);
+    }
+
+    public static uint WithAdaptiveWallpaperColor(uint code, bool adaptive)
+    {
+        DecodedMaterialCode d = DecodeMaterialCode(code);
+        if (d.IsFutureSchema)
+        {
+            return code;
+        }
+        return EncodeSchema4(d.MaterialId, d.Variant, d.CompactPref, adaptive);
+    }
+
+    public static uint WithMaterial(uint code, MaterialId id, uint variant = VariantDefault)
+    {
+        DecodedMaterialCode d = DecodeMaterialCode(code);
+        if (d.IsFutureSchema)
+        {
+            return code;
+        }
+        return EncodeSchema4(id, variant, d.CompactPref, d.AdaptiveWallpaperColor);
+    }
+
+    public static uint WithCompactPref(uint code, CompactDockPref pref)
+    {
+        DecodedMaterialCode d = DecodeMaterialCode(code);
+        if (d.IsFutureSchema)
+        {
+            return code;
+        }
+        return EncodeSchema4(d.MaterialId, d.Variant, pref, d.AdaptiveWallpaperColor);
     }
 
     public static uint GetSchema(uint value) => (value >> PresetSchemaShift) & 0xFFu;
 
-    public static uint GetTheme(uint value) => DecodePresetCode(value).ThemeId;
+    public static MaterialId GetMaterialId(uint value) => DecodeMaterialCode(value).MaterialId;
 
-    public static uint GetVariant(uint value) => DecodePresetCode(value).Variant;
+    public static uint GetVariant(uint value) => DecodeMaterialCode(value).Variant;
 
-    public static CompactDockPref GetCompactPref(uint value) => DecodePresetCode(value).CompactPref;
+    public static CompactDockPref GetCompactPref(uint value) => DecodeMaterialCode(value).CompactPref;
 
-    public static uint WithCompactPref(uint code, CompactDockPref pref)
-    {
-        DecodedPresetCode d = DecodePresetCode(code);
-        if (d.IsFutureSchema)
-        {
-            return code;
-        }
-        return EncodeSchema3(d.ThemeId, d.Variant, pref);
-    }
-
-    public static uint NormalizeToSchema3(uint code)
-    {
-        DecodedPresetCode d = DecodePresetCode(code);
-        if (d.IsFutureSchema)
-        {
-            return code;
-        }
-        return EncodeSchema3(d.ThemeId, d.Variant, d.CompactPref);
-    }
+    public static bool GetAdaptiveWallpaperColor(uint value) => DecodeMaterialCode(value).AdaptiveWallpaperColor;
 }

@@ -11,6 +11,9 @@ tests/settings_tests/bin/
 tests/settings_tests/obj/
 packaging/out/
 .vs/
+website/node_modules/
+website/dist/
+website/.vite/
 *.msix
 *.msixbundle
 *.msixupload

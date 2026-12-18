@@ -124,6 +124,56 @@ float resolve_element_exp(const ElementStyleParams& elem, float fallbackExp) {
     }
 }
 
+UvRect compute_aspect_fitted_uv(
+    const UvRect& baseUv,
+    uint32_t texW,
+    uint32_t texH,
+    TaskbarEdge edge,
+    uint32_t viewW,
+    uint32_t viewH) noexcept {
+    if (texW == 0u || texH == 0u || viewW == 0u || viewH == 0u) {
+        return baseUv;
+    }
+    const float uSpan = baseUv.u1 - baseUv.u0;
+    const float vSpan = baseUv.v1 - baseUv.v0;
+    const float basePxW = uSpan * static_cast<float>(texW);
+    const float basePxH = vSpan * static_cast<float>(texH);
+    if (basePxW <= 0.0f || basePxH <= 0.0f) {
+        return baseUv;
+    }
+    const float srcAspect = basePxW / basePxH;
+    const float dstAspect = static_cast<float>(viewW) / static_cast<float>(viewH);
+    if (std::fabs(srcAspect - dstAspect) <= 1e-3f) {
+        return baseUv;
+    }
+
+    UvRect out = baseUv;
+    if (dstAspect > srcAspect) {
+        const float keepV = vSpan * (srcAspect / dstAspect);
+        if (edge == TaskbarEdge::Top) {
+            out.v1 = out.v0 + keepV;
+        } else if (edge == TaskbarEdge::Bottom) {
+            out.v0 = out.v1 - keepV;
+        } else {
+            const float centerV = 0.5f * (out.v0 + out.v1);
+            out.v0 = centerV - 0.5f * keepV;
+            out.v1 = centerV + 0.5f * keepV;
+        }
+    } else {
+        const float keepU = uSpan * (dstAspect / srcAspect);
+        if (edge == TaskbarEdge::Left) {
+            out.u1 = out.u0 + keepU;
+        } else if (edge == TaskbarEdge::Right) {
+            out.u0 = out.u1 - keepU;
+        } else {
+            const float centerU = 0.5f * (out.u0 + out.u1);
+            out.u0 = centerU - 0.5f * keepU;
+            out.u1 = centerU + 0.5f * keepU;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 HRESULT GlassRenderer::SelectPreferredAdapter(
@@ -534,7 +584,7 @@ HRESULT GlassRenderer::InitializeComposition(uint32_t widthPx, uint32_t heightPx
     hr = LoadSyntheticBackdrop();
     if (FAILED(hr)) return hr;
 
-    SetConfigForPreview(make_preset_config(0));
+    SetConfigForPreview(make_default_config());
     return S_OK;
 }
 
@@ -856,11 +906,24 @@ void GlassRenderer::Shutdown() {
         q.end = nullptr;
         q.inFlight = false;
     }
+    m_prevMicaSrv = nullptr;
+    m_prevBlurredSrv = nullptr;
     m_prevBackdropSrv = nullptr;
+    m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_prevBackdropTiled = false;
     m_crossfadeAlpha = 1.0f;
+    m_activeMicaSrv = nullptr;
     m_activeBlurredSrv = nullptr;
     m_activeBackdropSrv = nullptr;
+    m_micaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_wallpaper = {};
+    m_systemLight = false;
+    m_adaptiveColor = false;
+    m_customOverride = false;
+    m_hasDaemonAppearance = false;
+    m_daemonAppearance = {};
+    m_resolvedAppearance = {};
     m_sampler = nullptr;
     m_shapeSrv = nullptr;
     m_shapeBuffer = nullptr;
@@ -918,14 +981,43 @@ HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
     }
     if (SUCCEEDED(hr) && m_hasPreviewConfig) {
         std::vector<RoundlyShapeRect> shapes;
-        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge);
+        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge, m_dpi);
         SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
+        RefreshPreviewUvRect();
     }
     return hr;
 }
 
+void GlassRenderer::RecomputeLocalAppearance() noexcept {
+    if (m_hasDaemonAppearance) {
+        m_resolvedAppearance = roundly::appearance_from_payload(m_daemonAppearance);
+        return;
+    }
+    roundly::AppearanceContext ctx{};
+    ctx.systemLight = m_systemLight;
+    ctx.adaptiveWallpaperColor = m_adaptiveColor;
+    ctx.customOverride = m_customOverride;
+    ctx.transparencyEnabled = true;
+    ctx.surfaceReady = (m_activeBackdropSrv != nullptr);
+    m_resolvedAppearance = roundly::resolve_material_appearance(m_material, m_wallpaper.analysis, ctx);
+}
+
 void GlassRenderer::SetMaterial(const GlassMaterialParams& material) {
     m_material = material;
+    m_hasDaemonAppearance = false;
+    if (!m_hasPreviewConfig) {
+        const MaterialId mid = material_id_from_kind(static_cast<MaterialKind>(material.material));
+        const GlassMaterialParams defMat = make_material(mid);
+        const bool customTintDiff =
+            (std::fabs(material.tintR - defMat.tintR) > 0.015f) ||
+            (std::fabs(material.tintG - defMat.tintG) > 0.015f) ||
+            (std::fabs(material.tintB - defMat.tintB) > 0.015f) ||
+            (material.material != static_cast<uint32_t>(MaterialKind::LiquidGlassIos26) &&
+             material.material != static_cast<uint32_t>(MaterialKind::LiquidGlassIos27) &&
+             std::fabs(material.tintOpacity - defMat.tintOpacity) > 0.025f);
+        m_customOverride = customTintDiff;
+    }
+    RecomputeLocalAppearance();
 }
 
 void GlassRenderer::SetCursor(float x, float y) {
@@ -933,10 +1025,28 @@ void GlassRenderer::SetCursor(float x, float y) {
     m_cursorY = y;
 }
 
+void GlassRenderer::SetDpi(uint32_t dpi) noexcept {
+    const uint32_t nextDpi = (dpi > 0u) ? dpi : 96u;
+    if (nextDpi == m_dpi) {
+        return;
+    }
+    m_dpi = nextDpi;
+    if (m_hasPreviewConfig && m_width > 0 && m_height > 0) {
+        std::vector<RoundlyShapeRect> shapes;
+        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge, m_dpi);
+        SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
+    }
+}
+
 void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
     const uint32_t clamped = std::min(count, kMaxShapes);
     m_shapesGpu.clear();
     m_shapesGpu.reserve(clamped);
+
+    const auto smoothstepf = [](float edge0, float edge1, float x) noexcept {
+        const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
 
     if (shapes && clamped > 0) {
         // Stable-sort by groupId so contiguous runs in HLSL evalSceneSdf smooth-min accurately per island group
@@ -948,15 +1058,35 @@ void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
 
         for (uint32_t idx : indices) {
             const RoundlyShapeRect& s = shapes[idx];
+            const float fullW = std::max(s.w, 1.0f);
+            const float fullH = std::max(s.h, 1.0f);
+            const float halfW = std::max(fullW * 0.5f, 0.5f);
+            const float halfH = std::max(fullH * 0.5f, 0.5f);
+            const float minSide = std::min(fullW, fullH);
+            const float maxSide = std::max(fullW, fullH);
+            const float clampedR = std::clamp(s.cornerRadius, 0.0f, minSide * 0.5f);
+            const float expVal = (s.squircleExp >= 2.0f) ? s.squircleExp : 2.0f;
+
             GlassShapeGpu g{};
             g.rect[0] = s.x;
             g.rect[1] = s.y;
             g.rect[2] = s.w;
             g.rect[3] = s.h;
-            g.cornerRadius = s.cornerRadius;
-            g.squircleExp = (s.squircleExp >= 2.0f) ? s.squircleExp : 2.0f;
+            g.cornerRadius = clampedR;
+            g.squircleExp = expVal;
             g.groupId = static_cast<float>(s.groupId);
             g.flags = static_cast<float>(s.flags);
+            g.center[0] = s.x + halfW;
+            g.center[1] = s.y + halfH;
+            g.innerHalf[0] = halfW - clampedR;
+            g.innerHalf[1] = halfH - clampedR;
+            g.invSize[0] = 1.0f / fullW;
+            g.invSize[1] = 1.0f / fullH;
+            const float aspect = maxSide / std::max(minSide, 1.0f);
+            const float rRatio = clampedR / std::max(minSide, 1.0f);
+            const float isCircularArc = smoothstepf(0.44f, 0.485f, rRatio) * (1.0f - smoothstepf(2.05f, 2.35f, expVal));
+            g.orbMask = (1.0f - smoothstepf(1.03f, 1.18f, aspect)) * isCircularArc;
+            g.minSide = minSide;
             m_shapesGpu.push_back(g);
         }
     }
@@ -977,8 +1107,9 @@ void GlassRenderer::SetPreviewEdge(TaskbarEdge edge) {
     m_previewEdge = (raw <= static_cast<uint32_t>(TaskbarEdge::Bottom)) ? edge : TaskbarEdge::Bottom;
     if (m_hasPreviewConfig && m_width > 0 && m_height > 0) {
         std::vector<RoundlyShapeRect> shapes;
-        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge);
+        BuildPreviewShapes(m_previewConfig, m_width, m_height, shapes, m_previewEdge, m_dpi);
         SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
+        RefreshPreviewUvRect();
     }
 }
 
@@ -986,9 +1117,39 @@ void GlassRenderer::SetConfigForPreview(const RoundlyConfigSnapshot& cfg) {
     m_previewConfig = cfg;
     m_hasPreviewConfig = true;
     m_material = cfg.baseMaterial;
+    const DecodedMaterialCode dm = roundly::decode_material_code(cfg.activePresetIndex);
+    m_adaptiveColor = dm.adaptiveWallpaperColor;
+    m_customOverride = (dm.variant == roundly::kVariantCustom);
+    m_hasDaemonAppearance = false;
+    RecomputeLocalAppearance();
     std::vector<RoundlyShapeRect> shapes;
-    BuildPreviewShapes(cfg, m_width, m_height, shapes, m_previewEdge);
+    BuildPreviewShapes(cfg, m_width, m_height, shapes, m_previewEdge, m_dpi);
     SetShapes(shapes.data(), static_cast<uint32_t>(shapes.size()));
+}
+
+void GlassRenderer::SetPreviewSystemLight(bool light) noexcept {
+    m_systemLight = light;
+    if (!m_hasDaemonAppearance) {
+        RecomputeLocalAppearance();
+    }
+}
+
+void GlassRenderer::SetAppearance(const RoundlyMonitorAppearancePayload& appearance) noexcept {
+    if (!roundly::is_valid_monitor_appearance_payload(appearance)) {
+        return;
+    }
+    m_daemonAppearance = appearance;
+    m_hasDaemonAppearance = true;
+    m_systemLight = ((appearance.flags & roundly::kAppearanceLight) != 0u);
+    m_adaptiveColor = ((appearance.flags & roundly::kAppearanceAdaptive) != 0u);
+    m_customOverride = ((appearance.flags & roundly::kAppearanceCustom) != 0u);
+    m_resolvedAppearance = roundly::appearance_from_payload(appearance);
+}
+
+void GlassRenderer::ClearAppearance() noexcept {
+    m_hasDaemonAppearance = false;
+    m_daemonAppearance = {};
+    RecomputeLocalAppearance();
 }
 
 void GlassRenderer::BuildPreviewShapes(
@@ -996,17 +1157,19 @@ void GlassRenderer::BuildPreviewShapes(
     uint32_t widthPx,
     uint32_t heightPx,
     std::vector<RoundlyShapeRect>& outShapes,
-    TaskbarEdge edge) {
+    TaskbarEdge edge,
+    uint32_t dpi) {
     outShapes.clear();
     if (widthPx == 0 || heightPx == 0) return;
 
-    const float W = static_cast<float>(widthPx);
-    const float H = static_cast<float>(heightPx);
+    const float dpiScale = std::max(0.5f, static_cast<float>(dpi > 0u ? dpi : 96u) / 96.0f);
+    const float wDip = static_cast<float>(widthPx) / dpiScale;
+    const float hDip = static_cast<float>(heightPx) / dpiScale;
     const LayoutGeometryParams& lay = cfg.baseLayout;
     const LayoutMode mode = static_cast<LayoutMode>(lay.mode);
     const bool vertical = (edge == TaskbarEdge::Left || edge == TaskbarEdge::Right);
-    const float mainLen = vertical ? H : W;
-    const float crossLen = vertical ? W : H;
+    const float mainLenDip = vertical ? hDip : wDip;
+    const float crossLenDip = vertical ? wDip : hDip;
 
     float sizeFactor = 1.0f;
     switch (static_cast<TaskbarSizeMode>(lay.sizeMode)) {
@@ -1017,214 +1180,242 @@ void GlassRenderer::BuildPreviewShapes(
         default:                        sizeFactor = 1.0f; break;
     }
 
-    const float baseThick = vertical
-        ? std::clamp(std::min(W, H) * 0.165f, 28.0f, 52.0f)
-        : std::clamp(H * 0.25f, 40.0f, 112.0f);
-    const float barThick = std::clamp(baseThick * sizeFactor, vertical ? 26.0f : 30.0f, std::min(crossLen * 0.45f, 132.0f));
-    const float uiScale = vertical
-        ? std::clamp(barThick / 48.0f, 0.72f, 1.35f)
-        : std::max(0.85f, barThick / 48.0f);
+    float barThickDip = 48.0f;
+    float uiScale = 1.0f;
+    float edgeInsetDip = 0.0f;
+    float endMarginDip = 12.0f;
+    float availMainDip = 40.0f;
 
-    const float edgeInset = (mode == LayoutMode::Docked)
-        ? 0.0f
-        : std::clamp(std::max(lay.outerMarginEdge, 3.0f) * uiScale * 1.4f, 6.0f, crossLen * 0.12f);
+    if (vertical) {
+        const float baseThickDip = std::clamp(std::min(wDip, hDip) * 0.165f, 28.0f, 52.0f);
+        barThickDip = std::clamp(baseThickDip * sizeFactor, 26.0f, std::min(crossLenDip * 0.45f, 132.0f));
+        uiScale = std::clamp(barThickDip / 48.0f, 0.72f, 1.35f);
+        edgeInsetDip = (mode == LayoutMode::Docked)
+            ? 0.0f
+            : std::clamp(std::max(lay.outerMarginEdge, 3.0f) * uiScale * 1.4f, 6.0f, crossLenDip * 0.12f);
+        endMarginDip = (mode == LayoutMode::Docked)
+            ? 0.0f
+            : std::clamp(lay.outerMarginEnds * uiScale, 8.0f, mainLenDip * 0.10f);
+        availMainDip = std::max(40.0f, mainLenDip - 2.0f * endMarginDip);
+    } else {
+        const float dDip = std::clamp(wDip * 0.082f, 32.0f, 44.0f);
+        const float baseThickDip = std::min(dDip + 4.0f, hDip * 0.42f);
+        barThickDip = std::clamp(baseThickDip * sizeFactor, 30.0f, std::min(hDip * 0.45f, 56.0f));
+        uiScale = 1.0f;
+        edgeInsetDip = (mode == LayoutMode::Docked)
+            ? 0.0f
+            : std::clamp(std::max(lay.outerMarginEdge, 3.0f) * 2.0f, 12.0f, 16.0f);
+        endMarginDip = (mode == LayoutMode::Docked)
+            ? 0.0f
+            : std::clamp(lay.outerMarginEnds, 10.0f, 18.0f);
+        availMainDip = std::max(40.0f, wDip - 2.0f * endMarginDip);
+    }
 
-    float crossStart = 0.0f;
+    float crossStartDip = 0.0f;
     switch (edge) {
         case TaskbarEdge::Left:
-            crossStart = edgeInset;
+            crossStartDip = edgeInsetDip;
             break;
         case TaskbarEdge::Top:
-            crossStart = edgeInset;
+            crossStartDip = edgeInsetDip;
             break;
         case TaskbarEdge::Right:
-            crossStart = std::max(0.0f, W - barThick - edgeInset);
+            crossStartDip = std::max(0.0f, wDip - barThickDip - edgeInsetDip);
             break;
         case TaskbarEdge::Bottom:
         default:
-            crossStart = std::max(0.0f, H - barThick - edgeInset);
+            crossStartDip = std::max(0.0f, hDip - barThickDip - edgeInsetDip);
             break;
     }
 
     auto make_rect = [&](
-        float mainStart,
-        float mainSize,
-        float cornerR,
+        float mainStartDip,
+        float mainSizeDip,
+        float cornerRDip,
         float expVal,
         uint32_t groupId,
         uint32_t flags) -> RoundlyShapeRect {
         RoundlyShapeRect r{};
         if (vertical) {
-            r.x = crossStart;
-            r.y = mainStart;
-            r.w = barThick;
-            r.h = mainSize;
+            r.x = crossStartDip * dpiScale;
+            r.y = mainStartDip * dpiScale;
+            r.w = barThickDip * dpiScale;
+            r.h = mainSizeDip * dpiScale;
         } else {
-            r.x = mainStart;
-            r.y = crossStart;
-            r.w = mainSize;
-            r.h = barThick;
+            r.x = mainStartDip * dpiScale;
+            r.y = crossStartDip * dpiScale;
+            r.w = mainSizeDip * dpiScale;
+            r.h = barThickDip * dpiScale;
         }
-        r.cornerRadius = std::clamp(cornerR, 0.0f, std::min(r.w, r.h) * 0.5f);
+        r.cornerRadius = std::clamp(cornerRDip * dpiScale, 0.0f, std::min(r.w, r.h) * 0.5f);
         r.squircleExp = std::max(expVal, 2.0f);
         r.groupId = groupId;
         r.flags = flags;
         return r;
     };
 
-    const float endMargin = vertical
-        ? std::clamp(lay.outerMarginEnds * uiScale, 8.0f, mainLen * 0.10f)
-        : std::clamp(lay.outerMarginEnds * uiScale, 6.0f * uiScale, mainLen * 0.14f);
-    const float availMain = std::max(40.0f, mainLen - 2.0f * endMargin);
     const float baseExp = std::max(lay.squircleExp, 2.0f);
-    const float gap = vertical
-        ? std::clamp(lay.islandGap * uiScale, 4.0f * uiScale, availMain * 0.055f)
-        : std::clamp(lay.islandGap * uiScale, 4.0f * uiScale, availMain * 0.12f);
-    const bool isCompact = roundly::resolve_compact_dock_enabled(cfg.activePresetIndex);
+    const float gapDip = vertical
+        ? std::clamp(lay.islandGap * uiScale, 4.0f * uiScale, availMainDip * 0.055f)
+        : std::clamp(std::max(lay.islandGap, 6.0f), 6.0f, 10.0f);
+    const bool isCompact = roundly::resolve_compact_dock_enabled(cfg.activePresetIndex, mode);
 
     if (mode == LayoutMode::Docked) {
-        outShapes.push_back(make_rect(0.0f, mainLen, 0.0f, 2.0f, 1u, 1u));
+        outShapes.push_back(make_rect(0.0f, mainLenDip, 0.0f, 2.0f, 1u, 1u));
         return;
     }
 
     if (mode == LayoutMode::ChromebookPill) {
         // Honor custom capsuleCornerRadius when < halfThickness (Fluent 9 DIP rounded-rect vs ChromeOS 50% stadium cap)
-        const bool isStadiumCap = (lay.capsuleCornerRadius * uiScale) >= (barThick * 0.45f);
-        const float pillR = isStadiumCap ? (barThick * 0.5f) : std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barThick * 0.5f);
+        const float scaledCapsRDip = vertical ? (lay.capsuleCornerRadius * uiScale) : lay.capsuleCornerRadius;
+        const bool isStadiumCap = scaledCapsRDip >= (barThickDip * 0.45f);
+        const float pillRDip = isStadiumCap ? (barThickDip * 0.5f) : std::clamp(scaledCapsRDip, 0.0f, barThickDip * 0.5f);
         const float pillExp = isStadiumCap ? 2.0f : baseExp;
 
         if (isCompact) {
-            const float targetCluster = vertical
-                ? std::min(availMain * 0.88f, std::max(barThick * 3.8f, mainLen * 0.66f) + gap)
-                : std::min(availMain, std::max(barThick * 7.2f, mainLen * 0.52f) + gap * 2.0f);
-            const float startM = (mainLen - targetCluster) * 0.5f;
-            outShapes.push_back(make_rect(startM, targetCluster, pillR, pillExp, 1u, 1u));
+            const float targetClusterDip = vertical
+                ? std::min(availMainDip * 0.88f, std::max(barThickDip * 3.8f, mainLenDip * 0.66f) + gapDip)
+                : std::min(availMainDip, std::max(barThickDip * 7.2f, mainLenDip * 0.52f) + gapDip * 2.0f);
+            const float startMDip = (mainLenDip - targetClusterDip) * 0.5f;
+            outShapes.push_back(make_rect(startMDip, targetClusterDip, pillRDip, pillExp, 1u, 1u));
         } else {
-            outShapes.push_back(make_rect(endMargin, availMain, pillR, pillExp, 1u, 1u));
+            outShapes.push_back(make_rect(endMarginDip, availMainDip, pillRDip, pillExp, 1u, 1u));
         }
         return;
     }
 
     if (mode == LayoutMode::Islands) {
-        const float radius = std::clamp(lay.capsuleCornerRadius * uiScale, 0.0f, barThick * 0.5f);
-        const float startLen = vertical
-            ? std::clamp(barThick * 0.88f, 22.0f, availMain * 0.18f)
-            : std::clamp(barThick * 1.10f, 28.0f, availMain * 0.20f);
-        const float trayLen = vertical
-            ? std::clamp(availMain * 0.21f, barThick * 1.05f, barThick * 1.65f)
-            : std::clamp(availMain * 0.18f, barThick * 1.75f, barThick * 3.60f);
-        const float maxApps = std::max(24.0f, availMain - startLen - trayLen - 2.0f * gap);
-        const float appsLen = vertical
-            ? std::min(maxApps * 0.82f, isCompact ? (barThick * 2.25f) : (availMain * 0.44f))
-            : std::min(maxApps, isCompact ? (barThick * 4.6f) : (availMain * 0.48f));
+        const float radiusDip = std::clamp(
+            vertical ? (lay.capsuleCornerRadius * uiScale) : lay.capsuleCornerRadius,
+            0.0f,
+            barThickDip * 0.5f);
+        const float startLenDip = vertical
+            ? std::clamp(barThickDip * 0.88f, 22.0f, availMainDip * 0.18f)
+            : std::clamp(barThickDip * 1.10f, 28.0f, availMainDip * 0.20f);
+        const float trayLenDip = vertical
+            ? std::clamp(availMainDip * 0.21f, barThickDip * 1.05f, barThickDip * 1.65f)
+            : std::clamp(barThickDip * 2.45f, 90.0f, 120.0f);
+        const float maxAppsDip = std::max(24.0f, availMainDip - startLenDip - trayLenDip - 2.0f * gapDip);
+        const float appsLenDip = vertical
+            ? std::min(maxAppsDip * 0.82f, isCompact ? (barThickDip * 2.25f) : (availMainDip * 0.44f))
+            : std::min(maxAppsDip, isCompact ? (barThickDip * 4.6f) : (availMainDip * 0.48f));
 
         if (isCompact) {
-            const float totalCluster = startLen + gap + appsLen + gap + trayLen;
-            const float s0 = (mainLen - totalCluster) * 0.5f;
-            const float s1 = s0 + startLen + gap;
-            const float s2 = s1 + appsLen + gap;
-            outShapes.push_back(make_rect(s0, startLen, radius, baseExp, 1u, 1u));
-            outShapes.push_back(make_rect(s1, appsLen, radius, baseExp, 2u, 1u));
-            outShapes.push_back(make_rect(s2, trayLen, radius, baseExp, 3u, 1u));
+            const float totalClusterDip = startLenDip + gapDip + appsLenDip + gapDip + trayLenDip;
+            const float s0 = (mainLenDip - totalClusterDip) * 0.5f;
+            const float s1 = s0 + startLenDip + gapDip;
+            const float s2 = s1 + appsLenDip + gapDip;
+            outShapes.push_back(make_rect(s0, startLenDip, radiusDip, baseExp, 1u, 1u));
+            outShapes.push_back(make_rect(s1, appsLenDip, radiusDip, baseExp, 2u, 1u));
+            outShapes.push_back(make_rect(s2, trayLenDip, radiusDip, baseExp, 3u, 1u));
         } else {
-            const float s0 = endMargin;
-            const float s2 = mainLen - endMargin - trayLen;
-            const float minCenter = s0 + startLen + gap;
-            const float maxCenter = std::max(minCenter, s2 - gap - appsLen);
-            const float s1 = std::clamp((mainLen - appsLen) * 0.5f, minCenter, maxCenter);
-            outShapes.push_back(make_rect(s0, startLen, radius, baseExp, 1u, 1u));
-            outShapes.push_back(make_rect(s1, appsLen, radius, baseExp, 2u, 1u));
-            outShapes.push_back(make_rect(s2, trayLen, radius, baseExp, 3u, 1u));
+            const float s0 = endMarginDip;
+            const float s2 = mainLenDip - endMarginDip - trayLenDip;
+            const float minCenter = s0 + startLenDip + gapDip;
+            const float maxCenter = std::max(minCenter, s2 - gapDip - appsLenDip);
+            const float s1 = std::clamp((mainLenDip - appsLenDip) * 0.5f, minCenter, maxCenter);
+            outShapes.push_back(make_rect(s0, startLenDip, radiusDip, baseExp, 1u, 1u));
+            outShapes.push_back(make_rect(s1, appsLenDip, radiusDip, baseExp, 2u, 1u));
+            outShapes.push_back(make_rect(s2, trayLenDip, radiusDip, baseExp, 3u, 1u));
         }
         return;
     }
 
     // IndividualElements (kShapeFlagElement = 2 disables sminBlend so circles never goo-merge)
-    const bool compactVertPreview = vertical && (heightPx < 360u);
-    const float rawBtnSize = barThick - 4.0f * uiScale;
-    const float btnSize = compactVertPreview
-        ? std::clamp(rawBtnSize, 16.0f, (availMain * 0.84f) / 6.2f)
-        : std::max(16.0f, rawBtnSize);
-    const float btnCrossOff = (barThick - btnSize) * 0.5f;
-    const float btnGap = compactVertPreview
-        ? std::clamp(lay.appButtons.margin * 2.0f * uiScale, 3.5f * uiScale, 6.0f * uiScale)
-        : std::max(lay.appButtons.margin * 2.0f * uiScale, 5.0f * uiScale);
-    const float grpGap = compactVertPreview
-        ? std::clamp(std::max(gap, btnGap), btnGap, 8.5f * uiScale)
-        : std::max(gap, btnGap);
-    const float trayLen = vertical
-        ? std::clamp(availMain * 0.21f, btnSize * 1.35f, btnSize * 1.75f)
-        : std::clamp(availMain * 0.18f, btnSize * 1.85f, btnSize * 3.60f);
+    const bool compactVertPreview = vertical && (hDip < 360.0f);
+    float btnDip = 0.0f;
+    float btnGapDip = 0.0f;
+    float grpGapDip = 0.0f;
+    float trayDip = 0.0f;
+    if (vertical) {
+        const float rawBtnDip = barThickDip - 4.0f * uiScale;
+        btnDip = compactVertPreview
+            ? std::clamp(rawBtnDip, 16.0f, (availMainDip * 0.84f) / 6.2f)
+            : std::max(16.0f, rawBtnDip);
+        btnGapDip = compactVertPreview
+            ? std::clamp(lay.appButtons.margin * 2.0f * uiScale, 3.5f * uiScale, 6.0f * uiScale)
+            : std::max(lay.appButtons.margin * 2.0f * uiScale, 5.0f * uiScale);
+        grpGapDip = compactVertPreview
+            ? std::clamp(std::max(gapDip, btnGapDip), btnGapDip, 8.5f * uiScale)
+            : std::max(gapDip, btnGapDip);
+        trayDip = std::clamp(availMainDip * 0.21f, btnDip * 1.35f, btnDip * 1.75f);
+    } else {
+        btnDip = std::clamp(barThickDip - 4.0f, 28.0f, 44.0f);
+        btnGapDip = std::clamp(std::max(lay.appButtons.margin * 2.0f, 6.0f), 6.0f, 8.0f);
+        grpGapDip = std::clamp(std::max(lay.islandGap, btnGapDip), 6.0f, 10.0f);
+        trayDip = std::clamp(btnDip * 2.65f, 94.0f, 116.0f);
+    }
+    const float btnCrossOffDip = (barThickDip - btnDip) * 0.5f;
 
-    auto make_btn_rect = [&](float mainStart, float mainSize, float cornerR, float expVal, uint32_t groupId, uint32_t flags) -> RoundlyShapeRect {
+    auto make_btn_rect = [&](float mainStartDip, float mainSizeDip, float cornerRDip, float expVal, uint32_t groupId, uint32_t flags) -> RoundlyShapeRect {
         RoundlyShapeRect r{};
         if (vertical) {
-            r.x = crossStart + btnCrossOff;
-            r.y = mainStart;
-            r.w = btnSize;
-            r.h = mainSize;
+            r.x = (crossStartDip + btnCrossOffDip) * dpiScale;
+            r.y = mainStartDip * dpiScale;
+            r.w = btnDip * dpiScale;
+            r.h = mainSizeDip * dpiScale;
         } else {
-            r.x = mainStart;
-            r.y = crossStart + btnCrossOff;
-            r.w = mainSize;
-            r.h = btnSize;
+            r.x = mainStartDip * dpiScale;
+            r.y = (crossStartDip + btnCrossOffDip) * dpiScale;
+            r.w = mainSizeDip * dpiScale;
+            r.h = btnDip * dpiScale;
         }
-        r.cornerRadius = std::clamp(cornerR, 0.0f, std::min(r.w, r.h) * 0.5f);
+        r.cornerRadius = std::clamp(cornerRDip * dpiScale, 0.0f, std::min(r.w, r.h) * 0.5f);
         r.squircleExp = std::max(expVal, 2.0f);
         r.groupId = groupId;
         r.flags = flags;
         return r;
     };
 
-    const float maxAppsSpan = std::max(btnSize, availMain - btnSize - trayLen - 2.0f * grpGap);
-    const int desiredMax = vertical ? 3 : (isCompact ? 5 : 9);
-    const int nApps = std::clamp(static_cast<int>((maxAppsSpan + btnGap) / (btnSize + btnGap)), 1, desiredMax);
-    const float appsSpan = nApps * btnSize + (nApps - 1) * btnGap;
+    const float maxAppsSpanDip = std::max(btnDip, availMainDip - btnDip - trayDip - 2.0f * grpGapDip);
+    const int desiredMax = vertical ? 3 : (isCompact ? 5 : 6);
+    const int nApps = std::clamp(static_cast<int>((maxAppsSpanDip + btnGapDip) / (btnDip + btnGapDip)), 1, desiredMax);
+    const float appsSpanDip = nApps * btnDip + (nApps - 1) * btnGapDip;
 
-    float startPos = endMargin;
-    float appsStart = endMargin + btnSize + grpGap;
-    float trayPos = mainLen - endMargin - trayLen;
+    float startPosDip = endMarginDip;
+    float appsStartDip = endMarginDip + btnDip + grpGapDip;
+    float trayPosDip = mainLenDip - endMarginDip - trayDip;
     if (isCompact) {
-        const float clusterLen = btnSize + grpGap + appsSpan + grpGap + trayLen;
-        startPos = (mainLen - clusterLen) * 0.5f;
-        appsStart = startPos + btnSize + grpGap;
-        trayPos = appsStart + appsSpan + grpGap;
+        const float clusterLenDip = btnDip + grpGapDip + appsSpanDip + grpGapDip + trayDip;
+        startPosDip = (mainLenDip - clusterLenDip) * 0.5f;
+        appsStartDip = startPosDip + btnDip + grpGapDip;
+        trayPosDip = appsStartDip + appsSpanDip + grpGapDip;
     } else {
-        const float minApps = startPos + btnSize + grpGap;
-        const float maxApps = std::max(minApps, trayPos - grpGap - appsSpan);
-        appsStart = std::clamp((mainLen - appsSpan) * 0.5f, minApps, maxApps);
+        const float minAppsDip = startPosDip + btnDip + grpGapDip;
+        const float maxAppsDip = std::max(minAppsDip, trayPosDip - grpGapDip - appsSpanDip);
+        appsStartDip = std::clamp((mainLenDip - appsSpanDip) * 0.5f, minAppsDip, maxAppsDip);
     }
 
     // Start button (group 1, kShapeFlagElement = 2)
     outShapes.push_back(make_btn_rect(
-        startPos,
-        btnSize,
-        resolve_element_radius(lay.startButton, btnSize, btnSize, uiScale),
+        startPosDip,
+        btnDip,
+        resolve_element_radius(lay.startButton, btnDip, btnDip, uiScale),
         resolve_element_exp(lay.startButton, baseExp),
         1u,
         2u));
 
     // App buttons (group 2, kShapeFlagElement = 2)
-    const float appR = resolve_element_radius(lay.appButtons, btnSize, btnSize, uiScale);
+    const float appRDip = resolve_element_radius(lay.appButtons, btnDip, btnDip, uiScale);
     const float appExp = resolve_element_exp(lay.appButtons, baseExp);
     for (int i = 0; i < nApps && outShapes.size() + 1 < kMaxShapes; ++i) {
         outShapes.push_back(make_btn_rect(
-            appsStart + static_cast<float>(i) * (btnSize + btnGap),
-            btnSize,
-            appR,
+            appsStartDip + static_cast<float>(i) * (btnDip + btnGapDip),
+            btnDip,
+            appRDip,
             appExp,
             2u,
             2u));
     }
 
     // Unified System Tray capsule (group 3, kShapeFlagIsland | kShapeFlagElement = 3)
-    const float trayRadius = vertical
-        ? resolve_element_radius(lay.trayArea, barThick, trayLen, uiScale)
-        : resolve_element_radius(lay.trayArea, trayLen, barThick, uiScale);
+    const float trayRadiusDip = vertical
+        ? resolve_element_radius(lay.trayArea, barThickDip, trayDip, uiScale)
+        : resolve_element_radius(lay.trayArea, trayDip, barThickDip, uiScale);
     outShapes.push_back(make_rect(
-        trayPos,
-        trayLen,
-        trayRadius,
+        trayPosDip,
+        trayDip,
+        trayRadiusDip,
         resolve_element_exp(lay.trayArea, baseExp),
         3u,
         3u));
@@ -1250,12 +1441,7 @@ HRESULT GlassRenderer::LoadDesktopWallpaperStripForRect(const RECT& monRect, Tas
         m_device.get(), monRect, edge, m_width, m_height, blurMarginPx, wp);
     if (FAILED(hr)) return hr;
 
-    m_wallpaper = std::move(wp);
-    m_activeBackdropSrv = m_wallpaper.srv;
-    m_activeBlurredSrv = m_wallpaper.blurredSrv;
-    m_backdropUvRect = WallpaperBaker::ComputeStripUvRect(m_wallpaper, edge, m_width, m_height);
-    m_backdropBgColor = m_wallpaper.backgroundColor;
-    m_backdropTiled = m_wallpaper.isTiled;
+    SetBakedWallpaper(std::move(wp), edge);
     return S_OK;
 }
 
@@ -1269,10 +1455,46 @@ HRESULT GlassRenderer::LoadSyntheticBackdrop() {
     m_wallpaper = std::move(wp);
     m_activeBackdropSrv = m_wallpaper.srv;
     m_activeBlurredSrv = m_wallpaper.blurredSrv;
+    m_activeMicaSrv = m_wallpaper.micaSrv;
     m_backdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_micaUvRect = m_wallpaper.monitorBackdropUv;
     m_backdropBgColor = m_wallpaper.backgroundColor;
     m_backdropTiled = false;
+    RecomputeLocalAppearance();
     return S_OK;
+}
+
+void GlassRenderer::RefreshPreviewUvRect() noexcept {
+    if (!(m_hasPreviewConfig || m_mode == RenderTargetMode::CompositionSwapChain) ||
+        !m_wallpaper.isPreCroppedStrip ||
+        m_wallpaper.isSolidFallback ||
+        m_wallpaper.textureWidth == 0u ||
+        m_wallpaper.textureHeight == 0u) {
+        return;
+    }
+    const UvRect base = WallpaperBaker::ComputeStripUvRect(m_wallpaper, m_previewEdge, m_width, m_height);
+    m_backdropUvRect = compute_aspect_fitted_uv(
+        base, m_wallpaper.textureWidth, m_wallpaper.textureHeight, m_previewEdge, m_width, m_height);
+}
+
+void GlassRenderer::SetBakedWallpaper(BakedWallpaper&& wp, TaskbarEdge edge) noexcept {
+    m_wallpaper = std::move(wp);
+    m_activeBackdropSrv = m_wallpaper.srv;
+    m_activeBlurredSrv = m_wallpaper.blurredSrv;
+    m_activeMicaSrv = m_wallpaper.micaSrv;
+    m_backdropUvRect = WallpaperBaker::ComputeStripUvRect(m_wallpaper, edge, m_width, m_height);
+    if ((m_hasPreviewConfig || m_mode == RenderTargetMode::CompositionSwapChain) &&
+        m_wallpaper.isPreCroppedStrip &&
+        !m_wallpaper.isSolidFallback) {
+        m_backdropUvRect = compute_aspect_fitted_uv(
+            m_backdropUvRect, m_wallpaper.textureWidth, m_wallpaper.textureHeight, edge, m_width, m_height);
+    }
+    m_micaUvRect = m_wallpaper.isPreCroppedStrip
+        ? m_wallpaper.monitorBackdropUv
+        : WallpaperBaker::ComputeMicaUvRect(m_wallpaper, edge, m_width, m_height);
+    m_backdropBgColor = m_wallpaper.backgroundColor;
+    m_backdropTiled = m_wallpaper.isTiled;
+    RecomputeLocalAppearance();
 }
 
 void GlassRenderer::SetCustomBackdrop(
@@ -1280,28 +1502,44 @@ void GlassRenderer::SetCustomBackdrop(
     const UvRect& uvRect,
     COLORREF bgColor,
     bool isTiled,
-    ID3D11ShaderResourceView* blurredSrv) {
+    ID3D11ShaderResourceView* blurredSrv,
+    ID3D11ShaderResourceView* micaSrv,
+    const UvRect& micaUvRect) {
     m_activeBackdropSrv.copy_from(srv);
     m_activeBlurredSrv.copy_from(blurredSrv);
+    m_activeMicaSrv.copy_from(micaSrv);
     m_backdropUvRect = uvRect;
+    m_micaUvRect = micaUvRect;
     m_backdropBgColor = bgColor;
     m_backdropTiled = isTiled;
+    if (!m_hasDaemonAppearance) {
+        RecomputeLocalAppearance();
+    }
 }
 
 void GlassRenderer::SetCrossfadeBackdrop(
     ID3D11ShaderResourceView* prevSrv,
     const UvRect& prevUv,
     bool prevTiled,
-    float alpha) {
+    float alpha,
+    ID3D11ShaderResourceView* prevBlurredSrv,
+    ID3D11ShaderResourceView* prevMicaSrv,
+    const UvRect& prevMicaUvRect) {
     m_prevBackdropSrv.copy_from(prevSrv);
+    m_prevBlurredSrv.copy_from(prevBlurredSrv);
+    m_prevMicaSrv.copy_from(prevMicaSrv);
     m_prevBackdropUvRect = prevUv;
+    m_prevMicaUvRect = prevMicaUvRect;
     m_prevBackdropTiled = prevTiled;
     m_crossfadeAlpha = std::clamp(alpha, 0.0f, 1.0f);
 }
 
 void GlassRenderer::ClearCrossfade() {
     m_prevBackdropSrv = nullptr;
+    m_prevBlurredSrv = nullptr;
+    m_prevMicaSrv = nullptr;
     m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    m_prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevBackdropTiled = false;
     m_crossfadeAlpha = 1.0f;
 }
@@ -1406,6 +1644,7 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         }
 
         auto* p = reinterpret_cast<GlassParamsGpu*>(mapped.pData);
+        const float dpiScale = static_cast<float>(m_dpi > 0 ? m_dpi : 96u) / 96.0f;
         p->viewportSize[0] = static_cast<float>(m_width);
         p->viewportSize[1] = static_cast<float>(m_height);
         p->cursorPos[0] = m_cursorX;
@@ -1429,7 +1668,7 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->lightDir[0] = m_material.lightDirX;
         p->lightDir[1] = m_material.lightDirY;
         p->timeSec = static_cast<float>(GetTickCount64() - m_startTickMs) * 0.001f;
-        p->aeroReflections = static_cast<int32_t>(m_material.aeroReflections);
+        p->dpiScale = dpiScale;
         p->backdropUvRect[0] = m_backdropUvRect.u0;
         p->backdropUvRect[1] = m_backdropUvRect.v0;
         p->backdropUvRect[2] = m_backdropUvRect.u1;
@@ -1447,12 +1686,44 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->crossfadeParams[2] = m_prevBackdropSrv ? 1.0f : 0.0f;
         p->crossfadeParams[3] = m_hasPreviewConfig ? 1.0f : 0.0f;
 
-        const float dpiScale = static_cast<float>(m_dpi > 0 ? m_dpi : 96u) / 96.0f;
         const float shadowExt = roundly::kVisualBleedDips * dpiScale;
         p->shadowParams[0] = shadowExt;
         p->shadowParams[1] = std::max(0.75f, shadowExt * 0.30f);
         p->shadowParams[2] = m_hasPreviewConfig ? 0.34f : 0.28f;
         p->shadowParams[3] = m_activeBlurredSrv ? 1.0f : 0.0f;
+
+        p->resolvedTint[0] = m_resolvedAppearance.tint.r;
+        p->resolvedTint[1] = m_resolvedAppearance.tint.g;
+        p->resolvedTint[2] = m_resolvedAppearance.tint.b;
+        p->resolvedTint[3] = m_resolvedAppearance.tintOpacity;
+
+        p->resolvedStroke[0] = m_resolvedAppearance.stroke.r;
+        p->resolvedStroke[1] = m_resolvedAppearance.stroke.g;
+        p->resolvedStroke[2] = m_resolvedAppearance.stroke.b;
+        p->resolvedStroke[3] = m_resolvedAppearance.strokeOpacity;
+
+        p->materialOptics[0] = m_resolvedAppearance.luminosityOpacity;
+        p->materialOptics[1] = m_resolvedAppearance.noiseOpacity;
+        p->materialOptics[2] = m_resolvedAppearance.minBackgroundY;
+        p->materialOptics[3] = m_resolvedAppearance.maxBackgroundY;
+
+        const uint32_t prevFlagBits =
+            (m_prevMicaSrv ? 1u : 0u) |
+            (m_prevBlurredSrv ? 2u : 0u);
+        p->appearanceFlags[0] = static_cast<float>(m_resolvedAppearance.flags);
+        p->appearanceFlags[1] = m_systemLight ? 1.0f : 0.0f;
+        p->appearanceFlags[2] = m_activeMicaSrv ? 1.0f : 0.0f;
+        p->appearanceFlags[3] = static_cast<float>(prevFlagBits);
+
+        p->micaUvRect[0] = m_micaUvRect.u0;
+        p->micaUvRect[1] = m_micaUvRect.v0;
+        p->micaUvRect[2] = m_micaUvRect.u1;
+        p->micaUvRect[3] = m_micaUvRect.v1;
+
+        p->prevMicaUvRect[0] = m_prevMicaUvRect.u0;
+        p->prevMicaUvRect[1] = m_prevMicaUvRect.v0;
+        p->prevMicaUvRect[2] = m_prevMicaUvRect.u1;
+        p->prevMicaUvRect[3] = m_prevMicaUvRect.v1;
 
         m_context->Unmap(m_constantBuffer.get(), 0);
     }
@@ -1478,8 +1749,19 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     m_context->PSSetConstantBuffers(0, 1, cbs);
 
     ID3D11ShaderResourceView* blurOrRaw = m_activeBlurredSrv ? m_activeBlurredSrv.get() : m_activeBackdropSrv.get();
-    ID3D11ShaderResourceView* srvs[] = { m_shapeSrv.get(), m_activeBackdropSrv.get(), m_prevBackdropSrv.get(), blurOrRaw };
-    m_context->PSSetShaderResources(0, 4, srvs);
+    ID3D11ShaderResourceView* prevBlurOrRaw = m_prevBlurredSrv ? m_prevBlurredSrv.get() : m_prevBackdropSrv.get();
+    ID3D11ShaderResourceView* micaOrBlur = m_activeMicaSrv ? m_activeMicaSrv.get() : blurOrRaw;
+    ID3D11ShaderResourceView* prevMicaOrBlur = m_prevMicaSrv ? m_prevMicaSrv.get() : prevBlurOrRaw;
+    ID3D11ShaderResourceView* srvs[] = {
+        m_shapeSrv.get(),
+        m_activeBackdropSrv.get(),
+        m_prevBackdropSrv.get(),
+        blurOrRaw,
+        prevBlurOrRaw,
+        micaOrBlur,
+        prevMicaOrBlur
+    };
+    m_context->PSSetShaderResources(0, 7, srvs);
 
     ID3D11SamplerState* samps[] = { m_sampler.get() };
     m_context->PSSetSamplers(0, 1, samps);
@@ -1488,8 +1770,8 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_context->Draw(3, 0);
 
-    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
-    m_context->PSSetShaderResources(0, 4, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    m_context->PSSetShaderResources(0, 7, nullSrvs);
 
     if (recordTiming) {
         m_context->End(slot.end.get());

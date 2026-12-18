@@ -2,6 +2,7 @@
 #include "ipc_server.h"
 #include "profile_loader.h"
 #include "resource.h"
+#include "roundly_appearance.h"
 #include "roundly_ipc.h"
 #include "roundly_log.h"
 #include "roundly_preset_codec.h"
@@ -15,6 +16,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -170,7 +172,7 @@ void test_state_engine() {
 
     // resolve_effective_config tests
     {
-        RoundlyConfigSnapshot cfg = make_preset_config(0); // iOS 26 Islands, has MaximizedWindow & BatterySaver overrides
+        RoundlyConfigSnapshot cfg = make_default_config(); // Liquid Glass Islands, has MaximizedWindow (disabled) & BatterySaver overrides
         StateSignals desktopSig{};
         EffectiveConfig effDesk = resolve_effective_config(cfg, desktopSig);
         CHECK(effDesk.enabled == true);
@@ -421,16 +423,20 @@ void test_config_store() {
     fs::path cfgPath = dir.path / L"nested" / L"config.json";
     ConfigStore store(cfgPath.wstring());
 
-    // Missing file returns false and gives valid preset 0
+    // Missing file returns false and gives valid default v4 config
     RoundlyConfigSnapshot loaded{};
     CHECK(!store.load(loaded));
     CHECK(loaded.protocolVersion == kProtocolVersion);
+    CHECK(preset_schema(loaded.activePresetIndex) == kPresetSchemaV4);
 
-    // Construct heavily customized RoundlyConfigSnapshot to test every field (Schema 3 custom)
-    RoundlyConfigSnapshot custom = make_preset_config(encode_preset_schema3(4u, kVariantCustom));
+    // Construct heavily customized RoundlyConfigSnapshot to test every field (Schema 4 custom)
+    const uint32_t customCode = encode_preset_schema4(
+        MaterialId::LiquidGlass, kVariantCustom, CompactDockPref::ExplicitOn, true);
+    RoundlyConfigSnapshot custom = make_material_config(
+        MaterialId::LiquidGlass, LayoutMode::IndividualElements, kVariantCustom, CompactDockPref::ExplicitOn, true);
     custom.revision = 42;
     custom.enabled = 1;
-    custom.activePresetIndex = encode_preset_schema3(4u, kVariantCustom);
+    custom.activePresetIndex = customCode;
     custom.baseMaterial.material = static_cast<uint32_t>(MaterialKind::LiquidGlassIos27);
     custom.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T3_LiveExact);
     custom.baseMaterial.refraction = 19.25f;
@@ -468,7 +474,7 @@ void test_config_store() {
     custom.baseLayout.trayArea.showOwnBackdrop = 1;
 
     custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].enabled = 1;
-    custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = make_material_acrylic();
+    custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = make_material(MaterialId::Acrylic);
     custom.states[static_cast<size_t>(DynamicStateId::StartOpen)].layout = make_default_layout(LayoutMode::ChromebookPill);
 
     CHECK(store.save(custom));
@@ -538,7 +544,7 @@ void test_ipc_named_pipe() {
     const std::wstring testPipe = pipeBuf;
 
     std::mutex mtx;
-    RoundlyConfigSnapshot stateCfg = make_preset_config(0);
+    RoundlyConfigSnapshot stateCfg = make_default_config();
     RoundlyStatusSnapshot stateStatus{};
     stateStatus.protocolVersion = kProtocolVersion;
     stateStatus.daemonPid = GetCurrentProcessId();
@@ -554,6 +560,13 @@ void test_ipc_named_pipe() {
     std::string lastLogBatch;
     RoundlyRoleHealthPayload lastRoleHealth{};
     bool gotRoleHealth = false;
+    RoundlyMonitorAppearancePayload lastAppliedAppearance{};
+    bool gotAppliedAppearance = false;
+    RoundlyWallpaperAnalysisChangedPayload lastAnalysisChanged{};
+    bool gotAnalysisChanged = false;
+    RoundlyMonitorAppearancePayload mockStoredAppearance{};
+    bool hasMockMonitor = false;
+    bool hasMockAnalysis = false;
 
     DaemonIpcHandlers handlers{};
     handlers.onGetConfig = [&]() {
@@ -576,8 +589,17 @@ void test_ipc_named_pipe() {
         return true;
     };
     handlers.onApplyPreset = [&](uint32_t idx) {
+        if (!is_valid_apply_preset_code(idx)) {
+            return false;
+        }
         std::lock_guard<std::mutex> lock(mtx);
-        stateCfg = make_preset_config(idx);
+        const DecodedMaterialCode dm = decode_material_code(idx);
+        stateCfg = make_material_config(
+            dm.materialId,
+            legacy_preset_default_layout(idx),
+            dm.variant,
+            dm.compactPref,
+            dm.adaptiveWallpaperColor);
         stateCfg.revision = 77;
         return true;
     };
@@ -611,6 +633,34 @@ void test_ipc_named_pipe() {
         std::lock_guard<std::mutex> lock(mtx);
         lastRoleHealth = health;
         gotRoleHealth = true;
+        return true;
+    };
+    handlers.onSetMonitorAppearance = [&](const RoundlyMonitorAppearancePayload& appearance) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastAppliedAppearance = appearance;
+        gotAppliedAppearance = true;
+        return true;
+    };
+    handlers.onWallpaperAnalysisChanged = [&](const RoundlyWallpaperAnalysisChangedPayload& changed) {
+        std::lock_guard<std::mutex> lock(mtx);
+        lastAnalysisChanged = changed;
+        gotAnalysisChanged = true;
+        return true;
+    };
+    handlers.onGetMonitorAppearance = [&](
+                                          const RoundlyMonitorQueryPayload& query,
+                                          RoundlyMonitorAppearancePayload& outAppearance,
+                                          std::string& outError) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!hasMockMonitor || (query.monitorKey != 0 && query.monitorKey != 1001u)) {
+            outError = "MONITOR_NOT_FOUND";
+            return false;
+        }
+        if (!hasMockAnalysis) {
+            outError = "ANALYSIS_PENDING";
+            return false;
+        }
+        outAppearance = mockStoredAppearance;
         return true;
     };
 
@@ -700,10 +750,13 @@ void test_ipc_named_pipe() {
     CHECK(payload.size() == sizeof(RoundlyConfigSnapshot));
     RoundlyConfigSnapshot gotCfg{};
     std::memcpy(&gotCfg, payload.data(), sizeof(gotCfg));
-    CHECK(gotCfg.activePresetIndex == encode_preset_schema3(0u, 0u));
+    CHECK(gotCfg.activePresetIndex == make_default_config().activePresetIndex);
 
     // SetConfig
-    RoundlyConfigSnapshot newCfg = make_preset_config(3);
+    const uint32_t micaCode = encode_preset_schema4(
+        MaterialId::Mica, kVariantDefault, CompactDockPref::ThemeDefault, true);
+    RoundlyConfigSnapshot newCfg = make_material_config(
+        MaterialId::Mica, LayoutMode::ChromebookPill, kVariantDefault, CompactDockPref::ThemeDefault, true);
     newCfg.revision = 99;
     CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::SetConfig, &newCfg, sizeof(newCfg), hdr, payload));
     CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
@@ -712,15 +765,16 @@ void test_ipc_named_pipe() {
     CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetConfig, nullptr, 0, hdr, payload));
     CHECK(payload.size() == sizeof(RoundlyConfigSnapshot));
     std::memcpy(&gotCfg, payload.data(), sizeof(gotCfg));
-    CHECK(gotCfg.activePresetIndex == encode_preset_schema3(3u, 0u) && gotCfg.revision == 99);
+    CHECK(gotCfg.activePresetIndex == micaCode && gotCfg.revision == 99);
 
-    // ApplyPreset
-    uint32_t presetIdx = 6;
+    // ApplyPreset (Schema v4 code)
+    uint32_t presetIdx = encode_preset_schema4(
+        MaterialId::Acrylic, kVariantDefault, CompactDockPref::ExplicitOn, false);
     CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::ApplyPreset, &presetIdx, sizeof(presetIdx), hdr, payload));
     CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
     CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetConfig, nullptr, 0, hdr, payload));
     std::memcpy(&gotCfg, payload.data(), sizeof(gotCfg));
-    CHECK(gotCfg.activePresetIndex == encode_preset_schema3(6u, 0u) && gotCfg.revision == 77);
+    CHECK(gotCfg.activePresetIndex == presetIdx && gotCfg.revision == 77);
 
     // TapHeartbeat
     uint32_t fakeExplorerPid = 4242;
@@ -792,6 +846,76 @@ void test_ipc_named_pipe() {
         CHECK(std::string(lastRoleHealth.profileId) == "win11-unknown-observe");
     }
 
+    // IPC 18/19/20 (SetMonitorAppearance, WallpaperAnalysisChanged, GetMonitorAppearance)
+    {
+        RoundlyWallpaperAnalysisChangedPayload changed{};
+        changed.version = kAppearancePayloadVersion;
+        changed.sizeBytes = sizeof(changed);
+        changed.monitorKey = 1001u;
+        changed.changeFlags = kWallpaperImageChanged;
+        changed.workerEpoch = 555u;
+        changed.generation = 2u;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::WallpaperAnalysisChanged, &changed, sizeof(changed), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotAnalysisChanged);
+            CHECK(lastAnalysisChanged.monitorKey == 1001u);
+            CHECK(lastAnalysisChanged.generation == 2u);
+        }
+
+        RoundlyMonitorQueryPayload q{};
+        q.version = kAppearancePayloadVersion;
+        q.sizeBytes = sizeof(q);
+        q.monitorKey = 0u;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetMonitorAppearance, &q, sizeof(q), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+        CHECK(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()) == "MONITOR_NOT_FOUND");
+
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            hasMockMonitor = true;
+            hasMockAnalysis = false;
+        }
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetMonitorAppearance, &q, sizeof(q), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+        CHECK(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()) == "ANALYSIS_PENDING");
+
+        RoundlyMonitorAppearancePayload app{};
+        app.version = kAppearancePayloadVersion;
+        app.sizeBytes = sizeof(app);
+        app.daemonEpoch = 777u;
+        app.serial = 9u;
+        app.configRevision = 3u;
+        app.effectiveTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+        app.flags = kAppearanceApplied | kAppearanceNativeMica;
+        app.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+        app.analysis.version = kAppearancePayloadVersion;
+        app.analysis.sizeBytes = sizeof(app.analysis);
+        app.analysis.monitorKey = 1001u;
+        app.analysis.flags = kAnalysisValid | kAnalysisHasMica;
+        app.analysis.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+        app.material = make_material(MaterialId::Mica);
+        app.maxBackgroundY = 0.183f;
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::SetMonitorAppearance, &app, sizeof(app), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            CHECK(gotAppliedAppearance);
+            CHECK(lastAppliedAppearance.serial == 9u);
+            mockStoredAppearance = app;
+            hasMockAnalysis = true;
+        }
+
+        CHECK(ipc_client_request(testPipe, RoundlyIpcMsgType::GetMonitorAppearance, &q, sizeof(q), hdr, payload));
+        CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        CHECK(payload.size() == sizeof(RoundlyMonitorAppearancePayload));
+        RoundlyMonitorAppearancePayload gotApp{};
+        std::memcpy(&gotApp, payload.data(), sizeof(gotApp));
+        CHECK(gotApp.serial == 9u);
+        CHECK(gotApp.analysis.monitorKey == 1001u);
+    }
+
     // D6: Version-agnostic control message (Ping with version=999 must succeed; SetConfig with version=999 must fail)
     {
         HANDLE pCtrl = CreateFileW(testPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -809,7 +933,7 @@ void test_ipc_named_pipe() {
         HANDLE pData = CreateFileW(testPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         CHECK(pData != INVALID_HANDLE_VALUE);
         if (pData != INVALID_HANDLE_VALUE) {
-            RoundlyConfigSnapshot dummyCfg = make_preset_config(0);
+            RoundlyConfigSnapshot dummyCfg = make_default_config();
             RoundlyIpcHeader oldSet{ kIpcMagic, 999u, static_cast<uint32_t>(RoundlyIpcMsgType::SetConfig), sizeof(dummyCfg) };
             RoundlyIpcHeader respH{};
             std::vector<uint8_t> respP;
@@ -1159,7 +1283,7 @@ void test_m3_wallpaper_change_dispatch() {
 }
 
 void test_m5_daemon_resources() {
-    std::printf("[TEST] M5 daemon localized resources (en-US / ru-RU)...\n");
+    std::printf("[TEST] M5/Wave2 daemon localized resources (en-US / ru-RU)...\n");
 
     HMODULE hDaemonRes = LoadLibraryExW(ROUNDLYD_EXE_PATH, nullptr, LOAD_LIBRARY_AS_DATAFILE);
     CHECK(hDaemonRes != nullptr);
@@ -1171,18 +1295,27 @@ void test_m5_daemon_resources() {
 
     constexpr UINT kAllIds[] = {
         IDS_MENU_OPEN_SETTINGS,
-        IDS_MENU_QUICK_PRESETS,
+        IDS_MENU_MATERIAL,
+        IDS_MENU_SHAPE,
+        IDS_MENU_COMPACT_DOCK,
+        IDS_MENU_ADAPTIVE_COLOR,
         IDS_MENU_PAUSE,
         IDS_MENU_ENABLE,
         IDS_MENU_RESET_TASKBAR,
         IDS_MENU_EXIT_SAFE_MODE,
         IDS_MENU_EXIT,
-        IDS_PRESET_0,
-        IDS_PRESET_2,
-        IDS_PRESET_3,
-        IDS_PRESET_4,
-        IDS_PRESET_5,
-        IDS_PRESET_6,
+        IDS_MATERIAL_LIQUID_GLASS,
+        IDS_MATERIAL_MICA,
+        IDS_MATERIAL_MICA_ALT,
+        IDS_MATERIAL_ACRYLIC,
+        IDS_MATERIAL_BLUR,
+        IDS_SHAPE_ISLANDS,
+        IDS_SHAPE_CAPSULE,
+        IDS_SHAPE_CIRCLES,
+        IDS_SHAPE_FULL_WIDTH,
+        IDS_COMPACT_AUTO,
+        IDS_COMPACT_ON,
+        IDS_COMPACT_OFF,
         IDS_TIP_SAFE_MODE,
         IDS_TIP_CONFLICT,
         IDS_TIP_PAUSED,
@@ -1201,30 +1334,34 @@ void test_m5_daemon_resources() {
         CHECK(ru.find(L"Aero") == std::wstring::npos);
     }
 
-    // Permanent IDs 1 and 7 must not exist in daemon tray string table
+    // Legacy removed Aero/preset IDs must not exist in daemon tray string table
     CHECK(load_daemon_string_for_lang(hDaemonRes, 2001, enUs, L"") == L"");
     CHECK(load_daemon_string_for_lang(hDaemonRes, 2007, enUs, L"") == L"");
 
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_OPEN_SETTINGS, enUs, L"") == L"Open Settings");
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_OPEN_SETTINGS, ruRu, L"") == L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_MATERIAL, enUs, L"") == L"Material");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_MATERIAL, ruRu, L"") == L"\u041C\u0430\u0442\u0435\u0440\u0438\u0430\u043B");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_SHAPE, enUs, L"") == L"Taskbar Shape");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_SHAPE, ruRu, L"") == L"\u0424\u043E\u0440\u043C\u0430 \u043F\u0430\u043D\u0435\u043B\u0438");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_SHAPE_ISLANDS, ruRu, L"") == L"\u041E\u0441\u0442\u0440\u043E\u0432\u043A\u0438");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_ADAPTIVE_COLOR, enUs, L"") == L"Adapt color to wallpaper");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_ADAPTIVE_COLOR, ruRu, L"") == L"\u041F\u043E\u0434\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0442\u044C \u0446\u0432\u0435\u0442 \u043F\u043E\u0434 \u043E\u0431\u043E\u0438");
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_ACTIVE, enUs, L"") == L"Roundly - Active");
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_CONFLICT, ruRu, L"") == L"Roundly - \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u043A\u043E\u043D\u0444\u043B\u0438\u043A\u0442");
 
     FreeLibrary(hDaemonRes);
 }
 
-void test_phase3_schema3_and_migration() {
-    std::printf("[TEST] Phase 3 Schema 3 codec, 6-theme catalog & migration...\n");
+void test_phase3_and_schema4_migration() {
+    std::printf("[TEST] Schema v4 codec, migration & .bak-pre-schema4 backup...\n");
 
-    // 1. 6-theme catalog invariants & MaximizedWindow default disabled
-    CHECK(kThemeCount == 6u);
-    CHECK(!is_valid_theme_id(1u));
-    CHECK(!is_valid_theme_id(7u));
-    for (uint32_t tid : kOrderedThemeIds) {
-        CHECK(is_valid_theme_id(tid));
-        const RoundlyConfigSnapshot s = make_preset_config(tid);
-        CHECK(preset_schema(s.activePresetIndex) == kPresetSchemaV3);
-        CHECK(preset_theme(s.activePresetIndex) == tid);
+    // 1. Primary Material-First catalog invariants & MaximizedWindow default disabled
+    for (MaterialId mid : kPrimaryMaterials) {
+        CHECK(is_valid_material_id(mid));
+        const RoundlyConfigSnapshot s = make_material_config(mid, LayoutMode::Islands);
+        CHECK(preset_schema(s.activePresetIndex) == kPresetSchemaV4);
+        CHECK(decode_material_code(s.activePresetIndex).materialId == mid);
         CHECK(s.baseLayout.styleTrayOverflow == 0u);
         CHECK((s.baseMaterial.aeroReflections & detail::kLegacyAeroReflectionBit) == 0u);
         CHECK(s.baseMaterial.material != static_cast<uint32_t>(MaterialKind::Aero7));
@@ -1234,26 +1371,49 @@ void test_phase3_schema3_and_migration() {
         }
     }
 
-    // CompactDock defaults + bitmask overrides + Liquid frost 0/50/100%
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(0u, 0u)) == true);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(2u, 0u)) == false);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(3u, 0u)) == true);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(4u, 0u)) == true);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(5u, 0u)) == false);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema3(6u, 0u)) == true);
-    CHECK(resolve_compact_dock_enabled(with_compact_pref(encode_preset_schema3(0u, 0u), CompactDockPref::ExplicitOff)) == false);
-    CHECK(resolve_compact_dock_enabled(with_compact_pref(encode_preset_schema3(2u, 0u), CompactDockPref::ExplicitOn)) == true);
-    CHECK(make_preset_config(2u).baseLayout.mode == static_cast<uint32_t>(LayoutMode::ChromebookPill));
+    // CompactDock defaults + 2-arg Material-First resolution + ApplyPreset legacy validation + Liquid frost 0/50/100%
+    CHECK(resolve_compact_dock_enabled(0x03000000u, LayoutMode::Islands) == true);
+    CHECK(resolve_compact_dock_enabled(0x03000002u, LayoutMode::ChromebookPill) == false);
+    CHECK(resolve_compact_dock_enabled(0x03000003u, LayoutMode::Islands) == true);
+    CHECK(resolve_compact_dock_enabled(0x03000004u, LayoutMode::IndividualElements) == true);
+    CHECK(resolve_compact_dock_enabled(0x03000005u, LayoutMode::Docked) == false);
+    CHECK(resolve_compact_dock_enabled(0x03000006u, LayoutMode::ChromebookPill) == true);
+    CHECK(resolve_compact_dock_enabled(with_compact_pref(0x03000000u, CompactDockPref::ExplicitOff), LayoutMode::Islands) == false);
+    CHECK(resolve_compact_dock_enabled(with_compact_pref(0x03000002u, CompactDockPref::ExplicitOn), LayoutMode::ChromebookPill) == true);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::LiquidGlass, 35u, CompactDockPref::ThemeDefault, false), LayoutMode::Islands) == true);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ThemeDefault, false), LayoutMode::ChromebookPill) == false);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ExplicitOn, false), LayoutMode::ChromebookPill) == true);
 
-    const RoundlyConfigSnapshot liq0 = make_preset_config(encode_preset_schema3(0u, 0u));
-    const RoundlyConfigSnapshot liq50 = make_preset_config(encode_preset_schema3(0u, 50u));
-    const RoundlyConfigSnapshot liq100 = make_preset_config(encode_preset_schema3(0u, 100u));
+    CHECK(is_valid_apply_preset_code(0u));
+    CHECK(is_valid_apply_preset_code(7u));
+    CHECK(!is_valid_apply_preset_code(8u));
+    CHECK(!is_valid_apply_preset_code(0x01000001u));
+    CHECK(!is_valid_apply_preset_code(0x02000001u));
+    CHECK(!is_valid_apply_preset_code(0x03000001u));
+    CHECK(!is_valid_apply_preset_code(0x05000000u));
+    CHECK(legacy_preset_default_layout(3u) == LayoutMode::ChromebookPill);
+    CHECK(legacy_preset_default_layout(0x03000002u) == LayoutMode::ChromebookPill);
+    CHECK(legacy_preset_default_layout(0x03000004u) == LayoutMode::IndividualElements);
+    CHECK(legacy_preset_default_layout(0x03000005u) == LayoutMode::Docked);
+
+    const RoundlyConfigSnapshot liq0 = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 0u);
+    const RoundlyConfigSnapshot liq50 = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 50u);
+    const RoundlyConfigSnapshot liq100 = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 100u);
     CHECK(liq0.baseMaterial.blur < liq50.baseMaterial.blur);
     CHECK(liq50.baseMaterial.blur < liq100.baseMaterial.blur);
     CHECK(preset_variant(liq50.activePresetIndex) == 50u);
 
-    // 2. All legacy 0..7 migrations -> Schema 3 (including Aero 2 -> 6 Fluent Acrylic)
-    const uint32_t expectedLegacyThemes[8] = { 0u, 0u, 6u, 2u, 3u, 4u, 5u, 6u };
+    // 2. All legacy 0..7 migrations -> Schema 4 directly
+    const MaterialId expectedLegacyMaterials[8] = {
+        MaterialId::LiquidGlass,
+        MaterialId::LiquidGlass,
+        MaterialId::Acrylic,
+        MaterialId::Acrylic,
+        MaterialId::Acrylic,
+        MaterialId::LiquidGlass,
+        MaterialId::Clear,
+        MaterialId::Acrylic
+    };
     for (uint32_t leg = 0u; leg <= 7u; ++leg) {
         RoundlyConfigSnapshot cfg{};
         cfg.protocolVersion = kProtocolVersion;
@@ -1271,7 +1431,7 @@ void test_phase3_schema3_and_migration() {
                 cfg.baseLayout.islandGap = 14.0f;
                 break;
             case 2u:
-                cfg.baseMaterial = detail::make_legacy0_aero7();
+                cfg.baseMaterial = detail::make_legacy0_id2();
                 cfg.baseLayout = detail::make_legacy0_layout(LayoutMode::Docked);
                 break;
             case 3u:
@@ -1299,15 +1459,14 @@ void test_phase3_schema3_and_migration() {
                 cfg.baseLayout.outerMarginEnds = 24.0f;
                 break;
         }
-        // Inject forbidden legacy state in rules (bit 0, Aero7, overflow styling)
         for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
-            cfg.states[i].material = detail::make_legacy0_aero7();
-            cfg.states[i].material.aeroReflections = 0x5u; // bit 0 + bit 2
+            cfg.states[i].material = detail::make_legacy0_id2();
+            cfg.states[i].material.aeroReflections = 0x5u; // bit 0 stripped, bit 2 kept
             cfg.states[i].layout.styleTrayOverflow = 1u;
         }
         CHECK(migrate_config_snapshot(cfg));
-        CHECK(preset_schema(cfg.activePresetIndex) == kPresetSchemaV3);
-        CHECK(preset_theme(cfg.activePresetIndex) == expectedLegacyThemes[leg]);
+        CHECK(preset_schema(cfg.activePresetIndex) == kPresetSchemaV4);
+        CHECK(decode_material_code(cfg.activePresetIndex).materialId == expectedLegacyMaterials[leg]);
         if (leg == 1u) {
             CHECK(preset_variant(cfg.activePresetIndex) == 100u);
         }
@@ -1322,66 +1481,69 @@ void test_phase3_schema3_and_migration() {
         CHECK(!migrate_config_snapshot(cfg));
     }
 
-    // 3. Schema 1 & 2 migration: 0x01000001 -> Fluent Acrylic (6), 0x02000005 -> 0x03000005, Liquid blur recovery, Custom tint
+    // 3. Schema 1, 2 & 3 -> Schema 4 direct migration checks
     {
-        RoundlyConfigSnapshot s1Aero = make_preset_config(6u);
-        s1Aero.activePresetIndex = 0x01000001u;
-        s1Aero.baseMaterial = detail::make_v1001_aero7();
-        s1Aero.baseLayout = detail::make_v1001_layout(LayoutMode::Docked);
-        CHECK(migrate_config_snapshot(s1Aero));
-        CHECK(s1Aero.activePresetIndex == 0x03000006u);
-        CHECK(s1Aero.baseMaterial.material == static_cast<uint32_t>(MaterialKind::Acrylic));
-        CHECK(!migrate_config_snapshot(s1Aero));
+        RoundlyConfigSnapshot s1Fallback = make_default_config();
+        s1Fallback.activePresetIndex = 0x01000001u;
+        s1Fallback.baseMaterial = detail::make_v1001_id1();
+        s1Fallback.baseLayout = detail::make_v1001_layout(LayoutMode::Docked);
+        CHECK(migrate_config_snapshot(s1Fallback));
+        CHECK(preset_schema(s1Fallback.activePresetIndex) == kPresetSchemaV4);
+        CHECK(decode_material_code(s1Fallback.activePresetIndex).materialId == MaterialId::Acrylic);
+        CHECK(s1Fallback.baseMaterial.material == static_cast<uint32_t>(MaterialKind::Acrylic));
+        CHECK(!migrate_config_snapshot(s1Fallback));
 
-        RoundlyConfigSnapshot s2Clear = make_preset_config(5u);
+        RoundlyConfigSnapshot s2Clear = make_material_config(MaterialId::Clear, LayoutMode::Docked);
         s2Clear.activePresetIndex = 0x02000005u;
         CHECK(migrate_config_snapshot(s2Clear));
-        CHECK(s2Clear.activePresetIndex == 0x03000005u);
+        CHECK(preset_schema(s2Clear.activePresetIndex) == kPresetSchemaV4);
+        CHECK(decode_material_code(s2Clear.activePresetIndex).materialId == MaterialId::Clear);
         CHECK(!migrate_config_snapshot(s2Clear));
 
-        RoundlyConfigSnapshot s2Liquid = make_preset_config(0u);
-        s2Liquid.activePresetIndex = 0x02000000u;
-        s2Liquid.baseMaterial = detail::make_v1001_ios_liquid(0.55f);
-        s2Liquid.baseLayout = detail::make_v1001_layout(LayoutMode::Islands);
-        s2Liquid.baseLayout.capsuleCornerRadius = 14.0f;
-        s2Liquid.baseLayout.islandGap = 14.0f;
-        CHECK(migrate_config_snapshot(s2Liquid));
-        CHECK(preset_theme(s2Liquid.activePresetIndex) == 0u);
-        CHECK(preset_variant(s2Liquid.activePresetIndex) == 55u);
-        CHECK(!migrate_config_snapshot(s2Liquid));
+        RoundlyConfigSnapshot s3Capsule = make_material_config(MaterialId::Acrylic, LayoutMode::ChromebookPill);
+        s3Capsule.activePresetIndex = 0x03000002u;
+        s3Capsule.baseMaterial = detail::make_v3_id2_material();
+        CHECK(preset_schema(s3Capsule.activePresetIndex) == kPresetSchemaV3);
+        CHECK(migrate_config_snapshot(s3Capsule));
+        CHECK(preset_schema(s3Capsule.activePresetIndex) == kPresetSchemaV4);
+        CHECK(decode_material_code(s3Capsule.activePresetIndex).materialId == MaterialId::Acrylic);
+        CHECK(s3Capsule.baseLayout.mode == static_cast<uint32_t>(LayoutMode::ChromebookPill));
+        CHECK(!migrate_config_snapshot(s3Capsule));
 
-        // Custom color tweak in Schema 2 -> kVariantCustom (0xFF) preserving color
-        RoundlyConfigSnapshot s2Custom = make_preset_config(3u);
+        // Custom color tweak in Schema 2 -> kVariantCustom (0xFF) preserving custom tint
+        RoundlyConfigSnapshot s2Custom = make_material_config(MaterialId::Acrylic, LayoutMode::Islands);
         s2Custom.activePresetIndex = 0x02000003u;
         s2Custom.baseMaterial.tintR = 0.33f;
         s2Custom.baseLayout.outerMarginEnds = 29.0f;
         CHECK(migrate_config_snapshot(s2Custom));
-        CHECK(preset_theme(s2Custom.activePresetIndex) == 3u);
+        CHECK(preset_schema(s2Custom.activePresetIndex) == kPresetSchemaV4);
         CHECK(preset_variant(s2Custom.activePresetIndex) == kVariantCustom);
         CHECK(approx_eq(s2Custom.baseMaterial.tintR, 0.33f));
         CHECK(approx_eq(s2Custom.baseLayout.outerMarginEnds, 29.0f));
         CHECK(!migrate_config_snapshot(s2Custom));
     }
 
-    // 4. Unknown future schema (> 3) MUST be left untouched
+    // 4. Unknown future schema (> 4) MUST be left untouched
     {
-        RoundlyConfigSnapshot fut = make_preset_config(2u);
-        fut.activePresetIndex = 0x04020502u;
+        RoundlyConfigSnapshot fut = make_default_config();
+        fut.activePresetIndex = 0x05020500u;
         fut.baseLayout.styleTrayOverflow = 1u;
         const RoundlyConfigSnapshot orig = fut;
         CHECK(!migrate_config_snapshot(fut));
         CHECK(std::memcmp(&fut, &orig, sizeof(fut)) == 0);
     }
 
-    // 5. ConfigStore backup creation (.bak-pre-schema3) and future-schema disk preservation
+    // 5. ConfigStore backup creation (.bak-pre-schema4), idempotency, future schema preservation, and write-failure propagation
     {
-        ScopedTempDir dir(L"schema3_mig");
+        ScopedTempDir dir(L"schema4_mig");
         const fs::path cfgPath = dir.path / L"config.json";
-        const fs::path bakPath = cfgPath.wstring() + L".bak-pre-schema3";
+        const fs::path bakPath = cfgPath.wstring() + L".bak-pre-schema4";
+        const fs::path oldBak3Path = cfgPath.wstring() + L".bak-pre-schema3";
 
-        RoundlyConfigSnapshot legacyDisk = make_preset_config(5u);
-        legacyDisk.activePresetIndex = 0x02000005u;
-        const std::string origRaw = serialize_config_to_json(legacyDisk);
+        RoundlyConfigSnapshot v3Disk = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 50u);
+        v3Disk.baseMaterial = detail::make_v3_liquid_glass_material(50u);
+        v3Disk.activePresetIndex = 0x03003200u;
+        const std::string origRaw = serialize_config_to_json(v3Disk);
         {
             std::ofstream ofs(cfgPath, std::ios::binary);
             ofs.write(origRaw.data(), static_cast<std::streamsize>(origRaw.size()));
@@ -1390,19 +1552,51 @@ void test_phase3_schema3_and_migration() {
         ConfigStore store(cfgPath.wstring());
         RoundlyConfigSnapshot loaded{};
         CHECK(store.load(loaded));
-        CHECK(loaded.activePresetIndex == 0x03000005u);
+        CHECK(preset_schema(loaded.activePresetIndex) == kPresetSchemaV4);
+        CHECK(decode_material_code(loaded.activePresetIndex).materialId == MaterialId::LiquidGlass);
+        CHECK(decode_material_code(loaded.activePresetIndex).variant == 50u);
         CHECK(fs::exists(bakPath));
+        CHECK(!fs::exists(oldBak3Path));
         {
             std::ifstream bfs(bakPath, std::ios::binary);
             std::string bakContent((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
             CHECK(bakContent == origRaw);
         }
 
-        // Future schema on disk: no rewrite, no backup
+        // Subsequent save must NOT overwrite an existing .bak-pre-schema4
+        RoundlyConfigSnapshot nextCfg = make_default_config();
+        nextCfg.revision = 9u;
+        CHECK(store.save(nextCfg));
+        {
+            std::ifstream bfs(bakPath, std::ios::binary);
+            std::string bakContent((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+            CHECK(bakContent == origRaw);
+        }
+
+        // Direct save() of v4 over pre-v4 file on disk also writes byte-exact .bak-pre-schema4
+        const fs::path directCfgPath = dir.path / L"direct_v3.json";
+        const fs::path directBakPath = directCfgPath.wstring() + L".bak-pre-schema4";
+        RoundlyConfigSnapshot s2Disk = make_material_config(MaterialId::Clear, LayoutMode::Docked);
+        s2Disk.activePresetIndex = 0x02000005u;
+        const std::string s2Raw = serialize_config_to_json(s2Disk);
+        {
+            std::ofstream ofs(directCfgPath, std::ios::binary);
+            ofs.write(s2Raw.data(), static_cast<std::streamsize>(s2Raw.size()));
+        }
+        ConfigStore directStore(directCfgPath.wstring());
+        CHECK(directStore.save(make_default_config()));
+        CHECK(fs::exists(directBakPath));
+        {
+            std::ifstream bfs(directBakPath, std::ios::binary);
+            std::string bakContent((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+            CHECK(bakContent == s2Raw);
+        }
+
+        // Future schema (> 4) on disk: load leaves untouched, no backup, save refuses overwrite
         const fs::path futPath = dir.path / L"future_config.json";
-        const fs::path futBakPath = futPath.wstring() + L".bak-pre-schema3";
-        RoundlyConfigSnapshot futDisk = make_preset_config(2u);
-        futDisk.activePresetIndex = 0x04000002u;
+        const fs::path futBakPath = futPath.wstring() + L".bak-pre-schema4";
+        RoundlyConfigSnapshot futDisk = make_default_config();
+        futDisk.activePresetIndex = 0x05000000u;
         futDisk.baseLayout.styleTrayOverflow = 1u;
         const std::string futRaw = serialize_config_to_json(futDisk);
         {
@@ -1412,10 +1606,545 @@ void test_phase3_schema3_and_migration() {
         ConfigStore futStore(futPath.wstring());
         RoundlyConfigSnapshot futLoaded{};
         CHECK(futStore.load(futLoaded));
-        CHECK(futLoaded.activePresetIndex == 0x04000002u);
+        CHECK(futLoaded.activePresetIndex == 0x05000000u);
         CHECK(futLoaded.baseLayout.styleTrayOverflow == 1u);
         CHECK(!fs::exists(futBakPath));
+        CHECK(!futStore.save(make_default_config()));
+        {
+            std::ifstream ffs(futPath, std::ios::binary);
+            std::string afterRaw((std::istreambuf_iterator<char>(ffs)), std::istreambuf_iterator<char>());
+            CHECK(afterRaw == futRaw);
+        }
+
+        // Write failure must report false rather than faking migration persistence success
+        const fs::path roPath = dir.path / L"readonly_v3.json";
+        {
+            std::ofstream ofs(roPath, std::ios::binary);
+            ofs.write(origRaw.data(), static_cast<std::streamsize>(origRaw.size()));
+        }
+        CHECK(SetFileAttributesW(roPath.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE);
+        ConfigStore roStore(roPath.wstring());
+        RoundlyConfigSnapshot roLoaded{};
+        CHECK(!roStore.load(roLoaded));
+        SetFileAttributesW(roPath.c_str(), FILE_ATTRIBUTE_NORMAL);
     }
+}
+
+void test_wave2_monitor_routing_and_shell_theme() {
+    std::printf("[TEST] Wave 2 Astra per-monitor routing & SystemUsesLightTheme...\n");
+
+    auto makeAnalysis = [](uint32_t monKey, uint32_t flags, WallpaperColorSource src, uint64_t gen, float l = 0.65f, float a = 0.08f, float b = -0.14f) {
+        RoundlyWallpaperAnalysisPayload p{};
+        p.version = kAppearancePayloadVersion;
+        p.sizeBytes = sizeof(p);
+        p.monitorKey = monKey;
+        p.flags = flags;
+        p.workerEpoch = 5000u;
+        p.generation = gen;
+        p.colorSource = static_cast<uint32_t>(src);
+        p.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        p.dominantL = l;
+        p.dominantA = a;
+        p.dominantB = b;
+        p.confidence = 0.85f;
+        p.stripLumaP10 = 0.1f;
+        p.stripLumaP50 = 0.25f;
+        p.stripLumaP90 = 0.5f;
+        return p;
+    };
+
+    MonitorAppearanceCoordinator coord(9001u);
+
+    // Initially empty -> MONITOR_NOT_FOUND
+    RoundlyMonitorAppearancePayload queried{};
+    std::string err;
+    CHECK(!coord.query_monitor_appearance(0u, 1001u, queried, err));
+    CHECK(err == "MONITOR_NOT_FOUND");
+
+    // Known monitor without analysis yet -> ANALYSIS_PENDING
+    coord.note_layout_frame(1001u, 1920u, 48u);
+    CHECK(!coord.query_monitor_appearance(0u, 1001u, queried, err));
+    CHECK(err == "ANALYSIS_PENDING");
+
+    // Multi-monitor independent routing: Monitor 1001 static, Monitor 1002 live
+    CHECK(coord.record_wallpaper_analysis(
+        makeAnalysis(1001u, kAnalysisValid | kAnalysisHasStrip | kAnalysisHasMica | kAnalysisHasHue, WallpaperColorSource::StaticWallpaper, 1u),
+        true));
+    CHECK(coord.record_wallpaper_analysis(
+        makeAnalysis(1002u, kAnalysisValid | kAnalysisLive, WallpaperColorSource::Unavailable, 1u),
+        false));
+
+    // Reject stale generation on same workerEpoch
+    CHECK(!coord.record_wallpaper_analysis(
+        makeAnalysis(1001u, kAnalysisValid, WallpaperColorSource::NeutralFallback, 0u),
+        false));
+
+    RoundlyConfigSnapshot cfg = make_default_config(); // LiquidGlass
+    StateSignals sig{};
+    sig.systemUsesLightTheme = false;
+    sig.transparencyEnabled = true;
+
+    MonitorRoutingDecision d1 = coord.evaluate_monitor(1001u, cfg, sig, true);
+    MonitorRoutingDecision d2 = coord.evaluate_monitor(1002u, cfg, sig, true);
+    CHECK(d1.valid && d1.needsRenderPrep);
+    CHECK(d1.needSurfaceTransfer);
+    CHECK(d1.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact));
+    CHECK(d1.payload.daemonEpoch == 9001u);
+
+    CHECK(d2.valid && !d2.needsRenderPrep);
+    CHECK(d2.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+    CHECK(d2.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::LiveWallpaper));
+
+    // Layout size change resets surfaceTransferred
+    coord.mark_surface_transferred(1001u, true);
+    CHECK(!coord.evaluate_monitor(1001u, cfg, sig, true).needSurfaceTransfer);
+    CHECK(coord.note_layout_frame(1001u, 2560u, 48u));
+    CHECK(coord.evaluate_monitor(1001u, cfg, sig, true).needSurfaceTransfer);
+
+    // Mica -> T1 native candidate; WallpaperBrushUnavailable reroutes ONCE to T2
+    apply_material_selection(cfg, MaterialId::Mica);
+    MonitorRoutingDecision mica1 = coord.evaluate_monitor(1001u, cfg, sig, true);
+    CHECK(mica1.valid && !mica1.needsRenderPrep);
+    CHECK(mica1.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+    CHECK((mica1.payload.flags & kAppearanceNativeMica) != 0u);
+
+    RoundlyMonitorAppearancePayload tapFail = mica1.payload;
+    tapFail.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    tapFail.flags = kAppearanceApplied;
+    tapFail.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::WallpaperBrushUnavailable);
+    AppliedAppearanceAction act1 = coord.on_tap_applied(tapFail);
+    CHECK(act1.accepted);
+    CHECK(act1.rerouteMonitorToT2);
+    CHECK(act1.monitorKey == 1001u);
+
+    MonitorRoutingDecision micaFallback = coord.evaluate_monitor(1001u, cfg, sig, true);
+    CHECK(micaFallback.valid && micaFallback.needsRenderPrep);
+    CHECK(micaFallback.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact));
+    CHECK(micaFallback.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::WallpaperBrushUnavailable));
+    CHECK((micaFallback.payload.flags & kAppearanceNativeMica) == 0u);
+
+    // Repeated WallpaperBrushUnavailable must NOT trigger infinite reroute loop
+    RoundlyMonitorAppearancePayload tapRepeatFail = micaFallback.payload;
+    tapRepeatFail.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    tapRepeatFail.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::WallpaperBrushUnavailable);
+    AppliedAppearanceAction actRepeat = coord.on_tap_applied(tapRepeatFail);
+    CHECK(actRepeat.accepted);
+    CHECK(!actRepeat.rerouteMonitorToT2);
+
+    // Transparency toggle clears session Mica fallback and retries T1 native brush
+    StateSignals transpOff = sig;
+    transpOff.transparencyEnabled = false;
+    coord.on_theme_or_transparency_changed(sig, transpOff);
+    CHECK(!coord.session_mica_brush_unavailable());
+
+    MonitorRoutingDecision transpOffDec = coord.evaluate_monitor(1001u, cfg, transpOff, true);
+    CHECK(transpOffDec.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T0_Static));
+    CHECK(transpOffDec.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::TransparencyDisabled));
+    CHECK((transpOffDec.payload.flags & kAppearanceTransparencyOff) != 0u);
+    CHECK(approx_eq(transpOffDec.payload.tintOpacity, 1.0f));
+    CHECK(approx_eq(transpOffDec.payload.luminosityOpacity, 1.0f));
+
+    // Restoring transparency re-routes Mica to T1 native candidate
+    coord.on_theme_or_transparency_changed(transpOff, sig);
+    MonitorRoutingDecision micaRestored = coord.evaluate_monitor(1001u, cfg, sig, true);
+    CHECK(micaRestored.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+
+    // HighContrast overrides to T0 system panel
+    StateSignals hcSig = sig;
+    hcSig.highContrast = true;
+    MonitorRoutingDecision hcDec = coord.evaluate_monitor(1001u, cfg, hcSig, true);
+    CHECK(hcDec.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T0_Static));
+    CHECK(hcDec.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::HighContrast));
+    CHECK((hcDec.payload.flags & kAppearanceHighContrast) != 0u);
+
+    // Acrylic & Blur stay on T1 HostBackdrop
+    apply_material_selection(cfg, MaterialId::Acrylic);
+    CHECK(coord.evaluate_monitor(1001u, cfg, sig, true).payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+    apply_material_selection(cfg, MaterialId::Blur);
+    CHECK(coord.evaluate_monitor(1001u, cfg, sig, true).payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+
+    // Light vs Dark SystemUsesLightTheme + AdaptiveWallpaperColor changes resolved tint
+    cfg.activePresetIndex = with_adaptive_wallpaper_color(cfg.activePresetIndex, true);
+    StateSignals lightSig = sig;
+    lightSig.systemUsesLightTheme = true;
+    MonitorRoutingDecision darkRes = coord.evaluate_monitor(1001u, cfg, sig, true);
+    MonitorRoutingDecision lightRes = coord.evaluate_monitor(1001u, cfg, lightSig, true);
+    CHECK((darkRes.payload.flags & kAppearanceAdaptive) != 0u);
+    CHECK((darkRes.payload.flags & kAppearanceLight) == 0u);
+    CHECK((lightRes.payload.flags & kAppearanceLight) != 0u);
+    CHECK(lightRes.payload.tintR > darkRes.payload.tintR);
+
+    // Query primary via monitorKey=0 and reject stale daemonEpoch in Applied
+    CHECK(coord.query_monitor_appearance(0u, 1001u, queried, err));
+    CHECK(queried.analysis.monitorKey == 1001u);
+
+    RoundlyMonitorAppearancePayload wrongEpoch = lightRes.payload;
+    wrongEpoch.daemonEpoch = 12345u;
+    wrongEpoch.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    CHECK(!coord.on_tap_applied(wrongEpoch).accepted);
+
+    // Remove monitor & reset_all cleanup
+    coord.remove_monitor(1002u);
+    CHECK(!coord.query_monitor_appearance(1002u, 1001u, queried, err));
+    CHECK(err == "MONITOR_NOT_FOUND");
+    coord.reset_all();
+    CHECK(!coord.query_monitor_appearance(0u, 1001u, queried, err));
+    CHECK(err == "MONITOR_NOT_FOUND");
+
+    // Registry helper must read SystemUsesLightTheme (NOT AppsUseLightTheme) and EnableTransparency
+    const std::wstring regSubkey = L"Software\\RoundlyDaemonTest_" + std::to_wstring(GetCurrentProcessId());
+    HKEY hTestKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, regSubkey.c_str(), 0, nullptr, 0, KEY_WRITE | KEY_READ, nullptr, &hTestKey, nullptr) == ERROR_SUCCESS) {
+        DWORD appsLight = 1u;
+        DWORD sysLight = 0u;
+        DWORD transp = 1u;
+        RegSetValueExW(hTestKey, L"AppsUseLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&appsLight), sizeof(appsLight));
+        RegSetValueExW(hTestKey, L"SystemUsesLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sysLight), sizeof(sysLight));
+        RegSetValueExW(hTestKey, L"EnableTransparency", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&transp), sizeof(transp));
+
+        ShellThemeSignals ts1 = query_personalize_key_signals(hTestKey);
+        CHECK(!ts1.systemUsesLightTheme);
+        CHECK(ts1.transparencyEnabled);
+
+        appsLight = 0u;
+        sysLight = 1u;
+        transp = 0u;
+        RegSetValueExW(hTestKey, L"AppsUseLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&appsLight), sizeof(appsLight));
+        RegSetValueExW(hTestKey, L"SystemUsesLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sysLight), sizeof(sysLight));
+        RegSetValueExW(hTestKey, L"EnableTransparency", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&transp), sizeof(transp));
+
+        ShellThemeSignals ts2 = query_personalize_key_signals(hTestKey);
+        CHECK(ts2.systemUsesLightTheme);
+        CHECK(!ts2.transparencyEnabled);
+
+        RegCloseKey(hTestKey);
+        RegDeleteKeyW(HKEY_CURRENT_USER, regSubkey.c_str());
+    }
+}
+
+void test_wave2_orthogonal_tray_menu() {
+    std::printf("[TEST] Wave 2 orthogonal tray menu & commands...\n");
+
+    HMODULE hDaemonRes = LoadLibraryExW(ROUNDLYD_EXE_PATH, nullptr, LOAD_LIBRARY_AS_DATAFILE);
+    CHECK(hDaemonRes != nullptr);
+
+    uint32_t pickedMaterial = 999u;
+    uint32_t pickedLayout = 999u;
+    uint32_t pickedCompact = 999u;
+    int adaptiveToggleCount = 0;
+    bool lastAdaptiveVal = false;
+
+    TrayCallbacks cb{};
+    cb.onSelectMaterial = [&](uint32_t id) { pickedMaterial = id; };
+    cb.onSelectLayoutMode = [&](uint32_t m) { pickedLayout = m; };
+    cb.onSelectCompactPref = [&](uint32_t p) { pickedCompact = p; };
+    cb.onToggleAdaptiveColor = [&](bool a) {
+        ++adaptiveToggleCount;
+        lastAdaptiveVal = a;
+    };
+
+    TrayMenuState st{};
+    st.enabled = true;
+    st.safeMode = false;
+    st.layoutMode = static_cast<uint32_t>(LayoutMode::ChromebookPill);
+    st.activePresetIndex = encode_preset_schema4(
+        MaterialId::MicaAlt, kVariantDefault, CompactDockPref::ThemeDefault, true);
+
+    TrayIcon tray;
+    tray.configure_menu(cb, st);
+
+    HMENU hMenu = tray.build_context_menu(hDaemonRes);
+    CHECK(hMenu != nullptr);
+    if (hMenu) {
+        // Items: Open Settings (0), Material (1), Taskbar Shape (2), Compact Dock (3), Adaptive Color (4), Separator (5), Pause (6), Reset (7), Separator (8), Exit (9)
+        CHECK(GetMenuItemCount(hMenu) == 10);
+
+        HMENU hMaterial = GetSubMenu(hMenu, 1);
+        CHECK(hMaterial != nullptr && GetMenuItemCount(hMaterial) == 5);
+        CHECK((GetMenuState(hMaterial, 2, MF_BYPOSITION) & MF_CHECKED) != 0u); // MicaAlt at index 2
+        CHECK((GetMenuState(hMaterial, 0, MF_BYPOSITION) & MF_CHECKED) == 0u);
+
+        HMENU hShape = GetSubMenu(hMenu, 2);
+        CHECK(hShape != nullptr && GetMenuItemCount(hShape) == 4);
+        CHECK((GetMenuState(hShape, 1, MF_BYPOSITION) & MF_CHECKED) != 0u); // Capsule at index 1
+        CHECK((GetMenuState(hShape, 0, MF_BYPOSITION) & MF_CHECKED) == 0u);
+
+        HMENU hCompact = GetSubMenu(hMenu, 3);
+        CHECK(hCompact != nullptr && GetMenuItemCount(hCompact) == 3);
+        CHECK((GetMenuState(hCompact, 0, MF_BYPOSITION) & MF_CHECKED) != 0u); // Auto checked
+
+        CHECK((GetMenuState(hMenu, 4, MF_BYPOSITION) & MF_CHECKED) != 0u); // Adaptive checked
+        DestroyMenu(hMenu);
+    }
+
+    tray.dispatch_command(TrayIcon::kCmdMaterialBase + static_cast<UINT>(MaterialId::Blur));
+    CHECK(pickedMaterial == static_cast<uint32_t>(MaterialId::Blur));
+
+    tray.dispatch_command(TrayIcon::kCmdLayoutBase + static_cast<UINT>(LayoutMode::Docked));
+    CHECK(pickedLayout == static_cast<uint32_t>(LayoutMode::Docked));
+
+    tray.dispatch_command(TrayIcon::kCmdCompactOn);
+    CHECK(pickedCompact == static_cast<uint32_t>(CompactDockPref::ExplicitOn));
+
+    tray.dispatch_command(TrayIcon::kCmdToggleAdaptiveColor);
+    CHECK(adaptiveToggleCount == 1);
+    CHECK(lastAdaptiveVal == false);
+
+    if (hDaemonRes) {
+        FreeLibrary(hDaemonRes);
+    }
+}
+
+void test_wave1a_analysis_retry_and_cancellation() {
+    std::printf("[TEST] Wave 1A bounded SyncMonitorAnalysis retry & cancellation...\n");
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    MonitorAnalysisRetryTracker tracker;
+
+    // 1. Bounded scheduling at 350 ms interval + debounce + exhaustion after 8 retries
+    CHECK(!tracker.next_due_time(1u).has_value());
+    CHECK(tracker.schedule_retry(0u, 1u, 1u, t0));
+    CHECK(tracker.has_pending(0u, 1u));
+    CHECK(tracker.pending_count() == 1u);
+
+    // Duplicate schedule while already pending at same epoch must debounce (keep original deadline)
+    CHECK(tracker.schedule_retry(0u, 1u, 2u, t0 + std::chrono::milliseconds(150)));
+    const auto due1 = tracker.next_due_time(1u);
+    CHECK(due1.has_value() && *due1 == t0 + MonitorAnalysisRetryTracker::kRetryInterval);
+
+    // Before 350ms -> nothing due
+    CHECK(tracker.pop_due(1u, t0 + std::chrono::milliseconds(349)).empty());
+    // At 350ms -> retry 1 pops cleanly
+    auto popped = tracker.pop_due(1u, t0 + MonitorAnalysisRetryTracker::kRetryInterval);
+    CHECK(popped.size() == 1u);
+    CHECK(popped[0].first == 0u && popped[0].second == 1u);
+    CHECK(tracker.pending_count() == 0u);
+
+    // Max retries check: 8 succeeds, 9 fails cleanly
+    CHECK(tracker.schedule_retry(1001u, 1u, MonitorAnalysisRetryTracker::kMaxRetries, t0));
+    CHECK(tracker.has_pending(1001u, 1u));
+    CHECK(!tracker.schedule_retry(2002u, 1u, MonitorAnalysisRetryTracker::kMaxRetries + 1u, t0));
+    CHECK(!tracker.has_pending(2002u, 1u));
+
+    // 2. resetEpoch_ advance cancels all stale-epoch retries automatically
+    CHECK(tracker.schedule_retry(0u, 1u, 1u, t0));
+    CHECK(tracker.pending_count() == 2u);
+    CHECK(!tracker.next_due_time(2u).has_value());
+    CHECK(tracker.pending_count() == 0u);
+
+    // 3. Primary monitor 19 WallpaperAnalysisChanged arrival cancels both canonical key and wildcard 0
+    CHECK(tracker.schedule_retry(0u, 2u, 1u, t0));
+    CHECK(tracker.schedule_retry(0x12FA5060u, 2u, 1u, t0));
+    CHECK(tracker.pending_count() == 2u);
+    tracker.cancel_for_monitor(0x12FA5060u, true);
+    CHECK(!tracker.has_pending(0u, 2u));
+    CHECK(!tracker.has_pending(0x12FA5060u, 2u));
+    CHECK(tracker.pending_count() == 0u);
+
+    // 4. cancel_all clears everything immediately
+    CHECK(tracker.schedule_retry(0u, 2u, 1u, t0));
+    CHECK(tracker.schedule_retry(3003u, 2u, 2u, t0));
+    tracker.cancel_all();
+    CHECK(tracker.pending_count() == 0u);
+    CHECK(!tracker.next_due_time(2u).has_value());
+
+    // 5. Coordinator stops needing retry once primary analysis is recorded
+    MonitorAppearanceCoordinator coord(42u);
+    CHECK(!coord.has_analysis(0u));
+    RoundlyWallpaperAnalysisPayload p{};
+    p.version = kAppearancePayloadVersion;
+    p.sizeBytes = sizeof(p);
+    p.monitorKey = 0x12FA5060u;
+    p.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasMica;
+    p.workerEpoch = 88u;
+    p.generation = 1u;
+    p.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+    p.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+    CHECK(coord.record_wallpaper_analysis(p, true));
+    CHECK(coord.has_analysis(0u));
+    CHECK(coord.has_analysis(0x12FA5060u));
+}
+
+void test_wave3b0_surface_transfer_and_retry() {
+    std::printf("[TEST] Wave 3B.0 SurfaceTransferArgs PID & SurfaceUnavailable retry...\n");
+
+    // 1. Named struct prevents swapping targetPid vs monitorKey in serialized RoundlySurfaceRequestPayload
+    SurfaceTransferArgs args{};
+    args.targetPid = 3896u;
+    args.monitorKey = 0x12FA5060u;
+    args.widthPx = 2560u;
+    args.heightPx = 48u;
+    args.epoch = 5u;
+    args.maxRetries = 10;
+    args.configRevision = 7u;
+    args.serial = 42u;
+
+    const RoundlySurfaceRequestPayload req = build_surface_request_payload(args);
+    uint8_t rawBytes[sizeof(RoundlySurfaceRequestPayload)]{};
+    std::memcpy(rawBytes, &req, sizeof(req));
+    uint32_t wireTargetPid = 0;
+    uint32_t wireMonitorKey = 0;
+    uint32_t wireWidth = 0;
+    uint32_t wireHeight = 0;
+    std::memcpy(&wireTargetPid, rawBytes + 0, sizeof(uint32_t));
+    std::memcpy(&wireMonitorKey, rawBytes + 4, sizeof(uint32_t));
+    std::memcpy(&wireWidth, rawBytes + 8, sizeof(uint32_t));
+    std::memcpy(&wireHeight, rawBytes + 12, sizeof(uint32_t));
+    CHECK(wireTargetPid == 3896u);
+    CHECK(wireTargetPid != 0x12FA5060u);
+    CHECK(wireMonitorKey == 0x12FA5060u);
+    CHECK(wireWidth == 2560u);
+    CHECK(wireHeight == 48u);
+
+    // 2. Bounded single retry on SurfaceUnavailable per (monitorKey, configRevision)
+    MonitorAppearanceCoordinator coord(1234u);
+    RoundlyWallpaperAnalysisPayload analysis{};
+    analysis.version = kAppearancePayloadVersion;
+    analysis.sizeBytes = sizeof(analysis);
+    analysis.monitorKey = 0x12FA5060u;
+    analysis.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasMica;
+    analysis.workerEpoch = 777u;
+    analysis.generation = 1u;
+    analysis.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+    analysis.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+    CHECK(coord.record_wallpaper_analysis(analysis, true));
+    coord.note_layout_frame(0x12FA5060u, 2560u, 48u);
+
+    RoundlyConfigSnapshot cfg = make_default_config();
+    cfg.revision = 7u;
+    StateSignals sig{};
+    sig.transparencyEnabled = true;
+
+    MonitorRoutingDecision d1 = coord.evaluate_monitor(0x12FA5060u, cfg, sig, true);
+    CHECK(d1.valid && d1.needsRenderPrep && d1.needSurfaceTransfer);
+    coord.mark_surface_transferred(0x12FA5060u, true);
+
+    MonitorRoutingDecision d2 = coord.evaluate_monitor(0x12FA5060u, cfg, sig, true);
+    CHECK(d2.valid && d2.needsRenderPrep && !d2.needSurfaceTransfer);
+    CHECK((d2.payload.flags & kAppearanceSurfaceReady) != 0u);
+
+    // First SurfaceUnavailable on rev=7 -> clears stale surfaceTransferred and triggers single retry
+    RoundlyMonitorAppearancePayload appFail1 = d2.payload;
+    appFail1.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    appFail1.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+    AppliedAppearanceAction act1 = coord.on_tap_applied(appFail1);
+    CHECK(act1.accepted);
+    CHECK(!act1.rerouteMonitorToT2);
+    CHECK(act1.retrySurfaceTransfer);
+
+    MonitorRoutingDecision dRetry = coord.evaluate_monitor(0x12FA5060u, cfg, sig, true);
+    CHECK(dRetry.valid && dRetry.needsRenderPrep && dRetry.needSurfaceTransfer);
+    CHECK((dRetry.payload.flags & kAppearanceSurfaceReady) == 0u);
+
+    // Second SurfaceUnavailable on SAME rev=7 -> blocked (no infinite loop)
+    RoundlyMonitorAppearancePayload appFail2 = dRetry.payload;
+    appFail2.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    appFail2.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+    AppliedAppearanceAction act2 = coord.on_tap_applied(appFail2);
+    CHECK(act2.accepted);
+    CHECK(!act2.retrySurfaceTransfer);
+
+    // Advancing configRevision resets the bounded retry guard for the new revision
+    cfg.revision = 8u;
+    MonitorRoutingDecision dRev8 = coord.evaluate_monitor(0x12FA5060u, cfg, sig, true);
+    RoundlyMonitorAppearancePayload appFailRev8 = dRev8.payload;
+    appFailRev8.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    appFailRev8.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+    AppliedAppearanceAction actRev8 = coord.on_tap_applied(appFailRev8);
+    CHECK(actRev8.accepted);
+    CHECK(actRev8.retrySurfaceTransfer);
+
+    // Legitimate T1/T0 fallbacks must NEVER trigger surface transfer retry
+    StateSignals liveSig = sig;
+    liveSig.liveWallpaperDetected = true;
+    MonitorRoutingDecision dLive = coord.evaluate_monitor(0x12FA5060u, cfg, liveSig, true);
+    CHECK(dLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+    RoundlyMonitorAppearancePayload appLive = dLive.payload;
+    appLive.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    appLive.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::LiveWallpaper);
+    AppliedAppearanceAction actLive = coord.on_tap_applied(appLive);
+    CHECK(actLive.accepted && !actLive.retrySurfaceTransfer && !actLive.rerouteMonitorToT2);
+}
+
+void test_wave3b1_dirty_refresh_and_prep_retry() {
+    std::printf("[TEST] Wave 3B.1 dirty analysis refresh & PrepareRender retry...\n");
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    constexpr uint32_t kMon = 0x12FA5060u;
+
+    auto makeAnalysis = [](uint32_t monKey, uint64_t epoch, uint64_t gen) {
+        RoundlyWallpaperAnalysisPayload p{};
+        p.version = kAppearancePayloadVersion;
+        p.sizeBytes = sizeof(p);
+        p.monitorKey = monKey;
+        p.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasMica;
+        p.workerEpoch = epoch;
+        p.generation = gen;
+        p.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+        p.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        return p;
+    };
+
+    MonitorAppearanceCoordinator coord(4000u);
+    MonitorAnalysisRetryTracker analysisTracker;
+
+    // 1. Existing gen=1 analysis recorded -> clean
+    CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 500u, 1u), true));
+    CHECK(coord.has_analysis(kMon));
+    CHECK(!coord.needs_analysis_sync(kMon));
+    CHECK(!coord.needs_analysis_sync(0u));
+
+    // 2. IPC 19 WallpaperAnalysisChanged(kMon, gen=2) marks alreadyHave monitor dirty
+    coord.mark_analysis_dirty(kMon, 2u);
+    CHECK(coord.has_analysis(kMon));
+    CHECK(coord.needs_analysis_sync(kMon));
+    CHECK(coord.needs_analysis_sync(0u));
+
+    // Transient IPC 17 failure on dirty monitor MUST allow bounded retry scheduling
+    CHECK(analysisTracker.schedule_retry(kMon, 7u, 1u, t0));
+    CHECK(analysisTracker.has_pending(kMon, 7u));
+
+    // Stale gen=1 return under same workerEpoch keeps needs_analysis_sync true
+    CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 500u, 1u), true));
+    CHECK(coord.needs_analysis_sync(kMon));
+    auto due1 = analysisTracker.pop_due(7u, t0 + MonitorAnalysisRetryTracker::kRetryInterval);
+    CHECK(due1.size() == 1u && due1[0].first == kMon && due1[0].second == 1u);
+
+    // Next attempt hits transient failure -> schedules retry 2
+    CHECK(analysisTracker.schedule_retry(kMon, 7u, 2u, t0 + std::chrono::milliseconds(350)));
+    CHECK(analysisTracker.has_pending(kMon, 7u));
+
+    // Fresh gen=2 arrives -> clears dirty & cancels retries
+    CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 500u, 2u), true));
+    CHECK(!coord.needs_analysis_sync(kMon));
+    analysisTracker.cancel_for_monitor(kMon, true);
+    CHECK(!analysisTracker.has_pending(kMon, 7u));
+
+    // 3. New workerEpoch clears dirty even if generation restarts at 1
+    coord.mark_analysis_dirty(kMon, 5u);
+    CHECK(coord.needs_analysis_sync(kMon));
+    CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 501u, 1u), true));
+    CHECK(!coord.needs_analysis_sync(kMon));
+
+    // 4. resetEpoch_ bump purges any in-flight dirty refresh retry immediately
+    coord.mark_analysis_dirty(kMon, 3u);
+    CHECK(analysisTracker.schedule_retry(kMon, 7u, 1u, t0));
+    CHECK(!analysisTracker.next_due_time(8u).has_value());
+    CHECK(analysisTracker.pending_count() == 0u);
+
+    // 5. PrepareRender bounded single 50 ms retry configuration
+    MonitorAnalysisRetryTracker prepTracker(1u, std::chrono::milliseconds(50));
+    CHECK(prepTracker.max_retries() == 1u);
+    CHECK(prepTracker.interval() == std::chrono::milliseconds(50));
+    CHECK(prepTracker.schedule_retry(kMon, 10u, 1u, t0));
+    CHECK(prepTracker.pop_due(10u, t0 + std::chrono::milliseconds(49)).empty());
+    auto prepDue = prepTracker.pop_due(10u, t0 + std::chrono::milliseconds(50));
+    CHECK(prepDue.size() == 1u && prepDue[0].first == kMon && prepDue[0].second == 1u);
+    // Second retry exceeds cap of 1
+    CHECK(!prepTracker.schedule_retry(kMon, 10u, 2u, t0 + std::chrono::milliseconds(50)));
+    CHECK(prepTracker.pending_count() == 0u);
 }
 
 } // namespace
@@ -1430,7 +2159,12 @@ int main() {
     test_m2_compatibility_and_profiles();
     test_m3_wallpaper_change_dispatch();
     test_m5_daemon_resources();
-    test_phase3_schema3_and_migration();
+    test_phase3_and_schema4_migration();
+    test_wave2_monitor_routing_and_shell_theme();
+    test_wave2_orthogonal_tray_menu();
+    test_wave1a_analysis_retry_and_cancellation();
+    test_wave3b0_surface_transfer_and_retry();
+    test_wave3b1_dirty_refresh_and_prep_retry();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

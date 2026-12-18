@@ -8,7 +8,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
-using Microsoft.Win32;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 using Roundly.Settings.Pages;
@@ -171,20 +170,6 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(GlobalEffectsSwitch, toggleName);
     }
 
-    private static bool DetectSystemUsesLightTheme()
-    {
-        try
-        {
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            object? val = key?.GetValue("AppsUseLightTheme");
-            return val is int iv && iv != 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private void ConfigureWindowAndTitleBar()
     {
         _hwnd = WindowNative.GetWindowHandle(this);
@@ -193,7 +178,7 @@ public sealed partial class MainWindow : Window
         int cloak = 1;
         _ = DwmSetWindowAttribute(_hwnd, DwmwaCloak, ref cloak, sizeof(int));
 
-        bool isLight = DetectSystemUsesLightTheme();
+        bool isLight = ThemeSettingsHelper.DetectAppsUseLightTheme();
         int immersiveDark = isLight ? 0 : 1;
         _ = DwmSetWindowAttribute(_hwnd, DwmwaUseImmersiveDarkMode, ref immersiveDark, sizeof(int));
         RootGrid.RequestedTheme = isLight ? ElementTheme.Light : ElementTheme.Dark;

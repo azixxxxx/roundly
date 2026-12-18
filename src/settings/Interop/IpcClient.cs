@@ -115,6 +115,57 @@ public sealed class IpcClient
         return new IpcResult(resp.Success, resp.IsOffline, resp.Success ? StringsService.Get("Ipc_SafeModeDisabled") : resp.Message);
     }
 
+    public async Task<IpcResult<RoundlyMonitorAppearancePayload>> GetMonitorAppearanceAsync(
+        uint monitorKey = 0,
+        CancellationToken cancellationToken = default)
+    {
+        var query = new RoundlyMonitorQueryPayload
+        {
+            Version = RoundlyProtocol.AppearancePayloadVersion,
+            SizeBytes = (uint)Unsafe.SizeOf<RoundlyMonitorQueryPayload>(),
+            MonitorKey = monitorKey
+        };
+        byte[] reqPayload = NativeStructs.ToBytes(in query);
+
+        var resp = await SendRequestAsync(RoundlyIpcMsgType.GetMonitorAppearance, reqPayload, cancellationToken);
+        if (!resp.Success)
+        {
+            return new IpcResult<RoundlyMonitorAppearancePayload>(false, resp.IsOffline, default, resp.Message);
+        }
+
+        int expectedSize = Unsafe.SizeOf<RoundlyMonitorAppearancePayload>();
+        if (resp.Payload.Length != expectedSize)
+        {
+            return new IpcResult<RoundlyMonitorAppearancePayload>(
+                false,
+                false,
+                default,
+                StringsService.Format("Ipc_InvalidAppearanceSizeFormat", resp.Payload.Length, expectedSize));
+        }
+
+        var appearance = NativeStructs.FromBytes<RoundlyMonitorAppearancePayload>(resp.Payload);
+        if (appearance.Version != RoundlyProtocol.AppearancePayloadVersion ||
+            appearance.SizeBytes != (uint)expectedSize ||
+            !float.IsFinite(appearance.TintR) || !float.IsFinite(appearance.TintG) || !float.IsFinite(appearance.TintB) ||
+            !float.IsFinite(appearance.TintOpacity) || !float.IsFinite(appearance.LuminosityOpacity) ||
+            !float.IsFinite(appearance.NoiseOpacity) || !float.IsFinite(appearance.StrokeR) ||
+            !float.IsFinite(appearance.StrokeG) || !float.IsFinite(appearance.StrokeB) ||
+            !float.IsFinite(appearance.StrokeOpacity) || appearance.MinBackgroundY > appearance.MaxBackgroundY)
+        {
+            return new IpcResult<RoundlyMonitorAppearancePayload>(
+                false,
+                false,
+                default,
+                StringsService.Get("Ipc_InvalidAppearancePayload"));
+        }
+
+        return new IpcResult<RoundlyMonitorAppearancePayload>(
+            true,
+            false,
+            appearance,
+            StringsService.Get("Ipc_AppearanceLoaded"));
+    }
+
     private readonly record struct RawResponse(bool Success, bool IsOffline, RoundlyIpcMsgType MsgType, byte[] Payload, string Message);
 
     private async Task<RawResponse> SendRequestAsync(

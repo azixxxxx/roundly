@@ -542,7 +542,7 @@ bool write_file_atomic(
 }
 
 bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfigSnapshot& outCfg) {
-    outCfg = make_preset_config(0);
+    outCfg = make_default_config();
 
     JsonValue root;
     JsonParser parser(jsonText);
@@ -601,6 +601,54 @@ bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfig
     return true;
 }
 
+bool read_raw_file_bytes(const std::wstring& path, std::string& outRaw) {
+    outRaw.clear();
+    if (path.empty()) return false;
+
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+
+    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
+    DWORD totalRead = 0;
+    while (totalRead < raw.size()) {
+        DWORD rd = 0;
+        if (!ReadFile(h, raw.data() + totalRead, static_cast<DWORD>(raw.size() - totalRead), &rd, nullptr) || rd == 0) {
+            break;
+        }
+        totalRead += rd;
+    }
+    CloseHandle(h);
+    if (totalRead != raw.size()) {
+        return false;
+    }
+    outRaw = std::move(raw);
+    return true;
+}
+
+bool ensure_backup_pre_schema4(const std::wstring& configPath, const std::string& raw) {
+    if (configPath.empty()) return false;
+    const std::wstring backupPath = configPath + L".bak-pre-schema4";
+    if (GetFileAttributesW(backupPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    return write_file_atomic(backupPath, raw, false);
+}
+
 } // namespace
 
 std::wstring default_config_path() {
@@ -644,7 +692,7 @@ bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnap
     if (!deserialize_raw_config_from_json(jsonText, outCfg)) {
         return false;
     }
-    if (preset_schema(outCfg.activePresetIndex) <= kPresetSchemaV3) {
+    if (preset_schema(outCfg.activePresetIndex) <= kPresetSchemaV4) {
         migrate_config_snapshot(outCfg);
     }
     return true;
@@ -653,57 +701,30 @@ bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnap
 ConfigStore::ConfigStore(std::wstring configPath) : configPath_(std::move(configPath)) {}
 
 bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
-    outCfg = make_preset_config(0);
+    outCfg = make_default_config();
 
-    HANDLE h = CreateFileW(
-        configPath_.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+    std::string raw;
+    if (!read_raw_file_bytes(configPath_, raw)) {
         return false;
     }
-
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) {
-        CloseHandle(h);
-        return false;
-    }
-
-    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
-    DWORD totalRead = 0;
-    while (totalRead < raw.size()) {
-        DWORD rd = 0;
-        if (!ReadFile(h, raw.data() + totalRead, static_cast<DWORD>(raw.size() - totalRead), &rd, nullptr) || rd == 0) {
-            break;
-        }
-        totalRead += rd;
-    }
-    CloseHandle(h);
-    raw.resize(totalRead);
 
     if (!deserialize_raw_config_from_json(raw, outCfg)) {
         return false;
     }
 
     const uint32_t preSchema = preset_schema(outCfg.activePresetIndex);
-    if (preSchema > kPresetSchemaV3) {
+    if (preSchema > kPresetSchemaV4) {
         return true;
     }
 
     if (migrate_config_snapshot(outCfg)) {
-        bool backupReady = true;
-        if (preSchema < kPresetSchemaV3) {
-            const std::wstring backupPath = configPath_ + L".bak-pre-schema3";
-            if (GetFileAttributesW(backupPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                backupReady = write_file_atomic(backupPath, raw, false);
+        if (preSchema < kPresetSchemaV4) {
+            if (!ensure_backup_pre_schema4(configPath_, raw)) {
+                return false;
             }
         }
-        if (backupReady) {
-            save(outCfg);
+        if (!save(outCfg)) {
+            return false;
         }
     }
     return true;
@@ -711,6 +732,23 @@ bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
 
 bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
     if (configPath_.empty()) return false;
+
+    std::string existingRaw;
+    if (read_raw_file_bytes(configPath_, existingRaw)) {
+        RoundlyConfigSnapshot diskCfg{};
+        if (deserialize_raw_config_from_json(existingRaw, diskCfg)) {
+            const uint32_t diskSchema = preset_schema(diskCfg.activePresetIndex);
+            if (diskSchema > kPresetSchemaV4) {
+                return false;
+            }
+            if (diskSchema < kPresetSchemaV4 && preset_schema(cfg.activePresetIndex) >= kPresetSchemaV4) {
+                if (!ensure_backup_pre_schema4(configPath_, existingRaw)) {
+                    return false;
+                }
+            }
+        }
+    }
+
     std::string content = serialize_config_to_json(cfg);
     return write_file_atomic(configPath_, content, true);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "roundly_appearance.h"
 #include "roundly_ipc.h"
 #include "roundly_types.h"
 
@@ -8,6 +9,7 @@
 #include <ShObjIdl_core.h>
 #include <winrt/base.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -47,14 +49,28 @@ struct StripCropPlan {
     UvRect taskbarUvInStrip{};
 };
 
+struct PreviewCropPlan {
+    RECT cropRectInMonitor{};
+    RECT textureRectInMonitor{};
+    uint32_t cropWidth = 0;
+    uint32_t cropHeight = 0;
+    uint32_t texWidth = 0;
+    uint32_t texHeight = 0;
+    UvRect stripUvInTexture{};
+    UvRect monitorBackdropUv{};
+};
+
 struct BakedWallpaper {
     winrt::com_ptr<ID3D11Texture2D> texture;
     winrt::com_ptr<ID3D11ShaderResourceView> srv;
     winrt::com_ptr<ID3D11Texture2D> blurredTexture;
     winrt::com_ptr<ID3D11ShaderResourceView> blurredSrv;
+    winrt::com_ptr<ID3D11Texture2D> micaTexture;
+    winrt::com_ptr<ID3D11ShaderResourceView> micaSrv;
     uint32_t textureWidth = 0;
     uint32_t textureHeight = 0;
     uint64_t blurredVramBytes = 0;
+    uint64_t micaVramBytes = 0;
     RECT monitorRect{};
     float monitorU0 = 0.0f;
     float monitorV0 = 0.0f;
@@ -69,7 +85,45 @@ struct BakedWallpaper {
     bool isPreCroppedStrip = false;
     RECT stripRectInMonitor{};
     UvRect stripUvInTexture{ 0.0f, 0.0f, 1.0f, 1.0f };
+    UvRect monitorBackdropUv{ 0.0f, 0.0f, 1.0f, 1.0f };
     uint64_t vramBytes = 0;
+    WallpaperSignature signature{};
+    roundly::WallpaperAnalysis analysis{};
+    uint32_t monitorKey = 0;
+};
+
+struct CpuBakedBackdrop {
+    bool valid = false;
+    bool isTiled = false;
+    bool isSyntheticFallback = false;
+    bool isSolidFallback = false;
+    bool isPreCroppedStrip = false;
+    DESKTOP_WALLPAPER_POSITION position = DWPOS_FILL;
+    COLORREF backgroundColor = RGB(18, 22, 30);
+    std::wstring wallpaperPath;
+    RECT monitorRect{};
+    float monitorU0 = 0.0f;
+    float monitorV0 = 0.0f;
+    float monitorU1 = 1.0f;
+    float monitorV1 = 1.0f;
+    RECT stripRectInMonitor{};
+    UvRect stripUvInTexture{ 0.0f, 0.0f, 1.0f, 1.0f };
+    UvRect monitorBackdropUv{ 0.0f, 0.0f, 1.0f, 1.0f };
+    uint32_t texWidth = 0;
+    uint32_t texHeight = 0;
+    std::vector<uint32_t> sharpPixels;
+    uint32_t bw0 = 0, bh0 = 0;
+    uint32_t bw1 = 0, bh1 = 0;
+    uint32_t bw2 = 0, bh2 = 0;
+    uint32_t bw3 = 0, bh3 = 0;
+    std::vector<uint32_t> mip0;
+    std::vector<uint32_t> mip1;
+    std::vector<uint32_t> mip2;
+    std::vector<uint32_t> mip3;
+    uint32_t micaWidth = 0;
+    uint32_t micaHeight = 0;
+    std::vector<uint32_t> micaPixels;
+    roundly::WallpaperAnalysis analysis{};
     WallpaperSignature signature{};
     uint32_t monitorKey = 0;
 };
@@ -153,6 +207,58 @@ public:
         TaskbarEdge edge,
         uint32_t stripWidthPx,
         uint32_t stripHeightPx);
+
+    // Computes normalized [0..1] UV rectangle of a taskbar strip inside the full-monitor Mica texture.
+    static UvRect ComputeMicaUvRect(
+        const BakedWallpaper& wp,
+        TaskbarEdge edge,
+        uint32_t stripWidthPx,
+        uint32_t stripHeightPx) noexcept;
+
+    // Computes aspect-preserving preview crop anchored to `edge` and centered along the long axis.
+    static PreviewCropPlan ComputePreviewCropPlan(
+        const RECT& monRect,
+        TaskbarEdge edge,
+        uint32_t previewWidthPx,
+        uint32_t previewHeightPx,
+        uint32_t blurMarginPx = 48u) noexcept;
+
+    // CPU-side wallpaper decoding/analysis/blurring helpers (safe for background threads).
+    static HRESULT DecodeStripFromImageFileCpu(
+        const std::wstring& filePath,
+        DESKTOP_WALLPAPER_POSITION pos,
+        COLORREF bgColor,
+        const RECT& monRect,
+        TaskbarEdge edge,
+        uint32_t taskbarWidthPx,
+        uint32_t taskbarHeightPx,
+        uint32_t blurMarginPx,
+        CpuBakedBackdrop& outCpu,
+        const std::atomic<bool>* cancelFlag = nullptr);
+
+    static HRESULT DecodePreviewFromImageFileCpu(
+        const std::wstring& filePath,
+        DESKTOP_WALLPAPER_POSITION pos,
+        COLORREF bgColor,
+        const RECT& monRect,
+        TaskbarEdge edge,
+        uint32_t previewWidthPx,
+        uint32_t previewHeightPx,
+        CpuBakedBackdrop& outCpu,
+        const std::atomic<bool>* cancelFlag = nullptr);
+
+    static HRESULT DecodePreviewMonitorBackdropCpu(
+        uint32_t monitorKey,
+        TaskbarEdge edge,
+        uint32_t previewWidthPx,
+        uint32_t previewHeightPx,
+        CpuBakedBackdrop& outCpu,
+        const std::atomic<bool>* cancelFlag = nullptr);
+
+    static HRESULT UploadCpuBackdropToGpu(
+        ID3D11Device* device,
+        const CpuBakedBackdrop& cpu,
+        BakedWallpaper& outBaked);
 
     // Detects Wallpaper Engine (WPEVideoWallpaper), Lively Wallpaper, or active live video
     // wallpaper child windows hosted under Progman / WorkerW.

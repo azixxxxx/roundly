@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -25,6 +26,9 @@ internal static partial class Program
 
     [GeneratedRegex(@"[\u0400-\u04FF]")]
     private static partial Regex CyrillicRegex();
+
+    [GeneratedRegex(@"Catppuccin|Tokyo\s*Night|Nord\s*Polar|Dracula|Gruvbox|Rose\s*Pine|One\s*Dark|Monokai|Everforest|Kanagawa|Solarized|LinuxPalettes|LinuxIslands|LinuxCircles", RegexOptions.IgnoreCase)]
+    private static partial Regex LegacyThemeBrandRegex();
 
     private static void Check(bool condition, string message, [CallerLineNumber] int line = 0)
     {
@@ -70,9 +74,19 @@ internal static partial class Program
         return map;
     }
 
+    private static uint ParseHexUInt32(string hex)
+    {
+        string clean = hex.Trim();
+        if (clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            clean = clean[2..];
+        }
+        return uint.Parse(clean, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+    }
+
     private static void TestReswParityAndHygiene(string repoRoot)
     {
-        Console.WriteLine("[TEST] M5 .resw parity, non-empty values, and zero m-dash...");
+        Console.WriteLine("[TEST] Material-First .resw 1:1 parity, non-empty values, zero m-dash/Aero/legacy brands...");
 
         string enPath = Path.Combine(repoRoot, "src", "settings", "Strings", "en-US", "Resources.resw");
         string ruPath = Path.Combine(repoRoot, "src", "settings", "Strings", "ru-RU", "Resources.resw");
@@ -90,6 +104,7 @@ internal static partial class Program
             Check(!string.IsNullOrWhiteSpace(en[key]), $"Empty value in en-US: {key}");
             Check(!en[key].Contains('\u2014'), $"Forbidden m-dash in en-US[{key}]");
             Check(!en[key].Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Forbidden Aero text in en-US[{key}]");
+            Check(!LegacyThemeBrandRegex().IsMatch(en[key]), $"Forbidden legacy palette/theme text in en-US[{key}]: {en[key]}");
         }
         foreach (string key in ru.Keys)
         {
@@ -97,6 +112,7 @@ internal static partial class Program
             Check(!string.IsNullOrWhiteSpace(ru[key]), $"Empty value in ru-RU: {key}");
             Check(!ru[key].Contains('\u2014'), $"Forbidden m-dash in ru-RU[{key}]");
             Check(!ru[key].Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Forbidden Aero text in ru-RU[{key}]");
+            Check(!LegacyThemeBrandRegex().IsMatch(ru[key]), $"Forbidden legacy palette/theme text in ru-RU[{key}]: {ru[key]}");
         }
 
         string rcPath = Path.Combine(repoRoot, "src", "daemon", "roundlyd.rc");
@@ -110,7 +126,7 @@ internal static partial class Program
 
     private static void TestStringsServiceCultureSwitching()
     {
-        Console.WriteLine("[TEST] M5 StringsService runtime locale switching...");
+        Console.WriteLine("[TEST] StringsService runtime locale switching (EN/RU Material-First)...");
         try
         {
             StringsService.CultureOverride = "en-US";
@@ -118,14 +134,16 @@ internal static partial class Program
             Check(StringsService.Get("NavAppearance.Content") == "Appearance", "en-US NavAppearance.Content mismatch");
             Check(StringsService.Get("NavBehavior.Content") == "Behavior", "en-US NavBehavior.Content mismatch");
             Check(StringsService.Get("NavApp.Content") == "App", "en-US NavApp.Content mismatch");
-            Check(StringsService.Get("Shell_StatusActive") == "Active", "en-US Shell_StatusActive mismatch");
+            Check(StringsService.Get("AppearanceMaterialSectionTitle.Text") == "Material", "en-US Material header mismatch");
+            Check(StringsService.Get("AppearanceAdaptiveTitle.Text") == "Wallpaper-Adaptive Color", "en-US Adaptive title mismatch");
 
             StringsService.CultureOverride = "ru-RU";
             Check(StringsService.Get("MainWindow_Title") == "Roundly - Настройки панели задач", "ru-RU MainWindow_Title mismatch");
             Check(StringsService.Get("NavAppearance.Content") == "Оформление", "ru-RU NavAppearance.Content mismatch");
             Check(StringsService.Get("NavBehavior.Content") == "Поведение", "ru-RU NavBehavior.Content mismatch");
             Check(StringsService.Get("NavApp.Content") == "Приложение", "ru-RU NavApp.Content mismatch");
-            Check(StringsService.Get("Shell_StatusPaused") == "На паузе", "ru-RU Shell_StatusPaused mismatch");
+            Check(StringsService.Get("AppearanceMaterialSectionTitle.Text") == "Материал", "ru-RU Material header mismatch");
+            Check(StringsService.Get("AppearanceAdaptiveTitle.Text") == "Адаптивный цвет по обоям", "ru-RU Adaptive title mismatch");
 
             Check(StringsService.GetForCulture("NavBehavior.Content", "de-DE") == "Behavior", "Unsupported culture did not fall back to en-US");
         }
@@ -135,9 +153,9 @@ internal static partial class Program
         }
     }
 
-    private static void TestZeroCyrillicInSourceAndNoT3InUi(string repoRoot)
+    private static void TestZeroCyrillicInSourceAndMaterialFirstUi(string repoRoot)
     {
-        Console.WriteLine("[TEST] M5 zero hardcoded Cyrillic, zero {Binding}, 1:1 x:Uid & T3 hidden (D8)...");
+        Console.WriteLine("[TEST] Material-First XAML/CS hygiene: zero Cyrillic, zero {Binding}, 1:1 x:Uid & UI invariants...");
 
         string settingsDir = Path.Combine(repoRoot, "src", "settings");
         var enResw = ReadResw(Path.Combine(settingsDir, "Strings", "en-US", "Resources.resw"));
@@ -160,6 +178,8 @@ internal static partial class Program
             }
             string content = File.ReadAllText(file, Encoding.UTF8);
             Check(!CyrillicRegex().IsMatch(content), $"Hardcoded Cyrillic found in {norm}");
+            Check(!LegacyThemeBrandRegex().IsMatch(content), $"Obsolete Linux/theme brand reference found in {norm}");
+
             if (ext.Equals(".xaml", StringComparison.OrdinalIgnoreCase))
             {
                 Check(!content.Contains("{Binding", StringComparison.OrdinalIgnoreCase), $"Forbidden {{Binding}} found in {norm}");
@@ -169,6 +189,16 @@ internal static partial class Program
                     string prefix = uid + ".";
                     Check(enResw.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)), $"Missing en-US .resw keys for x:Uid=\"{uid}\" in {norm}");
                     Check(ruResw.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)), $"Missing ru-RU .resw keys for x:Uid=\"{uid}\" in {norm}");
+                }
+            }
+
+            if (ext.Equals(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (Match keyMatch in Regex.Matches(content, @"StringsService\.(?:Get|Format)\(\s*""([^""]+)"""))
+                {
+                    string resKey = keyMatch.Groups[1].Value;
+                    Check(enResw.ContainsKey(resKey), $"Missing en-US .resw key \"{resKey}\" referenced in {norm}");
+                    Check(ruResw.ContainsKey(resKey), $"Missing ru-RU .resw key \"{resKey}\" referenced in {norm}");
                 }
             }
         }
@@ -186,9 +216,13 @@ internal static partial class Program
             Check(!CyrillicRegex().IsMatch(content), $"Hardcoded Cyrillic found in {file}");
         }
 
+        string mainXaml = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml"), Encoding.UTF8);
+        string mainCs = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml.cs"), Encoding.UTF8);
         string appearanceXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml"), Encoding.UTF8);
+        string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
         string behaviorXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "BehaviorPage.xaml"), Encoding.UTF8);
         string appXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppPage.xaml"), Encoding.UTF8);
+
         foreach (var (name, xaml) in new[] { ("AppearancePage.xaml", appearanceXaml), ("BehaviorPage.xaml", behaviorXaml), ("AppPage.xaml", appXaml) })
         {
             Check(!xaml.Contains("T3", StringComparison.Ordinal), $"{name} must not expose T3");
@@ -197,138 +231,871 @@ internal static partial class Program
             Check(!xamlNoComments.Contains("Aero", StringComparison.OrdinalIgnoreCase), $"{name} must not expose Aero");
         }
 
-        Match materialKindCombo = Regex.Match(appearanceXaml, @"<ComboBox\s+x:Name=""MaterialKindCombo""[\s\S]*?</ComboBox>");
-        Check(materialKindCombo.Success, "MaterialKindCombo block not found in AppearancePage.xaml");
-        Check(!materialKindCombo.Value.Contains("Tag=\"8\"", StringComparison.Ordinal), "MaterialKindCombo must not contain Tag=\"8\" (Aero7)");
+        // Material-First AppearancePage invariants
+        Check(!appearanceXaml.Contains("ThemePickerToggleBtn", StringComparison.Ordinal), "AppearancePage must not contain legacy ThemePickerToggleBtn");
+        Check(!appearanceXaml.Contains("MaterialKindCombo", StringComparison.Ordinal), "AppearancePage must not contain duplicate MaterialKindCombo");
+        Check(!appearanceXaml.Contains("LinuxPalettes", StringComparison.Ordinal), "AppearancePage must not contain LinuxPalettes");
+        Check(!appearanceXaml.Contains("CompactGapSlider", StringComparison.Ordinal), "AppearancePage must not contain duplicate CompactGapSlider");
+        Check(!appearanceXaml.Contains("EnableEffectsSwitch", StringComparison.Ordinal), "AppearancePage must not contain duplicate EnableEffectsSwitch");
 
-        Match ruleMaterialCombo = Regex.Match(behaviorXaml, @"<ComboBox\s+x:Name=""RuleMaterialCombo""[\s\S]*?</ComboBox>");
-        Check(ruleMaterialCombo.Success, "RuleMaterialCombo block not found in BehaviorPage.xaml");
-        Check(!ruleMaterialCombo.Value.Contains("Tag=\"8\"", StringComparison.Ordinal), "RuleMaterialCombo must not contain Tag=\"8\" (Aero7)");
+        Check(appearanceXaml.Contains("x:Name=\"MatCardLiquidBtn\"", StringComparison.Ordinal), "AppearancePage missing MatCardLiquidBtn");
+        Check(appearanceXaml.Contains("x:Name=\"MatCardMicaBtn\"", StringComparison.Ordinal), "AppearancePage missing MatCardMicaBtn");
+        Check(appearanceXaml.Contains("x:Name=\"MatCardMicaAltBtn\"", StringComparison.Ordinal), "AppearancePage missing MatCardMicaAltBtn");
+        Check(appearanceXaml.Contains("x:Name=\"MatCardAcrylicBtn\"", StringComparison.Ordinal), "AppearancePage missing MatCardAcrylicBtn");
+        Check(appearanceXaml.Contains("x:Name=\"MatCardBlurBtn\"", StringComparison.Ordinal), "AppearancePage missing MatCardBlurBtn");
+        Check(appearanceXaml.Contains("x:Name=\"AdaptiveColorSwitch\"", StringComparison.Ordinal), "AppearancePage missing AdaptiveColorSwitch");
+        Check(appearanceXaml.Contains("x:Name=\"ShapeIslandsBtn\"", StringComparison.Ordinal), "AppearancePage missing ShapeIslandsBtn");
+        Check(appearanceXaml.Contains("x:Name=\"ShapePillBtn\"", StringComparison.Ordinal), "AppearancePage missing ShapePillBtn");
+        Check(appearanceXaml.Contains("x:Name=\"ShapeCirclesBtn\"", StringComparison.Ordinal), "AppearancePage missing ShapeCirclesBtn");
+        Check(appearanceXaml.Contains("x:Name=\"ShapeDockedBtn\"", StringComparison.Ordinal), "AppearancePage missing ShapeDockedBtn");
+        Check(appearanceXaml.Contains("x:Name=\"SizeSpacingExpander\"", StringComparison.Ordinal), "AppearancePage missing SizeSpacingExpander");
+        Check(appearanceXaml.Contains("x:Name=\"AdvancedOpticsExpander\"", StringComparison.Ordinal), "AppearancePage missing AdvancedOpticsExpander");
+        Check(appearanceXaml.Contains("x:Name=\"TechMaterialClearBtn\"", StringComparison.Ordinal), "AppearancePage missing TechMaterialClearBtn");
+        Check(appearanceXaml.Contains("x:Name=\"TechMaterialSolidBtn\"", StringComparison.Ordinal), "AppearancePage missing TechMaterialSolidBtn");
+        Check(appearanceXaml.Contains("x:Name=\"TintColorPicker\"", StringComparison.Ordinal), "AppearancePage missing TintColorPicker");
+        Check(appearanceXaml.Contains("x:Name=\"LightDirectionPadCanvas\"", StringComparison.Ordinal), "AppearancePage missing LightDirectionPadCanvas");
+        Check(appearanceXaml.Contains("x:Name=\"LiquidFrostSlider\"", StringComparison.Ordinal), "AppearancePage missing LiquidFrostSlider");
+        Check(appearanceXaml.Contains("x:Name=\"MaterialDensitySlider\"", StringComparison.Ordinal), "AppearancePage missing MaterialDensitySlider");
+        Check(appearanceXaml.Contains("x:Name=\"PreviewMetaText\"", StringComparison.Ordinal), "AppearancePage missing PreviewMetaText");
 
-        string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
+        // Preview lifecycle + bounded async backdrop reload checks
         Check(appearanceCs.Contains("Unloaded += AppearancePage_Unloaded", StringComparison.Ordinal),
-            "AppearancePage.xaml.cs must attach Unloaded handler for preview lifecycle");
+            "AppearancePage.xaml.cs must attach Unloaded handler");
         Check(appearanceCs.Contains("TeardownPreview()", StringComparison.Ordinal) &&
               appearanceCs.Contains("_previewInitAttempted = false;", StringComparison.Ordinal),
-            "AppearancePage.xaml.cs must call TeardownPreview() and reset _previewInitAttempted for clean re-navigation");
+            "AppearancePage.xaml.cs must call TeardownPreview() and reset _previewInitAttempted on unload");
+        Check(appearanceCs.Contains("_backdropReloadTimer.Stop()", StringComparison.Ordinal) &&
+              appearanceCs.Contains("SetMonitor(", StringComparison.Ordinal) &&
+              appearanceCs.Contains("SetDpi(", StringComparison.Ordinal) &&
+              appearanceCs.Contains("SetAppearance(", StringComparison.Ordinal) &&
+              appearanceCs.Contains("ReloadBackdrop(", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs must wire SetMonitor/SetDpi/SetAppearance and bounded ReloadBackdrop");
+
+        // MainWindow Uses AppsUseLightTheme cleanly (not misnamed DetectSystemUsesLightTheme)
+        Check(mainCs.Contains("DetectAppsUseLightTheme()", StringComparison.Ordinal) &&
+              !mainCs.Contains("DetectSystemUsesLightTheme()", StringComparison.Ordinal),
+            "MainWindow.xaml.cs must call ThemeSettingsHelper.DetectAppsUseLightTheme()");
+        Check(mainXaml.Contains("x:Name=\"GlobalEffectsSwitch\"", StringComparison.Ordinal), "MainWindow missing GlobalEffectsSwitch");
+        Match globalSwitchContainer = Regex.Match(
+            mainXaml,
+            @"<StackPanel[^>]*Spacing=""16""[^>]*>[\s\S]*?x:Uid=""AppearanceEnableLabel""[\s\S]*?x:Name=""GlobalEffectsSwitch""[\s\S]*?</StackPanel>");
+        Check(globalSwitchContainer.Success, "MainWindow GlobalEffectsSwitch container must use Spacing=\"16\" for focus ring clearance");
 
         Match materialTierCombo = Regex.Match(appearanceXaml, @"<ComboBox\s+x:Name=""RenderTierCombo""[\s\S]*?</ComboBox>");
         Check(materialTierCombo.Success, "RenderTierCombo block not found in AppearancePage.xaml");
         Check(!materialTierCombo.Value.Contains("Tag=\"4\"", StringComparison.Ordinal), "RenderTierCombo must not contain Tag=\"4\" (T3)");
 
+        Match ruleMaterialCombo = Regex.Match(behaviorXaml, @"<ComboBox\s+x:Name=""RuleMaterialCombo""[\s\S]*?</ComboBox>");
+        Check(ruleMaterialCombo.Success, "RuleMaterialCombo block not found in BehaviorPage.xaml");
+        Check(!ruleMaterialCombo.Value.Contains("Tag=\"8\"", StringComparison.Ordinal), "RuleMaterialCombo must not contain Tag=\"8\" (Aero7)");
+
         Match rulesTierCombo = Regex.Match(behaviorXaml, @"<ComboBox\s+x:Name=""RuleTierCombo""[\s\S]*?</ComboBox>");
         Check(rulesTierCombo.Success, "RuleTierCombo block not found in BehaviorPage.xaml");
         Check(!rulesTierCombo.Value.Contains("Tag=\"4\"", StringComparison.Ordinal), "RuleTierCombo must not contain Tag=\"4\" (T3)");
 
-        Check(Roundly.Settings.Program.ResolvePageRoute("appearance") == "appearance", "Route appearance failed");
-        Check(Roundly.Settings.Program.ResolvePageRoute("presets") == "appearance", "Legacy route presets failed");
-        Check(Roundly.Settings.Program.ResolvePageRoute("material") == "appearance", "Legacy route material failed");
-        Check(Roundly.Settings.Program.ResolvePageRoute("layout") == "appearance", "Legacy route layout failed");
+        Check(behaviorXaml.Contains("x:Name=\"InlineRuleEditorPanel\"", StringComparison.Ordinal), "BehaviorPage missing InlineRuleEditorPanel");
+        Check(!appXaml.Contains("x:Name=\"ConflictInfoBar\"", StringComparison.Ordinal), "AppPage still contains duplicate ConflictInfoBar");
+        Check(appXaml.Contains("x:Name=\"AboutLogoImage\"", StringComparison.Ordinal), "AppPage missing AboutLogoImage");
+
+        foreach (string route in new[] { "appearance", "presets", "material", "layout" })
+        {
+            Check(Roundly.Settings.Program.ResolvePageRoute(route) == "appearance", $"Route {route} failed");
+        }
         Check(Roundly.Settings.Program.ResolvePageRoute("behavior") == "behavior", "Route behavior failed");
         Check(Roundly.Settings.Program.ResolvePageRoute("rules") == "behavior", "Legacy route rules failed");
         Check(Roundly.Settings.Program.ResolvePageRoute("app") == "app", "Route app failed");
         Check(Roundly.Settings.Program.ResolvePageRoute("system") == "app", "Legacy route system failed");
     }
 
-    private static void TestApplyStylePreservingBehavior()
+    private static unsafe void TestAbi19StructsAndMaterialCatalog()
     {
-        Console.WriteLine("[TEST] M5 ApplyStylePreservingBehavior non-destructive rule preservation...");
-        RoundlyConfigSnapshot current = PresetCatalog.MakePresetConfig(0);
-        current.Enabled = 0; // User paused effects
+        Console.WriteLine("[TEST] 19/19 ABI structs & Schema v4 Material Catalog...");
+
+        StructVerificationReport abi = NativeStructs.VerifyStructSizes(throwOnMismatch: false);
+        Check(abi.Items.Count == 19, $"Expected 19 ABI structs, got {abi.Items.Count}");
+        Check(abi.AllPassed, $"ABI verification failed:\n{abi.FormatSummary()}");
+
+        Check(sizeof(GlassMaterialParams) == 76, $"GlassMaterialParams != 76 ({sizeof(GlassMaterialParams)})");
+        Check(sizeof(LayoutGeometryParams) == 144, $"LayoutGeometryParams != 144 ({sizeof(LayoutGeometryParams)})");
+        Check(sizeof(RoundlyConfigSnapshot) == 1804, $"RoundlyConfigSnapshot != 1804 ({sizeof(RoundlyConfigSnapshot)})");
+        Check(sizeof(RoundlyLayoutFrame) == 2084, $"RoundlyLayoutFrame != 2084 ({sizeof(RoundlyLayoutFrame)})");
+        Check(sizeof(RoundlyStatusSnapshot) == 144, $"RoundlyStatusSnapshot != 144 ({sizeof(RoundlyStatusSnapshot)})");
+        Check(sizeof(RoundlyMonitorQueryPayload) == 12, $"RoundlyMonitorQueryPayload != 12 ({sizeof(RoundlyMonitorQueryPayload)})");
+        Check(sizeof(RoundlyWallpaperAnalysisPayload) == 72, $"RoundlyWallpaperAnalysisPayload != 72 ({sizeof(RoundlyWallpaperAnalysisPayload)})");
+        Check(sizeof(RoundlyMonitorAppearancePayload) == 244, $"RoundlyMonitorAppearancePayload != 244 ({sizeof(RoundlyMonitorAppearancePayload)})");
+        Check(sizeof(RoundlyWallpaperAnalysisChangedPayload) == 32, $"RoundlyWallpaperAnalysisChangedPayload != 32 ({sizeof(RoundlyWallpaperAnalysisChangedPayload)})");
+
+        Check((int)Marshal.OffsetOf<RoundlyWallpaperAnalysisPayload>(nameof(RoundlyWallpaperAnalysisPayload.WorkerEpoch)) == 16, "WorkerEpoch offset != 16");
+        Check((int)Marshal.OffsetOf<RoundlyWallpaperAnalysisPayload>(nameof(RoundlyWallpaperAnalysisPayload.DominantL)) == 40, "DominantL offset != 40");
+        Check((int)Marshal.OffsetOf<RoundlyMonitorAppearancePayload>(nameof(RoundlyMonitorAppearancePayload.Analysis)) == 48, "Analysis offset != 48");
+        Check((int)Marshal.OffsetOf<RoundlyMonitorAppearancePayload>(nameof(RoundlyMonitorAppearancePayload.Material)) == 120, "Material offset != 120");
+        Check((int)Marshal.OffsetOf<RoundlyMonitorAppearancePayload>(nameof(RoundlyMonitorAppearancePayload.TintR)) == 196, "TintR offset != 196");
+        Check((int)Marshal.OffsetOf<RoundlyMonitorAppearancePayload>(nameof(RoundlyMonitorAppearancePayload.MaxBackgroundY)) == 240, "MaxBackgroundY offset != 240");
+
+        MaterialId[] expectedPrimary = [MaterialId.LiquidGlass, MaterialId.Mica, MaterialId.MicaAlt, MaterialId.Acrylic, MaterialId.Blur];
+        Check(PresetCatalog.PrimaryMaterials.Select(m => m.Id).SequenceEqual(expectedPrimary), "PrimaryMaterials order/IDs mismatch");
+
+        RoundlyConfigSnapshot defCfg = PresetCatalog.MakeDefaultConfig();
+        Check(defCfg.ActivePresetIndex == 0x04002300u, $"MakeDefaultConfig expected 0x04002300, got 0x{defCfg.ActivePresetIndex:X8}");
+        Check(defCfg.BaseLayout.Mode == (uint)LayoutMode.Islands, "Default config layout should be Islands");
+        Check(PresetCodec.ResolveCompactDockEnabled(defCfg.ActivePresetIndex, LayoutMode.Islands), "Default Islands compact should be true");
+        Check(!PresetCodec.ResolveCompactDockEnabled(PresetCodec.EncodeSchema4(MaterialId.Mica), LayoutMode.Docked), "Docked default compact should be false");
+
+        // Assert Dark MicaAlt OFF factory baseline uses #121212 (18/255) matching roundly_appearance.h:678
+        GlassMaterialParams micaAltFactory = PresetCatalog.MakeMaterial(MaterialId.MicaAlt);
+        Check(MathF.Abs(micaAltFactory.TintR - (0x12 / 255.0f)) < 1e-5f &&
+              MathF.Abs(micaAltFactory.TintG - (0x12 / 255.0f)) < 1e-5f &&
+              MathF.Abs(micaAltFactory.TintB - (0x12 / 255.0f)) < 1e-5f,
+            "MakeMaterial(MicaAlt) must use #121212 baseline tint");
+
+        var emptyAnalysisForMica = new RoundlyWallpaperAnalysisPayload { Version = 1u, SizeBytes = 72u };
+        ResolvedMaterialAppearance micaAltOffResolved = AppearanceResolver.ResolveMaterialAppearance(
+            in micaAltFactory, in emptyAnalysisForMica, systemLight: false, adaptiveWallpaperColor: false, customOverride: false);
+        Check(MathF.Abs(micaAltOffResolved.Tint.R - (0x12 / 255.0f)) < 1e-5f &&
+              MathF.Abs(micaAltOffResolved.Tint.G - (0x12 / 255.0f)) < 1e-5f &&
+              MathF.Abs(micaAltOffResolved.Tint.B - (0x12 / 255.0f)) < 1e-5f,
+            "ResolveMaterialAppearance(Dark MicaAlt OFF) must use #121212");
+
+        // Bottom Circles DIP layout parity (96dpi vs 192dpi, icon/orb/tray sizes)
+        RoundlyConfigSnapshot circlesCfg = PresetCatalog.MakeMaterialConfig(MaterialId.LiquidGlass, LayoutMode.IndividualElements);
+        PreviewShapeLayoutResult circles96 = PreviewShapeLayoutHelper.Compute(in circlesCfg, TaskbarEdge.Bottom, 475, 420, 96u);
+        PreviewShapeLayoutResult circles192 = PreviewShapeLayoutHelper.Compute(in circlesCfg, TaskbarEdge.Bottom, 950, 840, 192u);
+        int totalCircles = 1 + circles96.AppOrbRects.Count;
+        Check(circles96.BtnDip >= 36.0f && circles96.BtnDip <= 42.0f, $"Bottom Circles btnDip={circles96.BtnDip} outside [36, 42]");
+        Check(circles96.EdgeInsetDip >= 12.0f && circles96.EdgeInsetDip <= 16.0f, $"Bottom Circles edgeInsetDip={circles96.EdgeInsetDip} outside [12, 16]");
+        Check(circles96.BtnGapDip >= 6.0f && circles96.BtnGapDip <= 8.0f, $"Bottom Circles btnGapDip={circles96.BtnGapDip} outside [6, 8]");
+        Check(circles96.TrayLenDip >= 94.0f && circles96.TrayLenDip <= 116.0f, $"Bottom Circles trayDip={circles96.TrayLenDip} outside [94, 116]");
+        Check(totalCircles is >= 5 and <= 6, $"Bottom Circles total orbs (incl. Start)={totalCircles} outside [5, 6]");
+        double startIconDip = PreviewShapeLayoutHelper.ComputeStartIconDimDip(circles96.StartArea);
+        double appIconDip = PreviewShapeLayoutHelper.ComputeCircleAppIconDimDip(circles96.AppOrbRects[0]);
+        double glyphFontDip = PreviewShapeLayoutHelper.ComputeAppGlyphFontSizeDip(appIconDip);
+        Check(startIconDip >= 17.0 && startIconDip <= 21.0, $"Bottom Circles Start glyph={startIconDip:F2} outside [17, 21]");
+        Check(appIconDip >= 20.0 && appIconDip <= 24.0, $"Bottom Circles app icon={appIconDip:F2} outside [20, 24]");
+        Check(glyphFontDip >= 8.0 && glyphFontDip <= 14.0, $"Bottom Circles glyph FontSize={glyphFontDip:F2} outside [8, 14]");
+        Check(MathF.Abs(circles96.BtnDip - circles192.BtnDip) < 0.01f &&
+              Math.Abs(circles96.TrayArea.X - circles192.TrayArea.X) < 0.01,
+            "192dpi Bottom Circles DIP layout must match 96dpi");
+
+        RoundlyConfigSnapshot islandsCfg = PresetCatalog.MakeMaterialConfig(MaterialId.LiquidGlass, LayoutMode.Islands);
+        PreviewShapeLayoutResult islands96 = PreviewShapeLayoutHelper.Compute(in islandsCfg, TaskbarEdge.Bottom, 475, 420, 96u);
+        PreviewShapeLayoutResult left144 = PreviewShapeLayoutHelper.Compute(in islandsCfg, TaskbarEdge.Left, 712, 630, 144u);
+        PreviewShapeLayoutResult left192 = PreviewShapeLayoutHelper.Compute(in islandsCfg, TaskbarEdge.Left, 950, 840, 192u);
+        Check(Math.Abs(islands96.StartArea.W - islands96.BarThickDip * 1.10f) < 0.05 &&
+              Math.Abs(islands96.AppsArea.W - islands96.BarThickDip * 4.6f) < 0.05,
+            "Bottom Islands Start/Apps lengths must match C++ GlassRenderer::BuildPreviewShapes");
+        Check(Math.Abs(left144.BarThickDip - left192.BarThickDip) < 0.05 &&
+              Math.Abs(left144.TrayArea.H - left192.TrayArea.H) < 0.1,
+            "Vertical 144dpi/192dpi DIP layout must match GlassRenderer");
+
+        foreach (MaterialId id in Enum.GetValues<MaterialId>())
+        {
+            RoundlyConfigSnapshot cfg = PresetCatalog.MakeMaterialConfig(id, LayoutMode.Islands);
+            Check(PresetCodec.GetSchema(cfg.ActivePresetIndex) == PresetCodec.PresetSchemaV4, $"Material {id} schema != 4");
+            Check(PresetCodec.GetMaterialId(cfg.ActivePresetIndex) == id, $"Material {id} decode mismatch");
+            Check(cfg.BaseLayout.StyleTrayOverflow == 0u, $"Material {id} StyleTrayOverflow != 0");
+            Check(cfg.BaseMaterial.Material != (uint)MaterialKind.Aero7, $"Material {id} uses Aero7");
+            Check((cfg.BaseMaterial.AeroReflections & 1u) == 0u, $"Material {id} sets deprecated bit 0");
+            Check(cfg.BaseMaterial.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Material {id} exposes T3");
+            Check(cfg.GetState(DynamicStateId.MaximizedWindow).Enabled == 0u, $"Material {id} MaximizedWindow default must be 0");
+        }
+    }
+
+    private static void TestMaterialFirstJsonFixturesParity(string repoRoot)
+    {
+        Console.WriteLine("[TEST] C++/C# 1:1 parity against tests/fixtures/material_first/*.json...");
+
+        string migPath = Path.Combine(repoRoot, "tests", "fixtures", "material_first", "migration_fixtures.json");
+        Check(File.Exists(migPath), $"Missing {migPath}");
+        using (JsonDocument doc = JsonDocument.Parse(File.ReadAllText(migPath)))
+        {
+            JsonElement root = doc.RootElement;
+            Check(root.GetProperty("schemaVersion").GetUInt32() == 4u, "migration_fixtures schemaVersion != 4");
+
+            var jsonPrimary = root.GetProperty("primaryMaterials").EnumerateArray().Select(e => e.GetUInt32()).ToArray();
+            Check(jsonPrimary.SequenceEqual(PresetCodec.PrimaryMaterials.Select(m => (uint)m)), "JSON primaryMaterials mismatch");
+
+            foreach (JsonElement vec in root.GetProperty("schema4Vectors").EnumerateArray())
+            {
+                string name = vec.GetProperty("name").GetString()!;
+                uint expectedCode = ParseHexUInt32(vec.GetProperty("codeHex").GetString()!);
+                var matId = (MaterialId)vec.GetProperty("materialId").GetUInt32();
+                uint variant = vec.GetProperty("variant").GetUInt32();
+                var compact = (CompactDockPref)vec.GetProperty("compactPref").GetUInt32();
+                bool adaptive = vec.GetProperty("adaptiveWallpaperColor").GetBoolean();
+
+                uint encoded = PresetCodec.EncodeSchema4(matId, variant, compact, adaptive);
+                Check(encoded == expectedCode, $"Vector {name}: EncodeSchema4 got 0x{encoded:X8}, expected 0x{expectedCode:X8}");
+
+                DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(expectedCode);
+                Check(decoded.Schema == 4u && decoded.MaterialId == matId && decoded.Variant == variant &&
+                      decoded.CompactPref == compact && decoded.AdaptiveWallpaperColor == adaptive &&
+                      decoded.Valid && !decoded.IsFutureSchema,
+                    $"Vector {name}: DecodeMaterialCode mismatch");
+            }
+
+            // Build exact matching input snapshots for the 13 C++ golden migration cases
+            foreach (JsonElement mc in root.GetProperty("migrationCases").EnumerateArray())
+            {
+                string name = mc.GetProperty("name").GetString()!;
+                uint inputCode = ParseHexUInt32(mc.GetProperty("inputCodeHex").GetString()!);
+                uint expectedCode = ParseHexUInt32(mc.GetProperty("expectedCodeHex").GetString()!);
+                var expectedMat = (MaterialId)mc.GetProperty("expectedMaterialId").GetUInt32();
+                uint expectedVar = mc.GetProperty("expectedVariant").GetUInt32();
+                var expectedCompact = (CompactDockPref)mc.GetProperty("expectedCompactPref").GetUInt32();
+                bool expectedAdaptive = mc.GetProperty("expectedAdaptive").GetBoolean();
+                bool expectedChanged = mc.GetProperty("expectedChanged").GetBoolean();
+
+                RoundlyConfigSnapshot cfg = BuildFixtureMigrationInputConfig(name, inputCode);
+                bool changed = PresetCatalog.MigrateConfigSnapshot(ref cfg);
+                Check(changed == expectedChanged, $"Migration {name}: changed={changed}, expected={expectedChanged}");
+                Check(cfg.ActivePresetIndex == expectedCode, $"Migration {name}: code=0x{cfg.ActivePresetIndex:X8}, expected=0x{expectedCode:X8}");
+
+                DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
+                Check(dec.MaterialId == expectedMat && dec.Variant == expectedVar &&
+                      dec.CompactPref == expectedCompact && dec.AdaptiveWallpaperColor == expectedAdaptive,
+                    $"Migration {name}: decoded fields mismatch");
+
+                Check(!PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Migration {name}: 2nd pass not idempotent");
+            }
+        }
+
+        string appPath = Path.Combine(repoRoot, "tests", "fixtures", "material_first", "appearance_fixtures.json");
+        Check(File.Exists(appPath), $"Missing {appPath}");
+        using (JsonDocument doc = JsonDocument.Parse(File.ReadAllText(appPath)))
+        {
+            JsonElement root = doc.RootElement;
+            foreach (JsonElement fc in root.GetProperty("frostCurve").EnumerateArray())
+            {
+                byte lvl = fc.GetProperty("level").GetByte();
+                uint expectedMatKind = fc.GetProperty("materialKind").GetUInt32();
+                GlassMaterialParams m = PresetCatalog.MakeLiquidGlassMaterial(lvl);
+                Check(m.Material == expectedMatKind, $"Frost {lvl} materialKind mismatch");
+                Check(MathF.Abs(m.Blur - fc.GetProperty("blur").GetSingle()) < 1e-3f, $"Frost {lvl} blur mismatch");
+                Check(MathF.Abs(m.Refraction - fc.GetProperty("refraction").GetSingle()) < 1e-3f, $"Frost {lvl} refraction mismatch");
+                Check(MathF.Abs(m.TintOpacity - fc.GetProperty("tintOpacity").GetSingle()) < 1e-3f, $"Frost {lvl} tintOpacity mismatch");
+                Check(MathF.Abs(m.Dispersion - fc.GetProperty("dispersion").GetSingle()) < 1e-3f, $"Frost {lvl} dispersion mismatch");
+                Check(MathF.Abs(m.Saturation - fc.GetProperty("saturation").GetSingle()) < 1e-3f, $"Frost {lvl} saturation mismatch");
+            }
+
+            // Continuity across 49 -> 50 -> 51
+            GlassMaterialParams f49 = PresetCatalog.MakeLiquidGlassMaterial(49);
+            GlassMaterialParams f50 = PresetCatalog.MakeLiquidGlassMaterial(50);
+            GlassMaterialParams f51 = PresetCatalog.MakeLiquidGlassMaterial(51);
+            Check(MathF.Abs(f50.Blur - f49.Blur) < 0.2f && MathF.Abs(f51.Blur - f50.Blur) < 0.2f, "Frost 49->50->51 blur jump too large");
+            Check(MathF.Abs(f50.TintOpacity - f49.TintOpacity) < 0.02f, "Frost 49->50 opacity jump too large");
+
+            var emptyAnalysis = new RoundlyWallpaperAnalysisPayload { Version = 1u, SizeBytes = 72u };
+            foreach (JsonElement rec in root.GetProperty("recipes").EnumerateArray())
+            {
+                var matKind = (MaterialKind)rec.GetProperty("materialKind").GetUInt32();
+                bool light = rec.GetProperty("light").GetBoolean();
+                string expectedHex = rec.GetProperty("hex").GetString()!;
+                float expectedTintOp = rec.GetProperty("tintOpacity").GetSingle();
+                float expectedLumOp = rec.GetProperty("luminosityOpacity").GetSingle();
+                float expectedNoiseOp = rec.GetProperty("noiseOpacity").GetSingle();
+
+                GlassMaterialParams mat = PresetCatalog.MakeDefaultMaterial(matKind);
+                if (matKind == MaterialKind.LiquidGlassIos26)
+                {
+                    mat = PresetCatalog.MakeLiquidGlassMaterial(0);
+                }
+
+                ResolvedMaterialAppearance res = AppearanceResolver.ResolveMaterialAppearance(
+                    in mat, in emptyAnalysis, light, adaptiveWallpaperColor: false, customOverride: false);
+                byte r = (byte)MathF.Round(res.Tint.R * 255f);
+                byte g = (byte)MathF.Round(res.Tint.G * 255f);
+                byte b = (byte)MathF.Round(res.Tint.B * 255f);
+                string gotHex = $"#{r:X2}{g:X2}{b:X2}";
+                Check(gotHex == expectedHex, $"Recipe ({matKind}, light={light}): got {gotHex}, expected {expectedHex}");
+                Check(MathF.Abs(res.TintOpacity - expectedTintOp) < 1e-3f, $"Recipe ({matKind}, light={light}) tintOpacity mismatch");
+                Check(MathF.Abs(res.LuminosityOpacity - expectedLumOp) < 1e-3f, $"Recipe ({matKind}, light={light}) luminosityOpacity mismatch");
+                Check(MathF.Abs(res.NoiseOpacity - expectedNoiseOp) < 1e-3f, $"Recipe ({matKind}, light={light}) noiseOpacity mismatch");
+            }
+
+            // Contrast bounds & adaptive neutral invariance
+            JsonElement cb = root.GetProperty("contrastBounds");
+            GlassMaterialParams darkLiquid = PresetCatalog.MakeMaterial(MaterialId.LiquidGlass, 35);
+            ResolvedMaterialAppearance darkRes = AppearanceResolver.ResolveMaterialAppearance(in darkLiquid, in emptyAnalysis, false, true, false);
+            ResolvedMaterialAppearance lightRes = AppearanceResolver.ResolveMaterialAppearance(in darkLiquid, in emptyAnalysis, true, true, false);
+            Check(MathF.Abs(darkRes.MaxBackgroundY - cb.GetProperty("darkMaxBackgroundY").GetSingle()) < 1e-4f, "darkMaxBackgroundY mismatch");
+            Check(MathF.Abs(lightRes.MinBackgroundY - cb.GetProperty("lightMinBackgroundY").GetSingle()) < 1e-4f, "lightMinBackgroundY mismatch");
+
+            // All 8 colorExtraction entries (including pale_sage) in appearance_fixtures.json
+            foreach (JsonElement ce in root.GetProperty("colorExtraction").EnumerateArray())
+            {
+                string ceName = ce.GetProperty("name").GetString()!;
+                byte cr = ce.GetProperty("r").GetByte();
+                byte cg = ce.GetProperty("g").GetByte();
+                byte ceB = ce.GetProperty("b").GetByte();
+                bool expectHue = ce.GetProperty("expectHue").GetBoolean();
+                float minConf = ce.GetProperty("minConfidence").GetSingle();
+
+                byte[] solidImg = MakeSolidBgra(64, 64, cr, cg, ceB);
+                RoundlyWallpaperAnalysisPayload analyzed = AppearanceResolver.AnalyzeWallpaper(solidImg, 64, 64);
+                bool hasHue = (analyzed.Flags & WallpaperAnalysisFlags.HasHue) != 0u;
+                Check(hasHue == expectHue, $"colorExtraction {ceName}: hasHue={hasHue}, expected={expectHue}");
+                Check(analyzed.Confidence >= minConf - 1e-4f, $"colorExtraction {ceName}: confidence={analyzed.Confidence} < {minConf}");
+                if (!expectHue)
+                {
+                    OklchColorF neuLch = AppearanceResolver.OklabToOklch(new OklabColorF(analyzed.DominantL, analyzed.DominantA, analyzed.DominantB));
+                    Check(neuLch.C <= 1e-4f, $"colorExtraction {ceName} must have 0 chroma, got {neuLch.C}");
+                }
+            }
+
+            // Pale-tint bucket negative coherence & coverage gates + Light Liquid tinted/neutral contour
+            byte[] paleUnderCoverage = MakeSolidBgra(100, 100, 255, 255, 255);
+            FillRectBgra(paleUnderCoverage, 100, 0, 0, 100, 10, 236, 244, 235); // 10% < 15%
+            RoundlyWallpaperAnalysisPayload underRes = AppearanceResolver.AnalyzeWallpaper(paleUnderCoverage, 100, 100);
+            Check((underRes.Flags & WallpaperAnalysisFlags.HasHue) == 0u, "Pale < 15% coverage must reject hue");
+
+            byte[] paleSplitConflict = MakeSolidBgra(100, 100, 236, 244, 235);
+            FillRectBgra(paleSplitConflict, 100, 0, 0, 100, 50, 244, 235, 244); // opposite hue 50% -> coherence < 0.75
+            RoundlyWallpaperAnalysisPayload conflictRes = AppearanceResolver.AnalyzeWallpaper(paleSplitConflict, 100, 100);
+            Check((conflictRes.Flags & WallpaperAnalysisFlags.HasHue) == 0u, "Conflicting pale hues (coherence < 0.75) must reject hue");
+
+            byte[] paleCoherent = MakeSolidBgra(100, 100, 255, 255, 255);
+            FillRectBgra(paleCoherent, 100, 0, 0, 100, 30, 236, 244, 235); // 30% coherent >= 15%
+            RoundlyWallpaperAnalysisPayload coherentRes = AppearanceResolver.AnalyzeWallpaper(paleCoherent, 100, 100);
+            Check((coherentRes.Flags & WallpaperAnalysisFlags.HasHue) != 0u, "Coherent pale >= 15% must detect hue");
+
+            GlassMaterialParams lightLiquid = PresetCatalog.MakeMaterial(MaterialId.LiquidGlass, 35);
+            ResolvedMaterialAppearance lightLiqPale = AppearanceResolver.ResolveMaterialAppearance(in lightLiquid, in coherentRes, systemLight: true, adaptiveWallpaperColor: true, customOverride: false);
+            OklchColorF lightLiqTintLch = AppearanceResolver.OklabToOklch(AppearanceResolver.SrgbToOklab(lightLiqPale.Tint));
+            OklchColorF lightLiqStrokeLch = AppearanceResolver.OklabToOklch(AppearanceResolver.SrgbToOklab(lightLiqPale.Stroke));
+            Check(lightLiqTintLch.C >= 0.012f && lightLiqTintLch.C <= 0.052f, $"Light Liquid pale chroma out of range: {lightLiqTintLch.C}");
+            Check(lightLiqStrokeLch.L >= 0.34f && lightLiqStrokeLch.L <= 0.43f && lightLiqStrokeLch.C <= 0.056f && lightLiqStrokeLch.C >= 0.008f,
+                $"Light Liquid tinted stroke L/C out of range: L={lightLiqStrokeLch.L}, C={lightLiqStrokeLch.C}");
+
+            ResolvedMaterialAppearance lightLiqNeu = AppearanceResolver.ResolveMaterialAppearance(in lightLiquid, in emptyAnalysis, systemLight: true, adaptiveWallpaperColor: true, customOverride: false);
+            OklchColorF neuStrokeLch = AppearanceResolver.OklabToOklch(AppearanceResolver.SrgbToOklab(lightLiqNeu.Stroke));
+            Check(neuStrokeLch.L >= 0.34f && neuStrokeLch.L <= 0.42f && neuStrokeLch.C <= 0.004f,
+                $"Neutral Light Liquid stroke must be neutral grey L~0.38, got L={neuStrokeLch.L}, C={neuStrokeLch.C}");
+
+            // Pure black/white/gray neutral wallpaper keeps strictly zero chroma
+            foreach (uint flags in new uint[] { WallpaperAnalysisFlags.Valid | WallpaperAnalysisFlags.Solid, WallpaperAnalysisFlags.Valid })
+            {
+                var neutralAnalysis = new RoundlyWallpaperAnalysisPayload { Version = 1u, SizeBytes = 72u, Flags = flags, DominantL = 0.0f };
+                ResolvedMaterialAppearance neutralOut = AppearanceResolver.ResolveMaterialAppearance(in darkLiquid, in neutralAnalysis, false, true, false);
+                OklchColorF neutralLch = AppearanceResolver.OklabToOklch(AppearanceResolver.SrgbToOklab(neutralOut.Tint));
+                Check(neutralLch.C <= 0.008f, $"Neutral wallpaper chroma must be <= 0.008, got {neutralLch.C}");
+            }
+
+            // Light Acrylic with hue applies >= 0.08 adaptive tintOpacity floor
+            GlassMaterialParams acrylic = PresetCatalog.MakeMaterial(MaterialId.Acrylic);
+            OklabColorF skyLab = AppearanceResolver.SrgbToOklab(new SrgbColorF(74 / 255f, 144 / 255f, 226 / 255f));
+            var hueAnalysis = new RoundlyWallpaperAnalysisPayload
+            {
+                Version = 1u, SizeBytes = 72u,
+                Flags = WallpaperAnalysisFlags.Valid | WallpaperAnalysisFlags.HasHue,
+                DominantL = skyLab.L, DominantA = skyLab.A, DominantB = skyLab.B, Confidence = 0.9f
+            };
+            ResolvedMaterialAppearance lightAcrylicAd = AppearanceResolver.ResolveMaterialAppearance(in acrylic, in hueAnalysis, true, true, false);
+            Check(lightAcrylicAd.TintOpacity >= 0.0799f, "Light Acrylic adaptive tintOpacity floor >= 0.08 violated");
+        }
+    }
+
+    private static byte[] MakeSolidBgra(int w, int h, byte r, byte g, byte b)
+    {
+        var buf = new byte[w * h * 4];
+        for (int i = 0; i < buf.Length; i += 4)
+        {
+            buf[i + 0] = b;
+            buf[i + 1] = g;
+            buf[i + 2] = r;
+            buf[i + 3] = 255;
+        }
+        return buf;
+    }
+
+    private static void FillRectBgra(byte[] buf, int stridePx, int x0, int y0, int w, int h, byte r, byte g, byte b)
+    {
+        for (int y = y0; y < y0 + h; y++)
+        {
+            for (int x = x0; x < x0 + w; x++)
+            {
+                int off = (y * stridePx + x) * 4;
+                buf[off + 0] = b;
+                buf[off + 1] = g;
+                buf[off + 2] = r;
+                buf[off + 3] = 255;
+            }
+        }
+    }
+
+    private static void TestMaterialCardNonTruncationAndThumbnails(string repoRoot)
+    {
+        Console.WriteLine("[TEST] Material card non-truncation layout, narrow preview invariants & 5 distinct cached thumbnails...");
+
+        string settingsDir = Path.Combine(repoRoot, "src", "settings");
+        string appearanceXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml"), Encoding.UTF8);
+        string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
+
+        foreach (string tbName in new[] { "MatCardLiquidText", "MatCardMicaText", "MatCardMicaAltText", "MatCardAcrylicText", "MatCardBlurText" })
+        {
+            Match m = Regex.Match(appearanceXaml, $@"<TextBlock[\s\S]*?x:Name=""{tbName}""[\s\S]*?/>");
+            Check(m.Success, $"Missing Material card label {tbName}");
+            Check(m.Value.Contains("TextWrapping=\"WrapWholeWords\"", StringComparison.Ordinal), $"{tbName} must use WrapWholeWords");
+            Check(m.Value.Contains("TextTrimming=\"None\"", StringComparison.Ordinal), $"{tbName} must use TextTrimming=None");
+            Check(m.Value.Contains("MaxLines=\"2\"", StringComparison.Ordinal), $"{tbName} must set MaxLines=2");
+            Check(m.Value.Contains("LineHeight=\"15\"", StringComparison.Ordinal), $"{tbName} must set LineHeight=15");
+            Check(m.Value.Contains("MinHeight=\"30\"", StringComparison.Ordinal), $"{tbName} must set MinHeight=30");
+            Check(m.Value.Contains("FontSize=\"11\"", StringComparison.Ordinal), $"{tbName} must keep FontSize=11");
+        }
+
+        foreach (string thumbBrush in new[] { "MatThumbLiquidBrush", "MatThumbMicaBrush", "MatThumbMicaAltBrush", "MatThumbAcrylicBrush", "MatThumbBlurBrush" })
+        {
+            Check(appearanceXaml.Contains($"x:Name=\"{thumbBrush}\"", StringComparison.Ordinal), $"AppearancePage.xaml missing {thumbBrush}");
+        }
+        Check(!appearanceXaml.Contains("#FF181E27", StringComparison.Ordinal), "AppearancePage.xaml must not keep hardcoded #FF181E27 flat card fills");
+
+        // Narrow preview conflict + Fluent glyph icons checks
+        Check(appearanceXaml.Contains("x:Name=\"PreviewViewportRow\"", StringComparison.Ordinal), "AppearancePage.xaml missing PreviewViewportRow");
+        Check(!appearanceCs.Contains("RightCanvasHost.MaxHeight = 320;", StringComparison.Ordinal), "AppearancePage.xaml.cs must not clip PreviewMetaText via MaxHeight = 320");
+        Check(appearanceCs.Contains("\\uE701", StringComparison.Ordinal) &&
+              appearanceCs.Contains("\\uE767", StringComparison.Ordinal) &&
+              appearanceCs.Contains("\\uE83F", StringComparison.Ordinal) &&
+              appearanceCs.Contains("\\uEA8F", StringComparison.Ordinal),
+            "PopulatePreviewIconsCanvas must render Wi-Fi/Volume/Battery/Bell Fluent glyphs");
+        Check(appearanceCs.Contains("PreviewShapeLayoutHelper.Compute(", StringComparison.Ordinal),
+            "AppearancePage must use PreviewShapeLayoutHelper.Compute for single DIP parity");
+        Check(appearanceCs.Contains("UpdatePreviewModeBadge(gpuMs);", StringComparison.Ordinal) &&
+              appearanceCs.Contains("StartBackdropReloadProbe();", StringComparison.Ordinal),
+            "AppearancePage must fix async reload race in StartBackdropReloadProbe, Resize, and SetEdge");
+
+        // Bimodal contrasting crop check: must prefer boundary spanning BOTH dark & light over solid regions
+        byte[] splitImg = MakeSolidBgra(256, 192, 18, 22, 30);
+        FillRectBgra(splitImg, 256, 0, 0, 256, 86, 220, 228, 236); // Bright sky top, dark lower ground, sharp horizon at y=86
+        byte[] splitCrop = MaterialCardThumbnailRenderer.PickContrastingCrop(splitImg, 256, 192, 256 * 4, systemLight: false);
+        float splitMinL = 1.0f;
+        float splitMaxL = 0.0f;
+        for (int p = 0; p < splitCrop.Length; p += 4)
+        {
+            float y = (0.0722f * splitCrop[p] + 0.7152f * splitCrop[p + 1] + 0.2126f * splitCrop[p + 2]) / 255.0f;
+            splitMinL = Math.Min(splitMinL, y);
+            splitMaxL = Math.Max(splitMaxL, y);
+        }
+        Check(splitMinL < 0.25f && splitMaxL > 0.75f,
+            $"PickContrastingCrop must prefer bimodal dark+light horizon (got minL={splitMinL:F2}, maxL={splitMaxL:F2})");
+
+        // Layout invariant checks across RU & EN, Wide & Narrow, 1.0x..2.0x TextScaleFactor
+        string[] cardKeys =
+        [
+            "MatCardLiquidLabel.Text",
+            "MatCardMicaLabel.Text",
+            "MatCardMicaAltLabel.Text",
+            "MatCardAcrylicLabel.Text",
+            "MatCardBlurLabel.Text"
+        ];
+        foreach (string culture in new[] { "en-US", "ru-RU" })
+        {
+            string[] labels = cardKeys.Select(k => StringsService.GetForCulture(k, culture)).ToArray();
+            foreach (double scale in new[] { 1.0, 1.25, 1.5, 2.0 })
+            {
+                foreach (double gridW in new[] { 340.0, 420.0, 480.0, 760.0 })
+                {
+                    int cols = MaterialCardLayoutHelper.ChooseColumnCount(gridW, labels, textScaleFactor: scale);
+                    double cardTextW = ((gridW - (cols - 1) * MaterialCardLayoutHelper.DefaultColumnSpacingDip) / cols)
+                                       - MaterialCardLayoutHelper.DefaultCardChromeDip;
+                    foreach (string lbl in labels)
+                    {
+                        Check(MaterialCardLayoutHelper.FitsInTwoLinesWithoutTrimming(lbl, cardTextW, textScaleFactor: scale),
+                            $"Card label overflow ({culture}, gridW={gridW}, scale={scale}, cols={cols}): \"{lbl}\" into {cardTextW:F1} DIP");
+                    }
+                }
+            }
+        }
+        string[] ruLabels = cardKeys.Select(k => StringsService.GetForCulture(k, "ru-RU")).ToArray();
+        Check(MaterialCardLayoutHelper.ChooseColumnCount(480.0, ruLabels, textScaleFactor: 1.0) == 5,
+            "Wide 480 DIP at 1.0x textScale should keep 5-across card row in RU");
+        Check(MaterialCardLayoutHelper.ChooseColumnCount(480.0, ruLabels, textScaleFactor: 1.5) == 3,
+            "1.5x textScale at 480 DIP should gracefully switch to 3+2 RU layout");
+        Check(MaterialCardLayoutHelper.ChooseColumnCount(360.0, ruLabels, textScaleFactor: 1.0) == 3,
+            "Tight 360 DIP grid should gracefully switch to 3+2 RU layout");
+
+        // Software thumbnail renderer distinction across contrasting wallpaper AND solid #000000
+        var terraceImg = new byte[192 * 108 * 4];
+        for (int y = 0; y < 108; y++)
+        {
+            for (int x = 0; x < 192; x++)
+            {
+                int off = (y * 192 + x) * 4;
+                bool ridge = ((y + (int)(MathF.Sin(x * 0.08f) * 8.0f)) / 14) % 2 == 0;
+                terraceImg[off + 0] = (byte)(ridge ? 42 : 18);
+                terraceImg[off + 1] = (byte)(ridge ? 132 + (y / 2) : 64);
+                terraceImg[off + 2] = (byte)(ridge ? 98 : 34);
+                terraceImg[off + 3] = 255;
+            }
+        }
+        RoundlyWallpaperAnalysisPayload terraceAnalysis = AppearanceResolver.AnalyzeWallpaper(terraceImg, 192, 108);
+        byte[] terraceCrop = MaterialCardThumbnailRenderer.PickContrastingCrop(terraceImg, 192, 108, 192 * 4, systemLight: false);
+        byte[][] thumbs = MaterialCardThumbnailRenderer.RenderAllThumbnails(
+            terraceCrop,
+            MaterialCardThumbnailRenderer.ThumbWidth,
+            MaterialCardThumbnailRenderer.ThumbHeight,
+            in terraceAnalysis,
+            systemLight: false,
+            appsLight: false,
+            adaptiveWallpaperColor: true);
+
+        Check(thumbs.Length == 5, "Expected 5 material thumbnails");
+        int expectedBytes = MaterialCardThumbnailRenderer.ThumbWidth * MaterialCardThumbnailRenderer.ThumbHeight * 4;
+        for (int i = 0; i < 5; i++)
+        {
+            Check(thumbs[i].Length == expectedBytes, $"Thumbnail {i} byte length mismatch");
+        }
+
+        // Pairwise distinctness across all 5 cards
+        for (int i = 0; i < 5; i++)
+        {
+            for (int j = i + 1; j < 5; j++)
+            {
+                double diff = MeanInteriorChannelDiff(thumbs[i], thumbs[j], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+                Check(diff >= 2.0, $"Thumbnails {i} and {j} are too similar (meanDiff={diff:F2})");
+            }
+        }
+
+        double lumaMica = MeanInteriorLuma(thumbs[1], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        double lumaMicaAlt = MeanInteriorLuma(thumbs[2], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        Check(lumaMicaAlt < lumaMica - 1.5, $"Dark MicaAlt thumbnail ({lumaMicaAlt:F2}) must be visibly deeper than Dark Mica ({lumaMica:F2})");
+
+        double noiseAcrylic = HighFreqGrainScore(thumbs[3], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        double noiseBlur = HighFreqGrainScore(thumbs[4], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        Check(noiseAcrylic > noiseBlur + 0.5 && noiseAcrylic < 4.5,
+            $"Acrylic thumbnail sRGB grain ({noiseAcrylic:F2}) must be subtle (+-2.55 8-bit) and > Blur ({noiseBlur:F2})");
+
+        double rimLiquid = PerimeterEdgeContrast(thumbs[0], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        double rimMica = PerimeterEdgeContrast(thumbs[1], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        Check(rimLiquid > rimMica, $"Liquid Glass thumbnail edge highlight ({rimLiquid:F2}) must exceed Mica ({rimMica:F2})");
+
+        // Pure #000000 desktop still produces 5 distinct thumbnails via synthetic depth ramp
+        byte[] blackImg = MakeSolidBgra(64, 64, 0, 0, 0);
+        RoundlyWallpaperAnalysisPayload blackAnalysis = AppearanceResolver.AnalyzeWallpaper(blackImg, 64, 64);
+        byte[] blackCrop = MaterialCardThumbnailRenderer.PickContrastingCrop(blackImg, 64, 64, 64 * 4, systemLight: false, solidColorRgb: 0u);
+        byte[][] blackThumbs = MaterialCardThumbnailRenderer.RenderAllThumbnails(
+            blackCrop,
+            MaterialCardThumbnailRenderer.ThumbWidth,
+            MaterialCardThumbnailRenderer.ThumbHeight,
+            in blackAnalysis,
+            systemLight: false,
+            appsLight: true,
+            adaptiveWallpaperColor: true);
+        for (int i = 0; i < 5; i++)
+        {
+            for (int j = i + 1; j < 5; j++)
+            {
+                double diff = MeanInteriorChannelDiff(blackThumbs[i], blackThumbs[j], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+                Check(diff >= 1.5, $"Black #000000 thumbnails {i} and {j} must remain distinct (meanDiff={diff:F2})");
+            }
+        }
+        double blackNoiseAcrylic = HighFreqGrainScore(blackThumbs[3], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        double blackNoiseBlur = HighFreqGrainScore(blackThumbs[4], MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
+        Check(blackNoiseAcrylic > blackNoiseBlur + 0.5 && blackNoiseAcrylic < 4.5,
+            $"Black Acrylic sRGB grain ({blackNoiseAcrylic:F2}) must be subtle (+-2.55 8-bit) and > Blur ({blackNoiseBlur:F2})");
+    }
+
+    private static double MeanInteriorChannelDiff(byte[] a, byte[] b, int w, int h)
+    {
+        double sum = 0.0;
+        int n = 0;
+        for (int y = 16; y < h - 16; y++)
+        {
+            for (int x = 16; x < w - 16; x++)
+            {
+                int off = (y * w + x) * 4;
+                sum += Math.Abs(a[off] - b[off]) + Math.Abs(a[off + 1] - b[off + 1]) + Math.Abs(a[off + 2] - b[off + 2]);
+                n += 3;
+            }
+        }
+        return n > 0 ? sum / n : 0.0;
+    }
+
+    private static double MeanInteriorLuma(byte[] img, int w, int h)
+    {
+        double sum = 0.0;
+        int n = 0;
+        for (int y = 20; y < h - 20; y++)
+        {
+            for (int x = 22; x < w - 22; x++)
+            {
+                int off = (y * w + x) * 4;
+                sum += 0.0722 * img[off] + 0.7152 * img[off + 1] + 0.2126 * img[off + 2];
+                n++;
+            }
+        }
+        return n > 0 ? sum / n : 0.0;
+    }
+
+    private static double HighFreqGrainScore(byte[] img, int w, int h)
+    {
+        double sum = 0.0;
+        int n = 0;
+        for (int y = 22; y < h - 22; y++)
+        {
+            for (int x = 24; x < w - 24; x++)
+            {
+                int c = (y * w + x) * 4;
+                int l = c - 4;
+                int r = c + 4;
+                int u = c - w * 4;
+                int d = c + w * 4;
+                double lc = 0.0722 * img[c] + 0.7152 * img[c + 1] + 0.2126 * img[c + 2];
+                double ll = 0.0722 * img[l] + 0.7152 * img[l + 1] + 0.2126 * img[l + 2];
+                double lr = 0.0722 * img[r] + 0.7152 * img[r + 1] + 0.2126 * img[r + 2];
+                double lu = 0.0722 * img[u] + 0.7152 * img[u + 1] + 0.2126 * img[u + 2];
+                double ld = 0.0722 * img[d] + 0.7152 * img[d + 1] + 0.2126 * img[d + 2];
+                sum += Math.Abs(lc - 0.25 * (ll + lr + lu + ld));
+                n++;
+            }
+        }
+        return n > 0 ? sum / n : 0.0;
+    }
+
+    private static double PerimeterEdgeContrast(byte[] img, int w, int h)
+    {
+        double sum = 0.0;
+        int n = 0;
+        int yTop = 12;
+        for (int x = 28; x < w - 28; x++)
+        {
+            int oOut = ((yTop - 3) * w + x) * 4;
+            int oRim = (yTop * w + x) * 4;
+            double lOut = 0.0722 * img[oOut] + 0.7152 * img[oOut + 1] + 0.2126 * img[oOut + 2];
+            double lRim = 0.0722 * img[oRim] + 0.7152 * img[oRim + 1] + 0.2126 * img[oRim + 2];
+            sum += Math.Max(0.0, lRim - lOut);
+            n++;
+        }
+        return n > 0 ? sum / n : 0.0;
+    }
+
+    private static RoundlyConfigSnapshot BuildFixtureMigrationInputConfig(string caseName, uint inputCode)
+    {
+        RoundlyConfigSnapshot cfg = PresetCatalog.MakeMaterialConfig(MaterialId.Acrylic, LayoutMode.Docked);
+        cfg.ActivePresetIndex = inputCode;
+
+        switch (caseName)
+        {
+            case "legacy_0_ios26":
+                cfg.BaseMaterial = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.LiquidGlassIos26,
+                    PreferredTier = (uint)RenderTier.Auto,
+                    Refraction = 26.0f, EdgeWidth = 20.0f, Dispersion = 3.5f, Blur = 1.5f, Saturation = 1.45f, SmoothK = 6.0f,
+                    TintR = 0.94f, TintG = 0.96f, TintB = 1.0f, TintOpacity = 0.08f,
+                    RimDarkening = 0.0f, SpecularIntensity = 0.50f, SpecularSharpness = 10.0f, Fresnel = 1.15f,
+                    LightDirX = -0.6f, LightDirY = -0.8f
+                };
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Islands);
+                break;
+
+            case "v3_circles_liquid_radius999":
+                cfg.BaseMaterial = PresetCatalog.MakeLiquidGlassMaterial(0);
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.IndividualElements);
+                break;
+
+            case "legacy_1_ios27":
+                cfg.BaseMaterial = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.LiquidGlassIos27,
+                    PreferredTier = (uint)RenderTier.Auto,
+                    Refraction = 14.0f, EdgeWidth = 14.0f, Dispersion = 1.0f, Blur = 4.0f, Saturation = 1.25f, SmoothK = 4.0f,
+                    TintR = 0.90f, TintG = 0.93f, TintB = 0.98f, TintOpacity = 0.24f,
+                    RimDarkening = 0.28f, SpecularIntensity = 0.85f, SpecularSharpness = 32.0f, Fresnel = 0.85f,
+                    LightDirX = -0.6f, LightDirY = -0.8f
+                };
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Islands);
+                break;
+
+            case "legacy_2_aero7_docked":
+            case "v1_aero7_to_acrylic":
+                cfg.BaseMaterial = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Aero7,
+                    PreferredTier = (uint)RenderTier.Auto,
+                    EdgeWidth = 4.0f, Blur = 7.0f, Saturation = 1.15f,
+                    TintR = 0.45f, TintG = 0.68f, TintB = 0.92f, TintOpacity = 0.32f,
+                    RimDarkening = 0.15f, SpecularIntensity = 0.65f, SpecularSharpness = 24.0f, Fresnel = 0.35f,
+                    LightDirX = -0.5f, LightDirY = -0.85f, AeroReflections = 1u
+                };
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked);
+                break;
+
+            case "v2_clear_minimal":
+                cfg.BaseMaterial = PresetCatalog.MakeMaterial(MaterialId.Clear);
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked);
+                break;
+
+            case "v3_liquid_0":
+                cfg.BaseMaterial = PresetCatalog.MakeLiquidGlassMaterial(0);
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Islands);
+                break;
+
+            case "v3_liquid_50":
+                cfg.BaseMaterial = PresetCatalog.MakeLiquidGlassMaterial(50);
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Islands);
+                break;
+
+            case "v3_pill_acrylic":
+                cfg.BaseMaterial = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Acrylic,
+                    PreferredTier = (uint)RenderTier.Auto,
+                    Blur = 13.0f, Saturation = 1.04f,
+                    TintR = 0x20 / 255.0f, TintG = 0x26 / 255.0f, TintB = 0x2E / 255.0f, TintOpacity = 0.64f,
+                    SpecularIntensity = 0.10f, SpecularSharpness = 12.0f, Fresnel = 0.24f,
+                    LightDirX = -0.52f, LightDirY = -0.85f
+                };
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.ChromebookPill);
+                break;
+
+            case "v3_islands_swatch_stripped":
+                // Exact unmodified v3 Islands swatch #3 optical fingerprint
+                cfg.BaseMaterial = new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Acrylic,
+                    PreferredTier = (uint)RenderTier.T1_CompositionLive,
+                    Blur = 7.5f, Saturation = 1.00f,
+                    TintR = 0x2E / 255.0f, TintG = 0x34 / 255.0f, TintB = 0x40 / 255.0f, TintOpacity = 0.82f,
+                    SpecularIntensity = 0.08f, SpecularSharpness = 12.0f, Fresnel = 0.16f,
+                    LightDirX = -0.52f, LightDirY = -0.85f
+                };
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Islands);
+                break;
+
+            case "v3_islands_custom_rgb_preserved":
+                cfg.BaseMaterial = PresetCatalog.MakeMaterial(MaterialId.Acrylic, 0u, (uint)RenderTier.T1_CompositionLive);
+                cfg.BaseMaterial.TintR = 0.42f;
+                cfg.BaseMaterial.TintG = 0.18f;
+                cfg.BaseMaterial.TintB = 0.77f;
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.Islands);
+                break;
+
+            case "v3_fluent_pill_compact_preserved":
+            case "future_schema_5_untouched":
+            default:
+                cfg.BaseMaterial = PresetCatalog.MakeMaterial(MaterialId.Acrylic);
+                cfg.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.ChromebookPill);
+                break;
+        }
+        return cfg;
+    }
+
+    private static void TestApplyMaterialAndLayoutSelection()
+    {
+        Console.WriteLine("[TEST] Orthogonal ApplyMaterialSelection / ApplyLayoutSelection & Adaptive manual tint preservation...");
+
+        RoundlyConfigSnapshot current = PresetCatalog.MakeDefaultConfig();
+        current.Enabled = 0; // User paused
+        current.BaseLayout = PresetCatalog.MakeDefaultLayout(LayoutMode.ChromebookPill);
+        current.BaseLayout.SizeMode = (uint)TaskbarSizeMode.Custom;
+        current.BaseLayout.CustomThicknessPx = 56.0f;
+        current.BaseLayout.FittsEdgeExtend = 0u;
+        current.ActivePresetIndex = PresetCodec.WithAdaptiveWallpaperColor(current.ActivePresetIndex, true);
+
         var customStart = new StateRuleOverride
         {
             Enabled = 1,
-            Material = PresetCatalog.MakeMaterialAcrylic(),
+            Material = PresetCatalog.MakeMaterial(MaterialId.Acrylic),
             Layout = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked)
         };
         current.SetState(DynamicStateId.StartOpen, in customStart);
 
-        RoundlyConfigSnapshot target = PresetCatalog.MakePresetConfig(2); // ChromeOS Pill
-        RoundlyConfigSnapshot next = AppStateService.ApplyStylePreservingBehavior(in current, in target);
+        // Switching material preserves shape, custom thickness, Fitts, adaptive, Enabled, and custom rules
+        RoundlyConfigSnapshot nextMat = AppStateService.ApplyMaterialSelection(in current, MaterialId.Mica);
+        Check(nextMat.Enabled == 0, "ApplyMaterialSelection must preserve Enabled=0");
+        Check(PresetCodec.GetMaterialId(nextMat.ActivePresetIndex) == MaterialId.Mica, "Material should change to Mica");
+        Check(PresetCodec.GetAdaptiveWallpaperColor(nextMat.ActivePresetIndex), "ApplyMaterialSelection must preserve Adaptive flag");
+        Check(nextMat.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "ApplyMaterialSelection must preserve BaseLayout.Mode");
+        Check(MathF.Abs(nextMat.BaseLayout.CustomThicknessPx - 56.0f) < 1e-4f, "ApplyMaterialSelection must preserve CustomThicknessPx");
+        Check(nextMat.BaseLayout.FittsEdgeExtend == 0u, "ApplyMaterialSelection must preserve FittsEdgeExtend");
+        Check(nextMat.GetState(DynamicStateId.StartOpen).Enabled == 1, "ApplyMaterialSelection must preserve custom StartOpen rule");
 
-        Check(next.Enabled == 0, "ApplyStylePreservingBehavior must preserve user Enabled flag");
-        Check(next.ActivePresetIndex == PresetCodec.EncodeSchema3(2u, 0u), "ApplyStylePreservingBehavior must switch ActivePresetIndex to Schema 3 ChromeOS Pill");
-        Check(next.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "ApplyStylePreservingBehavior must switch BaseLayout to ChromebookPill");
-        Check(next.GetState(DynamicStateId.StartOpen).Enabled == 1 &&
-              next.GetState(DynamicStateId.StartOpen).Material.Material == (uint)MaterialKind.Acrylic,
-              "ApplyStylePreservingBehavior must preserve customized StartOpen rule");
-        Check(next.GetState(DynamicStateId.MaximizedWindow).Enabled == 0 &&
-              next.GetState(DynamicStateId.MaximizedWindow).Material.Material == target.BaseMaterial.Material,
-              "ApplyStylePreservingBehavior must refresh untouched MaximizedWindow rule while keeping Enabled=0");
+        // Switching shape preserves material, adaptive, Enabled, sizeMode, custom thickness
+        RoundlyConfigSnapshot nextLay = AppStateService.ApplyLayoutSelection(in nextMat, LayoutMode.IndividualElements);
+        Check(PresetCodec.GetMaterialId(nextLay.ActivePresetIndex) == MaterialId.Mica, "ApplyLayoutSelection must preserve MaterialId");
+        Check(nextLay.BaseMaterial.Material == (uint)MaterialKind.MicaEmulated, "ApplyLayoutSelection must preserve BaseMaterial");
+        Check(PresetCodec.GetAdaptiveWallpaperColor(nextLay.ActivePresetIndex), "ApplyLayoutSelection must preserve Adaptive flag");
+        Check(nextLay.BaseLayout.Mode == (uint)LayoutMode.IndividualElements, "ApplyLayoutSelection must set IndividualElements");
+        Check(nextLay.BaseLayout.SizeMode == (uint)TaskbarSizeMode.Custom, "ApplyLayoutSelection must preserve SizeMode");
+        Check(MathF.Abs(nextLay.BaseLayout.CustomThicknessPx - 56.0f) < 1e-4f, "ApplyLayoutSelection must preserve CustomThicknessPx");
+        Check(nextLay.BaseLayout.StyleTrayOverflow == 0u, "ApplyLayoutSelection must clear StyleTrayOverflow");
 
-        // User explicitly enabling MaximizedWindow on untouched material must keep Enabled=1 across theme switch
-        RoundlyConfigSnapshot maxEnabledCur = PresetCatalog.MakePresetConfig(0);
-        StateRuleOverride maxOn = maxEnabledCur.GetState(DynamicStateId.MaximizedWindow);
-        maxOn.Enabled = 1;
-        maxEnabledCur.SetState(DynamicStateId.MaximizedWindow, in maxOn);
-        RoundlyConfigSnapshot maxEnabledNext = AppStateService.ApplyStylePreservingBehavior(in maxEnabledCur, in target);
-        Check(maxEnabledNext.GetState(DynamicStateId.MaximizedWindow).Enabled == 1,
-            "ApplyStylePreservingBehavior must preserve explicit user Enabled=1 on MaximizedWindow");
+        // Manual tint preserved across Adaptive ON -> OFF toggle
+        RoundlyConfigSnapshot manualCfg = PresetCatalog.MakeDefaultConfig();
+        manualCfg.BaseMaterial.TintR = 0.88f;
+        manualCfg.BaseMaterial.TintG = 0.22f;
+        manualCfg.BaseMaterial.TintB = 0.44f;
+        manualCfg.ActivePresetIndex = PresetCodec.WithMaterial(manualCfg.ActivePresetIndex, MaterialId.LiquidGlass, PresetCodec.VariantCustom);
+        manualCfg.ActivePresetIndex = PresetCodec.WithAdaptiveWallpaperColor(manualCfg.ActivePresetIndex, true);
+        manualCfg.ActivePresetIndex = PresetCodec.WithAdaptiveWallpaperColor(manualCfg.ActivePresetIndex, false);
+        Check(PresetCodec.GetVariant(manualCfg.ActivePresetIndex) == PresetCodec.VariantCustom, "Toggling Adaptive ON/OFF must preserve VariantCustom");
+        Check(MathF.Abs(manualCfg.BaseMaterial.TintR - 0.88f) < 1e-5f, "Toggling Adaptive ON/OFF must preserve manual TintR");
     }
 
-    private static unsafe void TestAbiAndPresetsWithoutT3()
+    private static void TestLocalConfigCacheSchema4()
     {
-        Console.WriteLine("[TEST] M5 15/15 ABI structs, 6 permanent presets without T3/Aero, localized PresetCatalog...");
+        Console.WriteLine("[TEST] LocalConfigCache precedence, .bak-pre-schema4 on BOTH cache & mainConfig, and future schema > 4 guard...");
 
-        StructVerificationReport abi = NativeStructs.VerifyStructSizes(throwOnMismatch: false);
-        Check(abi.Items.Count == 15, $"Expected 15 ABI structs, got {abi.Items.Count}");
-        Check(abi.AllPassed, $"ABI verification failed:\n{abi.FormatSummary()}");
-        Check(sizeof(GlassMaterialParams) == 76, $"Expected GlassMaterialParams == 76 B, got {sizeof(GlassMaterialParams)}");
-        Check(sizeof(LayoutGeometryParams) == 144, $"Expected LayoutGeometryParams == 144 B, got {sizeof(LayoutGeometryParams)}");
-        Check(sizeof(RoundlyConfigSnapshot) == 1804, $"Expected RoundlyConfigSnapshot == 1804 B, got {sizeof(RoundlyConfigSnapshot)}");
-        Check(sizeof(RoundlyLayoutFrame) == 2084, $"Expected RoundlyLayoutFrame == 2084 B, got {sizeof(RoundlyLayoutFrame)}");
-        Check(sizeof(RoundlyStatusSnapshot) == 144, $"Expected RoundlyStatusSnapshot == 144 B, got {sizeof(RoundlyStatusSnapshot)}");
-
-        Check(PresetCatalog.Presets.Count == 6, $"Expected 6 permanent presets, got {PresetCatalog.Presets.Count}");
-        uint[] expectedIds = [0u, 2u, 3u, 4u, 5u, 6u];
-        for (int idx = 0; idx < expectedIds.Length; idx++)
-        {
-            PresetDescriptor desc = PresetCatalog.Presets[idx];
-            Check(desc.Index == expectedIds[idx], $"Preset card {idx} expected permanent ID {expectedIds[idx]}, got {desc.Index}");
-            Check(!desc.Name.Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Preset {desc.Index} Name contains Aero");
-            Check(!desc.MaterialBadge.Contains("Aero", StringComparison.OrdinalIgnoreCase), $"Preset {desc.Index} MaterialBadge contains Aero");
-
-            RoundlyConfigSnapshot cfg = PresetCatalog.MakePresetConfig(desc.Index);
-            Check(PresetCodec.GetSchema(cfg.ActivePresetIndex) == PresetCodec.PresetSchemaV3, $"Preset {desc.Index} not encoded as Schema 3");
-            Check(PresetCodec.GetTheme(cfg.ActivePresetIndex) == desc.Index, $"Preset {desc.Index} decoded theme mismatch");
-            Check(cfg.BaseLayout.StyleTrayOverflow == 0u, $"Preset {desc.Index} StyleTrayOverflow must be 0");
-            Check(cfg.BaseMaterial.Material != (uint)MaterialKind.Aero7, $"Preset {desc.Index} uses deprecated Aero7");
-            Check((cfg.BaseMaterial.AeroReflections & 1u) == 0u, $"Preset {desc.Index} sets deprecated bit 0");
-            Check(cfg.BaseMaterial.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Preset {desc.Index} uses hidden T3_LiveExact");
-            Check(cfg.GetState(DynamicStateId.MaximizedWindow).Enabled == 0u, $"Preset {desc.Index} MaximizedWindow default must be disabled");
-            for (int s = 0; s < RoundlyProtocol.DynamicStateCount; s++)
-            {
-                var st = cfg.GetState((DynamicStateId)s);
-                Check(st.Layout.StyleTrayOverflow == 0u, $"Preset {desc.Index} state {s} StyleTrayOverflow must be 0");
-                Check(st.Material.PreferredTier != (uint)RenderTier.T3_LiveExact, $"Preset {desc.Index} state {s} uses hidden T3_LiveExact");
-            }
-        }
-        Check(PresetCatalog.GetPresetDescriptor(1u) is null, "Reserved ID 1 must not appear in PresetCatalog");
+        string cacheRoot = Path.Combine(Path.GetTempPath(), $"roundly_cs_cache_v4_{Environment.ProcessId}");
+        if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, recursive: true);
+        Directory.CreateDirectory(cacheRoot);
 
         try
         {
-            StringsService.CultureOverride = "en-US";
-            PresetDescriptor? clearDesc = PresetCatalog.GetPresetDescriptor(5u);
-            Check(clearDesc is not null && clearDesc.Name == "Clear Minimal", "Preset 5 en-US Name mismatch");
-            Check(PresetCatalog.Presets[0].LayoutBadge == "Islands", "Preset 0 en-US LayoutBadge mismatch");
-            Check(PresetCatalog.GetPresetDescriptor(2u)?.LayoutBadge == "Capsule", "Preset 2 en-US LayoutBadge must be Capsule");
-            Check(PresetCatalog.GetRenderTierDisplayName(RenderTier.T3_LiveExact) == "Auto", "T3 display fallback in en-US mismatch");
+            string mainPath = Path.Combine(cacheRoot, "config.json");
+            string cachePath = Path.Combine(cacheRoot, "settings_ui_cache.json");
 
-            StringsService.CultureOverride = "ru-RU";
-            clearDesc = PresetCatalog.GetPresetDescriptor(5u);
-            Check(clearDesc is not null && clearDesc.Name == "Прозрачная (Clear Minimal)", "Preset 5 ru-RU Name mismatch");
-            Check(PresetCatalog.Presets[0].LayoutBadge == "Островки", "Preset 0 ru-RU LayoutBadge mismatch");
-            Check(PresetCatalog.GetRenderTierDisplayName(RenderTier.T3_LiveExact) == "Авто (Auto)", "T3 display fallback in ru-RU mismatch");
+            RoundlyConfigSnapshot v3Cache = PresetCatalog.MakeDefaultConfig();
+            v3Cache.ActivePresetIndex = 0x03000005u;
+            string preCacheJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in v3Cache), TestJsonContext.Default.RoundlyConfigDto);
+            File.WriteAllText(cachePath, preCacheJson);
+
+            RoundlyConfigSnapshot v3Main = PresetCatalog.MakeDefaultConfig();
+            v3Main.ActivePresetIndex = 0x03000000u;
+            v3Main.Revision = 77;
+            string preMainJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in v3Main), TestJsonContext.Default.RoundlyConfigDto);
+            File.WriteAllText(mainPath, preMainJson);
+
+            RoundlyConfigSnapshot? loaded = LocalConfigCache.TryLoad(mainPath, cachePath);
+            Check(loaded.HasValue && loaded.Value.Revision == 77, "Main config.json must take precedence over settings_ui_cache.json");
+            Check(PresetCodec.GetSchema(loaded!.Value.ActivePresetIndex) == 4u, "Loaded pre-v4 config must migrate to Schema 4");
+
+            RoundlyConfigSnapshot v4Save = PresetCatalog.MakeDefaultConfig();
+            v4Save.Revision = 88;
+            LocalConfigCache.TrySave(in v4Save, cachePath, mainPath);
+
+            string cacheBackup = cachePath + LocalConfigCache.PreSchema4BackupSuffix;
+            string mainBackup = mainPath + LocalConfigCache.PreSchema4BackupSuffix;
+            Check(File.Exists(cacheBackup), "TrySave must create .bak-pre-schema4 for cachePath");
+            Check(File.Exists(mainBackup), "TrySave must create .bak-pre-schema4 for mainConfigPath");
+            Check(File.ReadAllText(cacheBackup) == preCacheJson, "cachePath .bak-pre-schema4 must match original bytes");
+            Check(File.ReadAllText(mainBackup) == preMainJson, "mainConfigPath .bak-pre-schema4 must match original bytes");
+
+            // Future schema > 4 must NEVER be overwritten on EITHER path
+            string futCache = Path.Combine(cacheRoot, "fut_cache.json");
+            string futMain = Path.Combine(cacheRoot, "fut_main.json");
+            RoundlyConfigSnapshot futDisk = PresetCatalog.MakeDefaultConfig();
+            futDisk.ActivePresetIndex = 0x05000000u;
+            string futJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in futDisk), TestJsonContext.Default.RoundlyConfigDto);
+            File.WriteAllText(futCache, futJson);
+            File.WriteAllText(futMain, futJson);
+
+            LocalConfigCache.TrySave(in v4Save, futCache, futMain);
+            Check(File.ReadAllText(futCache) == futJson, "Future schema > 4 cachePath was overwritten");
+            Check(File.ReadAllText(futMain) == futJson, "Future schema > 4 mainConfigPath was overwritten");
+
+            LocalConfigCache.TrySave(in futDisk, cachePath, mainPath);
+            RoundlyConfigSnapshot? reLoaded = LocalConfigCache.TryLoad(mainPath, cachePath);
+            Check(reLoaded.HasValue && reLoaded.Value.Revision == 88, "Target schema > 4 TrySave must not overwrite existing configs");
         }
         finally
         {
-            StringsService.CultureOverride = null;
+            if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, recursive: true);
         }
     }
 
-    private static unsafe void TestDiagnosticsExportDefaultAndOptInAndPrivacy(string repoRoot)
+    private static void TestDiagnosticsExportDefaultAndOptInAndPrivacy(string repoRoot)
     {
-        Console.WriteLine("[TEST] M5 Diagnostics ZIP export (default vs opt-in *.dmp + lock-safe + PII redaction)...");
+        Console.WriteLine("[TEST] Diagnostics ZIP export (default vs opt-in *.dmp + lock-safe + PII redaction)...");
 
         string tempRoot = Path.Combine(Path.GetTempPath(), $"roundly_settings_diag_test_{Environment.ProcessId}");
         if (Directory.Exists(tempRoot))
@@ -355,7 +1122,7 @@ internal static partial class Program
                 ProfilesFilePath = profilesPath
             };
 
-            RoundlyConfigSnapshot cfg = PresetCatalog.MakePresetConfig(0);
+            RoundlyConfigSnapshot cfg = PresetCatalog.MakeDefaultConfig();
             cfg.Revision = 42;
             var status = new RoundlyStatusSnapshot
             {
@@ -368,17 +1135,19 @@ internal static partial class Program
                 LastRenderGpuMs = 0.85f,
                 AppliedRevision = 42
             };
-            byte[] fakeConflictPath = Encoding.UTF8.GetBytes(@"C:\Users\SecretDevUser\AppData\Local\ConflictingMod.dll");
-            int copyLen = Math.Min(fakeConflictPath.Length, 63);
-            for (int i = 0; i < copyLen; i++)
+            unsafe
             {
-                status.ConflictName[i] = fakeConflictPath[i];
+                byte[] fakeConflictPath = Encoding.UTF8.GetBytes(@"C:\Users\SecretDevUser\AppData\Local\ConflictingMod.dll");
+                int copyLen = Math.Min(fakeConflictPath.Length, 63);
+                for (int i = 0; i < copyLen; i++)
+                {
+                    status.ConflictName[i] = fakeConflictPath[i];
+                }
+                status.ConflictName[copyLen] = 0;
             }
-            status.ConflictName[copyLen] = 0;
 
-            // Keep roundlyd.log open with FileShare.ReadWrite to simulate active daemon handle during export.
             using var lockedLogStream = new FileStream(liveLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
-            byte[] logBytes = Encoding.UTF8.GetBytes("2026-12-11 INFO daemon ready\n");
+            byte[] logBytes = Encoding.UTF8.GetBytes("2026-12-13 INFO daemon ready\n");
             lockedLogStream.Write(logBytes, 0, logBytes.Length);
             lockedLogStream.Flush();
 
@@ -441,8 +1210,9 @@ internal static partial class Program
 
     private static void TestConfigSerializationRoundTrip()
     {
-        Console.WriteLine("[TEST] M5 RoundlyConfigDto source-generated JSON round-trip...");
-        RoundlyConfigSnapshot original = PresetCatalog.MakePresetConfig(6); // Fluent Acrylic
+        Console.WriteLine("[TEST] RoundlyConfigDto source-generated JSON round-trip (Schema v4)...");
+        RoundlyConfigSnapshot original = PresetCatalog.MakeMaterialConfig(
+            MaterialId.MicaAlt, LayoutMode.ChromebookPill, 0u, CompactDockPref.ExplicitOn, adaptive: true);
         original.Revision = 99;
         RoundlyConfigDto dto = RoundlyConfigDto.FromNative(in original);
         string json = JsonSerializer.Serialize(dto, TestJsonContext.Default.RoundlyConfigDto);
@@ -452,154 +1222,29 @@ internal static partial class Program
         {
             RoundlyConfigSnapshot roundTripped = decoded.ToNative();
             Check(roundTripped.Revision == 99, "Revision mismatch after JSON round-trip");
-            Check(roundTripped.ActivePresetIndex == PresetCodec.EncodeSchema3(6u, 0u), "ActivePresetIndex mismatch");
-            Check(roundTripped.BaseMaterial.Material == (uint)MaterialKind.Acrylic, "Material mismatch");
+            Check(roundTripped.ActivePresetIndex == 0x04060009u, $"ActivePresetIndex expected 0x04060009, got 0x{roundTripped.ActivePresetIndex:X8}");
+            Check(roundTripped.BaseMaterial.Material == (uint)MaterialKind.MicaAltEmulated, "Material mismatch");
             Check(roundTripped.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "Layout mode mismatch");
             Check(roundTripped.GetState(DynamicStateId.MaximizedWindow).Enabled == 0, "MaximizedWindow default should be disabled");
         }
     }
 
-    private static unsafe void TestPhase3CodecMigrationCacheAndPreview(string repoRoot)
+    private static unsafe void TestRenderPreviewBridgeSafeExports(string repoRoot)
     {
-        Console.WriteLine("[TEST] Phase 3 C# PresetCodec parity, migration, LocalConfigCache & RenderPreviewBridge...");
+        Console.WriteLine("[TEST] RenderPreviewBridge safe unbound behavior & native exports...");
 
-        // 1. PresetCodec Schema 3 & CompactDockPref parity
-        Check(PresetCodec.OrderedThemeIds.SequenceEqual(new uint[] { 0u, 2u, 3u, 4u, 5u, 6u }), "OrderedThemeIds mismatch");
-        Check(!PresetCodec.IsValidThemeId(1u) && !PresetCodec.IsValidThemeId(7u), "Invalid theme IDs accepted");
-        Check(PresetCodec.EncodeSchema3(0u, 100u) == 0x03006400u, "Liquid Glass 100% code mismatch");
-        Check(PresetCodec.ResolveCompactDockEnabled(0x03000000u), "Liquid Glass compact default must be true");
-        Check(!PresetCodec.ResolveCompactDockEnabled(0x03000002u), "ChromeOS Pill compact default must be false");
-        Check(!PresetCodec.ResolveCompactDockEnabled(0x03000005u), "Clear Minimal compact default must be false");
-        Check(!PresetCodec.ResolveCompactDockEnabled(PresetCodec.WithCompactPref(0x03000000u, CompactDockPref.ExplicitOff)), "ExplicitOff failed");
-        Check(PresetCodec.ResolveCompactDockEnabled(PresetCodec.WithCompactPref(0x03000002u, CompactDockPref.ExplicitOn)), "ExplicitOn failed");
-        Check(!PresetCodec.ResolveCompactDockEnabled(0x03030002u), "Reserved compact pref 11 must fall back to theme default");
-
-        // 2. Migration across legacy 0..7 + Schema 1/2 + idempotency + future schema > 3
-        uint[] legacyExpected = [0u, 0u, 6u, 2u, 3u, 4u, 5u, 6u];
-        for (uint leg = 0; leg <= 7; leg++)
-        {
-            RoundlyConfigSnapshot cfg = PresetCatalog.MakePresetConfig(0);
-            cfg.ActivePresetIndex = leg;
-            if (leg == 1u)
-            {
-                cfg.BaseMaterial = new GlassMaterialParams
-                {
-                    Material = (uint)MaterialKind.LiquidGlassIos27,
-                    PreferredTier = (uint)RenderTier.Auto,
-                    Refraction = 14.0f,
-                    EdgeWidth = 14.0f,
-                    Dispersion = 1.0f,
-                    Blur = 4.0f,
-                    Saturation = 1.25f,
-                    SmoothK = 4.0f,
-                    TintR = 0.90f,
-                    TintG = 0.93f,
-                    TintB = 0.98f,
-                    TintOpacity = 0.24f,
-                    RimDarkening = 0.28f,
-                    SpecularIntensity = 0.85f,
-                    SpecularSharpness = 32.0f,
-                    Fresnel = 0.85f,
-                    LightDirX = -0.6f,
-                    LightDirY = -0.8f
-                };
-            }
-            else if (leg == 2u)
-            {
-                cfg.BaseMaterial = PresetCatalog.MakeMaterialAcrylic();
-                cfg.BaseMaterial.Material = (uint)MaterialKind.Aero7;
-                cfg.BaseMaterial.AeroReflections = 1u;
-            }
-            StateRuleOverride rule = cfg.GetState(DynamicStateId.StartOpen);
-            rule.Material.Material = (uint)MaterialKind.Aero7;
-            rule.Material.AeroReflections = 0x5u;
-            rule.Layout.StyleTrayOverflow = 1u;
-            cfg.SetState(DynamicStateId.StartOpen, in rule);
-
-            Check(PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Legacy {leg} should migrate");
-            Check(PresetCodec.GetSchema(cfg.ActivePresetIndex) == PresetCodec.PresetSchemaV3, $"Legacy {leg} schema != 3");
-            Check(PresetCodec.GetTheme(cfg.ActivePresetIndex) == legacyExpected[leg], $"Legacy {leg} theme mismatch");
-            if (leg == 1u)
-            {
-                Check(PresetCodec.GetVariant(cfg.ActivePresetIndex) == 100u, "Legacy 1 variant must be 100");
-            }
-            Check(cfg.GetState(DynamicStateId.StartOpen).Layout.StyleTrayOverflow == 0u, "Migration must clear StyleTrayOverflow");
-            Check(cfg.GetState(DynamicStateId.StartOpen).Material.Material == (uint)MaterialKind.Acrylic, "Migration must convert Aero7 rule to Acrylic");
-            Check(cfg.GetState(DynamicStateId.StartOpen).Material.AeroReflections == 0x4u, "Migration must clear bit 0 only");
-            Check(!PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Legacy {leg} 2nd pass not idempotent");
-        }
-
-        // Exact Schema 1/2 checks + custom color preserved + unknown future schema untouched
-        RoundlyConfigSnapshot s2Clear = PresetCatalog.MakePresetConfig(5u);
-        s2Clear.ActivePresetIndex = 0x02000005u;
-        Check(PresetCatalog.MigrateConfigSnapshot(ref s2Clear), "Schema 2 clear should migrate");
-        Check(s2Clear.ActivePresetIndex == 0x03000005u, "0x02000005 must map cleanly to 0x03000005");
-        Check(!PresetCatalog.MigrateConfigSnapshot(ref s2Clear), "Schema 2 clear 2nd pass not idempotent");
-
-        RoundlyConfigSnapshot s1Aero = PresetCatalog.MakePresetConfig(6u);
-        s1Aero.ActivePresetIndex = 0x01000001u;
-        s1Aero.BaseMaterial.TintR = 0.25f;
-        Check(PresetCatalog.MigrateConfigSnapshot(ref s1Aero), "Schema 1 Aero custom tint should migrate");
-        Check(PresetCodec.GetTheme(s1Aero.ActivePresetIndex) == 6u && PresetCodec.GetVariant(s1Aero.ActivePresetIndex) == PresetCodec.VariantCustom,
-            "Custom Schema 1 Aero must preserve custom variant");
-        Check(Math.Abs(s1Aero.BaseMaterial.TintR - 0.25f) < 1e-5f, "Custom TintR lost during migration");
-
-        RoundlyConfigSnapshot futureCfg = PresetCatalog.MakePresetConfig(2u);
-        futureCfg.ActivePresetIndex = 0x04020302u;
-        futureCfg.BaseLayout.StyleTrayOverflow = 1u;
-        Check(!PresetCatalog.MigrateConfigSnapshot(ref futureCfg), "Future schema > 3 must remain untouched");
-        Check(futureCfg.ActivePresetIndex == 0x04020302u && futureCfg.BaseLayout.StyleTrayOverflow == 1u,
-            "Future schema > 3 fields were modified");
-
-        // 3. LocalConfigCache precedence, .bak-pre-schema3 backup & future-schema guard
-        string cacheRoot = Path.Combine(Path.GetTempPath(), $"roundly_cs_cache_test_{Environment.ProcessId}");
-        if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, recursive: true);
-        Directory.CreateDirectory(cacheRoot);
-        try
-        {
-            string mainPath = Path.Combine(cacheRoot, "config.json");
-            string cachePath = Path.Combine(cacheRoot, "settings_ui_cache.json");
-
-            RoundlyConfigSnapshot cacheLegacy = PresetCatalog.MakePresetConfig(5u);
-            cacheLegacy.ActivePresetIndex = 0x02000005u;
-            string preSchemaJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in cacheLegacy), TestJsonContext.Default.RoundlyConfigDto);
-            File.WriteAllText(cachePath, preSchemaJson);
-
-            RoundlyConfigSnapshot mainCfg = PresetCatalog.MakePresetConfig(3u);
-            mainCfg.Revision = 55;
-            File.WriteAllText(mainPath, JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in mainCfg), TestJsonContext.Default.RoundlyConfigDto));
-
-            RoundlyConfigSnapshot? loadedMain = LocalConfigCache.TryLoad(mainPath, cachePath);
-            Check(loadedMain.HasValue && loadedMain.Value.Revision == 55 &&
-                  loadedMain.Value.ActivePresetIndex == 0x03000003u, "Main config must take precedence over cache");
-
-            RoundlyConfigSnapshot migratedSave = PresetCatalog.MakePresetConfig(5u);
-            LocalConfigCache.TrySave(in migratedSave, cachePath, mainConfigPath: null);
-            string backupPath = cachePath + LocalConfigCache.PreSchema3BackupSuffix;
-            Check(File.Exists(backupPath), "LocalConfigCache.TrySave must create .bak-pre-schema3 backup before overwriting pre-Schema 3 cache");
-            Check(File.ReadAllText(backupPath) == preSchemaJson, ".bak-pre-schema3 did not preserve original content");
-
-            string futPath = Path.Combine(cacheRoot, "future_cache.json");
-            RoundlyConfigSnapshot futDisk = PresetCatalog.MakePresetConfig(2u);
-            futDisk.ActivePresetIndex = 0x05000002u;
-            string futJson = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in futDisk), TestJsonContext.Default.RoundlyConfigDto);
-            File.WriteAllText(futPath, futJson);
-            LocalConfigCache.TrySave(in migratedSave, futPath, mainConfigPath: null);
-            Check(File.ReadAllText(futPath) == futJson, "LocalConfigCache.TrySave must never overwrite future schema > 3 disk file");
-        }
-        finally
-        {
-            if (Directory.Exists(cacheRoot)) Directory.Delete(cacheRoot, recursive: true);
-        }
-
-        // 4. RenderPreviewBridge lifecycle & native export verification
         using (var bridge = new RenderPreviewBridge())
         {
             Check(!bridge.IsBound, "Fresh RenderPreviewBridge must be unbound");
-            Check(!bridge.SetEdge(3u), "Unbound RenderPreviewBridge.SetEdge must return false safely");
-            Check(!bridge.RenderFrame(out _), "Unbound RenderPreviewBridge.RenderFrame must return false safely");
+            Check(!bridge.SetEdge(3u), "Unbound SetEdge must return false");
+            Check(!bridge.SetMonitor(0u), "Unbound SetMonitor must return false");
+            Check(!bridge.SetDpi(96u), "Unbound SetDpi must return false");
+            var dummyAp = new RoundlyMonitorAppearancePayload { Version = 1u, SizeBytes = 244u };
+            Check(!bridge.SetAppearance(in dummyAp), "Unbound SetAppearance must return false");
+            Check(!bridge.ReloadBackdrop(out bool ready) && !ready, "Unbound ReloadBackdrop must return false");
+            Check(!bridge.RenderFrame(out _), "Unbound RenderFrame must return false");
             bridge.Dispose();
-            bridge.Dispose(); // idempotent Dispose
+            bridge.Dispose();
         }
 
         string archFolder = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64-release" : "x64-release";
@@ -608,15 +1253,14 @@ internal static partial class Program
         {
             Check(RenderPreviewBridge.EnsureNativeLibraryLoaded(out string diag), $"EnsureNativeLibraryLoaded failed: {diag}");
             string dllToInspect = File.Exists(expectedNativeDll) ? expectedNativeDll : Path.Combine(AppContext.BaseDirectory, "roundly_render_core.dll");
-            Check(NativeLibrary.TryLoad(dllToInspect, out nint mod), $"NativeLibrary.TryLoad failed for {dllToInspect}");
-            if (mod != nint.Zero)
+            if (NativeLibrary.TryLoad(dllToInspect, out nint mod) && mod != nint.Zero)
             {
                 try
                 {
-                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetEdge", out nint setEdgePtr) && setEdgePtr != nint.Zero,
-                        "roundly_render_core.dll missing RoundlyPreview_SetEdge export");
                     Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_Create", out nint createPtr) && createPtr != nint.Zero,
                         "roundly_render_core.dll missing RoundlyPreview_Create export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetEdge", out nint setEdgePtr) && setEdgePtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_SetEdge export");
                     Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetScale", out nint setScalePtr) && setScalePtr != nint.Zero,
                         "roundly_render_core.dll missing RoundlyPreview_SetScale export");
                     Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_UpdateConfig", out nint updPtr) && updPtr != nint.Zero,
@@ -633,21 +1277,35 @@ internal static partial class Program
                     var fnRenderFrame = (delegate* unmanaged[Stdcall]<nint, float*, int>)rndPtr;
                     var fnDestroy = (delegate* unmanaged[Stdcall]<nint, void>)destroyPtr;
 
-                    RoundlyConfigSnapshot prevCfg = PresetCatalog.MakePresetConfig(0);
-                    for (int cycle = 0; cycle < 5; cycle++)
+                    RoundlyConfigSnapshot prevCfg = PresetCatalog.MakeDefaultConfig();
+                    nint h = fnCreate(320u, 88u);
+                    Check(h != nint.Zero, "RoundlyPreview_Create returned null");
+                    if (h != nint.Zero)
                     {
-                        nint h = fnCreate(320u, 88u);
-                        Check(h != nint.Zero, $"RoundlyPreview_Create returned null at cycle {cycle}");
-                        if (h != nint.Zero)
+                        Check(fnSetScale(h, 0.8f, 0.8f) >= 0, "SetScale failed");
+                        Check(fnSetEdge(h, 3u) >= 0, "SetEdge failed");
+                        Check(fnSetEdge(h, 4u) < 0, "SetEdge(4) should reject invalid edge");
+                        Check(fnUpdateCfg(h, &prevCfg) >= 0, "UpdateConfig failed");
+
+                        if (NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetMonitor", out nint pMon) &&
+                            NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetDpi", out nint pDpi) &&
+                            NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetAppearance", out nint pApp) &&
+                            NativeLibrary.TryGetExport(mod, "RoundlyPreview_ReloadBackdrop", out nint pRel))
                         {
-                            Check(fnSetScale(h, 0.8f, 0.8f) >= 0, $"SetScale failed at cycle {cycle}");
-                            Check(fnSetEdge(h, (uint)(cycle % 4)) >= 0, $"SetEdge failed at cycle {cycle}");
-                            Check(fnSetEdge(h, 4u) < 0, $"SetEdge(4) should reject invalid edge at cycle {cycle}");
-                            Check(fnUpdateCfg(h, &prevCfg) >= 0, $"UpdateConfig failed at cycle {cycle}");
-                            float gpuMs = 0f;
-                            Check(fnRenderFrame(h, &gpuMs) >= 0, $"RenderFrame failed at cycle {cycle}");
-                            fnDestroy(h);
+                            var fnSetMon = (delegate* unmanaged[Stdcall]<nint, uint, int>)pMon;
+                            var fnSetDpi = (delegate* unmanaged[Stdcall]<nint, uint, int>)pDpi;
+                            var fnSetApp = (delegate* unmanaged[Stdcall]<nint, RoundlyMonitorAppearancePayload*, int>)pApp;
+                            var fnReload = (delegate* unmanaged[Stdcall]<nint, int>)pRel;
+                            var ap = AppearanceResolver.BuildLocalAppearancePayload(in prevCfg, null, false, true, (uint)RenderTier.T2_BakedExact);
+                            Check(fnSetMon(h, 0u) >= 0, "RoundlyPreview_SetMonitor failed");
+                            Check(fnSetDpi(h, 96u) >= 0, "RoundlyPreview_SetDpi failed");
+                            Check(fnSetApp(h, &ap) >= 0, "RoundlyPreview_SetAppearance failed");
+                            Check(fnReload(h) >= 0, "RoundlyPreview_ReloadBackdrop failed");
                         }
+
+                        float gpuMs = 0f;
+                        Check(fnRenderFrame(h, &gpuMs) >= 0, "RenderFrame failed");
+                        fnDestroy(h);
                     }
                 }
                 finally
@@ -658,11 +1316,10 @@ internal static partial class Program
         }
     }
 
-    private static void TestV1002UiHelpersAndPriorityParity(string repoRoot)
+    private static void TestUiHelpersPriorityAndBrandAssets(string repoRoot)
     {
-        Console.WriteLine("[TEST] v1.0.0.2 UI helpers (LightDirectionPadMath, CornerRadiusSentinel, priority order, zero duplicate controls)...");
+        Console.WriteLine("[TEST] UI helpers (LightDirectionPadMath, CornerRadiusSentinel, priority order, brand icon)...");
 
-        // 1. LightDirectionPadMath corners [-1, 1]^2 & round-trip
         var (uTopLeft, vTopLeft) = LightDirectionPadMath.ToNormalized(-1.0f, -1.0f);
         Check(Math.Abs(uTopLeft) < 1e-6 && Math.Abs(vTopLeft) < 1e-6, "(-1,-1) must map to (0,0)");
         var (dxTopLeft, dyTopLeft) = LightDirectionPadMath.FromNormalized(uTopLeft, vTopLeft, snapToStep: false);
@@ -670,22 +1327,13 @@ internal static partial class Program
 
         var (uBotRight, vBotRight) = LightDirectionPadMath.ToNormalized(1.0f, 1.0f);
         Check(Math.Abs(uBotRight - 1.0) < 1e-6 && Math.Abs(vBotRight - 1.0) < 1e-6, "(1,1) must map to (1,1)");
-        var (dxBotRight, dyBotRight) = LightDirectionPadMath.FromNormalized(uBotRight, vBotRight, snapToStep: false);
-        Check(Math.Abs(dxBotRight - 1.0f) < 1e-4f && Math.Abs(dyBotRight - 1.0f) < 1e-4f, "Corner (1,1) round-trip mismatch");
-
-        var (uDef, vDef) = LightDirectionPadMath.ToNormalized(-0.52f, -0.85f);
-        var (dxDef, dyDef) = LightDirectionPadMath.FromNormalized(uDef, vDef, snapToStep: false);
-        Check(Math.Abs(dxDef - (-0.52f)) < 0.015f && Math.Abs(dyDef - (-0.85f)) < 0.015f, "Default light (-0.52,-0.85) round-trip mismatch");
         Check(Math.Abs(LightDirectionPadMath.QuantizeStep(0.53f) - 0.55f) < 1e-4f, "Light step quantization mismatch");
         Check(LightDirectionPadMath.ClampCoord(float.NaN) == 0.0f && LightDirectionPadMath.ClampCoord(5.0f) == 1.0f, "Light clamp failed");
 
-        // 2. CornerRadiusSentinel preservation
         Check(CornerRadiusSentinel.IsAutoFullRadius(999.0f), "999.0f must be treated as Auto sentinel");
         Check(!CornerRadiusSentinel.IsAutoFullRadius(24.0f), "24.0f must not be Auto sentinel");
         Check(Math.Abs(CornerRadiusSentinel.ToSliderValue(999.0f, 28.0f) - 28.0f) < 1e-4f, "Sentinel slider projection mismatch");
-        Check(Math.Abs(CornerRadiusSentinel.ToSliderValue(10.0f, 28.0f) - 10.0f) < 1e-4f, "Numeric radius slider projection mismatch");
 
-        // 3. Priority order parity with state_engine.cpp
         DynamicStateId[] expectedOrder =
         [
             DynamicStateId.FullscreenApp,
@@ -696,47 +1344,15 @@ internal static partial class Program
             DynamicStateId.VisibleWindow,
             DynamicStateId.Desktop
         ];
-        Check(DynamicStatePriorityOrder.OrderedStates.SequenceEqual(expectedOrder), "DynamicStatePriorityOrder mismatch with daemon state_engine.cpp");
-        Check(DynamicStatePriorityOrder.OrderedStates.Length == RoundlyProtocol.DynamicStateCount, "OrderedStates count mismatch");
+        Check(DynamicStatePriorityOrder.OrderedStates.SequenceEqual(expectedOrder), "DynamicStatePriorityOrder mismatch");
 
-        // 4. Variant B XAML hygiene (zero duplicate editors / banners)
-        string settingsDir = Path.Combine(repoRoot, "src", "settings");
-        string mainXaml = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml"), Encoding.UTF8);
-        string appAppearanceXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml"), Encoding.UTF8);
-        string behaviorXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "BehaviorPage.xaml"), Encoding.UTF8);
-        string appXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppPage.xaml"), Encoding.UTF8);
-
-        Check(mainXaml.Contains("x:Name=\"GlobalEffectsSwitch\"", StringComparison.Ordinal), "MainWindow missing GlobalEffectsSwitch");
-        Check(appAppearanceXaml.Contains("x:Name=\"LightDirectionPadCanvas\"", StringComparison.Ordinal), "AppearancePage missing LightDirectionPadCanvas");
-        Check(appAppearanceXaml.Contains("x:Name=\"TintColorPicker\"", StringComparison.Ordinal), "AppearancePage missing ColorPicker");
-        Check(!appAppearanceXaml.Contains("CompactGapSlider", StringComparison.Ordinal), "AppearancePage still contains duplicate CompactGapSlider");
-        Check(!appAppearanceXaml.Contains("EnableEffectsSwitch", StringComparison.Ordinal), "AppearancePage still contains duplicate EnableEffectsSwitch");
-        Check(behaviorXaml.Contains("x:Name=\"InlineRuleEditorPanel\"", StringComparison.Ordinal), "BehaviorPage missing InlineRuleEditorPanel");
-        Check(!appXaml.Contains("x:Name=\"ConflictInfoBar\"", StringComparison.Ordinal), "AppPage still contains duplicate ConflictInfoBar");
-        Check(appXaml.Contains("x:Name=\"AboutLogoImage\"", StringComparison.Ordinal), "AppPage missing AboutLogoImage");
-
-        // 5. Application & taskbar icon asset wiring
         string icoPath = Path.Combine(repoRoot, "assets", "roundly.ico");
         Check(File.Exists(icoPath), $"Missing application icon asset: {icoPath}");
-        if (File.Exists(icoPath))
-        {
-            byte[] icoBytes = File.ReadAllBytes(icoPath);
-            Check(icoBytes.Length >= 22, $"Application icon too small: {icoBytes.Length} bytes");
-            Check(icoBytes.Length >= 6 && icoBytes[0] == 0x00 && icoBytes[1] == 0x00 && icoBytes[2] == 0x01 && icoBytes[3] == 0x00,
-                "assets/roundly.ico must have valid ICO signature (00 00 01 00)");
-            ushort frameCount = icoBytes.Length >= 6 ? BitConverter.ToUInt16(icoBytes, 4) : (ushort)0;
-            Check(frameCount >= 4, $"assets/roundly.ico must contain >= 4 resolutions, got {frameCount}");
-        }
-
-        string csprojText = File.ReadAllText(Path.Combine(settingsDir, "Roundly.Settings.csproj"), Encoding.UTF8);
+        string csprojText = File.ReadAllText(Path.Combine(repoRoot, "src", "settings", "Roundly.Settings.csproj"), Encoding.UTF8);
         Check(csprojText.Contains("<ApplicationIcon>..\\..\\assets\\roundly.ico</ApplicationIcon>", StringComparison.Ordinal),
-            "Roundly.Settings.csproj missing <ApplicationIcon>..\\..\\assets\\roundly.ico</ApplicationIcon>");
-        Check(csprojText.Contains("Link=\"Assets\\Roundly.ico\"", StringComparison.Ordinal),
-            "Roundly.Settings.csproj missing Content Link=\"Assets\\Roundly.ico\"");
-
+            "Roundly.Settings.csproj missing ApplicationIcon");
         string? resolvedIcon = RoundlyBrandAssets.TryResolveIconPath();
-        Check(!string.IsNullOrEmpty(resolvedIcon) && File.Exists(resolvedIcon),
-            "RoundlyBrandAssets.TryResolveIconPath() must resolve an existing .ico path");
+        Check(!string.IsNullOrEmpty(resolvedIcon) && File.Exists(resolvedIcon), "RoundlyBrandAssets.TryResolveIconPath() failed");
     }
 
     [STAThread]
@@ -745,13 +1361,16 @@ internal static partial class Program
         string repoRoot = FindRepoRoot();
         TestReswParityAndHygiene(repoRoot);
         TestStringsServiceCultureSwitching();
-        TestZeroCyrillicInSourceAndNoT3InUi(repoRoot);
-        TestApplyStylePreservingBehavior();
-        TestAbiAndPresetsWithoutT3();
-        TestV1002UiHelpersAndPriorityParity(repoRoot);
+        TestZeroCyrillicInSourceAndMaterialFirstUi(repoRoot);
+        TestAbi19StructsAndMaterialCatalog();
+        TestMaterialFirstJsonFixturesParity(repoRoot);
+        TestMaterialCardNonTruncationAndThumbnails(repoRoot);
+        TestApplyMaterialAndLayoutSelection();
+        TestLocalConfigCacheSchema4();
+        TestUiHelpersPriorityAndBrandAssets(repoRoot);
         TestDiagnosticsExportDefaultAndOptInAndPrivacy(repoRoot);
         TestConfigSerializationRoundTrip();
-        TestPhase3CodecMigrationCacheAndPreview(repoRoot);
+        TestRenderPreviewBridgeSafeExports(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

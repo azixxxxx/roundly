@@ -1,6 +1,7 @@
 #include "tray_icon.h"
 #include "resource.h"
 #include "roundly_preset_codec.h"
+#include "roundly_types.h"
 
 #include <shellapi.h>
 
@@ -17,27 +18,47 @@ namespace {
 
 constexpr UINT kTrayIconUid = 0x524E4459u; // "RNDY"
 
-struct TrayPresetEntry {
-    uint32_t themeId;
+struct TrayMaterialEntry {
+    roundly::MaterialId materialId;
     UINT resourceId;
     const wchar_t* fallback;
 };
 
-constexpr std::array<TrayPresetEntry, roundly::kThemeCount> kTrayPresets{{
-    { 0u, IDS_PRESET_0, L"Liquid Glass" },
-    { 2u, IDS_PRESET_2, L"ChromeOS Pill" },
-    { 3u, IDS_PRESET_3, L"Linux Islands" },
-    { 4u, IDS_PRESET_4, L"Linux Floating Circles" },
-    { 5u, IDS_PRESET_5, L"Clear Minimal" },
-    { 6u, IDS_PRESET_6, L"Fluent Acrylic" }
+constexpr std::array<TrayMaterialEntry, 5> kTrayMaterials{{
+    { roundly::MaterialId::LiquidGlass, IDS_MATERIAL_LIQUID_GLASS, L"Liquid Glass" },
+    { roundly::MaterialId::Mica,        IDS_MATERIAL_MICA,         L"Mica" },
+    { roundly::MaterialId::MicaAlt,     IDS_MATERIAL_MICA_ALT,     L"Mica Alt" },
+    { roundly::MaterialId::Acrylic,     IDS_MATERIAL_ACRYLIC,      L"WinUI 3 Acrylic" },
+    { roundly::MaterialId::Blur,        IDS_MATERIAL_BLUR,         L"WinUI 3 Blur" }
 }};
 
-static_assert(kTrayPresets[0].themeId == roundly::kOrderedThemeIds[0], "Tray preset 0 mismatch");
-static_assert(kTrayPresets[1].themeId == roundly::kOrderedThemeIds[1], "Tray preset 1 mismatch");
-static_assert(kTrayPresets[2].themeId == roundly::kOrderedThemeIds[2], "Tray preset 2 mismatch");
-static_assert(kTrayPresets[3].themeId == roundly::kOrderedThemeIds[3], "Tray preset 3 mismatch");
-static_assert(kTrayPresets[4].themeId == roundly::kOrderedThemeIds[4], "Tray preset 4 mismatch");
-static_assert(kTrayPresets[5].themeId == roundly::kOrderedThemeIds[5], "Tray preset 5 mismatch");
+static_assert(kTrayMaterials[0].materialId == roundly::kPrimaryMaterials[0], "Tray material 0 mismatch");
+static_assert(kTrayMaterials[1].materialId == roundly::kPrimaryMaterials[1], "Tray material 1 mismatch");
+static_assert(kTrayMaterials[2].materialId == roundly::kPrimaryMaterials[2], "Tray material 2 mismatch");
+static_assert(kTrayMaterials[3].materialId == roundly::kPrimaryMaterials[3], "Tray material 3 mismatch");
+static_assert(kTrayMaterials[4].materialId == roundly::kPrimaryMaterials[4], "Tray material 4 mismatch");
+
+struct TrayShapeEntry {
+    roundly::LayoutMode mode;
+    UINT resourceId;
+    const wchar_t* fallback;
+};
+
+constexpr std::array<TrayShapeEntry, 4> kTrayShapes{{
+    { roundly::LayoutMode::Islands,            IDS_SHAPE_ISLANDS,    L"Islands" },
+    { roundly::LayoutMode::ChromebookPill,     IDS_SHAPE_CAPSULE,    L"Capsule" },
+    { roundly::LayoutMode::IndividualElements, IDS_SHAPE_CIRCLES,    L"Circles" },
+    { roundly::LayoutMode::Docked,             IDS_SHAPE_FULL_WIDTH, L"Full Width" }
+}};
+
+std::wstring load_string_auto(HMODULE moduleHandle, UINT stringId, const wchar_t* fallback) {
+    const LANGID uiLang = GetThreadUILanguage();
+    const LANGID preferredLang =
+        (PRIMARYLANGID(uiLang) == LANG_RUSSIAN)
+            ? MAKELANGID(LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA)
+            : MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    return load_daemon_string_for_lang(moduleHandle, stringId, preferredLang, fallback);
+}
 
 bool try_read_string_resource(HMODULE hMod, UINT stringId, LANGID langId, std::wstring& out) {
     if (!hMod) {
@@ -275,8 +296,7 @@ bool TrayIcon::create(HWND hostHwnd, TrayCallbacks callbacks, const TrayMenuStat
     if (!hostHwnd || !IsWindow(hostHwnd)) return false;
 
     hostHwnd_ = hostHwnd;
-    callbacks_ = std::move(callbacks);
-    state_ = initialState;
+    configure_menu(std::move(callbacks), initialState);
 
     icon_ = create_roundly_icon();
     if (icon_) {
@@ -287,6 +307,11 @@ bool TrayIcon::create(HWND hostHwnd, TrayCallbacks callbacks, const TrayMenuStat
     }
 
     return add_notify_icon();
+}
+
+void TrayIcon::configure_menu(TrayCallbacks callbacks, const TrayMenuState& state) {
+    callbacks_ = std::move(callbacks);
+    state_ = state;
 }
 
 void TrayIcon::destroy() {
@@ -366,47 +391,105 @@ bool TrayIcon::handle_window_message(UINT msg, WPARAM /*wParam*/, LPARAM lParam)
     return false;
 }
 
-void TrayIcon::show_context_menu() {
-    if (!hostHwnd_) return;
-
+HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
     HMENU hMenu = CreatePopupMenu();
-    if (!hMenu) return;
+    if (!hMenu) return nullptr;
 
-    const std::wstring openText = load_daemon_string(IDS_MENU_OPEN_SETTINGS, L"Open Settings");
+    const std::wstring openText = load_string_auto(resourceModule, IDS_MENU_OPEN_SETTINGS, L"Open Settings");
     AppendMenuW(hMenu, MF_STRING, kCmdOpenSettings, openText.c_str());
     SetMenuDefaultItem(hMenu, kCmdOpenSettings, FALSE);
 
-    const uint32_t activeThemeId = roundly::preset_theme(state_.activePresetIndex);
-    HMENU hPresets = CreatePopupMenu();
-    if (hPresets) {
-        for (const auto& entry : kTrayPresets) {
+    const roundly::DecodedMaterialCode decoded = roundly::decode_material_code(state_.activePresetIndex);
+    const auto activeLayoutMode = static_cast<roundly::LayoutMode>(state_.layoutMode);
+
+    HMENU hMaterial = CreatePopupMenu();
+    if (hMaterial) {
+        for (const auto& entry : kTrayMaterials) {
             UINT flags = MF_STRING;
-            if (activeThemeId == entry.themeId) {
+            if (decoded.materialId == entry.materialId) {
                 flags |= MF_CHECKED;
             }
-            const std::wstring presetLabel = load_daemon_string(entry.resourceId, entry.fallback);
-            AppendMenuW(hPresets, flags, static_cast<UINT>(kCmdPresetBase + entry.themeId), presetLabel.c_str());
+            const std::wstring label = load_string_auto(resourceModule, entry.resourceId, entry.fallback);
+            AppendMenuW(hMaterial, flags, kCmdMaterialBase + static_cast<UINT>(entry.materialId), label.c_str());
         }
-        const std::wstring presetsMenuText = load_daemon_string(IDS_MENU_QUICK_PRESETS, L"Quick Presets");
-        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hPresets), presetsMenuText.c_str());
+        const std::wstring materialMenuText = load_string_auto(resourceModule, IDS_MENU_MATERIAL, L"Material");
+        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hMaterial), materialMenuText.c_str());
     }
+
+    HMENU hShape = CreatePopupMenu();
+    if (hShape) {
+        for (const auto& entry : kTrayShapes) {
+            UINT flags = MF_STRING;
+            if (state_.layoutMode == static_cast<uint32_t>(entry.mode)) {
+                flags |= MF_CHECKED;
+            }
+            const std::wstring label = load_string_auto(resourceModule, entry.resourceId, entry.fallback);
+            AppendMenuW(hShape, flags, kCmdLayoutBase + static_cast<UINT>(entry.mode), label.c_str());
+        }
+        const std::wstring shapeMenuText = load_string_auto(resourceModule, IDS_MENU_SHAPE, L"Taskbar Shape");
+        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hShape), shapeMenuText.c_str());
+    }
+
+    HMENU hCompact = CreatePopupMenu();
+    if (hCompact) {
+        const bool resolvedCompact = roundly::resolve_compact_dock_enabled(state_.activePresetIndex, activeLayoutMode);
+        const std::wstring onLabel = load_string_auto(resourceModule, IDS_COMPACT_ON, L"On");
+        const std::wstring offLabel = load_string_auto(resourceModule, IDS_COMPACT_OFF, L"Off");
+        const std::wstring autoLabel = load_string_auto(resourceModule, IDS_COMPACT_AUTO, L"Auto")
+            + L" (" + (resolvedCompact ? onLabel : offLabel) + L")";
+
+        AppendMenuW(
+            hCompact,
+            MF_STRING | (decoded.compactPref == roundly::CompactDockPref::ThemeDefault ? MF_CHECKED : 0u),
+            kCmdCompactAuto,
+            autoLabel.c_str());
+        AppendMenuW(
+            hCompact,
+            MF_STRING | (decoded.compactPref == roundly::CompactDockPref::ExplicitOn ? MF_CHECKED : 0u),
+            kCmdCompactOn,
+            onLabel.c_str());
+        AppendMenuW(
+            hCompact,
+            MF_STRING | (decoded.compactPref == roundly::CompactDockPref::ExplicitOff ? MF_CHECKED : 0u),
+            kCmdCompactOff,
+            offLabel.c_str());
+
+        const std::wstring compactMenuText = load_string_auto(resourceModule, IDS_MENU_COMPACT_DOCK, L"Compact Dock");
+        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hCompact), compactMenuText.c_str());
+    }
+
+    const std::wstring adaptiveText = load_string_auto(resourceModule, IDS_MENU_ADAPTIVE_COLOR, L"Adapt color to wallpaper");
+    AppendMenuW(
+        hMenu,
+        MF_STRING | (decoded.adaptiveWallpaperColor ? MF_CHECKED : 0u),
+        kCmdToggleAdaptiveColor,
+        adaptiveText.c_str());
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     const std::wstring toggleText = state_.enabled
-        ? load_daemon_string(IDS_MENU_PAUSE, L"Pause")
-        : load_daemon_string(IDS_MENU_ENABLE, L"Enable");
+        ? load_string_auto(resourceModule, IDS_MENU_PAUSE, L"Pause")
+        : load_string_auto(resourceModule, IDS_MENU_ENABLE, L"Enable");
     AppendMenuW(hMenu, MF_STRING, kCmdToggleEnable, toggleText.c_str());
-    const std::wstring resetText = load_daemon_string(IDS_MENU_RESET_TASKBAR, L"Reset Appearance");
+    const std::wstring resetText = load_string_auto(resourceModule, IDS_MENU_RESET_TASKBAR, L"Reset Appearance");
     AppendMenuW(hMenu, MF_STRING, kCmdResetTaskbar, resetText.c_str());
 
     if (state_.safeMode) {
-        const std::wstring exitSafeText = load_daemon_string(IDS_MENU_EXIT_SAFE_MODE, L"Exit Safe Mode");
+        const std::wstring exitSafeText = load_string_auto(resourceModule, IDS_MENU_EXIT_SAFE_MODE, L"Exit Safe Mode");
         AppendMenuW(hMenu, MF_STRING, kCmdExitSafeMode, exitSafeText.c_str());
     }
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    const std::wstring exitText = load_daemon_string(IDS_MENU_EXIT, L"Exit");
+    const std::wstring exitText = load_string_auto(resourceModule, IDS_MENU_EXIT, L"Exit");
     AppendMenuW(hMenu, MF_STRING, kCmdExit, exitText.c_str());
+
+    return hMenu;
+}
+
+void TrayIcon::show_context_menu() {
+    if (!hostHwnd_) return;
+
+    HMENU hMenu = build_context_menu();
+    if (!hMenu) return;
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -433,13 +516,46 @@ void TrayIcon::dispatch_command(UINT cmdId) {
         if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
         return;
     }
-    for (const auto& entry : kTrayPresets) {
-        if (cmdId == kCmdPresetBase + entry.themeId) {
-            if (callbacks_.onSelectPreset) {
-                callbacks_.onSelectPreset(roundly::encode_preset_schema3(entry.themeId));
+    for (const auto& entry : kTrayMaterials) {
+        if (cmdId == kCmdMaterialBase + static_cast<UINT>(entry.materialId)) {
+            if (callbacks_.onSelectMaterial) {
+                callbacks_.onSelectMaterial(static_cast<uint32_t>(entry.materialId));
             }
             return;
         }
+    }
+    for (const auto& entry : kTrayShapes) {
+        if (cmdId == kCmdLayoutBase + static_cast<UINT>(entry.mode)) {
+            if (callbacks_.onSelectLayoutMode) {
+                callbacks_.onSelectLayoutMode(static_cast<uint32_t>(entry.mode));
+            }
+            return;
+        }
+    }
+    if (cmdId == kCmdCompactAuto) {
+        if (callbacks_.onSelectCompactPref) {
+            callbacks_.onSelectCompactPref(static_cast<uint32_t>(roundly::CompactDockPref::ThemeDefault));
+        }
+        return;
+    }
+    if (cmdId == kCmdCompactOn) {
+        if (callbacks_.onSelectCompactPref) {
+            callbacks_.onSelectCompactPref(static_cast<uint32_t>(roundly::CompactDockPref::ExplicitOn));
+        }
+        return;
+    }
+    if (cmdId == kCmdCompactOff) {
+        if (callbacks_.onSelectCompactPref) {
+            callbacks_.onSelectCompactPref(static_cast<uint32_t>(roundly::CompactDockPref::ExplicitOff));
+        }
+        return;
+    }
+    if (cmdId == kCmdToggleAdaptiveColor) {
+        if (callbacks_.onToggleAdaptiveColor) {
+            const bool currentlyAdaptive = roundly::decode_material_code(state_.activePresetIndex).adaptiveWallpaperColor;
+            callbacks_.onToggleAdaptiveColor(!currentlyAdaptive);
+        }
+        return;
     }
     if (cmdId == kCmdToggleEnable) {
         if (callbacks_.onToggleEnabled) callbacks_.onToggleEnabled();
@@ -469,12 +585,7 @@ std::wstring load_daemon_string_for_lang(
 }
 
 std::wstring load_daemon_string(UINT stringId, const wchar_t* fallback) {
-    const LANGID uiLang = GetThreadUILanguage();
-    const LANGID preferredLang =
-        (PRIMARYLANGID(uiLang) == LANG_RUSSIAN)
-            ? MAKELANGID(LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA)
-            : MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
-    return load_daemon_string_for_lang(nullptr, stringId, preferredLang, fallback);
+    return load_string_auto(nullptr, stringId, fallback);
 }
 
 } // namespace roundly::daemon

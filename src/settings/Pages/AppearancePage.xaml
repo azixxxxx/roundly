@@ -3,7 +3,6 @@
     x:Class="Roundly.Settings.Pages.AppearancePage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:pages="using:Roundly.Settings.Pages"
     NavigationCacheMode="Required">
 
     <Grid
@@ -21,270 +20,421 @@
             <RowDefinition x:Name="SecondaryRow" Height="0" />
         </Grid.RowDefinitions>
 
-        <!-- LEFT COLUMN: Scrollable Single-Source Controls -->
+        <!-- LEFT COLUMN: Material-First Primary Controls + Collapsed Technical Expanders -->
         <ScrollViewer
             x:Name="ControlsScrollViewer"
             Grid.Row="0"
             Grid.Column="0"
             VerticalScrollBarVisibility="Auto"
             Padding="0,0,10,0">
-            <StackPanel Spacing="14">
+            <StackPanel Spacing="12">
                 <TextBlock x:Uid="AppearancePageTitle" Text="Appearance" Style="{StaticResource PageTitleStyle}" />
 
-                <!-- Expandable Unified 6-Theme Gallery Picker (Zero Duplicates, Click-to-Select) -->
-                <Border
-                    CornerRadius="10"
-                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                    BorderThickness="1">
-                    <StackPanel>
-                        <Button
-                            x:Name="ThemePickerToggleBtn"
-                            HorizontalAlignment="Stretch"
-                            HorizontalContentAlignment="Stretch"
-                            Background="Transparent"
-                            BorderThickness="0"
-                            CornerRadius="10"
-                            Padding="14,12"
-                            Click="ThemePickerToggleBtn_Click">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
+                <!-- 1. Material Cards Row (5 primary Material-First choices on identical neutral backdrop) -->
+                <Border Style="{StaticResource SettingsCardBorderStyle}" Padding="14,12">
+                    <StackPanel Spacing="10">
+                        <TextBlock x:Uid="AppearanceMaterialSectionTitle" Text="Material" FontWeight="SemiBold" />
 
-                                <!-- Miniature Graphic of Currently Active Theme -->
-                                <Grid
-                                    Grid.Column="0"
-                                    Width="56"
-                                    Height="36"
-                                    CornerRadius="6"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1">
-                                    <Grid.Background>
-                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                            <GradientStop Color="#141E30" Offset="0.0" />
-                                            <GradientStop Color="#22344D" Offset="0.65" />
-                                            <GradientStop Color="#2B3D54" Offset="1.0" />
-                                        </LinearGradientBrush>
-                                    </Grid.Background>
-                                    <StackPanel
-                                        x:Name="HeaderThumbIslands"
-                                        Orientation="Horizontal"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Bottom"
-                                        Margin="0,0,0,4"
-                                        Spacing="2">
-                                        <Border Width="8" Height="7" CornerRadius="2" Background="#66DCE9FA" BorderBrush="#99FFFFFF" BorderThickness="0.5" />
-                                        <Border Width="22" Height="7" CornerRadius="2" Background="#66DCE9FA" BorderBrush="#99FFFFFF" BorderThickness="0.5" />
-                                        <Border Width="12" Height="7" CornerRadius="2" Background="#66DCE9FA" BorderBrush="#99FFFFFF" BorderThickness="0.5" />
-                                    </StackPanel>
-                                    <Border
-                                        x:Name="HeaderThumbPill"
-                                        Visibility="Collapsed"
-                                        Width="40"
-                                        Height="8"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Bottom"
-                                        Margin="0,0,0,4"
-                                        CornerRadius="4"
-                                        Background="#AA252D38"
-                                        BorderBrush="#77FFFFFF"
-                                        BorderThickness="0.5" />
-                                    <StackPanel
-                                        x:Name="HeaderThumbCircles"
-                                        Visibility="Collapsed"
-                                        Orientation="Horizontal"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Bottom"
-                                        Margin="0,0,0,4"
-                                        Spacing="2">
-                                        <Border Width="7" Height="7" CornerRadius="3.5" Background="#88DCE9FA" BorderBrush="#AAFFFFFF" BorderThickness="0.5" />
-                                        <Border Width="7" Height="7" CornerRadius="3.5" Background="#88DCE9FA" BorderBrush="#AAFFFFFF" BorderThickness="0.5" />
-                                        <Border Width="7" Height="7" CornerRadius="3.5" Background="#88DCE9FA" BorderBrush="#AAFFFFFF" BorderThickness="0.5" />
-                                        <Border Width="14" Height="7" CornerRadius="3.5" Background="#88DCE9FA" BorderBrush="#AAFFFFFF" BorderThickness="0.5" />
-                                    </StackPanel>
-                                    <Border
-                                        x:Name="HeaderThumbDocked"
-                                        Visibility="Collapsed"
-                                        Height="7"
-                                        VerticalAlignment="Bottom"
-                                        Background="#44FFFFFF"
-                                        BorderBrush="#55FFFFFF"
-                                        BorderThickness="0,0.5,0,0" />
-                                </Grid>
+                        <Grid x:Name="MaterialCardsGrid" ColumnSpacing="8" RowSpacing="0" SizeChanged="MaterialCardsGrid_SizeChanged">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition x:Name="MatGridCol2" Width="*" />
+                                <ColumnDefinition x:Name="MatGridCol3" Width="*" />
+                                <ColumnDefinition x:Name="MatGridCol4" Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition x:Name="MatGridRow0" Height="*" />
+                                <RowDefinition x:Name="MatGridRow1" Height="0" />
+                                <RowDefinition x:Name="MatGridRow2" Height="0" />
+                            </Grid.RowDefinitions>
 
-                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                                    <TextBlock x:Name="ActiveThemeRowTitle" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="ActiveThemeRowTagline" Style="{StaticResource CaptionMutedStyle}" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-
-                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                    <TextBlock
-                                        x:Uid="AppearanceChangeThemeLabel"
-                                        Text="Change theme"
-                                        FontSize="12"
-                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                        VerticalAlignment="Center" />
-                                    <FontIcon
-                                        x:Name="ThemeGalleryChevronIcon"
-                                        Glyph="&#xE70D;"
-                                        FontSize="12"
-                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                        VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Grid>
-                        </Button>
-
-                        <StackPanel x:Name="ThemeGalleryPanel" Visibility="Collapsed" Spacing="10" Padding="14,0,14,14">
-                            <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
-                            <ItemsRepeater ItemsSource="{x:Bind PresetCards}">
-                                <ItemsRepeater.Layout>
-                                    <UniformGridLayout
-                                        x:Name="PresetGridLayout"
-                                        MinItemWidth="196"
-                                        MinColumnSpacing="10"
-                                        MinRowSpacing="10"
-                                        ItemsStretch="Fill" />
-                                </ItemsRepeater.Layout>
-                                <ItemsRepeater.ItemTemplate>
-                                    <DataTemplate x:DataType="pages:PresetCardViewModel">
-                                        <Button
-                                            Tag="{x:Bind Index}"
-                                            Padding="0"
-                                            HorizontalAlignment="Stretch"
-                                            HorizontalContentAlignment="Stretch"
+                            <!-- Card 0: Liquid Glass -->
+                            <Button
+                                x:Name="MatCardLiquidBtn"
+                                Grid.Row="0"
+                                Grid.Column="0"
+                                Tag="0"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                VerticalContentAlignment="Top"
+                                Padding="6,7"
+                                CornerRadius="8"
+                                BorderThickness="1"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                Click="MaterialCard_Click">
+                                <Grid RowSpacing="6">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="48" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid Grid.Row="0" CornerRadius="6" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                            <Border.Background>
+                                                <ImageBrush x:Name="MatThumbLiquidBrush" Stretch="UniformToFill" />
+                                            </Border.Background>
+                                        </Border>
+                                        <Border
+                                            x:Name="MatCheckLiquid"
+                                            Visibility="Collapsed"
+                                            Width="16"
+                                            Height="16"
                                             CornerRadius="8"
-                                            Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
-                                            BorderBrush="{x:Bind CardBorderBrush, Mode=OneWay}"
-                                            BorderThickness="{x:Bind CardBorderThickness, Mode=OneWay}"
-                                            ToolTipService.ToolTip="{x:Bind Subtitle}"
-                                            Click="PresetCardButton_Click">
-                                            <Grid>
-                                                <Grid.RowDefinitions>
-                                                    <RowDefinition Height="66" />
-                                                    <RowDefinition Height="Auto" />
-                                                </Grid.RowDefinitions>
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Top"
+                                            Margin="3"
+                                            Background="{ThemeResource AccentFillColorDefaultBrush}">
+                                            <FontIcon Glyph="&#xE73E;" FontSize="9" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                    <TextBlock
+                                        x:Name="MatCardLiquidText"
+                                        x:Uid="MatCardLiquidLabel"
+                                        Grid.Row="1"
+                                        Text="Liquid Glass"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        HorizontalAlignment="Stretch"
+                                        TextAlignment="Center"
+                                        TextWrapping="WrapWholeWords"
+                                        TextTrimming="None"
+                                        MaxLines="2"
+                                        LineHeight="15"
+                                        MinHeight="30"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </Button>
 
-                                                <Grid Grid.Row="0" CornerRadius="7,7,0,0">
-                                                    <Grid.Background>
-                                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                                            <GradientStop Color="#121A2A" Offset="0.0" />
-                                                            <GradientStop Color="#1D2B42" Offset="0.65" />
-                                                            <GradientStop Color="#2B3D57" Offset="1.0" />
-                                                        </LinearGradientBrush>
-                                                    </Grid.Background>
+                            <!-- Card 1: Mica -->
+                            <Button
+                                x:Name="MatCardMicaBtn"
+                                Grid.Row="0"
+                                Grid.Column="1"
+                                Tag="8"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                VerticalContentAlignment="Top"
+                                Padding="6,7"
+                                CornerRadius="8"
+                                BorderThickness="1"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                Click="MaterialCard_Click">
+                                <Grid RowSpacing="6">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="48" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid Grid.Row="0" CornerRadius="6" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                            <Border.Background>
+                                                <ImageBrush x:Name="MatThumbMicaBrush" Stretch="UniformToFill" />
+                                            </Border.Background>
+                                        </Border>
+                                        <Border
+                                            x:Name="MatCheckMica"
+                                            Visibility="Collapsed"
+                                            Width="16"
+                                            Height="16"
+                                            CornerRadius="8"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Top"
+                                            Margin="3"
+                                            Background="{ThemeResource AccentFillColorDefaultBrush}">
+                                            <FontIcon Glyph="&#xE73E;" FontSize="9" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                    <TextBlock
+                                        x:Name="MatCardMicaText"
+                                        x:Uid="MatCardMicaLabel"
+                                        Grid.Row="1"
+                                        Text="Mica"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        HorizontalAlignment="Stretch"
+                                        TextAlignment="Center"
+                                        TextWrapping="WrapWholeWords"
+                                        TextTrimming="None"
+                                        MaxLines="2"
+                                        LineHeight="15"
+                                        MinHeight="30"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </Button>
 
-                                                    <!-- Miniature silhouette variants per Preset -->
-                                                    <StackPanel
-                                                        Visibility="{x:Bind IsIslandsVis}"
-                                                        Orientation="Horizontal"
-                                                        HorizontalAlignment="Center"
-                                                        VerticalAlignment="Bottom"
-                                                        Margin="0,0,0,8"
-                                                        Spacing="4">
-                                                        <Border Width="18" Height="15" CornerRadius="{x:Bind MiniCornerRadius}" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1" />
-                                                        <Border Width="62" Height="15" CornerRadius="{x:Bind MiniCornerRadius}" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1">
-                                                            <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                                <Border Width="6" Height="6" CornerRadius="1.5" Background="#5CA8FF" />
-                                                                <Border Width="6" Height="6" CornerRadius="1.5" Background="#7DD3FC" />
-                                                                <Border Width="6" Height="6" CornerRadius="1.5" Background="#A78BFA" />
-                                                                <Border Width="6" Height="6" CornerRadius="1.5" Background="#34D399" />
-                                                            </StackPanel>
-                                                        </Border>
-                                                        <Border Width="30" Height="15" CornerRadius="{x:Bind MiniCornerRadius}" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1" />
-                                                    </StackPanel>
+                            <!-- Card 2: Mica Alt -->
+                            <Button
+                                x:Name="MatCardMicaAltBtn"
+                                Grid.Row="0"
+                                Grid.Column="2"
+                                Tag="9"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                VerticalContentAlignment="Top"
+                                Padding="6,7"
+                                CornerRadius="8"
+                                BorderThickness="1"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                Click="MaterialCard_Click">
+                                <Grid RowSpacing="6">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="48" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid Grid.Row="0" CornerRadius="6" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                            <Border.Background>
+                                                <ImageBrush x:Name="MatThumbMicaAltBrush" Stretch="UniformToFill" />
+                                            </Border.Background>
+                                        </Border>
+                                        <Border
+                                            x:Name="MatCheckMicaAlt"
+                                            Visibility="Collapsed"
+                                            Width="16"
+                                            Height="16"
+                                            CornerRadius="8"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Top"
+                                            Margin="3"
+                                            Background="{ThemeResource AccentFillColorDefaultBrush}">
+                                            <FontIcon Glyph="&#xE73E;" FontSize="9" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                    <TextBlock
+                                        x:Name="MatCardMicaAltText"
+                                        x:Uid="MatCardMicaAltLabel"
+                                        Grid.Row="1"
+                                        Text="Mica Alt"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        HorizontalAlignment="Stretch"
+                                        TextAlignment="Center"
+                                        TextWrapping="WrapWholeWords"
+                                        TextTrimming="None"
+                                        MaxLines="2"
+                                        LineHeight="15"
+                                        MinHeight="30"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </Button>
 
-                                                    <Border
-                                                        Visibility="{x:Bind IsPillVis}"
-                                                        Width="{x:Bind MiniPillWidth}"
-                                                        Height="16"
-                                                        HorizontalAlignment="Center"
-                                                        VerticalAlignment="Bottom"
-                                                        Margin="0,0,0,8"
-                                                        CornerRadius="{x:Bind MiniCornerRadius}"
-                                                        Background="{x:Bind MiniSurfaceBrush}"
-                                                        BorderBrush="{x:Bind MiniRimBrush}"
-                                                        BorderThickness="1">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                            <Border Width="6" Height="6" CornerRadius="1.5" Background="#E6EEF8" />
-                                                            <Border Width="6" Height="6" CornerRadius="1.5" Background="#5CA8FF" />
-                                                            <Border Width="6" Height="6" CornerRadius="1.5" Background="#34D399" />
-                                                            <Border Width="6" Height="6" CornerRadius="1.5" Background="#FBBF24" />
-                                                        </StackPanel>
-                                                    </Border>
+                            <!-- Card 3: WinUI 3 Acrylic -->
+                            <Button
+                                x:Name="MatCardAcrylicBtn"
+                                Grid.Row="0"
+                                Grid.Column="3"
+                                Tag="6"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                VerticalContentAlignment="Top"
+                                Padding="6,7"
+                                CornerRadius="8"
+                                BorderThickness="1"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                Click="MaterialCard_Click">
+                                <Grid RowSpacing="6">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="48" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid Grid.Row="0" CornerRadius="6" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                            <Border.Background>
+                                                <ImageBrush x:Name="MatThumbAcrylicBrush" Stretch="UniformToFill" />
+                                            </Border.Background>
+                                        </Border>
+                                        <Border
+                                            x:Name="MatCheckAcrylic"
+                                            Visibility="Collapsed"
+                                            Width="16"
+                                            Height="16"
+                                            CornerRadius="8"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Top"
+                                            Margin="3"
+                                            Background="{ThemeResource AccentFillColorDefaultBrush}">
+                                            <FontIcon Glyph="&#xE73E;" FontSize="9" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                    <TextBlock
+                                        x:Name="MatCardAcrylicText"
+                                        x:Uid="MatCardAcrylicLabel"
+                                        Grid.Row="1"
+                                        Text="WinUI 3 Acrylic"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        HorizontalAlignment="Stretch"
+                                        TextAlignment="Center"
+                                        TextWrapping="WrapWholeWords"
+                                        TextTrimming="None"
+                                        MaxLines="2"
+                                        LineHeight="15"
+                                        MinHeight="30"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </Button>
 
-                                                    <StackPanel
-                                                        Visibility="{x:Bind IsCirclesVis}"
-                                                        Orientation="Horizontal"
-                                                        HorizontalAlignment="Center"
-                                                        VerticalAlignment="Bottom"
-                                                        Margin="0,0,0,8"
-                                                        Spacing="4">
-                                                        <Border Width="15" Height="15" CornerRadius="7.5" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1" />
-                                                        <Border Width="15" Height="15" CornerRadius="7.5" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1">
-                                                            <Border Width="7" Height="7" CornerRadius="3.5" Background="#5CA8FF" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                        </Border>
-                                                        <Border Width="15" Height="15" CornerRadius="7.5" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1">
-                                                            <Border Width="7" Height="7" CornerRadius="3.5" Background="#A78BFA" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                        </Border>
-                                                        <Border Width="15" Height="15" CornerRadius="7.5" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1">
-                                                            <Border Width="7" Height="7" CornerRadius="3.5" Background="#34D399" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                        </Border>
-                                                        <Border Width="34" Height="15" CornerRadius="7.5" Background="{x:Bind MiniSurfaceBrush}" BorderBrush="{x:Bind MiniRimBrush}" BorderThickness="1" />
-                                                    </StackPanel>
-
-                                                    <Border
-                                                        Visibility="{x:Bind IsDockedVis}"
-                                                        Height="15"
-                                                        VerticalAlignment="Bottom"
-                                                        Background="#24000000"
-                                                        BorderBrush="#55FFFFFF"
-                                                        BorderThickness="0,1,0,0">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                            <Border Width="6" Height="6" CornerRadius="1" Background="#5CA8FF" />
-                                                            <Border Width="6" Height="6" CornerRadius="1" Background="#F4F7FB" />
-                                                            <Border Width="6" Height="6" CornerRadius="1" Background="#FBBF24" />
-                                                        </StackPanel>
-                                                    </Border>
-
-                                                    <Border
-                                                        HorizontalAlignment="Right"
-                                                        VerticalAlignment="Top"
-                                                        Margin="6"
-                                                        Width="18"
-                                                        Height="18"
-                                                        CornerRadius="9"
-                                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                                        Visibility="{x:Bind ActiveBadgeVisibility, Mode=OneWay}">
-                                                        <FontIcon
-                                                            Glyph="&#xE73E;"
-                                                            FontSize="10"
-                                                            Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
-                                                            HorizontalAlignment="Center"
-                                                            VerticalAlignment="Center" />
-                                                    </Border>
-                                                </Grid>
-
-                                                <TextBlock
-                                                    Grid.Row="1"
-                                                    Padding="10,8"
-                                                    Text="{x:Bind Name}"
-                                                    FontSize="13"
-                                                    FontWeight="SemiBold"
-                                                    TextTrimming="CharacterEllipsis" />
-                                            </Grid>
-                                        </Button>
-                                    </DataTemplate>
-                                </ItemsRepeater.ItemTemplate>
-                            </ItemsRepeater>
-                        </StackPanel>
+                            <!-- Card 4: WinUI 3 Blur -->
+                            <Button
+                                x:Name="MatCardBlurBtn"
+                                Grid.Row="0"
+                                Grid.Column="4"
+                                Tag="7"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                VerticalContentAlignment="Top"
+                                Padding="6,7"
+                                CornerRadius="8"
+                                BorderThickness="1"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                Click="MaterialCard_Click">
+                                <Grid RowSpacing="6">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="48" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid Grid.Row="0" CornerRadius="6" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                                        <Border CornerRadius="6" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                            <Border.Background>
+                                                <ImageBrush x:Name="MatThumbBlurBrush" Stretch="UniformToFill" />
+                                            </Border.Background>
+                                        </Border>
+                                        <Border
+                                            x:Name="MatCheckBlur"
+                                            Visibility="Collapsed"
+                                            Width="16"
+                                            Height="16"
+                                            CornerRadius="8"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Top"
+                                            Margin="3"
+                                            Background="{ThemeResource AccentFillColorDefaultBrush}">
+                                            <FontIcon Glyph="&#xE73E;" FontSize="9" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                    <TextBlock
+                                        x:Name="MatCardBlurText"
+                                        x:Uid="MatCardBlurLabel"
+                                        Grid.Row="1"
+                                        Text="WinUI 3 Blur"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        HorizontalAlignment="Stretch"
+                                        TextAlignment="Center"
+                                        TextWrapping="WrapWholeWords"
+                                        TextTrimming="None"
+                                        MaxLines="2"
+                                        LineHeight="15"
+                                        MinHeight="30"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </Button>
+                        </Grid>
                     </StackPanel>
                 </Border>
 
-                <!-- Universal Compact Dock Card (Single Instance) -->
-                <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <!-- 2. Wallpaper-Adaptive Color Card -->
+                <Border x:Name="AdaptiveColorCard" Style="{StaticResource SettingsCardBorderStyle}" Padding="14,12">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Spacing="5" VerticalAlignment="Center">
+                            <StackPanel Spacing="1">
+                                <TextBlock x:Uid="AppearanceAdaptiveTitle" Text="Wallpaper-Adaptive Color" FontWeight="SemiBold" />
+                                <TextBlock x:Uid="AppearanceAdaptiveDesc" Text="Adapts tint to desktop wallpaper" Style="{StaticResource CaptionMutedStyle}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                                <Ellipse
+                                    x:Name="AdaptiveSwatchDot"
+                                    Width="11"
+                                    Height="11"
+                                    Fill="#FF4A6B82"
+                                    Stroke="#44FFFFFF"
+                                    StrokeThickness="1"
+                                    VerticalAlignment="Center" />
+                                <TextBlock
+                                    x:Name="AdaptiveSourceText"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <ToggleSwitch
+                            x:Name="AdaptiveColorSwitch"
+                            Grid.Column="1"
+                            OnContent=""
+                            OffContent=""
+                            MinWidth="44"
+                            Margin="0,0,-8,0"
+                            VerticalAlignment="Center"
+                            Toggled="AdaptiveColorSwitch_Toggled" />
+                    </Grid>
+                </Border>
+
+                <!-- 3. Taskbar Shape Card (Orthogonal geometry silhouettes) -->
+                <Border Style="{StaticResource SettingsCardBorderStyle}" Padding="14,12">
+                    <StackPanel Spacing="10">
+                        <TextBlock x:Uid="AppearanceShapeLabel" Text="Taskbar Shape" FontWeight="SemiBold" />
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Button x:Name="ShapeIslandsBtn" Grid.Column="0" Tag="2" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
+                                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="2" HorizontalAlignment="Center">
+                                        <Border Width="11" Height="14" CornerRadius="4" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                        <Border Width="22" Height="14" CornerRadius="4" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                        <Border Width="14" Height="14" CornerRadius="4" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    </StackPanel>
+                                    <TextBlock x:Uid="AppearanceShapeIslands" Text="Islands" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="ShapePillBtn" Grid.Column="1" Tag="1" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
+                                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                    <Border Width="48" Height="14" CornerRadius="7" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <TextBlock x:Uid="AppearanceShapePill" Text="Capsule" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="ShapeCirclesBtn" Grid.Column="2" Tag="3" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
+                                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="2" HorizontalAlignment="Center">
+                                        <Border Width="11" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                        <Border Width="11" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                        <Border Width="11" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                        <Border Width="16" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    </StackPanel>
+                                    <TextBlock x:Uid="AppearanceShapeCircles" Text="Circles" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="ShapeDockedBtn" Grid.Column="3" Tag="0" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
+                                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                    <Border Width="52" Height="14" CornerRadius="2" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
+                                    <TextBlock x:Uid="AppearanceShapeDocked" Text="Full Width" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- 4. Compact Dock Segmented Control -->
+                <Border Style="{StaticResource SettingsCardBorderStyle}" Padding="14,12">
                     <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
@@ -311,57 +461,12 @@
                     </Grid>
                 </Border>
 
-                <!-- Shape, Size & Spacing Card (Zero Duplicates) -->
-                <Border Style="{StaticResource SettingsCardBorderStyle}">
-                    <StackPanel Spacing="14">
-                        <TextBlock x:Uid="AppearanceShapeLabel" Text="Shape" FontWeight="SemiBold" />
-
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-
-                            <Button x:Name="ShapeDockedBtn" Grid.Column="0" Tag="0" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
-                                <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                    <Border Width="54" Height="14" CornerRadius="2" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                    <TextBlock x:Uid="AppearanceShapeDocked" Text="Classic bar" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-                            </Button>
-
-                            <Button x:Name="ShapePillBtn" Grid.Column="1" Tag="1" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
-                                <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                    <Border Width="48" Height="14" CornerRadius="7" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                    <TextBlock x:Uid="AppearanceShapePill" Text="Floating pill" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-                            </Button>
-
-                            <Button x:Name="ShapeIslandsBtn" Grid.Column="2" Tag="2" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
-                                <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="2" HorizontalAlignment="Center">
-                                        <Border Width="11" Height="14" CornerRadius="4" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                        <Border Width="22" Height="14" CornerRadius="4" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                        <Border Width="14" Height="14" CornerRadius="4" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                    </StackPanel>
-                                    <TextBlock x:Uid="AppearanceShapeIslands" Text="Islands" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-                            </Button>
-
-                            <Button x:Name="ShapeCirclesBtn" Grid.Column="3" Tag="3" HorizontalAlignment="Stretch" Padding="6,9" CornerRadius="8" BorderThickness="1" Click="ShapeButton_Click">
-                                <StackPanel Spacing="6" HorizontalAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="2" HorizontalAlignment="Center">
-                                        <Border Width="11" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                        <Border Width="11" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                        <Border Width="11" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                        <Border Width="18" Height="11" CornerRadius="5.5" Background="#4D94A3B8" BorderBrush="{ThemeResource TextFillColorSecondaryBrush}" BorderThickness="1" />
-                                    </StackPanel>
-                                    <TextBlock x:Uid="AppearanceShapeCircles" Text="Circles" HorizontalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-                            </Button>
-                        </Grid>
-
+                <!-- 5. Collapsed Expander 1: Size & Spacing -->
+                <Expander x:Name="SizeSpacingExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
+                    <Expander.Header>
+                        <TextBlock x:Uid="AppearanceSizeSpacingHeader" Text="Size &amp; Spacing" FontWeight="SemiBold" />
+                    </Expander.Header>
+                    <StackPanel Spacing="14" Padding="0,6,0,0">
                         <Grid ColumnSpacing="14">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
@@ -414,392 +519,7 @@
                                 <Slider x:Name="IslandGapSlider" Minimum="0" Maximum="32" StepFrequency="1" ValueChanged="IslandGapSlider_ValueChanged" />
                             </StackPanel>
                         </Grid>
-                    </StackPanel>
-                </Border>
 
-                <!-- Material, Tint Picker Flyout & Core Optics Card -->
-                <Border Style="{StaticResource SettingsCardBorderStyle}">
-                    <StackPanel Spacing="14">
-                        <Grid ColumnSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-
-                            <!-- Single Material Selector preserving exact regex signature for SettingsProductTests -->
-                            <ComboBox x:Name="MaterialKindCombo" Grid.Column="0" HorizontalAlignment="Stretch" SelectionChanged="MaterialKindCombo_SelectionChanged">
-                                <ComboBoxItem Tag="0">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" Background="#14FFFFFF" BorderBrush="#66FFFFFF" BorderThickness="1" />
-                                        <TextBlock x:Uid="MatItemClearText" Text="Clear" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                                <ComboBoxItem Tag="1">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" Background="#E61E242E" BorderBrush="#44FFFFFF" BorderThickness="1" />
-                                        <TextBlock x:Uid="MatItemSolidText" Text="Solid" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                                <ComboBoxItem Tag="2">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" Background="#992A3342" BorderBrush="#66FFFFFF" BorderThickness="1" />
-                                        <TextBlock x:Uid="MatItemAcrylicText" Text="Acrylic" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                                <ComboBoxItem Tag="3">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" Background="#663B4C66" BorderBrush="#66FFFFFF" BorderThickness="1" />
-                                        <TextBlock x:Uid="MatItemWindowsBlurText" Text="Windows Blur" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                                <ComboBoxItem Tag="4">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" Background="#B82B313D" BorderBrush="#55FFFFFF" BorderThickness="1" />
-                                        <TextBlock x:Uid="MatItemMicaText" Text="Mica" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                                <ComboBoxItem Tag="5">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" Background="#CC1D212B" BorderBrush="#55FFFFFF" BorderThickness="1" />
-                                        <TextBlock x:Uid="MatItemMicaAltText" Text="Mica Alt" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                                <ComboBoxItem Tag="6">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Width="20" Height="14" CornerRadius="4" BorderBrush="#99B8E0FF" BorderThickness="1">
-                                            <Border.Background>
-                                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                                    <GradientStop Color="#66D8E9FA" Offset="0" />
-                                                    <GradientStop Color="#445CA8FF" Offset="1" />
-                                                </LinearGradientBrush>
-                                            </Border.Background>
-                                        </Border>
-                                        <TextBlock x:Uid="MatItemLiquidGlassText" Text="Liquid Glass" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </ComboBoxItem>
-                            </ComboBox>
-
-                            <Button
-                                x:Name="ResetMaterialDefaultsBtn"
-                                Grid.Column="1"
-                                Width="34"
-                                Height="34"
-                                Padding="0"
-                                CornerRadius="6"
-                                Click="ResetMaterialDefaults_Click">
-                                <FontIcon Glyph="&#xE72C;" FontSize="14" />
-                            </Button>
-                        </Grid>
-
-                        <!-- Color Swatches + WinUI ColorPicker Flyout -->
-                        <Grid ColumnSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock x:Uid="AppearanceTintLabel" Grid.Column="0" Text="Color tint" FontWeight="SemiBold" VerticalAlignment="Center" />
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <Border x:Name="Swatch0Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
-                                    <Button Tag="0.94,0.96,1.00" Width="26" Height="26" Padding="0" CornerRadius="13" Background="#FFF0F5FF" Click="SwatchButton_Click" />
-                                </Border>
-                                <Border x:Name="Swatch1Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
-                                    <Button Tag="0.72,0.88,1.00" Width="26" Height="26" Padding="0" CornerRadius="13" Background="#FFB8E0FF" Click="SwatchButton_Click" />
-                                </Border>
-                                <Border x:Name="Swatch2Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
-                                    <Button Tag="0.29,0.62,0.95" Width="26" Height="26" Padding="0" CornerRadius="13" Background="#FF4A9EF2" Click="SwatchButton_Click" />
-                                </Border>
-                                <Border x:Name="Swatch3Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
-                                    <Button Tag="0.95,0.72,0.42" Width="26" Height="26" Padding="0" CornerRadius="13" Background="#FFF2B86B" Click="SwatchButton_Click" />
-                                </Border>
-                                <Border x:Name="Swatch4Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
-                                    <Button Tag="0.12,0.14,0.18" Width="26" Height="26" Padding="0" CornerRadius="13" Background="#FF1F242E" Click="SwatchButton_Click" />
-                                </Border>
-                                <Border x:Name="Swatch5Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
-                                    <Button Tag="0.32,0.80,0.66" Width="26" Height="26" Padding="0" CornerRadius="13" Background="#FF52CCA8" Click="SwatchButton_Click" />
-                                </Border>
-                            </StackPanel>
-
-                            <Button
-                                x:Name="CustomColorBtn"
-                                Grid.Column="2"
-                                Padding="10,5"
-                                CornerRadius="14"
-                                VerticalAlignment="Center">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <Ellipse x:Name="CustomColorDot" Width="12" Height="12" Fill="#FFD8E9FA" Stroke="#55FFFFFF" StrokeThickness="1" />
-                                    <TextBlock x:Uid="AppearanceCustomColorText" Text="Custom..." FontSize="12" />
-                                </StackPanel>
-                                <Button.Flyout>
-                                    <Flyout Opening="CustomColorFlyout_Opening">
-                                        <StackPanel Spacing="10">
-                                            <ColorPicker
-                                                x:Name="TintColorPicker"
-                                                IsAlphaEnabled="False"
-                                                IsColorSpectrumVisible="True"
-                                                IsColorSliderVisible="True"
-                                                IsColorChannelTextInputVisible="True"
-                                                IsHexInputVisible="True"
-                                                IsMoreButtonVisible="True"
-                                                ColorChanged="TintColorPicker_ColorChanged" />
-                                        </StackPanel>
-                                    </Flyout>
-                                </Button.Flyout>
-                            </Button>
-                        </Grid>
-
-                        <StackPanel Spacing="8">
-                            <StackPanel>
-                                <Grid>
-                                    <TextBlock x:Uid="AppearanceSliderOpacity" Text="Tint strength" />
-                                    <TextBlock x:Name="QuickOpacityValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="QuickOpacitySlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="QuickOpacitySlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid>
-                                    <TextBlock x:Uid="AppearanceSliderBlur" Text="Background blur" />
-                                    <TextBlock x:Name="QuickBlurValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="QuickBlurSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="QuickBlurSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid>
-                                    <TextBlock x:Uid="AppearanceSliderHighlight" Text="Glass highlight" />
-                                    <TextBlock x:Name="QuickSpecularValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="QuickSpecularSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="QuickSpecularSlider_ValueChanged" />
-                            </StackPanel>
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-
-                <!-- Expander 1: Advanced Optics + Interactive 2D Light Direction Pad -->
-                <Expander x:Name="AdvancedOpticsExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
-                    <Expander.Header>
-                        <TextBlock x:Uid="AppearanceAdvGlassHeader" Text="Advanced optics" FontWeight="SemiBold" />
-                    </Expander.Header>
-                    <StackPanel Spacing="14" Padding="0,6,0,0">
-                        <Border
-                            x:Name="T2OnlyOpticsNotice"
-                            Visibility="Collapsed"
-                            Style="{StaticResource SubtleCardBorderStyle}">
-                            <TextBlock x:Uid="AppearanceT2OnlyHint" Style="{StaticResource CaptionMutedStyle}" />
-                        </Border>
-
-                        <TextBlock x:Uid="AppearanceOpticsGroupRefraction" Text="Refraction" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <StackPanel Spacing="6">
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
-                                        <TextBlock x:Uid="MaterialRefractionLabel" Text="Refraction" TextTrimming="CharacterEllipsis" />
-                                        <Border x:Name="RefractionT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
-                                            <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                        </Border>
-                                    </StackPanel>
-                                    <TextBlock x:Name="RefractionValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="RefractionSlider" Minimum="0" Maximum="40" StepFrequency="0.5" ValueChanged="RefractionSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
-                                        <TextBlock x:Uid="MaterialEdgeWidthLabel" Text="Refraction Edge Width" TextTrimming="CharacterEllipsis" />
-                                        <Border x:Name="EdgeWidthT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
-                                            <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                        </Border>
-                                    </StackPanel>
-                                    <TextBlock x:Name="EdgeWidthValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="EdgeWidthSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="EdgeWidthSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
-                                        <TextBlock x:Uid="MaterialDispersionLabel" Text="Dispersion" TextTrimming="CharacterEllipsis" />
-                                        <Border x:Name="DispersionT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
-                                            <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                        </Border>
-                                    </StackPanel>
-                                    <TextBlock x:Name="DispersionValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="DispersionSlider" Minimum="0" Maximum="8" StepFrequency="0.1" ValueChanged="DispersionSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
-                                        <TextBlock x:Uid="MaterialSmoothKLabel" Text="Liquid Blend (smooth-min)" TextTrimming="CharacterEllipsis" />
-                                        <Border x:Name="SmoothKT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
-                                            <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                        </Border>
-                                    </StackPanel>
-                                    <TextBlock x:Name="SmoothKValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="SmoothKSlider" Minimum="0" Maximum="20" StepFrequency="0.5" ValueChanged="SmoothKSlider_ValueChanged" />
-                            </StackPanel>
-                        </StackPanel>
-
-                        <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
-                        <TextBlock x:Uid="AppearanceOpticsGroupSurface" Text="Surface" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <StackPanel Spacing="6">
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Uid="MaterialSaturationLabel" Grid.Column="0" Text="Saturation" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="SaturationValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="SaturationSlider" Minimum="0.5" Maximum="2.0" StepFrequency="0.05" Value="1.0" ValueChanged="SaturationSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Uid="MaterialRimDarkeningLabel" Grid.Column="0" Text="Rim Darkening" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="RimDarkeningValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="RimDarkeningSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RimDarkeningSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Uid="MaterialSpecularSharpnessLabel" Grid.Column="0" Text="Specular Sharpness" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="SpecularSharpnessValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="SpecularSharpnessSlider" Minimum="1" Maximum="64" StepFrequency="1" Value="12" ValueChanged="SpecularSharpnessSlider_ValueChanged" />
-                            </StackPanel>
-
-                            <StackPanel>
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Uid="MaterialFresnelLabel" Grid.Column="0" Text="Fresnel Glow" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="FresnelValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
-                                <Slider x:Name="FresnelSlider" Minimum="0" Maximum="2" StepFrequency="0.05" ValueChanged="FresnelSlider_ValueChanged" />
-                            </StackPanel>
-                        </StackPanel>
-
-                        <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
-                        <TextBlock x:Uid="AppearanceLightDirectionTitle" Text="Light direction" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <Grid ColumnSpacing="16">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-
-                            <!-- 112x112 Interactive 2D Light Direction Pad -->
-                            <Border
-                                Grid.Column="0"
-                                Width="112"
-                                Height="112"
-                                CornerRadius="10"
-                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1">
-                                <Grid>
-                                    <Ellipse Width="94" Height="94" Stroke="{ThemeResource RoundlySubtleDividerBrush}" StrokeThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                                    <Ellipse Width="50" Height="50" Stroke="{ThemeResource RoundlySubtleDividerBrush}" StrokeThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                                    <Rectangle Height="1" HorizontalAlignment="Stretch" VerticalAlignment="Center" Fill="{ThemeResource RoundlySubtleDividerBrush}" IsHitTestVisible="False" />
-                                    <Rectangle Width="1" VerticalAlignment="Stretch" HorizontalAlignment="Center" Fill="{ThemeResource RoundlySubtleDividerBrush}" IsHitTestVisible="False" />
-                                    <Canvas
-                                        x:Name="LightDirectionPadCanvas"
-                                        Width="112"
-                                        Height="112"
-                                        Background="Transparent"
-                                        PointerPressed="LightDirectionPad_PointerPressed"
-                                        PointerMoved="LightDirectionPad_PointerMoved"
-                                        PointerReleased="LightDirectionPad_PointerReleased"
-                                        PointerCaptureLost="LightDirectionPad_PointerCaptureLost">
-                                        <Border
-                                            x:Name="LightDirectionHandle"
-                                            Width="14"
-                                            Height="14"
-                                            CornerRadius="7"
-                                            Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                            BorderBrush="#FFFFFFFF"
-                                            BorderThickness="2"
-                                            IsHitTestVisible="False" />
-                                    </Canvas>
-                                </Grid>
-                            </Border>
-
-                            <StackPanel Grid.Column="1" Spacing="10" VerticalAlignment="Center">
-                                <Grid ColumnSpacing="10">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="20" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="X" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
-                                    <NumberBox
-                                        x:Name="LightDirXBox"
-                                        Grid.Column="1"
-                                        Minimum="-1"
-                                        Maximum="1"
-                                        SmallChange="0.05"
-                                        SpinButtonPlacementMode="Compact"
-                                        Value="-0.52"
-                                        ValueChanged="LightDirBox_ValueChanged" />
-                                </Grid>
-                                <Grid ColumnSpacing="10">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="20" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="Y" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
-                                    <NumberBox
-                                        x:Name="LightDirYBox"
-                                        Grid.Column="1"
-                                        Minimum="-1"
-                                        Maximum="1"
-                                        SmallChange="0.05"
-                                        SpinButtonPlacementMode="Compact"
-                                        Value="-0.85"
-                                        ValueChanged="LightDirBox_ValueChanged" />
-                                </Grid>
-                            </StackPanel>
-                        </Grid>
-                    </StackPanel>
-                </Expander>
-
-                <!-- Expander 2: Advanced Geometry & Per-Element Overrides -->
-                <Expander x:Name="AdvancedGeometryExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
-                    <Expander.Header>
-                        <TextBlock x:Uid="AppearanceAdvLayoutHeader" Text="Advanced geometry" FontWeight="SemiBold" />
-                    </Expander.Header>
-                    <StackPanel Spacing="14" Padding="0,6,0,0">
                         <StackPanel Spacing="6">
                             <StackPanel>
                                 <Grid ColumnSpacing="8">
@@ -920,34 +640,375 @@
                     </StackPanel>
                 </Expander>
 
-                <!-- Expander 3: Render Engine (preserving exact ComboBox regex signature for SettingsProductTests) -->
-                <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
+                <!-- 6. Collapsed Expander 2: Advanced Optics (Technical Modes Clear/Solid, Manual ColorPicker, Per-Material Sliders & Technical PreferredTier) -->
+                <Expander x:Name="AdvancedOpticsExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
                     <Expander.Header>
-                        <TextBlock x:Uid="AppearanceRenderEngineHeader" Text="Render engine" FontWeight="SemiBold" />
+                        <TextBlock x:Uid="AppearanceAdvGlassHeader" Text="Advanced Optics" FontWeight="SemiBold" />
                     </Expander.Header>
-                    <StackPanel Spacing="12" Padding="0,6,0,0">
-                        <StackPanel Spacing="6">
-                            <TextBlock x:Uid="MaterialTierLabel" Text="Rendering Engine" FontWeight="SemiBold" />
-                            <ComboBox x:Name="RenderTierCombo" HorizontalAlignment="Stretch" SelectionChanged="RenderTierCombo_SelectionChanged">
-                                <ComboBoxItem x:Uid="TierItemAuto" Content="Auto (Recommended)" Tag="0" />
-                                <ComboBoxItem x:Uid="TierItemT0" Content="Minimal / Battery (T0)" Tag="1" />
-                                <ComboBoxItem x:Uid="TierItemT1" Content="Standard Composition (T1)" Tag="2" />
-                                <ComboBoxItem x:Uid="TierItemT2" Content="High Quality Shader (T2)" Tag="3" />
-                            </ComboBox>
-                        </StackPanel>
-                        <Border Style="{StaticResource SubtleCardBorderStyle}">
-                            <StackPanel Spacing="3">
-                                <TextBlock x:Uid="AppearanceActiveEngineLabel" Text="Live active render tier" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock x:Name="ActiveTierReadoutText" FontSize="15" FontWeight="SemiBold" />
-                                <TextBlock x:Name="ActiveTierReasonText" Style="{StaticResource CaptionMutedStyle}" />
+                    <StackPanel Spacing="14" Padding="0,6,0,0">
+                        <!-- Technical Finish Overrides (Clear & Solid) + Reset Defaults -->
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <TextBlock x:Uid="AppearanceTechModesLabel" Text="Extra modes" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                <Button x:Name="TechMaterialClearBtn" Tag="5" Padding="12,5" CornerRadius="14" Click="MaterialCard_Click">
+                                    <TextBlock x:Uid="MatItemClearText" Text="Clear" FontSize="12" />
+                                </Button>
+                                <Button x:Name="TechMaterialSolidBtn" Tag="10" Padding="12,5" CornerRadius="14" Click="MaterialCard_Click">
+                                    <TextBlock x:Uid="MatItemSolidText" Text="Solid" FontSize="12" />
+                                </Button>
                             </StackPanel>
-                        </Border>
+
+                            <Button
+                                x:Name="ResetMaterialDefaultsBtn"
+                                Grid.Column="1"
+                                Width="34"
+                                Height="34"
+                                Padding="0"
+                                CornerRadius="6"
+                                Click="ResetMaterialDefaults_Click">
+                                <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                            </Button>
+                        </Grid>
+
+                        <!-- Manual Color Override Section (hidden/overridden when Wallpaper-Adaptive Color is active; immediately restored when Adaptive turns off) -->
+                        <StackPanel x:Name="ManualColorSection" Spacing="10">
+                            <Border
+                                x:Name="ManualTintAdaptiveNotice"
+                                Visibility="Collapsed"
+                                Style="{StaticResource SubtleCardBorderStyle}">
+                                <TextBlock x:Uid="AppearanceManualTintAdaptiveHint" Text="Wallpaper-Adaptive Color is active. Turn it off above to use a manual tint." Style="{StaticResource CaptionMutedStyle}" />
+                            </Border>
+
+                            <Grid x:Name="ManualTintPickerRow" ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Uid="AppearanceTintLabel" Grid.Column="0" Text="Color tint" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border x:Name="Swatch0Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                        <Button Tag="0.94,0.96,1.00" Width="24" Height="24" Padding="0" CornerRadius="12" Background="#FFF0F5FF" Click="SwatchButton_Click" />
+                                    </Border>
+                                    <Border x:Name="Swatch1Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                        <Button Tag="0.72,0.88,1.00" Width="24" Height="24" Padding="0" CornerRadius="12" Background="#FFB8E0FF" Click="SwatchButton_Click" />
+                                    </Border>
+                                    <Border x:Name="Swatch2Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                        <Button Tag="0.29,0.62,0.95" Width="24" Height="24" Padding="0" CornerRadius="12" Background="#FF4A9EF2" Click="SwatchButton_Click" />
+                                    </Border>
+                                    <Border x:Name="Swatch3Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                        <Button Tag="0.95,0.72,0.42" Width="24" Height="24" Padding="0" CornerRadius="12" Background="#FFF2B86B" Click="SwatchButton_Click" />
+                                    </Border>
+                                    <Border x:Name="Swatch4Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                        <Button Tag="0.12,0.14,0.18" Width="24" Height="24" Padding="0" CornerRadius="12" Background="#FF1F242E" Click="SwatchButton_Click" />
+                                    </Border>
+                                    <Border x:Name="Swatch5Ring" CornerRadius="16" Padding="2" BorderThickness="2" BorderBrush="Transparent">
+                                        <Button Tag="0.32,0.80,0.66" Width="24" Height="24" Padding="0" CornerRadius="12" Background="#FF52CCA8" Click="SwatchButton_Click" />
+                                    </Border>
+                                </StackPanel>
+
+                                <Button
+                                    x:Name="CustomColorBtn"
+                                    Grid.Column="2"
+                                    Padding="10,5"
+                                    CornerRadius="14"
+                                    VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <Ellipse x:Name="CustomColorDot" Width="12" Height="12" Fill="#FFD8E9FA" Stroke="#55FFFFFF" StrokeThickness="1" />
+                                        <TextBlock x:Uid="AppearanceCustomColorText" Text="Custom..." FontSize="12" />
+                                    </StackPanel>
+                                    <Button.Flyout>
+                                        <Flyout Opening="CustomColorFlyout_Opening">
+                                            <StackPanel Spacing="10">
+                                                <ColorPicker
+                                                    x:Name="TintColorPicker"
+                                                    IsAlphaEnabled="False"
+                                                    IsColorSpectrumVisible="True"
+                                                    IsColorSliderVisible="True"
+                                                    IsColorChannelTextInputVisible="True"
+                                                    IsHexInputVisible="True"
+                                                    IsMoreButtonVisible="True"
+                                                    ColorChanged="TintColorPicker_ColorChanged" />
+                                            </StackPanel>
+                                        </Flyout>
+                                    </Button.Flyout>
+                                </Button>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Basic Strength / Blur Controls -->
+                        <StackPanel Spacing="8">
+                            <StackPanel>
+                                <Grid>
+                                    <TextBlock x:Uid="AppearanceSliderOpacity" Text="Tint strength" />
+                                    <TextBlock x:Name="QuickOpacityValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="QuickOpacitySlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="QuickOpacitySlider_ValueChanged" />
+                            </StackPanel>
+
+                            <StackPanel x:Name="AdvBlurRow">
+                                <Grid>
+                                    <TextBlock x:Uid="AppearanceSliderBlur" Text="Background blur" />
+                                    <TextBlock x:Name="QuickBlurValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="QuickBlurSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="QuickBlurSlider_ValueChanged" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Liquid Refraction Group (ONLY visible when Liquid Glass is active; hidden for Mica/Mica Alt/Acrylic/Blur/Clear/Solid) -->
+                        <StackPanel x:Name="AdvRefractionPanel" Spacing="10">
+                            <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
+
+                            <Border
+                                x:Name="T2OnlyOpticsNotice"
+                                Visibility="Collapsed"
+                                Style="{StaticResource SubtleCardBorderStyle}">
+                                <TextBlock x:Uid="AppearanceT2OnlyHint" Style="{StaticResource CaptionMutedStyle}" />
+                            </Border>
+
+                            <TextBlock x:Uid="AppearanceOpticsGroupRefraction" Text="Refraction" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel Spacing="6">
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                                            <TextBlock x:Uid="MaterialRefractionLabel" Text="Refraction" TextTrimming="CharacterEllipsis" />
+                                            <Border x:Name="RefractionT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
+                                                <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="RefractionValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="RefractionSlider" Minimum="0" Maximum="40" StepFrequency="0.5" ValueChanged="RefractionSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                                            <TextBlock x:Uid="MaterialEdgeWidthLabel" Text="Refraction Edge Width" TextTrimming="CharacterEllipsis" />
+                                            <Border x:Name="EdgeWidthT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
+                                                <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="EdgeWidthValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="EdgeWidthSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="EdgeWidthSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                                            <TextBlock x:Uid="MaterialDispersionLabel" Text="Dispersion" TextTrimming="CharacterEllipsis" />
+                                            <Border x:Name="DispersionT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
+                                                <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="DispersionValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="DispersionSlider" Minimum="0" Maximum="8" StepFrequency="0.1" ValueChanged="DispersionSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                                            <TextBlock x:Uid="MaterialSmoothKLabel" Text="Liquid Blend (smooth-min)" TextTrimming="CharacterEllipsis" />
+                                            <Border x:Name="SmoothKT2Badge" Padding="5,1" CornerRadius="5" Background="{ThemeResource RoundlyPillBackgroundBrush}" Visibility="Collapsed" VerticalAlignment="Center">
+                                                <TextBlock x:Uid="AppearanceT2Badge" Text="T2" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="SmoothKValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="SmoothKSlider" Minimum="0" Maximum="20" StepFrequency="0.5" ValueChanged="SmoothKSlider_ValueChanged" />
+                                </StackPanel>
+                            </StackPanel>
+
+                            <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
+                            <TextBlock x:Uid="AppearanceOpticsGroupSurface" Text="Surface" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel Spacing="6">
+                                <StackPanel>
+                                    <Grid>
+                                        <TextBlock x:Uid="AppearanceSliderHighlight" Text="Glass highlight" />
+                                        <TextBlock x:Name="QuickSpecularValueText" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="QuickSpecularSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="QuickSpecularSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Uid="MaterialSaturationLabel" Grid.Column="0" Text="Saturation" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="SaturationValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="SaturationSlider" Minimum="0.5" Maximum="2.0" StepFrequency="0.05" Value="1.0" ValueChanged="SaturationSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Uid="MaterialRimDarkeningLabel" Grid.Column="0" Text="Rim Darkening" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="RimDarkeningValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="RimDarkeningSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RimDarkeningSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Uid="MaterialSpecularSharpnessLabel" Grid.Column="0" Text="Specular Sharpness" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="SpecularSharpnessValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="SpecularSharpnessSlider" Minimum="1" Maximum="64" StepFrequency="1" Value="12" ValueChanged="SpecularSharpnessSlider_ValueChanged" />
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Uid="MaterialFresnelLabel" Grid.Column="0" Text="Fresnel Glow" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="FresnelValueText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="FresnelSlider" Minimum="0" Maximum="2" StepFrequency="0.05" ValueChanged="FresnelSlider_ValueChanged" />
+                                </StackPanel>
+                            </StackPanel>
+
+                            <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
+                            <TextBlock x:Uid="AppearanceLightDirectionTitle" Text="Light direction" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <!-- 112x112 Interactive 2D Light Direction Pad -->
+                                <Border
+                                    Grid.Column="0"
+                                    Width="112"
+                                    Height="112"
+                                    CornerRadius="10"
+                                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                    <Grid>
+                                        <Ellipse Width="94" Height="94" Stroke="{ThemeResource RoundlySubtleDividerBrush}" StrokeThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                                        <Ellipse Width="50" Height="50" Stroke="{ThemeResource RoundlySubtleDividerBrush}" StrokeThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                                        <Rectangle Height="1" HorizontalAlignment="Stretch" VerticalAlignment="Center" Fill="{ThemeResource RoundlySubtleDividerBrush}" IsHitTestVisible="False" />
+                                        <Rectangle Width="1" VerticalAlignment="Stretch" HorizontalAlignment="Center" Fill="{ThemeResource RoundlySubtleDividerBrush}" IsHitTestVisible="False" />
+                                        <Canvas
+                                            x:Name="LightDirectionPadCanvas"
+                                            Width="112"
+                                            Height="112"
+                                            Background="Transparent"
+                                            PointerPressed="LightDirectionPad_PointerPressed"
+                                            PointerMoved="LightDirectionPad_PointerMoved"
+                                            PointerReleased="LightDirectionPad_PointerReleased"
+                                            PointerCaptureLost="LightDirectionPad_PointerCaptureLost">
+                                            <Border
+                                                x:Name="LightDirectionHandle"
+                                                Width="14"
+                                                Height="14"
+                                                CornerRadius="7"
+                                                Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                                BorderBrush="#FFFFFFFF"
+                                                BorderThickness="2"
+                                                IsHitTestVisible="False" />
+                                        </Canvas>
+                                    </Grid>
+                                </Border>
+
+                                <StackPanel Grid.Column="1" Spacing="10" VerticalAlignment="Center">
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="20" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="X" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                        <NumberBox
+                                            x:Name="LightDirXBox"
+                                            Grid.Column="1"
+                                            Minimum="-1"
+                                            Maximum="1"
+                                            SmallChange="0.05"
+                                            SpinButtonPlacementMode="Compact"
+                                            Value="-0.52"
+                                            ValueChanged="LightDirBox_ValueChanged" />
+                                    </Grid>
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="20" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Y" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                        <NumberBox
+                                            x:Name="LightDirYBox"
+                                            Grid.Column="1"
+                                            Minimum="-1"
+                                            Maximum="1"
+                                            SmallChange="0.05"
+                                            SpinButtonPlacementMode="Compact"
+                                            Value="-0.85"
+                                            ValueChanged="LightDirBox_ValueChanged" />
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+
+                        <Rectangle Height="1" Fill="{ThemeResource RoundlySubtleDividerBrush}" />
+
+                        <!-- Technical PreferredTier Override (0..3) -->
+                        <StackPanel Spacing="10">
+                            <StackPanel Spacing="6">
+                                <TextBlock x:Uid="MaterialTierLabel" Text="Rendering Engine" FontWeight="SemiBold" />
+                                <ComboBox x:Name="RenderTierCombo" HorizontalAlignment="Stretch" SelectionChanged="RenderTierCombo_SelectionChanged">
+                                    <ComboBoxItem x:Uid="TierItemAuto" Content="Auto (Recommended)" Tag="0" />
+                                    <ComboBoxItem x:Uid="TierItemT0" Content="Minimal / Battery (T0)" Tag="1" />
+                                    <ComboBoxItem x:Uid="TierItemT1" Content="Standard Composition (T1)" Tag="2" />
+                                    <ComboBoxItem x:Uid="TierItemT2" Content="High Quality Shader (T2)" Tag="3" />
+                                </ComboBox>
+                            </StackPanel>
+                            <Border Style="{StaticResource SubtleCardBorderStyle}">
+                                <StackPanel Spacing="3">
+                                    <TextBlock x:Uid="AppearanceActiveEngineLabel" Text="Live active render tier" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="ActiveTierReadoutText" FontSize="14" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="ActiveTierReasonText" Style="{StaticResource CaptionMutedStyle}" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
                     </StackPanel>
                 </Expander>
             </StackPanel>
         </ScrollViewer>
 
-        <!-- RIGHT COLUMN: Permanently Pinned Live Canvas + Theme Context -->
+        <!-- RIGHT COLUMN: Large Real-Wallpaper Live Preview + Contextual Slider + Monitor Metadata -->
         <Border
             x:Name="RightCanvasHost"
             Grid.Row="0"
@@ -956,15 +1017,15 @@
             Padding="14">
             <Grid>
                 <Grid.RowDefinitions>
+                    <RowDefinition x:Name="PreviewViewportRow" Height="*" MinHeight="152" />
                     <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
                 <!-- Live Hardware Shader / Fallback Taskbar Preview -->
                 <Grid
                     x:Name="PreviewHostGrid"
                     Grid.Row="0"
-                    Height="288"
+                    MinHeight="152"
                     CornerRadius="10"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                     BorderThickness="1"
@@ -1071,7 +1132,7 @@
                                         <StackPanel Spacing="6" MaxWidth="280">
                                             <TextBlock
                                                 x:Uid="AppearancePreviewInfoBody"
-                                                Text="Shows a sample of the active finish. On your desktop the result depends on wallpaper and active render tier."
+                                                Text="Shows a live preview against your desktop wallpaper and active optics."
                                                 TextWrapping="Wrap"
                                                 FontSize="12" />
                                             <TextBlock
@@ -1103,75 +1164,77 @@
                     </Border>
                 </Grid>
 
-                <!-- Below Preview: Active Theme Info, Contextual Control, Live Tier Readout -->
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,14,0,0">
-                    <StackPanel Spacing="12">
-                        <StackPanel Spacing="2">
-                            <TextBlock x:Name="ActiveThemeHeroTitle" FontSize="19" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                            <TextBlock x:Name="ActiveThemeHeroSummary" Style="{StaticResource CaptionMutedStyle}" />
-                        </StackPanel>
+                <!-- Below Preview: Contextual Control Card + Monitor/Tier/Source Metadata -->
+                <StackPanel x:Name="PreviewBottomStack" Grid.Row="1" Spacing="10" Margin="0,14,0,0">
+                    <!-- Contextual Card Wrapper matching R6 -->
+                    <Border Style="{StaticResource SubtleCardBorderStyle}" Padding="14,12">
+                        <StackPanel Spacing="6">
+                            <!-- Context 1: Glass Frost (Liquid Glass) -->
+                            <StackPanel x:Name="LiquidFrostCard" Spacing="6" Visibility="Visible">
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <TextBlock x:Uid="AppearanceLiquidFrostTitle" Text="Glass Frost" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Border
+                                            x:Name="LiquidFrostCustomBadge"
+                                            Visibility="Collapsed"
+                                            Padding="6,2"
+                                            CornerRadius="6"
+                                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                            BorderThickness="1">
+                                            <TextBlock x:Uid="AppearanceLiquidFrostCustomBadge" Text="Custom" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock x:Name="LiquidFrostValueText" Grid.Column="1" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
 
-                        <!-- Contextual 1: Liquid Glass Frost (visible when ThemeId == 0) -->
-                        <StackPanel x:Name="LiquidFrostCard" Spacing="8" Visibility="Visible">
-                            <Grid ColumnSpacing="8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                    <TextBlock x:Uid="AppearanceLiquidFrostTitle" Text="Liquid Glass frost" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    <Border
-                                        x:Name="LiquidFrostCustomBadge"
-                                        Visibility="Collapsed"
-                                        Padding="6,2"
-                                        CornerRadius="6"
-                                        Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
-                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                        BorderThickness="1">
-                                        <TextBlock x:Uid="AppearanceLiquidFrostCustomBadge" Text="Custom" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                    </Border>
-                                </StackPanel>
-                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                    <Button x:Name="FrostChip0Btn" Tag="0" Content="0%" Padding="8,3" FontSize="12" CornerRadius="10" Click="FrostChip_Click" />
-                                    <Button x:Name="FrostChip50Btn" Tag="50" Content="50%" Padding="8,3" FontSize="12" CornerRadius="10" Click="FrostChip_Click" />
-                                    <Button x:Name="FrostChip100Btn" Tag="100" Content="100%" Padding="8,3" FontSize="12" CornerRadius="10" Click="FrostChip_Click" />
-                                    <TextBlock x:Name="LiquidFrostValueText" MinWidth="36" TextAlignment="Right" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </StackPanel>
-                            </Grid>
+                                <Slider x:Name="LiquidFrostSlider" Minimum="0" Maximum="100" StepFrequency="1" Value="35" ValueChanged="LiquidFrostSlider_ValueChanged" />
 
-                            <Grid ColumnSpacing="10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock x:Uid="AppearanceLiquidFrostCrystal" Grid.Column="0" Text="Crystal" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
-                                <Slider x:Name="LiquidFrostSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1" Value="0" ValueChanged="LiquidFrostSlider_ValueChanged" />
-                                <TextBlock x:Uid="AppearanceLiquidFrostFrosted" Grid.Column="2" Text="Frosted" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
-                            </Grid>
-                        </StackPanel>
-
-                        <!-- Contextual 2: Linux Palette Swatches (visible when ThemeId == 3 or 4) -->
-                        <StackPanel x:Name="LinuxPalettesCard" Spacing="8" Visibility="Collapsed">
-                            <TextBlock x:Uid="LinuxPaletteLabel" Text="Color palette" FontWeight="SemiBold" />
-                            <Grid x:Name="LinuxPalettesGrid" ColumnSpacing="6" RowSpacing="6" />
-                        </StackPanel>
-
-                        <!-- Contextual 3: Concise description for themes 2, 5, 6 -->
-                        <TextBlock
-                            x:Name="ActiveThemeDescriptionText"
-                            Style="{StaticResource CaptionMutedStyle}"
-                            Visibility="Collapsed" />
-
-                        <!-- Quiet Desktop Render Tier Status Pill -->
-                        <Border x:Name="RightCanvasTierPill" Style="{StaticResource SubtleCardBorderStyle}" Padding="10,7">
-                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <FontIcon Glyph="&#xE7F4;" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                <TextBlock x:Name="RightCanvasTierStatusText" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                <Grid>
+                                    <TextBlock x:Uid="AppearanceLiquidFrostCrystal" Text="Crystal" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Left" />
+                                    <TextBlock x:Uid="AppearanceLiquidFrostFrosted" Text="Frosted" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Right" />
+                                </Grid>
                             </StackPanel>
-                        </Border>
-                    </StackPanel>
-                </ScrollViewer>
+
+                            <!-- Context 2: Material Density (WinUI 3 Acrylic / WinUI 3 Blur) -->
+                            <StackPanel x:Name="MaterialDensityCard" Spacing="6" Visibility="Collapsed">
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Uid="AppearanceMaterialDensityTitle" Grid.Column="0" Text="Material Density" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="MaterialDensityValueText" Grid.Column="1" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+
+                                <Slider x:Name="MaterialDensitySlider" Minimum="0" Maximum="100" StepFrequency="1" Value="20" ValueChanged="MaterialDensitySlider_ValueChanged" />
+
+                                <Grid>
+                                    <TextBlock x:Uid="AppearanceDensitySubtle" Text="Subtle" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Left" />
+                                    <TextBlock x:Uid="AppearanceDensityDense" Text="Dense" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Right" />
+                                </Grid>
+                            </StackPanel>
+
+                            <!-- Context 3: Concise Description (Mica / Mica Alt / Clear / Solid) -->
+                            <StackPanel x:Name="MaterialInfoCard" Spacing="3" Visibility="Collapsed">
+                                <TextBlock x:Name="ActiveMaterialInfoTitle" FontWeight="SemiBold" />
+                                <TextBlock x:Name="ActiveMaterialInfoDesc" Style="{StaticResource CaptionMutedStyle}" />
+                            </StackPanel>
+
+                            <!-- Monitor · Tier · Wallpaper Source Metadata Line -->
+                            <TextBlock
+                                x:Name="PreviewMetaText"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextTrimming="CharacterEllipsis"
+                                Margin="0,2,0,0" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
             </Grid>
         </Border>
     </Grid>

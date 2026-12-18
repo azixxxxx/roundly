@@ -127,7 +127,7 @@
                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                         <TextBlock x:Name="AppVersionText" FontSize="15" FontWeight="SemiBold" />
                         <TextBlock x:Name="PackagingModeText" Style="{StaticResource CaptionMutedStyle}" />
-                        <TextBlock x:Uid="AppAboutLicense" Text="Free and open-source software under GNU GPL v3.0." Style="{StaticResource CaptionMutedStyle}" />
+                        <TextBlock x:Uid="AppAboutLicense" Text="GNU GPL v3.0. Copyright © 2026 Roundly." Style="{StaticResource CaptionMutedStyle}" />
                     </StackPanel>
                 </Grid>
             </Border>

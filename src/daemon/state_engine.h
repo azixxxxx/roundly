@@ -1,10 +1,17 @@
 #pragma once
 
+#include "roundly_ipc.h"
 #include "roundly_types.h"
 
 #include <Windows.h>
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace roundly::daemon {
@@ -18,8 +25,19 @@ struct StateSignals {
     bool visibleWindow = false;
     TaskbarEdge taskbarEdge = TaskbarEdge::Bottom;
     bool liveWallpaperDetected = false;
+    bool systemUsesLightTheme = false;
+    bool transparencyEnabled = true;
+    bool highContrast = false;
 
     bool operator==(const StateSignals& other) const noexcept = default;
+};
+
+struct ShellThemeSignals {
+    bool systemUsesLightTheme = false;
+    bool transparencyEnabled = true;
+    bool highContrast = false;
+
+    bool operator==(const ShellThemeSignals& other) const noexcept = default;
 };
 
 struct EffectiveConfig {
@@ -41,6 +59,12 @@ TaskbarEdge query_taskbar_edge() noexcept;
 
 // Detect known live wallpaper hosts (Wallpaper Engine, Lively, etc.) attached to WorkerW/Progman.
 bool detect_live_wallpaper() noexcept;
+
+// Query SystemUsesLightTheme (not AppsUseLightTheme) and EnableTransparency from an open Personalize registry key.
+ShellThemeSignals query_personalize_key_signals(HKEY personalizeKey) noexcept;
+
+// Query Windows shell theme (SystemUsesLightTheme), EnableTransparency, and High Contrast (SPI_GETHIGHCONTRAST).
+ShellThemeSignals query_shell_theme_signals() noexcept;
 
 // Snapshot current window/power state on demand (called only on events, never on a timer).
 StateSignals collect_current_state_signals(bool batterySaverActive) noexcept;
@@ -90,7 +114,7 @@ private:
         DWORD eventTime);
 
     void on_win_event(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
-    void evaluate_and_notify(bool forceNotify, bool refreshLiveWallpaper);
+    void evaluate_and_notify(bool forceNotify, bool refreshEnvironment);
 
     HWND hostHwnd_ = nullptr;
     UINT taskbarCreatedMsg_ = 0;
@@ -102,6 +126,7 @@ private:
     mutable std::mutex mutex_;
     bool batterySaver_ = false;
     bool cachedLiveWallpaper_ = false;
+    ShellThemeSignals cachedTheme_{};
     StateSignals lastSignals_{};
     DynamicStateId lastState_ = DynamicStateId::Desktop;
     bool initialized_ = false;
@@ -111,6 +136,160 @@ private:
     WallpaperChangedCallback onWallpaperChanged_;
 
     static EventDrivenStateMonitor* activeInstance_;
+};
+
+struct MonitorAppearanceEntry {
+    uint32_t monitorKey = 0;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    bool hasLayoutSize = false;
+    bool hasAnalysis = false;
+    bool analysisDirty = false;
+    uint64_t expectedMinGeneration = 0;
+    bool hasRequestedAppearance = false;
+    bool hasAppliedAppearance = false;
+    bool surfaceTransferred = false;
+    bool surfaceRetryUsedForRevision = false;
+    uint32_t lastSurfaceRetryRevision = 0;
+    RoundlyWallpaperAnalysisPayload analysis{};
+    RoundlyMonitorAppearancePayload requestedAppearance{};
+    RoundlyMonitorAppearancePayload appliedAppearance{};
+};
+
+struct SurfaceTransferArgs {
+    uint32_t targetPid = 0;
+    uint32_t monitorKey = 0;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    uint64_t epoch = 0;
+    int maxRetries = 10;
+    uint32_t configRevision = 0;
+    uint64_t serial = 0;
+};
+
+inline RoundlySurfaceRequestPayload build_surface_request_payload(const SurfaceTransferArgs& args) noexcept {
+    RoundlySurfaceRequestPayload req{};
+    req.targetPid = args.targetPid;
+    req.monitorKey = args.monitorKey;
+    req.widthPx = args.widthPx;
+    req.heightPx = args.heightPx;
+    return req;
+}
+
+struct MonitorRoutingDecision {
+    bool valid = false;
+    bool needsRenderPrep = false;
+    bool needSurfaceTransfer = false;
+    uint32_t monitorKey = 0;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    RoundlyMonitorAppearancePayload payload{};
+};
+
+struct AppliedAppearanceAction {
+    bool accepted = false;
+    bool rerouteMonitorToT2 = false;
+    bool retrySurfaceTransfer = false;
+    uint32_t monitorKey = 0;
+};
+
+// Query canonical FNV-1a key of the primary monitor (or 0 if unavailable).
+uint32_t query_primary_monitor_key() noexcept;
+
+// Per-monitor Astra Material-First routing matrix, epoch/serial tracking, and appearance cache.
+class MonitorAppearanceCoordinator {
+public:
+    explicit MonitorAppearanceCoordinator(uint64_t daemonEpoch = 1) noexcept;
+
+    void set_daemon_epoch(uint64_t epoch) noexcept;
+    uint64_t daemon_epoch() const noexcept { return daemonEpoch_; }
+    uint64_t next_serial() const noexcept { return nextSerial_; }
+    uint32_t primary_monitor_key() const noexcept { return primaryMonitorKey_; }
+    bool session_mica_brush_unavailable() const noexcept { return sessionMicaBrushUnavailable_; }
+
+    void reset_all(bool clearSessionMicaFallback = true) noexcept;
+    void on_explorer_session_changed() noexcept;
+    void on_theme_or_transparency_changed(const StateSignals& prevSignals, const StateSignals& nextSignals) noexcept;
+
+    // Track known monitor layout dimensions; returns true if dimensions changed on a previously transferred monitor.
+    bool note_layout_frame(uint32_t monitorKey, uint32_t widthPx, uint32_t heightPx) noexcept;
+    void mark_surface_transferred(uint32_t monitorKey, bool transferred) noexcept;
+    void remove_monitor(uint32_t monitorKey) noexcept;
+
+    bool record_wallpaper_analysis(const RoundlyWallpaperAnalysisPayload& payload, bool requestedAsPrimary = false) noexcept;
+    void mark_analysis_dirty(uint32_t monitorKey, uint64_t minGeneration = 0) noexcept;
+    bool needs_analysis_sync(uint32_t monitorKey) const noexcept;
+    bool has_analysis(uint32_t monitorKey) const noexcept;
+    std::vector<uint32_t> analyzed_monitor_keys() const;
+
+    MonitorRoutingDecision evaluate_monitor(
+        uint32_t monitorKey,
+        const RoundlyConfigSnapshot& cfg,
+        const StateSignals& signals,
+        bool globalEnabled) noexcept;
+
+    AppliedAppearanceAction on_tap_applied(const RoundlyMonitorAppearancePayload& applied) noexcept;
+
+    bool query_monitor_appearance(
+        uint32_t requestedMonitorKey,
+        uint32_t osPrimaryMonitorKey,
+        RoundlyMonitorAppearancePayload& outAppearance,
+        std::string& outError) const;
+
+private:
+    uint32_t resolve_target_key(uint32_t monitorKey) const noexcept;
+
+    uint64_t daemonEpoch_ = 1;
+    uint64_t nextSerial_ = 0;
+    uint32_t primaryMonitorKey_ = 0;
+    bool sessionMicaBrushUnavailable_ = false;
+    std::unordered_map<uint32_t, MonitorAppearanceEntry> entries_;
+};
+
+struct PendingAnalysisRetry {
+    uint32_t monitorKey = 0;
+    uint64_t resetEpoch = 0;
+    uint32_t nextAttemptIndex = 1;
+    std::chrono::steady_clock::time_point nextAttemptAt{};
+};
+
+// Bounded non-blocking retry & debounce state for IPC 17 SyncMonitorAnalysis / PrepareRender.
+class MonitorAnalysisRetryTracker {
+public:
+    static constexpr uint32_t kMaxRetries = 8u;
+    static constexpr std::chrono::milliseconds kRetryInterval{ 350 };
+
+    explicit MonitorAnalysisRetryTracker(
+        uint32_t maxRetries = kMaxRetries,
+        std::chrono::milliseconds interval = kRetryInterval) noexcept
+        : maxRetries_(maxRetries), interval_(interval) {}
+
+    uint32_t max_retries() const noexcept { return maxRetries_; }
+    std::chrono::milliseconds interval() const noexcept { return interval_; }
+
+    bool schedule_retry(
+        uint32_t monitorKey,
+        uint64_t resetEpoch,
+        uint32_t nextAttemptIndex,
+        std::chrono::steady_clock::time_point now) noexcept;
+
+    bool has_pending(uint32_t monitorKey, uint64_t currentEpoch) const noexcept;
+    void cancel_for_monitor(uint32_t monitorKey, bool alsoCancelPrimaryWildcard = false) noexcept;
+    void cancel_all() noexcept;
+
+    std::optional<std::chrono::steady_clock::time_point> next_due_time(uint64_t currentEpoch) noexcept;
+    std::vector<std::pair<uint32_t, uint32_t>> pop_due(
+        uint64_t currentEpoch,
+        std::chrono::steady_clock::time_point now);
+
+    size_t pending_count() const noexcept { return pending_.size(); }
+
+private:
+    void purge_stale_epochs(uint64_t currentEpoch) noexcept;
+
+    uint32_t maxRetries_ = kMaxRetries;
+    std::chrono::milliseconds interval_{ kRetryInterval };
+    std::unordered_map<uint32_t, PendingAnalysisRetry> pending_;
 };
 
 } // namespace roundly::daemon

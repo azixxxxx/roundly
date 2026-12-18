@@ -170,16 +170,16 @@
     <value>Режим компоновки</value>
   </data>
   <data name="LayoutModeDocked.Content" xml:space="preserve">
-    <value>Пристыкованная (Docked)</value>
+    <value>Во всю ширину</value>
   </data>
   <data name="LayoutModePill.Content" xml:space="preserve">
-    <value>Капсула Chromebook (Chromebook Pill)</value>
+    <value>Капсула</value>
   </data>
   <data name="LayoutModeIslands.Content" xml:space="preserve">
-    <value>Островки Linux (Islands)</value>
+    <value>Островки</value>
   </data>
   <data name="LayoutModeIndividual.Content" xml:space="preserve">
-    <value>Отдельные элементы (Individual Elements)</value>
+    <value>Круги</value>
   </data>
   <data name="LayoutSizeLabel.Text" xml:space="preserve">
     <value>Размер / высота панели задач</value>
@@ -459,16 +459,16 @@
     <value>Режим компоновки</value>
   </data>
   <data name="RulesModeDocked.Content" xml:space="preserve">
-    <value>Пристыкованная (Docked)</value>
+    <value>Во всю ширину</value>
   </data>
   <data name="RulesModePill.Content" xml:space="preserve">
-    <value>Капсула Chromebook</value>
+    <value>Капсула</value>
   </data>
   <data name="RulesModeIslands.Content" xml:space="preserve">
-    <value>Островки Linux</value>
+    <value>Островки</value>
   </data>
   <data name="RulesModeIndividual.Content" xml:space="preserve">
-    <value>Отдельные элементы</value>
+    <value>Круги</value>
   </data>
   <data name="RulesSizeModeCombo.Header" xml:space="preserve">
     <value>Размер панели</value>
@@ -625,10 +625,10 @@
     <value>Выгрузить диагностику (ZIP)</value>
   </data>
   <data name="SystemAboutSection.Text" xml:space="preserve">
-    <value>О программе и открытый исходный код</value>
+    <value>О программе</value>
   </data>
   <data name="SystemAboutLicense.Text" xml:space="preserve">
-    <value>Лицензия: GNU General Public License v3.0 (GPL-3.0). Все функции доступны бесплатно и с открытым кодом.</value>
+    <value>Лицензия: GNU GPL v3.0. © 2026 Roundly.</value>
   </data>
   <data name="SystemPackagingInitial.Text" xml:space="preserve">
     <value>Режим установки: -</value>
@@ -657,51 +657,6 @@
   </data>
   <data name="MainWindow_ConflictUnknown" xml:space="preserve">
     <value>сторонний модификатор панели задач</value>
-  </data>
-  <data name="Presets_BtnApplied" xml:space="preserve">
-    <value>Применён</value>
-  </data>
-  <data name="Presets_BtnApply" xml:space="preserve">
-    <value>Применить</value>
-  </data>
-  <data name="Presets_InfoApplied" xml:space="preserve">
-    <value>Пресет применён</value>
-  </data>
-  <data name="Presets_InfoSavedLocal" xml:space="preserve">
-    <value>Сохранено локально</value>
-  </data>
-  <data name="Presets_Desc_0" xml:space="preserve">
-    <value>Настраиваемое жидкое стекло: от кристального до матового</value>
-  </data>
-  <data name="Presets_Desc_3" xml:space="preserve">
-    <value>Единая плавная капсула с матовым стеклянным эффектом</value>
-  </data>
-  <data name="Presets_Desc_4" xml:space="preserve">
-    <value>Раздельные матовые островки с выбором из 12 Linux-палитр</value>
-  </data>
-  <data name="Presets_Desc_5" xml:space="preserve">
-    <value>Кристальные стеклянные круги для иконок и компактный трей</value>
-  </data>
-  <data name="Presets_Desc_6" xml:space="preserve">
-    <value>Полностью прозрачная панель с минимальной нагрузкой на батарею</value>
-  </data>
-  <data name="Presets_Desc_7" xml:space="preserve">
-    <value>Современный акрил Windows 11 в компактной скруглённой капсуле</value>
-  </data>
-  <data name="Presets_Name_6" xml:space="preserve">
-    <value>Прозрачная (Clear Minimal)</value>
-  </data>
-  <data name="Presets_Tag_Islands" xml:space="preserve">
-    <value>Островки</value>
-  </data>
-  <data name="Presets_Tag_Docked" xml:space="preserve">
-    <value>Пристыкованная</value>
-  </data>
-  <data name="Presets_Tag_Capsule" xml:space="preserve">
-    <value>Капсула</value>
-  </data>
-  <data name="Presets_Tag_Individual" xml:space="preserve">
-    <value>Отдельные</value>
   </data>
   <data name="Material_PreviewGpuFormat" xml:space="preserve">
     <value>GPU {0:F2} мс</value>
@@ -851,10 +806,10 @@
     <value>Оффлайн (roundlyd не запущен)</value>
   </data>
   <data name="AppState_PresetAppliedFormat" xml:space="preserve">
-    <value>Пресет «{0}» применён</value>
+    <value>Применено: «{0}»</value>
   </data>
   <data name="AppState_PresetSavedLocalFormat" xml:space="preserve">
-    <value>Пресет «{0}» сохранён локально (оффлайн-режим)</value>
+    <value>Сохранено локально: «{0}» (оффлайн-режим)</value>
   </data>
   <data name="Startup_DisabledInSettings" xml:space="preserve">
     <value>Автозапуск отключён пользователем в параметрах Windows (Диспетчер задач -&gt; Автозагрузка).</value>
@@ -986,16 +941,16 @@
     <value>Acrylic (Акрил)</value>
   </data>
   <data name="Enum_Layout_Docked" xml:space="preserve">
-    <value>Пристыкованная (Docked)</value>
+    <value>Во всю ширину</value>
   </data>
   <data name="Enum_Layout_ChromebookPill" xml:space="preserve">
-    <value>Капсула Chromebook</value>
+    <value>Капсула</value>
   </data>
   <data name="Enum_Layout_Islands" xml:space="preserve">
-    <value>Островки Linux</value>
+    <value>Островки</value>
   </data>
   <data name="Enum_Layout_IndividualElements" xml:space="preserve">
-    <value>Отдельные элементы</value>
+    <value>Круги</value>
   </data>
   <data name="Enum_Size_Compact" xml:space="preserve">
     <value>Компактная (Compact)</value>
@@ -1091,7 +1046,7 @@
     <value>Снизу</value>
   </data>
   <data name="AppAboutLicense.Text" xml:space="preserve">
-    <value>Свободное ПО с открытым исходным кодом под лицензией GNU GPL v3.0.</value>
+    <value>GNU GPL v3.0. © 2026 Roundly.</value>
   </data>
   <data name="AppDiagnosticsHeader.Text" xml:space="preserve">
     <value>Диагностика и отладка</value>
@@ -1100,13 +1055,10 @@
     <value>Выбран</value>
   </data>
   <data name="AppearanceAdvGlassHeader.Text" xml:space="preserve">
-    <value>Тонкая настройка оптики</value>
+    <value>Расширенная оптика</value>
   </data>
   <data name="AppearanceAdvLayoutHeader.Text" xml:space="preserve">
     <value>Расширенная геометрия и элементы</value>
-  </data>
-  <data name="AppearanceAllStylesHeader.Text" xml:space="preserve">
-    <value>Все стили (6)</value>
   </data>
   <data name="AppearanceCustomColorBtn.Content" xml:space="preserve">
     <value>Свой цвет...</value>
@@ -1118,7 +1070,7 @@
     <value>Тип стекла</value>
   </data>
   <data name="AppearancePageSubtitle.Text" xml:space="preserve">
-    <value>Выберите готовый стиль или настройте форму, эффект стекла и оттенок.</value>
+    <value>Выберите материал, адаптивный оттенок и форму панели.</value>
   </data>
   <data name="AppearancePageTitle.Text" xml:space="preserve">
     <value>Оформление</value>
@@ -1130,7 +1082,7 @@
     <value>Круги</value>
   </data>
   <data name="AppearanceShapeDocked.Text" xml:space="preserve">
-    <value>Классическая</value>
+    <value>Во всю ширину</value>
   </data>
   <data name="AppearanceShapeIslands.Text" xml:space="preserve">
     <value>Островки</value>
@@ -1286,7 +1238,7 @@
     <value>Сбросить эффект</value>
   </data>
   <data name="MatItemAcrylic.Content" xml:space="preserve">
-    <value>Акрил</value>
+    <value>WinUI 3 Акрил</value>
   </data>
   <data name="MatItemClear.Content" xml:space="preserve">
     <value>Прозрачный</value>
@@ -1430,7 +1382,7 @@
     <value>XAML-предпросмотр</value>
   </data>
   <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
-    <value>Матовость</value>
+    <value>Матовость стекла</value>
   </data>
   <data name="AppearanceLiquidFrostCrystal.Text" xml:space="preserve">
     <value>Кристальное</value>
@@ -1440,9 +1392,6 @@
   </data>
   <data name="AppearanceLiquidFrostCustomBadge.Text" xml:space="preserve">
     <value>Свои параметры</value>
-  </data>
-  <data name="LinuxPaletteLabel.Text" xml:space="preserve">
-    <value>Цветовая палитра</value>
   </data>
   <data name="AppearanceCompactTitle.Text" xml:space="preserve">
     <value>Компактный док</value>
@@ -1459,14 +1408,11 @@
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
     <value>Зазор между группами</value>
   </data>
-  <data name="AppearanceChangeThemeLabel.Text" xml:space="preserve">
-    <value>Сменить тему</value>
-  </data>
   <data name="AppearancePreviewPill.Text" xml:space="preserve">
     <value>Предпросмотр</value>
   </data>
   <data name="AppearancePreviewInfoBody.Text" xml:space="preserve">
-    <value>Здесь показан пример оформления. На рабочем столе результат зависит от обоев и активного режима отрисовки.</value>
+    <value>Показывает предпросмотр с текущими обоями рабочего стола и активными параметрами оптики.</value>
   </data>
   <data name="AppearancePreviewInfoTooltip" xml:space="preserve">
     <value>О предпросмотре</value>
@@ -1502,10 +1448,10 @@
     <value>Сплошной</value>
   </data>
   <data name="MatItemAcrylicText.Text" xml:space="preserve">
-    <value>Акрил</value>
+    <value>WinUI 3 Акрил</value>
   </data>
   <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
-    <value>Размытие Windows</value>
+    <value>WinUI 3 Размытие</value>
   </data>
   <data name="MatItemMicaText.Text" xml:space="preserve">
     <value>Mica</value>
@@ -1538,13 +1484,13 @@
     <value>Выкл</value>
   </data>
   <data name="Appearance_CompactStatusFormat" xml:space="preserve">
-    <value>Сейчас: {0} (по умолчанию для темы: {1})</value>
+    <value>Сейчас: {0} (по умолчанию для формы: {1})</value>
   </data>
   <data name="AppearanceSizeNote.Text" xml:space="preserve">
     <value>Настраивает внутреннюю высоту панели внутри штатной полосы задач Windows.</value>
   </data>
   <data name="MatItemWindowsBlur.Content" xml:space="preserve">
-    <value>Размытие Windows</value>
+    <value>WinUI 3 Размытие</value>
   </data>
   <data name="MatItemMica.Content" xml:space="preserve">
     <value>Mica</value>
@@ -1575,5 +1521,137 @@
   </data>
   <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
     <value>Время кадра GPU: {0:F2} мс</value>
+  </data>
+  <data name="Appearance_MetaTierT0" xml:space="preserve">
+    <value>T0 Статический</value>
+  </data>
+  <data name="Material_Desc_Acrylic" xml:space="preserve">
+    <value>Матовый акрил Windows 11 с лёгкой текстурой поверхности.</value>
+  </data>
+  <data name="Material_Desc_LiquidGlass" xml:space="preserve">
+    <value>Оптическое стекло с плавной настройкой от кристального до матового.</value>
+  </data>
+  <data name="AppearanceDensityDense.Text" xml:space="preserve">
+    <value>Плотная</value>
+  </data>
+  <data name="AppearanceDensitySubtle.Text" xml:space="preserve">
+    <value>Лёгкая</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceSolid" xml:space="preserve">
+    <value>Сплошной цвет фона</value>
+  </data>
+  <data name="AppearanceAdaptiveTitle.Text" xml:space="preserve">
+    <value>Адаптивный цвет по обоям</value>
+  </data>
+  <data name="MatCardMicaLabel.Text" xml:space="preserve">
+    <value>Mica</value>
+  </data>
+  <data name="Appearance_MetaSourceDesktopWallpaper" xml:space="preserve">
+    <value>Обои рабочего стола</value>
+  </data>
+  <data name="Appearance_MetaSourceLive" xml:space="preserve">
+    <value>Живые обои</value>
+  </data>
+  <data name="AppearanceTechModesLabel.Text" xml:space="preserve">
+    <value>Доп. режимы</value>
+  </data>
+  <data name="Material_Desc_Clear" xml:space="preserve">
+    <value>Полностью прозрачная панель без оттенка и размытия.</value>
+  </data>
+  <data name="Ipc_AppearanceLoaded" xml:space="preserve">
+    <value>Оформление монитора загружено</value>
+  </data>
+  <data name="AppearanceMaterialSectionTitle.Text" xml:space="preserve">
+    <value>Материал</value>
+  </data>
+  <data name="Appearance_MetaTierLocal" xml:space="preserve">
+    <value>Локальный предпросмотр</value>
+  </data>
+  <data name="Appearance_AdaptiveTooltipFormat" xml:space="preserve">
+    <value>Источник: {0} | Итоговый оттенок: {1} ({2:F0}%)</value>
+  </data>
+  <data name="AppearanceSizeSpacingHeader.Text" xml:space="preserve">
+    <value>Размер и отступы</value>
+  </data>
+  <data name="Material_Desc_MicaAlt" xml:space="preserve">
+    <value>Более глубокое и контрастное покрытие Mica Alt.</value>
+  </data>
+  <data name="Ipc_InvalidAppearanceSizeFormat" xml:space="preserve">
+    <value>Неверный размер пакета оформления: {0} != {1}</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceLive" xml:space="preserve">
+    <value>Живые обои</value>
+  </data>
+  <data name="Ipc_InvalidAppearancePayload" xml:space="preserve">
+    <value>Некорректный пакет параметров оформления монитора</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceOffline" xml:space="preserve">
+    <value>Локальная палитра предпросмотра</value>
+  </data>
+  <data name="AppearanceManualTintAdaptiveHint.Text" xml:space="preserve">
+    <value>Включён адаптивный цвет по обоям. Выключите его выше, чтобы выбрать цвет вручную.</value>
+  </data>
+  <data name="MatCardBlurLabel.Text" xml:space="preserve">
+    <value>WinUI&#160;3 Размытие</value>
+  </data>
+  <data name="Appearance_MetaTierT2" xml:space="preserve">
+    <value>T2 Оптика</value>
+  </data>
+  <data name="AppearanceMaterialDensityTitle.Text" xml:space="preserve">
+    <value>Плотность материала</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceMonitorFormat" xml:space="preserve">
+    <value>Извлечён с монитора {0}</value>
+  </data>
+  <data name="Appearance_MetaSourceSolid" xml:space="preserve">
+    <value>Сплошной фон</value>
+  </data>
+  <data name="Appearance_MetaTierT1" xml:space="preserve">
+    <value>T1 Композиция</value>
+  </data>
+  <data name="MatCardLiquidLabel.Text" xml:space="preserve">
+    <value>Жидкое стекло</value>
+  </data>
+  <data name="Appearance_MetaSourceAccent" xml:space="preserve">
+    <value>Системный акцент</value>
+  </data>
+  <data name="Material_Desc_Mica" xml:space="preserve">
+    <value>Мягкая поверхность Windows 11 Mica, тонированная цветом обоев.</value>
+  </data>
+  <data name="Appearance_MetaSourceOffline" xml:space="preserve">
+    <value>Оффлайн</value>
+  </data>
+  <data name="Material_WinUiAcrylicName" xml:space="preserve">
+    <value>WinUI 3 Акрил</value>
+  </data>
+  <data name="Appearance_AdaptiveSourcePending" xml:space="preserve">
+    <value>Анализ обоев...</value>
+  </data>
+  <data name="Appearance_MonitorMetaFormat" xml:space="preserve">
+    <value>Монитор {0} · {1} · {2}</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceNeutral" xml:space="preserve">
+    <value>Нейтральный фон</value>
+  </data>
+  <data name="Material_WinUiBlurName" xml:space="preserve">
+    <value>WinUI 3 Размытие</value>
+  </data>
+  <data name="Material_Desc_Blur" xml:space="preserve">
+    <value>Чистое размытие фона в реальном времени без зернистости.</value>
+  </data>
+  <data name="MatCardAcrylicLabel.Text" xml:space="preserve">
+    <value>WinUI&#160;3 Акрил</value>
+  </data>
+  <data name="MatCardMicaAltLabel.Text" xml:space="preserve">
+    <value>Mica Alt</value>
+  </data>
+  <data name="Material_Desc_Solid" xml:space="preserve">
+    <value>Непрозрачная сплошная панель с настраиваемым цветом.</value>
+  </data>
+  <data name="AppearanceAdaptiveDesc.Text" xml:space="preserve">
+    <value>Подстраивает оттенок под обои рабочего стола</value>
+  </data>
+  <data name="Appearance_AdaptiveSourceAccent" xml:space="preserve">
+    <value>Акцентный цвет системы</value>
   </data>
 </root>

@@ -1,4 +1,6 @@
 param(
+    [ValidateSet('x64', 'arm64')]
+    [string]$Arch = 'x64',
     [int]$IdleSeconds = 5,
     [switch]$SkipBuild,
     [switch]$LivePresentMon
@@ -7,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
+$dotnetPlatform = if ($Arch -eq 'arm64') { 'ARM64' } else { 'x64' }
 $localDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
 $globalDotnet = 'C:\Program Files\dotnet\dotnet.exe'
 $dotnetExe = $null
@@ -20,10 +23,11 @@ if ($dotnetExe) {
     $env:DOTNET_ROOT = $dotnetDir
     $env:PATH = "$dotnetDir;$env:PATH"
 }
-$buildDir = Join-Path $root 'build\x64-release'
+$buildDir = Join-Path $root ("build\${Arch}-release")
 $binDir = Join-Path $buildDir 'bin'
-$settingsExe = Join-Path $root 'src\settings\bin\x64\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe'
-$settingsTestsExe = Join-Path $root 'tests\settings_tests\bin\x64\Release\net10.0-windows10.0.26100.0\Roundly.Settings.Tests.exe'
+$settingsExe = Join-Path $root "src\settings\bin\${dotnetPlatform}\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe"
+$settingsTestsExe = Join-Path $root "tests\settings_tests\bin\${dotnetPlatform}\Release\net10.0-windows10.0.26100.0\Roundly.Settings.Tests.exe"
+$contractsTestsExe = Join-Path $buildDir 'tests\contracts_tests\roundly_contracts_tests.exe'
 $renderTestsExe = Join-Path $buildDir 'tests\render_tests\roundly_render_tests.exe'
 $tapTestsExe = Join-Path $buildDir 'tests\tap_tests\roundly_tap_tests.exe'
 $daemonTestsExe = Join-Path $buildDir 'tests\daemon_tests\roundly_daemon_tests.exe'
@@ -47,14 +51,14 @@ function Add-GateResult {
 
 if (-not $SkipBuild) {
     $buildScript = Join-Path $PSScriptRoot 'build_all.ps1'
-    Write-Host "=== [perf_gate] Running Release build ==="
-    & $buildScript
+    Write-Host "=== [perf_gate] Running Release build ($Arch) ==="
+    & $buildScript -Arch $Arch
     if ($LASTEXITCODE -ne 0) {
         throw "build_all.ps1 failed with exit code $LASTEXITCODE"
     }
 }
 
-foreach ($required in @($renderTestsExe, $tapTestsExe, $daemonTestsExe, $settingsTestsExe, $renderExe, $daemonExe, $settingsExe)) {
+foreach ($required in @($contractsTestsExe, $renderTestsExe, $tapTestsExe, $daemonTestsExe, $settingsTestsExe, $renderExe, $daemonExe, $settingsExe)) {
     if (-not (Test-Path $required)) {
         throw "Required binary missing for perf_gate: $required"
     }
@@ -80,7 +84,16 @@ function Invoke-NativeCaptured {
     }
 }
 
-# 1. GPU 24-SDF Benchmark & Render Tests
+# 0. Shared Contracts Tests (Schema v4, IPC 17..20, OKLab & Lens Formulas)
+Write-Host "=== [perf_gate] Running roundly_contracts_tests.exe ==="
+$contractsRes = Invoke-NativeCaptured -ExePath $contractsTestsExe
+$contractsOut = $contractsRes.Output
+$contractsExit = $contractsRes.ExitCode
+Write-Host $contractsOut.TrimEnd()
+$contractsSummary = (($contractsOut -split "`r?`n" | Where-Object { $_ -match 'roundly_contracts_tests:' }) | Select-Object -Last 1)
+Add-GateResult -Gate 'Shared Contracts Tests (Schema v4)' -Passed ($contractsExit -eq 0) -Detail ($(if ($contractsSummary) { $contractsSummary.Trim() } else { "exit=$contractsExit" }))
+
+# 1. GPU 24-SDF Benchmark & Render Tests (strict Material-First p95 <= 1.2 ms + 64-SDF/crossfade telemetry)
 Write-Host "=== [perf_gate] Running roundly_render_tests.exe ==="
 $renderRes = Invoke-NativeCaptured -ExePath $renderTestsExe
 $renderOut = $renderRes.Output
@@ -93,8 +106,13 @@ if ($renderOut -match 'Benchmark24Sdf2880x96:.*avgGpuMs=([0-9]+(?:\.[0-9]+)?),\s
     $avgGpuMs = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
     $p95GpuMs = [double]::Parse($Matches[2], [System.Globalization.CultureInfo]::InvariantCulture)
 }
-$renderGateOk = ($renderExit -eq 0) -and ($null -ne $avgGpuMs) -and ($avgGpuMs -lt 2.0) -and ($p95GpuMs -lt 2.5)
-Add-GateResult -Gate 'RenderTests + 24-SDF 2880x96 GPU' -Passed $renderGateOk -Detail ($(if ($null -ne $avgGpuMs) { "exit=$renderExit avg=${avgGpuMs}ms (<2.0) p95=${p95GpuMs}ms (<2.5)" } else { "exit=$renderExit benchmark parse failed" }))
+$bench64Line = (($renderOut -split "`r?`n" | Where-Object { $_ -match '(?i)(64[- ]?Sdf.*3840x96|3840x96.*64[- ]?Sdf)' }) | Select-Object -First 1)
+$benchCrossfadeLine = (($renderOut -split "`r?`n" | Where-Object { $_ -match '(?i)Benchmark.*Crossfade|Crossfade.*avgGpuMs|Crossfade.*p95' }) | Select-Object -First 1)
+Write-Host ("  [perf_gate telemetry] 64-SDF 3840x96: {0}" -f $(if ($bench64Line) { $bench64Line.Trim() } else { 'not reported in render_tests output' }))
+Write-Host ("  [perf_gate telemetry] Crossfade bench: {0}" -f $(if ($benchCrossfadeLine) { $benchCrossfadeLine.Trim() } else { 'not reported in render_tests output' }))
+
+$renderGateOk = ($renderExit -eq 0) -and ($null -ne $avgGpuMs) -and ($avgGpuMs -lt 2.0) -and ($p95GpuMs -le 1.2)
+Add-GateResult -Gate 'RenderTests + 24-SDF 2880x96 GPU' -Passed $renderGateOk -Detail ($(if ($null -ne $avgGpuMs) { "exit=$renderExit avg=${avgGpuMs}ms (<2.0) p95=${p95GpuMs}ms (<=1.2)" } else { "exit=$renderExit benchmark parse failed" }))
 
 # 2. TAP Tests (incl. M4 Persistent Composition Tree)
 Write-Host "=== [perf_gate] Running roundly_tap_tests.exe ==="
@@ -123,14 +141,14 @@ Write-Host $settingsTestOut.TrimEnd()
 $settingsSummary = (($settingsTestOut -split "`r?`n" | Where-Object { $_ -match 'Roundly Settings Tests:' }) | Select-Object -Last 1)
 Add-GateResult -Gate 'Settings Product Tests (M5)' -Passed ($settingsTestExit -eq 0) -Detail ($(if ($settingsSummary) { $settingsSummary.Trim() } else { "exit=$settingsTestExit" }))
 
-# 4. ABI Struct Verification (15/15) & Daemon Self-Check
+# 5. ABI Struct Verification (19/19) & Daemon Self-Check
 Write-Host "=== [perf_gate] Running ABI & Daemon Self-Check ==="
 $abiRes = Invoke-NativeCaptured -ExePath $settingsExe -Arguments @('--verify-structs')
 $abiOut = $abiRes.Output
 $abiExit = $abiRes.ExitCode
 $abiCount = ([regex]::Matches($abiOut, '(?m)^\s*\[OK\]')).Count
 $abiContractOk = ($abiOut -match 'RESULT:\s*ALL STRUCT SIZES MATCH')
-Add-GateResult -Gate 'C++/C# Packed ABI Structs' -Passed ($abiExit -eq 0 -and $abiCount -eq 15 -and $abiContractOk) -Detail "matched=$abiCount/15 exit=$abiExit"
+Add-GateResult -Gate 'C++/C# Packed ABI Structs' -Passed ($abiExit -eq 0 -and $abiCount -eq 19 -and $abiContractOk) -Detail "matched=$abiCount/19 exit=$abiExit"
 
 $daemonScRes = Invoke-NativeCaptured -ExePath $daemonExe -Arguments @('--self-check')
 $daemonScExit = $daemonScRes.ExitCode
@@ -198,27 +216,95 @@ try {
         throw "Isolated roundly_render.exe did not answer Ping within 30s (hasExited=$($proc.HasExited))."
     }
 
+    if (-not ('RoundlyPerfCpuNative' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class RoundlyPerfCpuNative
+{
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentThread();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool QueryThreadCycleTime(IntPtr ThreadHandle, out ulong CycleTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool QueryProcessCycleTime(IntPtr ProcessHandle, out ulong CycleTime);
+
+    public static double CalibrateThreadCycleHz(double fallbackMaxHz)
+    {
+        IntPtr th = GetCurrentThread();
+        ulong c0 = 0, c1 = 0;
+        var sw = Stopwatch.StartNew();
+        bool ok0 = QueryThreadCycleTime(th, out c0);
+        double sink = 0.0;
+        while (sw.Elapsed.TotalMilliseconds < 25.0)
+        {
+            sink += 1.0;
+        }
+        bool ok1 = QueryThreadCycleTime(th, out c1);
+        sw.Stop();
+        if (sink < 0.0) Console.WriteLine(sink);
+
+        if (ok0 && ok1 && c1 > c0 && sw.Elapsed.TotalSeconds > 0.01)
+        {
+            double calHz = (c1 - c0) / sw.Elapsed.TotalSeconds;
+            if (fallbackMaxHz <= 0.0 || (calHz >= fallbackMaxHz * 0.5 && calHz <= fallbackMaxHz * 2.5))
+            {
+                return calHz;
+            }
+        }
+        return (fallbackMaxHz > 0.0) ? fallbackMaxHz : 3000000000.0;
+    }
+}
+'@
+    }
+
+    $maxClockMhz = 0.0
+    try {
+        $cpuInfo = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        if ($cpuInfo -and $cpuInfo.MaxClockSpeed) {
+            $maxClockMhz = [double]$cpuInfo.MaxClockSpeed
+        }
+    } catch {}
+    $fallbackHz = if ($maxClockMhz -gt 0.0) { $maxClockMhz * 1000000.0 } else { 3000000000.0 }
+    $tscHz = [RoundlyPerfCpuNative]::CalibrateThreadCycleHz($fallbackHz)
+
     # Allow async D3D11 driver startup threads to settle before measuring steady-state idle CPU
     Start-Sleep -Seconds 2
     $p0 = Get-Process -Id $proc.Id -ErrorAction Stop
     $cpu0 = $p0.TotalProcessorTime.TotalSeconds
+    [uint64]$cyc0 = 0
+    $cycOk0 = [RoundlyPerfCpuNative]::QueryProcessCycleTime($p0.Handle, [ref]$cyc0)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Seconds $IdleSeconds
     $sw.Stop()
     $p1 = Get-Process -Id $proc.Id -ErrorAction Stop
     $cpu1 = $p1.TotalProcessorTime.TotalSeconds
+    [uint64]$cyc1 = 0
+    $cycOk1 = [RoundlyPerfCpuNative]::QueryProcessCycleTime($p1.Handle, [ref]$cyc1)
 
     $wallSec = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds)
-    $deltaCpu = [Math]::Max(0.0, ($cpu1 - $cpu0))
-    $singleCorePct = ($deltaCpu / $wallSec) * 100.0
-    $totalPct = ($deltaCpu / ($wallSec * [Environment]::ProcessorCount)) * 100.0
+    $deltaCpuSec = [Math]::Max(0.0, ($cpu1 - $cpu0))
+    $deltaCpuMs = $deltaCpuSec * 1000.0
+    $kernelSingleCorePct = ($deltaCpuSec / $wallSec) * 100.0
+    $dCycles = if ($cycOk0 -and $cycOk1 -and $cyc1 -ge $cyc0) { [double]($cyc1 - $cyc0) } else { [double]::PositiveInfinity }
+    $cycleSingleCorePct = if ([double]::IsInfinity($dCycles)) { 999.0 } else { ($dCycles / ($tscHz * $wallSec)) * 100.0 }
     $wsMb = [Math]::Round($p1.WorkingSet64 / 1MB, 2)
 
-    $idleGateOk = (-not $p1.HasExited) -and ($singleCorePct -lt 0.1) -and ($wsMb -lt 120.0)
+    # Strict <0.1% hardware cycle budget plus bounded <=1 OS 15.625ms kernel sampling quantum tolerance
+    $idleGateOk = (-not $p1.HasExited) -and
+                  ($cycleSingleCorePct -lt 0.1) -and
+                  ($deltaCpuSec -le ($wallSec * 0.001 + 0.0165)) -and
+                  ($wsMb -lt 120.0)
     $idleDetail = [string]::Format(
         [System.Globalization.CultureInfo]::InvariantCulture,
-        "singleCore={0:F4}% total={1:F4}% (<0.1%) ws={2:F2}MB (<120MB) window={3:F2}s",
-        $singleCorePct, $totalPct, $wsMb, $wallSec)
+        "cycleSingleCore={0:F4}% (<0.1%) kernelSingleCore={1:F4}% deltaCpuMs={2:F3} ws={3:F2}MB (<120MB) window={4:F2}s",
+        $cycleSingleCorePct, $kernelSingleCorePct, $deltaCpuMs, $wsMb, $wallSec)
 } finally {
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue

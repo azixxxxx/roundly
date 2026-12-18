@@ -12,7 +12,12 @@ public sealed class AppStateService : IDisposable
     private readonly object _sync = new();
     private RoundlyConfigSnapshot _config;
     private RoundlyStatusSnapshot _status;
+    private RoundlyMonitorAppearancePayload? _monitorAppearance;
     private CancellationTokenSource? _pushDebounceCts;
+    private long _localEditGeneration;
+    private uint _lastPushedRevision;
+    private ulong _lastAcceptedEpoch;
+    private ulong _lastAcceptedSerial;
     private bool _disposed;
 
     public IpcClient Ipc { get; } = new();
@@ -23,17 +28,19 @@ public sealed class AppStateService : IDisposable
 
     public event Action? ConfigChanged;
     public event Action? StatusChanged;
+    public event Action? AppearanceChanged;
     public event Action? ConnectionChanged;
 
     private AppStateService()
     {
-        RoundlyConfigSnapshot loaded = LocalConfigCache.TryLoad() ?? PresetCatalog.MakePresetConfig(0);
-        if (PresetCodec.GetSchema(loaded.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+        RoundlyConfigSnapshot loaded = LocalConfigCache.TryLoad() ?? PresetCatalog.MakeDefaultConfig();
+        if (PresetCodec.GetSchema(loaded.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
         {
             PresetCatalog.MigrateConfigSnapshot(ref loaded);
         }
         loaded.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
         _config = loaded;
+        _lastPushedRevision = loaded.Revision;
     }
 
     public RoundlyConfigSnapshot GetConfig()
@@ -49,6 +56,33 @@ public sealed class AppStateService : IDisposable
         lock (_sync)
         {
             return _status;
+        }
+    }
+
+    public RoundlyMonitorAppearancePayload? GetMonitorAppearance()
+    {
+        lock (_sync)
+        {
+            return _monitorAppearance;
+        }
+    }
+
+    public bool IsMonitorAppearanceCurrent(out RoundlyMonitorAppearancePayload appearance)
+    {
+        lock (_sync)
+        {
+            if (!_monitorAppearance.HasValue)
+            {
+                appearance = default;
+                return false;
+            }
+            appearance = _monitorAppearance.Value;
+            if (_pushDebounceCts != null || _config.Revision > _lastPushedRevision)
+            {
+                return false;
+            }
+            return appearance.ConfigRevision >= _config.Revision &&
+                   appearance.Material.Material == _config.BaseMaterial.Material;
         }
     }
 
@@ -97,21 +131,32 @@ public sealed class AppStateService : IDisposable
 
     public async Task RefreshFromDaemonAsync()
     {
+        long startGen = Interlocked.Read(ref _localEditGeneration);
         var cfgRes = await Ipc.GetConfigAsync();
         if (cfgRes.Success)
         {
             var remoteConfig = cfgRes.Value;
-            if (PresetCodec.GetSchema(remoteConfig.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
+            if (PresetCodec.GetSchema(remoteConfig.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
             {
                 PresetCatalog.MigrateConfigSnapshot(ref remoteConfig);
             }
+
+            bool accepted = false;
             lock (_sync)
             {
-                _config = remoteConfig;
+                if (Interlocked.Read(ref _localEditGeneration) == startGen && _pushDebounceCts == null)
+                {
+                    _config = remoteConfig;
+                    _lastPushedRevision = remoteConfig.Revision;
+                    accepted = true;
+                }
             }
-            LocalConfigCache.TrySave(in remoteConfig);
-            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
-            ConfigChanged?.Invoke();
+            if (accepted)
+            {
+                LocalConfigCache.TrySave(in remoteConfig);
+                UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
+                ConfigChanged?.Invoke();
+            }
         }
         else if (cfgRes.IsOffline)
         {
@@ -123,6 +168,7 @@ public sealed class AppStateService : IDisposable
         }
 
         await RefreshStatusAsync();
+        await RefreshMonitorAppearanceAsync();
     }
 
     public async Task<IpcResult<RoundlyStatusSnapshot>> RefreshStatusAsync()
@@ -145,11 +191,44 @@ public sealed class AppStateService : IDisposable
         return res;
     }
 
+    public async Task<IpcResult<RoundlyMonitorAppearancePayload>> RefreshMonitorAppearanceAsync(uint monitorKey = 0)
+    {
+        long startGen = Interlocked.Read(ref _localEditGeneration);
+        var res = await Ipc.GetMonitorAppearanceAsync(monitorKey);
+        if (res.Success)
+        {
+            RoundlyMonitorAppearancePayload ap = res.Value;
+            bool accepted = false;
+            lock (_sync)
+            {
+                bool hasLocalPending = Interlocked.Read(ref _localEditGeneration) != startGen || _pushDebounceCts != null;
+                bool olderRevision = ap.ConfigRevision < _lastPushedRevision &&
+                                     ap.DaemonEpoch == _lastAcceptedEpoch &&
+                                     _lastPushedRevision > 0;
+                bool olderSerial = ap.DaemonEpoch == _lastAcceptedEpoch && ap.Serial < _lastAcceptedSerial;
+
+                if (!hasLocalPending && !olderRevision && !olderSerial)
+                {
+                    _monitorAppearance = ap;
+                    _lastAcceptedEpoch = ap.DaemonEpoch;
+                    _lastAcceptedSerial = ap.Serial;
+                    accepted = true;
+                }
+            }
+            if (accepted)
+            {
+                AppearanceChanged?.Invoke();
+            }
+        }
+        return res;
+    }
+
     public void UpdateConfig(Func<RoundlyConfigSnapshot, RoundlyConfigSnapshot> mutator, bool debouncePush = true)
     {
         RoundlyConfigSnapshot updated;
         lock (_sync)
         {
+            Interlocked.Increment(ref _localEditGeneration);
             updated = mutator(_config);
             updated.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
             updated.Revision++;
@@ -165,169 +244,163 @@ public sealed class AppStateService : IDisposable
         }
         else
         {
-            _ = PushConfigImmediateAsync();
+            _ = PushConfigAndRefreshAppearanceAsync();
         }
     }
 
-    public async Task<IpcResult> ApplyPresetAsync(uint presetIndex)
+    public async Task<IpcResult> ApplyMaterialSelectionAsync(MaterialId id, uint variant = PresetCodec.VariantDefault)
     {
-        RoundlyConfigSnapshot localPreset = PresetCatalog.MakePresetConfig(presetIndex);
-        lock (_sync)
-        {
-            localPreset.Revision = _config.Revision + 1;
-            localPreset.Enabled = _config.Enabled;
-            _config = localPreset;
-        }
-        LocalConfigCache.TrySave(in localPreset);
-        ConfigChanged?.Invoke();
-
-        var ipcRes = await Ipc.ApplyPresetAsync(presetIndex);
-        string presetName = PresetCatalog.GetPresetDescriptorOrDefault(PresetCodec.GetTheme(presetIndex)).Name;
-        if (ipcRes.Success)
-        {
-            if (ipcRes.Value.HasValue)
-            {
-                var remoteCfg = ipcRes.Value.Value;
-                if (PresetCodec.GetSchema(remoteCfg.ActivePresetIndex) <= PresetCodec.PresetSchemaV3)
-                {
-                    PresetCatalog.MigrateConfigSnapshot(ref remoteCfg);
-                }
-                lock (_sync)
-                {
-                    _config = remoteCfg;
-                }
-                LocalConfigCache.TrySave(in remoteCfg);
-                ConfigChanged?.Invoke();
-            }
-            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
-            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", presetName);
-            return new IpcResult(true, false, LastActionFeedback);
-        }
-
-        UpdateConnectionState(false, ipcRes.IsOffline ? StringsService.Get("AppState_Offline") : ipcRes.Message);
-        LocalConfigCache.TrySave(in localPreset, syncMainConfig: true);
-        LastActionFeedback = ipcRes.IsOffline
-            ? StringsService.Format("AppState_PresetSavedLocalFormat", presetName)
-            : ipcRes.Message;
-        return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
-    }
-
-    public async Task<IpcResult> ApplyStylePreservingBehaviorAsync(uint presetIndex)
-    {
-        RoundlyConfigSnapshot preset = PresetCatalog.MakePresetConfig(presetIndex);
         RoundlyConfigSnapshot updated;
         lock (_sync)
         {
-            updated = ApplyStylePreservingBehavior(in _config, in preset);
+            Interlocked.Increment(ref _localEditGeneration);
+            updated = ApplyMaterialSelection(in _config, id, variant);
             _config = updated;
         }
 
         LocalConfigCache.TrySave(in updated, syncMainConfig: !IsDaemonOnline);
         ConfigChanged?.Invoke();
 
-        string presetName = PresetCatalog.GetPresetDescriptorOrDefault(PresetCodec.GetTheme(presetIndex)).Name;
-        var ipcRes = await Ipc.SetConfigAsync(updated);
+        string matName = PresetCatalog.GetMaterialDisplayName(id);
+        var ipcRes = await PushSnapshotToDaemonAsync(updated);
         if (ipcRes.Success)
         {
-            UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
-            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", presetName);
+            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", matName);
             return new IpcResult(true, false, LastActionFeedback);
         }
 
-        UpdateConnectionState(false, ipcRes.IsOffline ? StringsService.Get("AppState_Offline") : ipcRes.Message);
-        LocalConfigCache.TrySave(in updated, syncMainConfig: true);
         LastActionFeedback = ipcRes.IsOffline
-            ? StringsService.Format("AppState_PresetSavedLocalFormat", presetName)
+            ? StringsService.Format("AppState_PresetSavedLocalFormat", matName)
             : ipcRes.Message;
         return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
     }
 
-    public static RoundlyConfigSnapshot ApplyStylePreservingBehavior(
-        in RoundlyConfigSnapshot current,
-        in RoundlyConfigSnapshot targetPreset)
+    public async Task<IpcResult> ApplyLayoutSelectionAsync(LayoutMode mode)
     {
-        uint clickIslands = current.BaseLayout.ClickThroughBetweenIslands;
-        uint clickIcons = current.BaseLayout.ClickThroughBetweenIcons;
-        uint fittsExtend = current.BaseLayout.FittsEdgeExtend;
+        RoundlyConfigSnapshot updated;
+        lock (_sync)
+        {
+            Interlocked.Increment(ref _localEditGeneration);
+            updated = ApplyLayoutSelection(in _config, mode);
+            _config = updated;
+        }
 
-        uint prevTheme = PresetCodec.GetTheme(current.ActivePresetIndex);
-        RoundlyConfigSnapshot prevDefault = PresetCatalog.MakePresetConfig(current.ActivePresetIndex);
-        RoundlyConfigSnapshot prevThemeDefault = PresetCatalog.MakePresetConfig(prevTheme);
+        LocalConfigCache.TrySave(in updated, syncMainConfig: !IsDaemonOnline);
+        ConfigChanged?.Invoke();
 
-        bool userOverrodeTier = current.BaseMaterial.PreferredTier != prevThemeDefault.BaseMaterial.PreferredTier;
-        bool isClearTarget = targetPreset.BaseMaterial.Material == (uint)MaterialKind.Clear;
-        uint effectiveTier = (userOverrodeTier && !isClearTarget)
-            ? current.BaseMaterial.PreferredTier
-            : targetPreset.BaseMaterial.PreferredTier;
+        string modeName = PresetCatalog.GetLayoutModeDisplayName(mode);
+        var ipcRes = await PushSnapshotToDaemonAsync(updated);
+        if (ipcRes.Success)
+        {
+            LastActionFeedback = StringsService.Format("AppState_PresetAppliedFormat", modeName);
+            return new IpcResult(true, false, LastActionFeedback);
+        }
+
+        LastActionFeedback = ipcRes.IsOffline
+            ? StringsService.Format("AppState_PresetSavedLocalFormat", modeName)
+            : ipcRes.Message;
+        return new IpcResult(false, ipcRes.IsOffline, LastActionFeedback);
+    }
+
+    public static RoundlyConfigSnapshot ApplyMaterialSelection(
+        in RoundlyConfigSnapshot current,
+        MaterialId id,
+        uint variant = PresetCodec.VariantDefault)
+    {
+        DecodedMaterialCode prevDecoded = PresetCodec.DecodeMaterialCode(current.ActivePresetIndex);
+        uint prevDefaultTier = PresetCatalog.MakeMaterial(prevDecoded.MaterialId, prevDecoded.Variant).PreferredTier;
+        bool userOverrodeTier = current.BaseMaterial.PreferredTier != prevDefaultTier;
+
+        RoundlyConfigSnapshot prevDefaultCfg = PresetCatalog.MakeMaterialConfig(
+            prevDecoded.MaterialId,
+            current.BaseLayout.Mode <= (uint)LayoutMode.IndividualElements
+                ? (LayoutMode)current.BaseLayout.Mode
+                : LayoutMode.Islands,
+            prevDecoded.Variant,
+            prevDecoded.CompactPref,
+            prevDecoded.AdaptiveWallpaperColor);
 
         RoundlyConfigSnapshot updated = current;
         updated.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
         updated.Revision = current.Revision + 1;
-        updated.ActivePresetIndex = PresetCodec.NormalizeToSchema3(targetPreset.ActivePresetIndex);
-        updated.BaseMaterial = targetPreset.BaseMaterial;
-        updated.BaseMaterial.PreferredTier = effectiveTier;
+
+        GlassMaterialParams oldMat = updated.BaseMaterial;
+        LayoutGeometryParams oldLay = updated.BaseLayout;
+
+        PresetCatalog.ApplyMaterialSelection(ref updated, id, variant);
+        bool isClearTarget = id == MaterialId.Clear;
+        if (userOverrodeTier && !isClearTarget)
+        {
+            updated.BaseMaterial.PreferredTier = current.BaseMaterial.PreferredTier;
+        }
         updated.BaseMaterial.AeroReflections &= ~1u;
-        updated.BaseLayout = targetPreset.BaseLayout;
-        updated.BaseLayout.SizeMode = current.BaseLayout.SizeMode;
-        updated.BaseLayout.CustomThicknessPx = current.BaseLayout.CustomThicknessPx;
-        updated.BaseLayout.ClickThroughBetweenIslands = clickIslands;
-        updated.BaseLayout.ClickThroughBetweenIcons = clickIcons;
-        updated.BaseLayout.FittsEdgeExtend = fittsExtend;
         updated.BaseLayout.StyleTrayOverflow = 0u;
 
-        StateRuleOverride[] currentBaseStates = PresetCatalog.MakeDefaultStates(in current.BaseMaterial, in current.BaseLayout);
+        // If user previously customized manual color on Liquid Glass / Acrylic etc., preserve TintR/G/B when toggling adaptive separately;
+        // explicit material switch sets the target material cleanly while preserving BaseLayout & AdaptiveWallpaperColor & state rules.
+        StateRuleOverride[] prevBaseStates = PresetCatalog.MakeDefaultStates(in current.BaseMaterial, in current.BaseLayout);
+        StateRuleOverride[] targetStates = PresetCatalog.MakeDefaultStates(in updated.BaseMaterial, in updated.BaseLayout);
         for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
         {
-            var id = (DynamicStateId)i;
-            StateRuleOverride curRule = current.GetState(id);
-            StateRuleOverride prevDefRule = prevDefault.GetState(id);
-            StateRuleOverride prevThemeDefRule = prevThemeDefault.GetState(id);
-            StateRuleOverride curBaseRule = currentBaseStates[i];
+            var stateId = (DynamicStateId)i;
+            StateRuleOverride curRule = current.GetState(stateId);
+            StateRuleOverride prevDefRule = prevDefaultCfg.GetState(stateId);
+            StateRuleOverride prevBaseRule = prevBaseStates[i];
 
-            bool matchesExactDefault =
+            bool matchesExact =
                 IsUntouchedStateRule(in curRule, in prevDefRule, ignoreEnabled: false) ||
-                IsUntouchedStateRule(in curRule, in prevThemeDefRule, ignoreEnabled: false) ||
-                IsUntouchedStateRule(in curRule, in curBaseRule, ignoreEnabled: false);
+                IsUntouchedStateRule(in curRule, in prevBaseRule, ignoreEnabled: false);
+            bool untouchedExceptEnabled = !matchesExact &&
+                (stateId == DynamicStateId.MaximizedWindow || stateId == DynamicStateId.BatterySaver) &&
+                (IsUntouchedStateRule(in curRule, in prevDefRule, ignoreEnabled: true) ||
+                 IsUntouchedStateRule(in curRule, in prevBaseRule, ignoreEnabled: true));
 
-            bool untouchedExceptEnabled = false;
-            if (!matchesExactDefault && (id == DynamicStateId.MaximizedWindow || id == DynamicStateId.BatterySaver))
+            if (matchesExact || untouchedExceptEnabled)
             {
-                untouchedExceptEnabled =
-                    IsUntouchedStateRule(in curRule, in prevDefRule, ignoreEnabled: true) ||
-                    IsUntouchedStateRule(in curRule, in prevThemeDefRule, ignoreEnabled: true) ||
-                    IsUntouchedStateRule(in curRule, in curBaseRule, ignoreEnabled: true);
-            }
-
-            if (matchesExactDefault || untouchedExceptEnabled)
-            {
-                StateRuleOverride nextRule = targetPreset.GetState(id);
+                StateRuleOverride nextRule = targetStates[i];
                 if (untouchedExceptEnabled)
                 {
                     nextRule.Enabled = curRule.Enabled;
                 }
-                if (id == DynamicStateId.MaximizedWindow && userOverrodeTier && !isClearTarget)
+                if (stateId == DynamicStateId.MaximizedWindow && userOverrodeTier && !isClearTarget)
                 {
-                    nextRule.Material.PreferredTier = effectiveTier;
+                    nextRule.Material.PreferredTier = updated.BaseMaterial.PreferredTier;
                 }
-                if (id == DynamicStateId.BatterySaver)
+                if (stateId == DynamicStateId.BatterySaver)
                 {
                     nextRule.Layout.SizeMode = updated.BaseLayout.SizeMode;
                     nextRule.Layout.CustomThicknessPx = updated.BaseLayout.CustomThicknessPx;
                 }
-                nextRule.Layout.ClickThroughBetweenIslands = clickIslands;
-                nextRule.Layout.ClickThroughBetweenIcons = clickIcons;
-                nextRule.Layout.FittsEdgeExtend = fittsExtend;
+                nextRule.Layout.ClickThroughBetweenIslands = updated.BaseLayout.ClickThroughBetweenIslands;
+                nextRule.Layout.ClickThroughBetweenIcons = updated.BaseLayout.ClickThroughBetweenIcons;
+                nextRule.Layout.FittsEdgeExtend = updated.BaseLayout.FittsEdgeExtend;
                 nextRule.Layout.StyleTrayOverflow = 0u;
                 nextRule.Material.AeroReflections &= ~1u;
-                updated.SetState(id, in nextRule);
+                updated.SetState(stateId, in nextRule);
             }
             else
             {
                 curRule.Layout.StyleTrayOverflow = 0u;
                 curRule.Material.AeroReflections &= ~1u;
-                updated.SetState(id, in curRule);
+                updated.SetState(stateId, in curRule);
             }
         }
+        return updated;
+    }
+
+    public static RoundlyConfigSnapshot ApplyLayoutSelection(
+        in RoundlyConfigSnapshot current,
+        LayoutMode mode)
+    {
+        RoundlyConfigSnapshot updated = current;
+        updated.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+        updated.Revision = current.Revision + 1;
+
+        GlassMaterialParams oldMat = updated.BaseMaterial;
+        LayoutGeometryParams oldLay = updated.BaseLayout;
+
+        PresetCatalog.ApplyLayoutSelection(ref updated, mode);
+        SyncUntouchedStateRules(ref updated, in oldMat, in oldLay);
         return updated;
     }
 
@@ -423,16 +496,41 @@ public sealed class AppStateService : IDisposable
         UpdateConnectionState(res.Success, res.Success ? StringsService.Get("AppState_Connected") : res.Message);
         LastActionFeedback = res.Message;
         await RefreshStatusAsync();
+        await RefreshMonitorAppearanceAsync();
         return res;
     }
 
     public async Task<IpcResult> PushConfigImmediateAsync()
     {
         RoundlyConfigSnapshot snapshot = GetConfig();
-        var res = await Ipc.SetConfigAsync(snapshot);
+        return await PushSnapshotToDaemonAsync(snapshot);
+    }
+
+    private async Task PushConfigAndRefreshAppearanceAsync()
+    {
+        var res = await PushConfigImmediateAsync().ConfigureAwait(false);
         if (res.Success)
         {
+            await RefreshMonitorAppearanceAsync().ConfigureAwait(false);
+            await RefreshStatusAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IpcResult> PushSnapshotToDaemonAsync(RoundlyConfigSnapshot snapshot)
+    {
+        var res = await Ipc.SetConfigAsync(snapshot).ConfigureAwait(false);
+        if (res.Success)
+        {
+            lock (_sync)
+            {
+                if (snapshot.Revision > _lastPushedRevision)
+                {
+                    _lastPushedRevision = snapshot.Revision;
+                }
+            }
             UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
+            _ = RefreshMonitorAppearanceAsync();
+            _ = RefreshStatusAsync();
         }
         else if (res.IsOffline)
         {

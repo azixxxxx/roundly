@@ -1,4 +1,5 @@
 #include "compact_dock_controller.h"
+#include "roundly_appearance.h"
 #include "roundly_preset_codec.h"
 
 #include <winrt/Windows.Foundation.Collections.h>
@@ -807,6 +808,8 @@ void CompactDockController::evaluate_and_apply(
 
     bool hasTrayChildren = false;
     float t0 = 0.0f, t1 = 0.0f;
+    bool hasTrayVis = false;
+    float trayVisMin = 0.0f, trayVisMax = 0.0f;
     bool hasClockGroup = false;
     float clkProtMin = 0.0f, clkProtMax = 0.0f;
     float trayProtMin = 0.0f, trayProtMax = 0.0f;
@@ -844,10 +847,19 @@ void CompactDockController::evaluate_and_apply(
             (me.kind == TaskbarElementKind::Widgets && req.inRepeaterHandles.count(me.handle))) {
             accum_span(hasApps, a0, a1, m0, m1);
 
-            const Box vb = me.chrome.valid() ? me.chrome : Box{ me.x, me.y, me.w, me.h };
-            const float vc = vertical ? (vb.y + vb.h * 0.5f) : (vb.x + vb.w * 0.5f);
-            const float p0 = (std::min)(vertical ? vb.y : vb.x, std::round(vc) - halfBand);
-            const float p1 = (std::max)(vertical ? (vb.y + vb.h) : (vb.x + vb.w), std::round(vc) + halfBand);
+            float p0 = 0.0f, p1 = 0.0f;
+            if (req.fitPlan && req.config) {
+                const auto span = RgnCalculator::compute_protected_main_span(
+                    me, req.config->baseLayout, *req.fitPlan, vertical);
+                p0 = span.first;
+                p1 = span.second;
+                accum_span(hasApps, a0, a1, p0, p1);
+            } else {
+                const Box vb = me.chrome.valid() ? me.chrome : Box{ me.x, me.y, me.w, me.h };
+                const float vc = vertical ? (vb.y + vb.h * 0.5f) : (vb.x + vb.w * 0.5f);
+                p0 = (std::min)(vertical ? vb.y : vb.x, std::round(vc) - halfBand);
+                p1 = (std::max)(vertical ? (vb.y + vb.h) : (vb.x + vb.w), std::round(vc) + halfBand);
+            }
 
             if (me.kind == TaskbarElementKind::AppButton) {
                 accum_span(hasAppButtons, appsProtMin, appsProtMax, p0, p1);
@@ -864,10 +876,18 @@ void CompactDockController::evaluate_and_apply(
         }
 
         accum_span(hasTrayChildren, t0, t1, m0, m1);
+        float tp0 = m0, tp1 = m1;
+        if (req.fitPlan && req.config) {
+            const auto span = RgnCalculator::compute_protected_main_span(
+                me, req.config->baseLayout, *req.fitPlan, vertical);
+            tp0 = span.first;
+            tp1 = span.second;
+            accum_span(hasTrayVis, trayVisMin, trayVisMax, tp0, tp1);
+        }
         if (me.kind == TaskbarElementKind::Clock) {
-            accum_span(hasClockGroup, clkProtMin, clkProtMax, m0, m1);
+            accum_span(hasClockGroup, clkProtMin, clkProtMax, tp0, tp1);
         } else {
-            accum_span(hasTrayNonClock, trayProtMin, trayProtMax, m0, m1);
+            accum_span(hasTrayNonClock, trayProtMin, trayProtMax, tp0, tp1);
         }
     }
 
@@ -904,6 +924,9 @@ void CompactDockController::evaluate_and_apply(
             }
         } catch (...) {
         }
+    }
+    if (hasTrayVis) {
+        accum_span(hasTrayChildren, t0, t1, trayVisMin, trayVisMax);
     }
 
     // 5. Ancestor clips, foreign transforms, and safety flags
@@ -959,18 +982,13 @@ void CompactDockController::evaluate_and_apply(
         }
     }
 
-    const uint32_t activeThemeId = preset_theme(req.config->activePresetIndex);
-    const bool isLinuxIslands =
-        (activeThemeId == static_cast<uint32_t>(ThemeId::LinuxIslands)) ||
-        (req.config->baseLayout.mode == static_cast<uint32_t>(LayoutMode::Islands) &&
-         req.config->baseLayout.capsuleCornerRadius <= 8.5f &&
-         req.config->baseLayout.squircleExp >= 4.2f);
+    const bool splitClockIsland = roundly::should_split_clock_island(req.config->baseLayout, req.edge);
     const bool clockAtTrailingEnd = hasClockGroup && hasTrayNonClock &&
         (!req.isRtl ? (clkProtMin >= trayProtMax - 2.0f) : (clkProtMax <= trayProtMin + 2.0f)) &&
         (!hasShowDesktop || canCounterShiftShowDesktop ||
          (!req.isRtl ? (sd0 >= clkProtMax - 2.0f) : (sd1 <= clkProtMin + 2.0f)));
     const bool canShiftClockSafely =
-        isLinuxIslands && !vertical && req.clockEl != nullptr && !clkForeign && clockAtTrailingEnd &&
+        splitClockIsland && !vertical && req.clockEl != nullptr && !clkForeign && clockAtTrailingEnd &&
         (!trayMoveEl || !has_restrictive_clip(trayMoveEl, req.windowMainPx, vertical, dpiScale));
 
     // 6. Hysteresis agreement tracking when recovering from fallback
@@ -1031,7 +1049,7 @@ void CompactDockController::evaluate_and_apply(
     solverIn.startProtectedEndPx = (!req.isRtl || vertical) ? startProtMax : startProtMin;
     solverIn.appsProtectedStartPx = (!req.isRtl || vertical) ? appsProtMin : appsProtMax;
 
-    solverIn.allowClockSplit = isLinuxIslands && !vertical;
+    solverIn.allowClockSplit = splitClockIsland && !vertical;
     solverIn.hasClockGroup = hasClockGroup && hasTrayNonClock;
     solverIn.canShiftClockSafely = canShiftClockSafely;
     solverIn.trayGroupProtectedEndPx = !req.isRtl ? trayProtMax : trayProtMin;

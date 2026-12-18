@@ -25,6 +25,13 @@
     <PublishTrimmed>false</PublishTrimmed>
     <IsAotCompatible>true</IsAotCompatible>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <_RoundlyVersionFile>$(MSBuildThisFileDirectory)..\..\VERSION</_RoundlyVersionFile>
+    <_RoundlyVersion Condition="Exists('$(_RoundlyVersionFile)')">$([System.IO.File]::ReadAllText('$(_RoundlyVersionFile)').Trim())</_RoundlyVersion>
+    <_RoundlyVersion Condition="'$(_RoundlyVersion)' == ''">1.1.0.0</_RoundlyVersion>
+    <Version>$(_RoundlyVersion)</Version>
+    <AssemblyVersion>$(_RoundlyVersion)</AssemblyVersion>
+    <FileVersion>$(_RoundlyVersion)</FileVersion>
+    <InformationalVersion>$(_RoundlyVersion)</InformationalVersion>
   </PropertyGroup>
 
   <PropertyGroup>

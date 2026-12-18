@@ -508,13 +508,215 @@ public static class LiveSoakNative
         return payload;
     }
 
+    private static void WriteUInt32(byte[] buf, int offset, uint val)
+    {
+        Array.Copy(BitConverter.GetBytes(val), 0, buf, offset, 4);
+    }
+
+    private static void WriteFloat(byte[] buf, int offset, float val)
+    {
+        Array.Copy(BitConverter.GetBytes(val), 0, buf, offset, 4);
+    }
+
+    private static float EvalQuad(float y0, float yMid, float y1, float t)
+    {
+        float u = 1.0f - t;
+        float ctrl = 2.0f * yMid - 0.5f * (y0 + y1);
+        return u * u * y0 + 2.0f * u * t * ctrl + t * t * y1;
+    }
+
+    private static float LerpF(float a, float b, float t)
+    {
+        return a + (b - a) * t;
+    }
+
+    private static uint EncodeSchema4(uint materialId, uint variant, uint compactPref, bool adaptive)
+    {
+        uint safeId = materialId & 0xFFu;
+        uint safeVar = variant & 0xFFu;
+        uint safeCompact = compactPref & 0x3u;
+        uint adaptBit = adaptive ? 0x00040000u : 0u;
+        return 0x04000000u | adaptBit | (safeCompact << 16) | (safeVar << 8) | safeId;
+    }
+
+    private static void WriteSchema4Material(byte[] cfg, uint materialId, uint variant)
+    {
+        // Offsets match RoundlyConfigSnapshot.baseMaterial (offset 16, 76 bytes) and roundly_presets.h
+        uint kind = 6u;
+        uint preferredTier = 0u; // Auto
+        float refraction = 0.0f, edgeWidth = 0.0f, dispersion = 0.0f, blur = 0.0f;
+        float saturation = 1.0f, smoothK = 0.0f;
+        float tintR = 0x20 / 255.0f, tintG = 0x20 / 255.0f, tintB = 0x20 / 255.0f, tintOpacity = 0.0f;
+        float rimDarkening = 0.0f, specIntensity = 0.0f, specSharpness = 0.0f, fresnel = 0.0f;
+
+        if (materialId == 0u) // LiquidGlass (0..100 frost in variant, default 35)
+        {
+            uint clamped = variant <= 100u ? variant : 35u;
+            float f = clamped / 100.0f;
+            kind = (clamped >= 50u) ? 7u : 6u;
+            refraction = EvalQuad(1.00f, 0.72f, 0.32f, f);
+            edgeWidth = LerpF(12.0f, 8.0f, f);
+            dispersion = EvalQuad(0.55f, 0.30f, 0.08f, f);
+            blur = EvalQuad(1.2f, 4.5f, 10.0f, f);
+            saturation = EvalQuad(1.08f, 1.03f, 1.00f, f);
+            tintR = 0x26 / 255.0f; tintG = 0x31 / 255.0f; tintB = 0x3B / 255.0f;
+            tintOpacity = EvalQuad(0.08f, 0.18f, 0.38f, f);
+            rimDarkening = LerpF(0.045f, 0.14f, f);
+            specIntensity = LerpF(0.45f, 0.20f, f);
+            specSharpness = LerpF(24.0f, 14.0f, f);
+            fresnel = LerpF(1.00f, 0.60f, f);
+        }
+        else if (materialId == 8u) // Mica
+        {
+            kind = 4u; saturation = 1.00f;
+            tintR = 0x20 / 255.0f; tintG = 0x20 / 255.0f; tintB = 0x20 / 255.0f; tintOpacity = 0.80f;
+            specIntensity = 0.08f; specSharpness = 16.0f; fresnel = 0.16f;
+        }
+        else if (materialId == 9u) // MicaAlt
+        {
+            kind = 5u; saturation = 1.00f;
+            tintR = 0x0A / 255.0f; tintG = 0x0A / 255.0f; tintB = 0x0A / 255.0f; tintOpacity = 0.55f;
+            specIntensity = 0.09f; specSharpness = 16.0f; fresnel = 0.18f;
+        }
+        else if (materialId == 7u) // WindowsBlur
+        {
+            kind = 3u; blur = 14.0f; saturation = 1.04f;
+            tintR = 0x20 / 255.0f; tintG = 0x24 / 255.0f; tintB = 0x2A / 255.0f; tintOpacity = 0.18f;
+            specIntensity = 0.08f; specSharpness = 14.0f; fresnel = 0.16f;
+        }
+        else if (materialId == 5u) // Clear
+        {
+            kind = 0u; preferredTier = 1u; saturation = 1.00f;
+            tintR = 0.0f; tintG = 0.0f; tintB = 0.0f; tintOpacity = 0.0f;
+        }
+        else if (materialId == 10u) // Solid
+        {
+            kind = 1u; saturation = 1.00f;
+            tintR = 0x20 / 255.0f; tintG = 0x20 / 255.0f; tintB = 0x20 / 255.0f; tintOpacity = 0.92f;
+        }
+        else // Acrylic (6)
+        {
+            kind = 2u; blur = 16.0f; saturation = 1.06f;
+            tintR = 0x2C / 255.0f; tintG = 0x2C / 255.0f; tintB = 0x2C / 255.0f; tintOpacity = 0.15f;
+            specIntensity = 0.09f; specSharpness = 16.0f; fresnel = 0.20f;
+        }
+
+        WriteUInt32(cfg, 16, kind);
+        WriteUInt32(cfg, 20, preferredTier);
+        WriteFloat(cfg, 24, refraction);
+        WriteFloat(cfg, 28, edgeWidth);
+        WriteFloat(cfg, 32, dispersion);
+        WriteFloat(cfg, 36, blur);
+        WriteFloat(cfg, 40, saturation);
+        WriteFloat(cfg, 44, smoothK);
+        WriteFloat(cfg, 48, tintR);
+        WriteFloat(cfg, 52, tintG);
+        WriteFloat(cfg, 56, tintB);
+        WriteFloat(cfg, 60, tintOpacity);
+        WriteFloat(cfg, 64, rimDarkening);
+        WriteFloat(cfg, 68, specIntensity);
+        WriteFloat(cfg, 72, specSharpness);
+        WriteFloat(cfg, 76, fresnel);
+        WriteFloat(cfg, 80, -0.52f);
+        WriteFloat(cfg, 84, -0.85f);
+        WriteUInt32(cfg, 88, 0u);
+    }
+
+    private static void WriteElementStyle(byte[] cfg, int offset, uint shape, float cornerRadius, float squircleExp, float padding, float margin, uint showOwnBackdrop)
+    {
+        WriteUInt32(cfg, offset + 0, shape);
+        WriteFloat(cfg, offset + 4, cornerRadius);
+        WriteFloat(cfg, offset + 8, squircleExp);
+        WriteFloat(cfg, offset + 12, padding);
+        WriteFloat(cfg, offset + 16, margin);
+        WriteUInt32(cfg, offset + 20, showOwnBackdrop);
+    }
+
+    private static void WriteLayoutMode(byte[] cfg, uint mode)
+    {
+        // Preserves sizeMode(96), customThicknessPx(100), clickThrough*(124,128), fittsEdgeExtend(132)
+        float outerMarginEdge = (mode == 0u) ? 0.0f : 5.0f;
+        float outerMarginEnds = (mode == 0u) ? 0.0f : 12.0f;
+        float islandGap = (mode == 1u) ? 10.0f : ((mode == 3u) ? 9.0f : 8.0f);
+        float capsuleCornerRadius = (mode == 1u || mode == 3u) ? 999.0f : ((mode == 0u) ? 0.0f : 10.0f);
+        float squircleExp = (mode == 2u) ? 3.8f : 2.0f;
+
+        WriteUInt32(cfg, 92, mode);
+        WriteFloat(cfg, 104, outerMarginEdge);
+        WriteFloat(cfg, 108, outerMarginEnds);
+        WriteFloat(cfg, 112, islandGap);
+        WriteFloat(cfg, 116, capsuleCornerRadius);
+        WriteFloat(cfg, 120, squircleExp);
+        WriteUInt32(cfg, 136, 0u); // styleTrayOverflow = 0
+
+        uint elemShape = (mode == 2u) ? 3u : ((mode == 3u) ? 1u : 0u);
+        float elemCorner = (mode == 2u) ? 10.0f : ((mode == 3u) ? 999.0f : 0.0f);
+        float elemExp = (mode == 2u) ? 3.8f : 2.0f;
+        uint ownBackdrop = (mode == 3u) ? 1u : 0u;
+
+        WriteElementStyle(cfg, 140, elemShape, elemCorner, elemExp, 2.0f, 2.0f, ownBackdrop); // startButton
+        WriteElementStyle(cfg, 164, elemShape, elemCorner, elemExp, 2.0f, 2.0f, ownBackdrop); // appButtons
+        uint trayShape = (mode == 3u) ? 4u : elemShape;
+        WriteElementStyle(cfg, 188, trayShape, elemCorner, elemExp, 2.0f, 2.0f, ownBackdrop); // trayArea
+        WriteElementStyle(cfg, 212, trayShape, elemCorner, elemExp, 2.0f, 2.0f, ownBackdrop); // notificationArea
+    }
+
+    public static void ApplySchema4(uint materialId, uint variant, bool adaptive, uint layoutMode, uint compactPref, bool disableMaximizedOverride)
+    {
+        byte[] cfg = GetConfig();
+        uint rev = BitConverter.ToUInt32(cfg, 4);
+        WriteUInt32(cfg, 4, rev + 1u);
+        WriteUInt32(cfg, 8, 1u);
+        WriteUInt32(cfg, 12, EncodeSchema4(materialId, variant, compactPref, adaptive));
+        WriteSchema4Material(cfg, materialId, variant);
+        WriteLayoutMode(cfg, layoutMode);
+        if (disableMaximizedOverride)
+        {
+            WriteUInt32(cfg, 684, 0u); // MaximizedWindow disabled
+        }
+        uint respType;
+        byte[] payload = SendIpc(3u, cfg, out respType);
+        if (respType == 101u)
+        {
+            throw new InvalidOperationException("SetConfig failed: " + Encoding.UTF8.GetString(payload));
+        }
+    }
+
+    public static void SetAdaptiveOnly(bool adaptive, bool disableMaximizedOverride)
+    {
+        byte[] cfg = GetConfig();
+        uint rev = BitConverter.ToUInt32(cfg, 4);
+        WriteUInt32(cfg, 4, rev + 1u);
+        uint cur = BitConverter.ToUInt32(cfg, 12);
+        if ((cur >> 24) == 4u)
+        {
+            uint next = adaptive ? (cur | 0x00040000u) : (cur & ~0x00040000u);
+            WriteUInt32(cfg, 12, next);
+        }
+        else
+        {
+            WriteUInt32(cfg, 12, EncodeSchema4(0u, 35u, 0u, adaptive));
+            WriteSchema4Material(cfg, 0u, 35u);
+        }
+        if (disableMaximizedOverride)
+        {
+            WriteUInt32(cfg, 684, 0u);
+        }
+        uint respType;
+        byte[] payload = SendIpc(3u, cfg, out respType);
+        if (respType == 101u)
+        {
+            throw new InvalidOperationException("SetConfig failed: " + Encoding.UTF8.GetString(payload));
+        }
+    }
+
     public static void DisableMaximizedOverride()
     {
         byte[] cfg = GetConfig();
         uint rev = BitConverter.ToUInt32(cfg, 4);
-        Array.Copy(BitConverter.GetBytes(rev + 1u), 0, cfg, 4, 4);
+        WriteUInt32(cfg, 4, rev + 1u);
         // RoundlyConfigSnapshot.states[2] (MaximizedWindow) starts at byte offset 236 + 2 * 224 = 684.
-        Array.Copy(BitConverter.GetBytes(0u), 0, cfg, 684, 4);
+        WriteUInt32(cfg, 684, 0u);
         uint respType;
         byte[] payload = SendIpc(3u, cfg, out respType);
         if (respType == 101u)
@@ -562,6 +764,10 @@ $baselinePng = Join-Path $ScreenshotDir '00_baseline.png'
 $daemonLogSrc = Join-Path $env:LOCALAPPDATA 'Roundly\logs\roundlyd.log'
 $logStartLine = if (Test-Path $daemonLogSrc) { @(Get-Content -LiteralPath $daemonLogSrc).Count } else { 0 }
 $floatingSettledLine = -1
+
+$userConfigPath = Join-Path $env:LOCALAPPDATA 'Roundly\config.json'
+$hadOriginalConfig = Test-Path -LiteralPath $userConfigPath
+$originalConfigBytes = if ($hadOriginalConfig) { [System.IO.File]::ReadAllBytes($userConfigPath) } else { $null }
 
 $daemonProc = $null
 $settingsProc = $null
@@ -613,21 +819,20 @@ try {
         throw "Explorer PID changed unexpectedly ($baselineExplorerPid -> $($attachedStatus.ExplorerPid))"
     }
 
-    # Preset sweep across all permanent Schema 3 theme IDs {0, 2, 3, 4, 5, 6} + Liquid 0% & 100%
-    $soakSweep = @(
-        @{ Code = [uint32]0x03000000; Label = '0x03000000 (Liquid 0%)';   File = '01_preset0_liquid_0.png' },
-        @{ Code = [uint32]0x03006400; Label = '0x03006400 (Liquid 100%)'; File = '01a_preset0_liquid_100.png' },
-        @{ Code = [uint32]0x03000002; Label = '0x03000002 (ChromeOS Pill)'; File = '02_preset2_chromeos_pill.png' },
-        @{ Code = [uint32]0x03000003; Label = '0x03000003 (Floating Glass)'; File = '03_preset3_floating_glass.png' },
-        @{ Code = [uint32]0x03000004; Label = '0x03000004 (Floating Circles)'; File = '04_preset4_floating_circles.png' },
-        @{ Code = [uint32]0x03000005; Label = '0x03000005 (Clear Minimal)'; File = '05_preset5_clear_minimal.png' },
-        @{ Code = [uint32]0x03000006; Label = '0x03000006 (Fluent Acrylic)'; File = '05a_preset6_fluent_acrylic.png' }
+    # Schema v4 Material-First orthogonal sweep via SetConfig (Material x Shape + Adaptive)
+    $materialSweep = @(
+        @{ Mat = [uint32]0; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2; Label = 'LiquidGlass 0% (Islands)';   File = '01_mat_liquid_0.png' },
+        @{ Mat = [uint32]0; Var = [uint32]50;  Adapt = $false; Mode = [uint32]2; Label = 'LiquidGlass 50% (Islands)';  File = '01b_mat_liquid_50.png' },
+        @{ Mat = [uint32]0; Var = [uint32]100; Adapt = $false; Mode = [uint32]2; Label = 'LiquidGlass 100% (Islands)'; File = '01c_mat_liquid_100.png' },
+        @{ Mat = [uint32]8; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2; Label = 'Mica (Islands)';             File = '02_mat_mica.png' },
+        @{ Mat = [uint32]9; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2; Label = 'MicaAlt (Islands)';          File = '03_mat_mica_alt.png' },
+        @{ Mat = [uint32]6; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2; Label = 'Acrylic (Islands)';          File = '04_mat_acrylic.png' },
+        @{ Mat = [uint32]7; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2; Label = 'Blur (Islands)';             File = '05_mat_blur.png' }
     )
 
     $edge = $attachedStatus.TaskbarEdge
     if ($DumpOnly) {
-        [LiveSoakNative]::ApplyPreset([uint32]0x03000000)
-        [LiveSoakNative]::DisableMaximizedOverride()
+        [LiveSoakNative]::ApplySchema4([uint32]0, [uint32]35, $false, [uint32]2, [uint32]0, $true)
         $dumpDeadline = [DateTime]::UtcNow.AddSeconds(6)
         while ([DateTime]::UtcNow -lt $dumpDeadline) {
             if ([LiveSoakNative]::QueryWindowRgnType('Shell_TrayWnd') -ne 0) {
@@ -639,16 +844,17 @@ try {
         $dst = Join-Path $ScreenshotDir '01_dump_islands.png'
         [LiveSoakNative]::CaptureTaskbarStrip($dst, $edge, 140)
     } else {
-    foreach ($entry in $soakSweep) {
-        [LiveSoakNative]::ApplyPreset([uint32]$entry.Code)
-        Start-Sleep -Milliseconds 700
+    Write-Host "Running Schema v4 Material sweep (Liquid 0/50/100, Mica, MicaAlt, Acrylic, Blur)..."
+    foreach ($entry in $materialSweep) {
+        [LiveSoakNative]::ApplySchema4($entry.Mat, $entry.Var, $entry.Adapt, $entry.Mode, [uint32]0, $true)
+        Start-Sleep -Milliseconds 650
         $st = [LiveSoakNative]::GetStatus()
         $winSummary = [LiveSoakNative]::GetWindowSummary('Shell_TrayWnd')
-        Write-Host ("  Preset {0}: State={1} Tap={2} SafeMode={3} Tier={4} GPU={5:F3}ms Rev={6} | {7}" -f `
+        Write-Host ("  Material {0}: State={1} Tap={2} SafeMode={3} Tier={4} GPU={5:F3}ms Rev={6} | {7}" -f `
             $entry.Label, $st.ActiveState, $st.TapAttached, $st.SafeModeActive, $st.ActiveRenderTier, $st.LastRenderGpuMs, $st.AppliedRevision, $winSummary)
 
         if ($st.TapAttached -eq 0 -or $st.SafeModeActive -ne 0) {
-            throw "Preset $($entry.Label) failed health check (TapAttached=$($st.TapAttached), SafeMode=$($st.SafeModeActive))"
+            throw "Material $($entry.Label) failed health check (TapAttached=$($st.TapAttached), SafeMode=$($st.SafeModeActive))"
         }
         if (-not [string]::IsNullOrEmpty($entry.File)) {
             $pngPath = Join-Path $ScreenshotDir $entry.File
@@ -656,49 +862,90 @@ try {
         }
     }
 
-    # Floating layout checks (bypassing MaximizedWindow -> Docked override so Islands, Pill, Circles render live)
-    Write-Host "Testing floating non-docked layouts (MaximizedWindow override temporarily cleared)..."
-    $floatingChecks = @(
-        @{ Preset = [uint32]0x03000000; File = '01b_islands_live.png'; Label = 'Islands (Liquid Glass)' },
-        @{ Preset = [uint32]0x03000002; File = '02b_pill_live.png';    Label = 'ChromebookPill' },
-        @{ Preset = [uint32]0x03000004; File = '04b_circles_live.png'; Label = 'IndividualElements (Circles)' }
+    # Adaptive Wallpaper Color toggle sweep via SetConfig
+    Write-Host "Testing Schema v4 Adaptive Wallpaper Color toggle..."
+    [LiveSoakNative]::ApplySchema4([uint32]0, [uint32]35, $false, [uint32]2, [uint32]0, $true)
+    Start-Sleep -Milliseconds 500
+    [LiveSoakNative]::SetAdaptiveOnly($true, $true)
+    Start-Sleep -Milliseconds 650
+    $stAdaptLiquid = [LiveSoakNative]::GetStatus()
+    Write-Host ("  Adaptive ON (LiquidGlass 35%): Tap={0} SafeMode={1} Tier={2} GPU={3:F3}ms Rev={4}" -f `
+        $stAdaptLiquid.TapAttached, $stAdaptLiquid.SafeModeActive, $stAdaptLiquid.ActiveRenderTier, $stAdaptLiquid.LastRenderGpuMs, $stAdaptLiquid.AppliedRevision)
+    if ($stAdaptLiquid.TapAttached -eq 0 -or $stAdaptLiquid.SafeModeActive -ne 0) {
+        throw "Adaptive ON (LiquidGlass) failed health check"
+    }
+    [LiveSoakNative]::CaptureTaskbarStrip((Join-Path $ScreenshotDir '05a_adaptive_on_liquid.png'), $edge, 160)
+
+    [LiveSoakNative]::ApplySchema4([uint32]8, [uint32]0, $true, [uint32]2, [uint32]0, $true)
+    Start-Sleep -Milliseconds 550
+    $stAdaptMica = [LiveSoakNative]::GetStatus()
+    if ($stAdaptMica.TapAttached -eq 0 -or $stAdaptMica.SafeModeActive -ne 0) {
+        throw "Adaptive ON (Mica) failed health check"
+    }
+    [LiveSoakNative]::SetAdaptiveOnly($false, $true)
+    Start-Sleep -Milliseconds 450
+
+    # Independent Shape sweep (Islands, Capsule, Circles, Docked) + Material x Shape combinations
+    Write-Host "Testing Schema v4 independent Shapes (Islands, Capsule, Circles, Docked) across materials..."
+    $shapeChecks = @(
+        @{ Mat = [uint32]0; Var = [uint32]35; Mode = [uint32]2; Floating = $true;  File = '06_shape_islands_liquid.png';  Label = 'Islands (LiquidGlass 35%)' },
+        @{ Mat = [uint32]0; Var = [uint32]35; Mode = [uint32]1; Floating = $true;  File = '06b_shape_capsule_liquid.png'; Label = 'Capsule (LiquidGlass 35%)' },
+        @{ Mat = [uint32]0; Var = [uint32]35; Mode = [uint32]3; Floating = $true;  File = '06c_shape_circles_liquid.png'; Label = 'Circles (LiquidGlass 35%)' },
+        @{ Mat = [uint32]6; Var = [uint32]0;  Mode = [uint32]0; Floating = $false; File = '06d_shape_docked_acrylic.png'; Label = 'Docked (Acrylic)' },
+        @{ Mat = [uint32]8; Var = [uint32]0;  Mode = [uint32]1; Floating = $true;  File = '';                             Label = 'Capsule (Mica)' },
+        @{ Mat = [uint32]9; Var = [uint32]0;  Mode = [uint32]3; Floating = $true;  File = '';                             Label = 'Circles (MicaAlt)' },
+        @{ Mat = [uint32]7; Var = [uint32]0;  Mode = [uint32]2; Floating = $true;  File = '';                             Label = 'Islands (Blur)' }
     )
-    foreach ($fc in $floatingChecks) {
-        [LiveSoakNative]::ApplyPreset([uint32]$fc.Preset)
-        [LiveSoakNative]::DisableMaximizedOverride()
-        Start-Sleep -Milliseconds 700
+    foreach ($sc in $shapeChecks) {
+        [LiveSoakNative]::ApplySchema4($sc.Mat, $sc.Var, $false, $sc.Mode, [uint32]0, $true)
+        # Account for CompactDock 2-frame hysteresis + fitcheck_settle 360ms + threadpool coalescing (~930ms on Circles m=3)
+        Start-Sleep -Milliseconds ($(if ($sc.Floating) { 1350 } else { 700 }))
         $fst = [LiveSoakNative]::GetStatus()
         $fWinSummary = [LiveSoakNative]::GetWindowSummary('Shell_TrayWnd')
         $fRgn = [LiveSoakNative]::QueryWindowRgnType('Shell_TrayWnd')
         $fRgnRects = [LiveSoakNative]::QueryWindowRgnRectCount('Shell_TrayWnd')
-        $shotPath = Join-Path $ScreenshotDir $fc.File
-        [LiveSoakNative]::CaptureTaskbarStrip($shotPath, $edge, 160)
-        $lumaStats = [LiveSoakNative]::ValidateCapturedStrip($shotPath, $fc.Label)
-        Write-Host ("  Floating {0}: State={1} Tap={2} Tier={3} GPU={4:F3}ms Rev={5} rgnRects={6} {7} | {8}" -f `
-            $fc.Label, $fst.ActiveState, $fst.TapAttached, $fst.ActiveRenderTier, $fst.LastRenderGpuMs, $fst.AppliedRevision, $fRgnRects, $lumaStats, $fWinSummary)
-        if ($fRgn -eq 0) {
-            throw "Expected custom clipped HRGN (rgnType!=0) for floating layout '$($fc.Label)', got rgnType=$fRgn"
+        $shotPath = if (-not [string]::IsNullOrEmpty($sc.File)) { Join-Path $ScreenshotDir $sc.File } else { '' }
+        if ($shotPath) {
+            [LiveSoakNative]::CaptureTaskbarStrip($shotPath, $edge, 160)
+            $lumaStats = [LiveSoakNative]::ValidateCapturedStrip($shotPath, $sc.Label)
+        } else {
+            $lumaStats = 'telemetry-only'
         }
-        if ($fRgnRects -lt 1 -or $fRgnRects -gt 8) {
-            throw "Invariant L1 failed for '$($fc.Label)': expected rectangular HRGN rect count in 1..8, got $fRgnRects"
+        Write-Host ("  Shape {0}: State={1} Tap={2} Tier={3} GPU={4:F3}ms Rev={5} rgnRects={6} {7} | {8}" -f `
+            $sc.Label, $fst.ActiveState, $fst.TapAttached, $fst.ActiveRenderTier, $fst.LastRenderGpuMs, $fst.AppliedRevision, $fRgnRects, $lumaStats, $fWinSummary)
+
+        if ($fst.TapAttached -eq 0 -or $fst.SafeModeActive -ne 0) {
+            throw "Shape '$($sc.Label)' failed health check (Tap=$($fst.TapAttached), SafeMode=$($fst.SafeModeActive))"
         }
-        if ($fst.ActiveRenderTier -eq 3 -and $fst.LastRenderGpuMs -ge 2.0) {
-            throw ("Invariant L2 failed for '{0}': GPU time {1:F3}ms >= 2.0ms" -f $fc.Label, $fst.LastRenderGpuMs)
-        }
-        if (($fc.Preset -band 0xFF) -eq 0) {
-            $hx = -1; $hy = -1
-            [LiveSoakNative]::ValidateIslandsGapAndHover($shotPath, [ref]$hx, [ref]$hy)
-            if ($hx -gt 0 -and $hy -gt 0) {
-                [void][LiveSoakNative]::SetCursorPos($hx, $hy)
-                Start-Sleep -Milliseconds 350
-                $hoverShotPath = Join-Path $ScreenshotDir '01c_islands_hover_t3.png'
-                [LiveSoakNative]::CaptureTaskbarStrip($hoverShotPath, $edge, 160)
-                $hoverStats = [LiveSoakNative]::ValidateCapturedStrip($hoverShotPath, 'Islands Hover')
-                Write-Host ("  Hover capture at ({0},{1}): {2}" -f $hx, $hy, $hoverStats)
-                [void][LiveSoakNative]::SetCursorPos($hx + 320, $hy + 120)
-                Start-Sleep -Milliseconds 150
-            } else {
-                Write-Warning "Could not locate Apps island hover target in 01b_islands_live.png"
+        if ($sc.Floating) {
+            if ($fRgn -eq 0) {
+                throw "Expected custom clipped HRGN (rgnType!=0) for floating layout '$($sc.Label)', got rgnType=$fRgn"
+            }
+            if ($fRgnRects -lt 1 -or $fRgnRects -gt 8) {
+                throw "Invariant L1 failed for '$($sc.Label)': expected rectangular HRGN rect count in 1..8, got $fRgnRects"
+            }
+            if ($fst.ActiveRenderTier -eq 3 -and $fst.LastRenderGpuMs -ge 2.0) {
+                throw ("Invariant L2 failed for '{0}': GPU time {1:F3}ms >= 2.0ms" -f $sc.Label, $fst.LastRenderGpuMs)
+            }
+            if ($sc.Mode -eq 2 -and $sc.Mat -eq 0 -and $shotPath) {
+                $hx = -1; $hy = -1
+                [LiveSoakNative]::ValidateIslandsGapAndHover($shotPath, [ref]$hx, [ref]$hy)
+                if ($hx -gt 0 -and $hy -gt 0) {
+                    [void][LiveSoakNative]::SetCursorPos($hx, $hy)
+                    Start-Sleep -Milliseconds 350
+                    $hoverShotPath = Join-Path $ScreenshotDir '06_shape_islands_hover.png'
+                    [LiveSoakNative]::CaptureTaskbarStrip($hoverShotPath, $edge, 160)
+                    $hoverStats = [LiveSoakNative]::ValidateCapturedStrip($hoverShotPath, 'Islands Hover')
+                    Write-Host ("  Hover capture at ({0},{1}): {2}" -f $hx, $hy, $hoverStats)
+                    [void][LiveSoakNative]::SetCursorPos($hx + 320, $hy + 120)
+                    Start-Sleep -Milliseconds 150
+                } else {
+                    Write-Warning "Could not locate Apps island hover target in 06_shape_islands_liquid.png"
+                }
+            }
+        } else {
+            if (-not [LiveSoakNative]::IsWindowUnclipped('Shell_TrayWnd')) {
+                throw "Expected Docked layout '$($sc.Label)' to restore unclipped Shell_TrayWnd (rgnType=$fRgn)"
             }
         }
     }
@@ -707,24 +954,25 @@ try {
         $floatingSettledLine = @(Get-Content -LiteralPath $daemonLogSrc).Count
     }
 
-    # Rapid-switch stress burst (16 preset transitions at ~100ms cadence)
-    Write-Host "Running 16-switch rapid preset burst..."
-    $burstCodes = @(
-        [uint32]0x03000000,
-        [uint32]0x03006400,
-        [uint32]0x03000002,
-        [uint32]0x03000003,
-        [uint32]0x03000004,
-        [uint32]0x03000005,
-        [uint32]0x03000006
+    # Rapid-switch orthogonal stress burst (16 Material x Shape x Adaptive transitions via SetConfig)
+    Write-Host "Running 16-switch rapid Schema v4 orthogonal burst..."
+    $burstSteps = @(
+        @{ Mat = [uint32]0; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2 },
+        @{ Mat = [uint32]0; Var = [uint32]50;  Adapt = $true;  Mode = [uint32]1 },
+        @{ Mat = [uint32]0; Var = [uint32]100; Adapt = $false; Mode = [uint32]3 },
+        @{ Mat = [uint32]8; Var = [uint32]0;   Adapt = $false; Mode = [uint32]2 },
+        @{ Mat = [uint32]9; Var = [uint32]0;   Adapt = $true;  Mode = [uint32]0 },
+        @{ Mat = [uint32]6; Var = [uint32]0;   Adapt = $false; Mode = [uint32]1 },
+        @{ Mat = [uint32]7; Var = [uint32]0;   Adapt = $true;  Mode = [uint32]3 },
+        @{ Mat = [uint32]0; Var = [uint32]35;  Adapt = $false; Mode = [uint32]2 }
     )
     for ($burst = 0; $burst -lt 16; $burst++) {
-        [LiveSoakNative]::ApplyPreset($burstCodes[$burst % $burstCodes.Count])
+        $bs = $burstSteps[$burst % $burstSteps.Count]
+        [LiveSoakNative]::ApplySchema4($bs.Mat, $bs.Var, $bs.Adapt, $bs.Mode, [uint32]0, $true)
         Start-Sleep -Milliseconds 100
     }
-    [LiveSoakNative]::ApplyPreset([uint32]0x03000000)
-    [LiveSoakNative]::DisableMaximizedOverride()
-    Start-Sleep -Milliseconds 600
+    [LiveSoakNative]::ApplySchema4([uint32]0, [uint32]35, $false, [uint32]2, [uint32]0, $true)
+    Start-Sleep -Milliseconds 900
     $postBurst = [LiveSoakNative]::GetStatus()
     Write-Host ("Post-burst status: State={0} Tap={1} SafeMode={2} Tier={3} GPU={4:F3}ms Rev={5}" -f `
         $postBurst.ActiveState, $postBurst.TapAttached, $postBurst.SafeModeActive, $postBurst.ActiveRenderTier, $postBurst.LastRenderGpuMs, $postBurst.AppliedRevision)
@@ -837,6 +1085,14 @@ finally {
         }
     }
     Get-Process -Name 'roundly_render' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+    if ($hadOriginalConfig -and $null -ne $originalConfigBytes) {
+        $cfgDir = Split-Path -Parent $userConfigPath
+        if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
+        [System.IO.File]::WriteAllBytes($userConfigPath, $originalConfigBytes)
+    } elseif (-not $hadOriginalConfig -and (Test-Path -LiteralPath $userConfigPath)) {
+        Remove-Item -LiteralPath $userConfigPath -Force -ErrorAction SilentlyContinue
+    }
 
     $daemonLogSrc = Join-Path $env:LOCALAPPDATA 'Roundly\logs\roundlyd.log'
     if (Test-Path $daemonLogSrc) {

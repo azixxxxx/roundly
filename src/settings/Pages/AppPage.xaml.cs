@@ -227,7 +227,7 @@ public sealed partial class AppPage : Page, IDisposable
     private void RenderAboutInfo()
     {
         Version? v = Assembly.GetExecutingAssembly().GetName().Version;
-        string version = v != null ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}" : "1.0.0.2";
+        string version = v != null ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}" : "1.1.0.0";
         AppVersionText.Text = $"Roundly {version}";
         PackagingModeText.Text = StartupRegistrationService.IsPackagedApp()
             ? StringsService.Get("System_PackagingMsix")
