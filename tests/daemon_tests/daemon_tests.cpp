@@ -1164,6 +1164,56 @@ void test_m2_compatibility_and_profiles() {
         CHECK(select_profile_for_build(ubrDb, 26200, 500).selectedProfileId == "base-26200");
     }
 
+    // D08: schema/type validation and order-independent profile selection.
+    {
+        const std::string legacy = R"JSON({
+            "schemaVersion": 1,
+            "profiles": [
+                { "id": "newer", "displayName": "Newer", "minBuild": 26100, "maxBuild": 26299,
+                  "selectors": { "taskbarFrame": { "type": "Taskbar.NewFrame", "name": "TaskbarFrame" } } },
+                { "id": "legacy", "displayName": "Legacy", "minBuild": 22621, "maxBuild": 26099,
+                  "selectors": { "taskbarFrame": { "type": "Taskbar.LegacyFrame", "name": "TaskbarFrame" } } }
+            ]
+        })JSON";
+        Win11ProfileDatabase legacyDb;
+        CHECK(load_profiles_from_json(legacy, legacyDb));
+        CHECK(select_profile_for_build(legacyDb, 22000, 0).wireProfile.rules[2].typePattern ==
+              std::string("Taskbar.LegacyFrame"));
+        CHECK(select_profile_for_build(legacyDb, 26100, 0).selectedProfileId == "newer");
+
+        const std::string reordered = R"JSON({
+            "schemaVersion": 1,
+            "profiles": [
+                { "id": "legacy", "displayName": "Legacy", "minBuild": 22621, "maxBuild": 26099,
+                  "selectors": { "taskbarFrame": { "type": "Taskbar.LegacyFrame", "name": "TaskbarFrame" } } },
+                { "id": "newer", "displayName": "Newer", "minBuild": 26100, "maxBuild": 26299,
+                  "selectors": { "taskbarFrame": { "type": "Taskbar.NewFrame", "name": "TaskbarFrame" } } }
+            ]
+        })JSON";
+        Win11ProfileDatabase reorderedDb;
+        CHECK(load_profiles_from_json(reordered, reorderedDb));
+        CHECK(select_profile_for_build(reorderedDb, 22000, 0).wireProfile.rules[2].typePattern ==
+              std::string("Taskbar.LegacyFrame"));
+        CHECK(select_profile_for_build(reorderedDb, 30000, 0).selectedProfileId == "win11-unknown-observe");
+
+        const std::string invalidFixtures[] = {
+            R"JSON({"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON",
+            R"JSON({"schemaVersion":2,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100.5,"maxBuild":26199,"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"selectors":{"taskbarFrame":{"type":7}}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"selectors":{}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"xamlDiagnostics":{"maxConnectionIndex":65},"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"xamlDiagnostics":{"maxConnectionIndex":"64"},"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"compositionCapabilities":7,"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON",
+            R"JSON({"schemaVersion":1,"profiles":[{"id":"x","displayName":"X","minBuild":26100,"maxBuild":26199,"selectors":{"taskbarFrame":{"type":"T"}}},{"id":"x","displayName":"X2","minBuild":26200,"maxBuild":26299,"selectors":{"taskbarFrame":{"type":"T"}}}]})JSON"
+        };
+        for (const auto& fixture : invalidFixtures) {
+            Win11ProfileDatabase invalidDb;
+            CHECK(!load_profiles_from_json(fixture, invalidDb));
+            CHECK(invalidDb.profiles.empty());
+        }
+    }
+
     // 6c. D16 Conflict Detector: ExplorerPatcher + StartAllBack without false positives on System32\dxgi.dll
     {
         ConflictInfo epDxgi = detect_conflict_in_module_list({ L"C:\\Windows\\System32\\ntdll.dll", L"C:\\Windows\\dxgi.dll" });

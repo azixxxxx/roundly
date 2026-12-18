@@ -13,14 +13,12 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $dotnetPlatform = if ($Arch -eq 'arm64') { 'ARM64' } else { 'x64' }
 
-if ([string]::IsNullOrWhiteSpace($Version)) {
-    $versionFile = Join-Path $repoRoot 'VERSION'
-    if (Test-Path $versionFile) {
-        $Version = (Get-Content -Path $versionFile -Raw).Trim()
-    } else {
-        $Version = '1.0.0.0'
-    }
-}
+$versionFile = Join-Path $repoRoot 'VERSION'
+if (-not (Test-Path -LiteralPath $versionFile)) { throw "Release VERSION file is missing: $versionFile" }
+$sourceVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+if ($sourceVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'Release VERSION must contain four numeric components.' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = $sourceVersion }
+if ($Version -ne $sourceVersion) { throw "Package Version '$Version' does not match VERSION '$sourceVersion'." }
 if ([string]::IsNullOrWhiteSpace($BuildDir)) {
     $BuildDir = Join-Path $repoRoot ("build\${Arch}-release\bin")
 }

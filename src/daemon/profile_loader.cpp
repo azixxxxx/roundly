@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <variant>
 
 namespace roundly::daemon {
@@ -238,7 +240,8 @@ std::optional<uint32_t> get_u32_field(const JsonObject* obj, std::string_view ke
     const JsonValue* v = get_field(obj, key);
     if (!v) return std::nullopt;
     auto num = v->as_number();
-    if (!num.has_value() || *num < 0.0 || *num > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+    if (!num.has_value() || !std::isfinite(*num) || std::floor(*num) != *num ||
+        *num < 0.0 || *num > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
         return std::nullopt;
     }
     return static_cast<uint32_t>(*num);
@@ -247,6 +250,60 @@ std::optional<uint32_t> get_u32_field(const JsonObject* obj, std::string_view ke
 const JsonObject* get_object_field(const JsonObject* obj, std::string_view key) {
     const JsonValue* v = get_field(obj, key);
     return v ? v->as_object() : nullptr;
+}
+
+bool validate_selector_fields(const JsonObject* selectors) {
+    if (!selectors || selectors->empty()) return false;
+    bool recognized = false;
+    for (const auto& [name, value] : *selectors) {
+        if (name == "systemTrayStacks") {
+            const auto* stacks = value.as_array();
+            if (!stacks) return false;
+            for (const auto& item : *stacks) {
+                if (!item.as_string() || item.as_string()->empty()) return false;
+            }
+            recognized = true;
+            continue;
+        }
+        const auto* object = value.as_object();
+        if (!object) return false;
+        if (name == "xamlHost" || name == "trayOverflow" || name == "taskbarFrame" ||
+            name == "rootGrid" || name == "backgroundControl" || name == "backgroundFill" ||
+            name == "backgroundStroke" || name == "screenEdgeStroke" || name == "gripperControl" ||
+            name == "itemsRepeater" || name == "startButton" || name == "searchButton" ||
+            name == "taskListButton" || name == "systemTrayFrame" || name == "controlCenterButton" ||
+            name == "notificationCenterButton" || name == "chevronIconView") {
+            recognized = true;
+        }
+        for (const auto& [field, fieldValue] : *object) {
+            const auto* text = fieldValue.as_string();
+            if (!text || text->empty()) return false;
+            size_t limit = 96;
+            if (field == "name" || field == "panelName" || field == "gridName" ||
+                field == "backgroundElement" || field == "backgroundBorder" ||
+                field == "runningIndicator" || field == "iconElement" ||
+                field == "uacFlashBorder" || field == "automationId" ||
+                field == "itemAutomationId") {
+                limit = 64;
+            }
+            if (text->size() >= limit) return false;
+            (void)field;
+        }
+    }
+    return recognized;
+}
+
+bool validate_optional_capabilities(const JsonObject* entry) {
+    if (get_field(entry, "compositionCapabilities") && !get_object_field(entry, "compositionCapabilities")) {
+        return false;
+    }
+    if (const auto* caps = get_object_field(entry, "compositionCapabilities")) {
+        for (const auto& [name, value] : *caps) {
+            (void)name;
+            if (!std::holds_alternative<bool>(value.data)) return false;
+        }
+    }
+    return true;
 }
 
 std::string normalize_xaml_type(std::string_view typeName) {
@@ -508,6 +565,7 @@ RoundlySelectorProfile make_default_observation_profile() {
 
 bool load_profiles_from_json(std::string_view jsonText, Win11ProfileDatabase& outDb) {
     outDb = Win11ProfileDatabase{};
+    Win11ProfileDatabase candidate;
 
     JsonValue rootVal;
     JsonParser parser(jsonText);
@@ -518,39 +576,62 @@ bool load_profiles_from_json(std::string_view jsonText, Win11ProfileDatabase& ou
     const JsonObject* root = rootVal.as_object();
     if (!root) return false;
 
-    outDb.schemaVersion = get_u32_field(root, "schemaVersion").value_or(0);
+    const auto schemaVersion = get_u32_field(root, "schemaVersion");
+    if (!schemaVersion.has_value() || *schemaVersion != 1u) {
+        return false;
+    }
+    candidate.schemaVersion = *schemaVersion;
     const JsonValue* profilesVal = get_field(root, "profiles");
     const JsonArray* profilesArr = profilesVal ? profilesVal->as_array() : nullptr;
-    if (!profilesArr || profilesArr->empty()) {
+    if (!profilesArr || profilesArr->empty() || profilesArr->size() > 64u) {
         return false;
     }
 
+    std::set<std::string> profileIds;
     for (const JsonValue& entryVal : *profilesArr) {
         const JsonObject* obj = entryVal.as_object();
-        if (!obj) continue;
+        if (!obj) return false;
 
         Win11ProfileEntry entry{};
-        entry.id = get_string_field(obj, "id");
-        entry.displayName = get_string_field(obj, "displayName", entry.id);
+        const auto* idValue = get_field(obj, "id");
+        const auto* displayValue = get_field(obj, "displayName");
+        if (!idValue || !idValue->as_string() || (displayValue && !displayValue->as_string())) {
+            return false;
+        }
+        entry.id = *idValue->as_string();
+        entry.displayName = displayValue ? *displayValue->as_string() : entry.id;
         auto minB = get_u32_field(obj, "minBuild");
         auto maxB = get_u32_field(obj, "maxBuild");
-        if (entry.id.empty() || !minB.has_value() || !maxB.has_value() || *minB > *maxB) {
-            continue;
+        if (entry.id.empty() || entry.id.size() >= sizeof(RoundlySelectorProfile{}.profileId) ||
+            entry.displayName.empty() || entry.displayName.size() >= sizeof(RoundlySelectorProfile{}.displayName) ||
+            !profileIds.insert(entry.id).second ||
+            !minB.has_value() || !maxB.has_value() || *minB == 0u || *minB > *maxB) {
+            return false;
         }
         entry.minBuild = *minB;
         entry.maxBuild = *maxB;
         entry.minUbr = get_u32_field(obj, "minUbr");
         entry.maxUbr = get_u32_field(obj, "maxUbr");
+        if ((get_field(obj, "minUbr") && !entry.minUbr.has_value()) ||
+            (get_field(obj, "maxUbr") && !entry.maxUbr.has_value()) ||
+            (entry.minUbr && entry.maxUbr && *entry.minUbr > *entry.maxUbr) ||
+            !validate_optional_capabilities(obj)) {
+            return false;
+        }
 
         const JsonObject* xamlDiag = get_object_field(obj, "xamlDiagnostics");
+        if (get_field(obj, "xamlDiagnostics") && !xamlDiag) return false;
+        if (get_field(xamlDiag, "maxConnectionIndex") && !get_u32_field(xamlDiag, "maxConnectionIndex").has_value()) {
+            return false;
+        }
         entry.maxDiagConnection = get_u32_field(xamlDiag, "maxConnectionIndex").value_or(64);
         if (entry.maxDiagConnection == 0 || entry.maxDiagConnection > 64) {
-            entry.maxDiagConnection = 64;
+            return false;
         }
 
         const JsonObject* selectors = get_object_field(obj, "selectors");
-        if (!selectors) {
-            continue;
+        if (!validate_selector_fields(selectors)) {
+            return false;
         }
 
         RoundlySelectorProfile& wp = entry.wireProfile;
@@ -568,9 +649,10 @@ bool load_profiles_from_json(std::string_view jsonText, Win11ProfileDatabase& ou
         if (wp.ruleCount == 0) {
             continue;
         }
-        outDb.profiles.push_back(std::move(entry));
+        candidate.profiles.push_back(std::move(entry));
     }
 
+    outDb = std::move(candidate);
     return !outDb.profiles.empty();
 }
 
@@ -631,7 +713,8 @@ ProfileSelectionResult select_profile_for_build(
 
     for (const auto& entry : db.profiles) {
         globalMinBuild = std::min(globalMinBuild, entry.minBuild);
-        if (entry.maxBuild >= latestProfile->maxBuild) {
+        if (entry.maxBuild > latestProfile->maxBuild ||
+            (entry.maxBuild == latestProfile->maxBuild && entry.id < latestProfile->id)) {
             latestProfile = &entry;
         }
 
@@ -643,7 +726,8 @@ ProfileSelectionResult select_profile_for_build(
             const uint32_t span = entry.maxBuild - entry.minBuild;
             if (!bestMatched ||
                 specificity > bestSpecificity ||
-                (specificity == bestSpecificity && span < bestSpan)) {
+                (specificity == bestSpecificity && span < bestSpan) ||
+                (specificity == bestSpecificity && span == bestSpan && entry.id < bestMatched->id)) {
                 bestMatched = &entry;
                 bestSpecificity = specificity;
                 bestSpan = span;
@@ -663,11 +747,18 @@ ProfileSelectionResult select_profile_for_build(
     }
 
     if (buildNumber < globalMinBuild) {
+        const Win11ProfileEntry* legacyBase = &db.profiles.front();
+        for (const auto& entry : db.profiles) {
+            if (entry.minBuild < legacyBase->minBuild ||
+                (entry.minBuild == legacyBase->minBuild && entry.id < legacyBase->id)) {
+                legacyBase = &entry;
+            }
+        }
         res.matchedExactProfile = false;
         res.supported = false;
         res.observationOnly = true;
         res.selectedProfileId = "unsupported-legacy";
-        res.wireProfile = db.profiles.front().wireProfile;
+        res.wireProfile = legacyBase->wireProfile;
         res.wireProfile.minBuild = buildNumber;
         res.wireProfile.maxBuild = buildNumber;
         res.wireProfile.flags = kProfileFlagObservationOnly; // Never apply styling on <26100
@@ -682,7 +773,8 @@ ProfileSelectionResult select_profile_for_build(
     const Win11ProfileEntry* baseProfile = nullptr;
     for (const auto& entry : db.profiles) {
         if (entry.maxBuild <= buildNumber) {
-            if (!baseProfile || entry.maxBuild >= baseProfile->maxBuild) {
+            if (!baseProfile || entry.maxBuild > baseProfile->maxBuild ||
+                (entry.maxBuild == baseProfile->maxBuild && entry.id < baseProfile->id)) {
                 baseProfile = &entry;
             }
         }

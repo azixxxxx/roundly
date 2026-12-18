@@ -372,7 +372,9 @@ public:
         // 1b. Install crash handlers & rotating logger (out-of-process only)
         const std::wstring dataDir = roundly::log::resolve_data_dir();
         roundly::log::install_crash_handlers(dataDir + L"\\dumps", L"roundlyd");
-        roundly::log::global_logger().start(dataDir + L"\\logs", L"roundlyd");
+        if (!roundly::log::global_logger().start(dataDir + L"\\logs", L"roundlyd")) {
+            serviceDegraded_ = true;
+        }
         roundly::log::global_logger().log(
             roundly::log::LogLevel::Info,
             "daemon",
@@ -408,6 +410,7 @@ public:
             const bool loadedDb = !profilesPath.empty() && load_profiles_from_file(profilesPath, profileDb_);
             activeProfile_ = select_profile_for_build(profileDb_, buildVer.build, buildVer.ubr);
             if (!loadedDb) {
+                serviceDegraded_ = true;
                 roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "daemon",
                     "win11_profiles.json not loaded; using built-in observation profile");
             } else {
@@ -421,10 +424,18 @@ public:
                         ", supported=" + (activeProfile_.supported ? "1" : "0") + "): " +
                         activeProfile_.reason);
             }
-            watchdog_.initialize();
+            if (!watchdog_.initialize()) {
+                serviceDegraded_ = true;
+                roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
+                    "watchdog initialization failed; recovery state may be unavailable");
+            }
             const std::vector<uint32_t> activeMonitorKeys = query_active_monitor_keys();
             if (!activeMonitorKeys.empty()) {
                 coordinator_.set_known_monitor_keys(activeMonitorKeys);
+            } else {
+                serviceDegraded_ = true;
+                roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
+                    "monitor enumeration returned no active displays; appearance routing is degraded");
             }
             status_.protocolVersion = kProtocolVersion;
             status_.daemonPid = GetCurrentProcessId();
@@ -461,7 +472,11 @@ public:
         trayCb.onExit = [this]() {
             if (hwnd_) PostMessageW(hwnd_, kMsgQuitDaemon, 0, 0);
         };
-        tray_.create(hwnd_, std::move(trayCb), build_tray_state());
+        if (!tray_.create(hwnd_, std::move(trayCb), build_tray_state())) {
+            serviceDegraded_ = true;
+            roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
+                "tray icon initialization failed; tray controls are unavailable");
+        }
 
         // 7. Start event-driven state monitor (zero timer polling)
         stateMonitor_.start(
@@ -1558,7 +1573,9 @@ private:
         s.safeMode = (status_.safeModeActive != 0);
         s.activePresetIndex = config_.activePresetIndex;
         s.layoutMode = config_.baseLayout.mode;
-        if (s.safeMode) {
+        if (serviceDegraded_) {
+            s.statusTooltip = L"Roundly - Degraded service; see roundlyd.log";
+        } else if (s.safeMode) {
             s.statusTooltip = load_daemon_string(IDS_TIP_SAFE_MODE, L"Roundly - Safe Mode");
         } else if (status_.conflictDetected != 0) {
             s.statusTooltip = load_daemon_string(IDS_TIP_CONFLICT, L"Roundly - Conflict Detected");
@@ -2461,6 +2478,7 @@ private:
     ProfileSelectionResult activeProfile_{};
     RoundlyRoleHealthPayload lastRoleHealth_{};
     bool hasRoleHealth_ = false;
+    bool serviceDegraded_ = false;
 
     CurrentUserSecurityAttributes mutexSecAttrs_;
     HANDLE singleInstanceMutex_ = nullptr;

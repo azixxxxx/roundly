@@ -37,7 +37,7 @@ Safety & User Recovery:
 
 Testing Notes for Reviewers:
 - Launch Roundly -> Settings opens the WinUI 3 configuration UI.
-- Toggle styles (e.g., "Liquid Glass", "ChromeOS Pill", or "Clear Minimal") on the Appearance page to observe non-destructive live taskbar updates.
+- Toggle styles (for example, "Liquid Glass" or "Mica Alt") and layouts ("Docked", "ChromebookPill", "Islands", "IndividualElements") on the Appearance page to observe non-destructive live taskbar updates.
 - Open the system tray icon -> "Reset Appearance" (or close Roundly from the tray menu / App page) to verify immediate restoration of the stock Windows 11 taskbar.
 ```
 
@@ -68,7 +68,7 @@ Designed to stay out of your way: heavy Direct3D 11 and DirectComposition work r
 - **Search terms:** `taskbar`, `liquid glass`, `translucent`, `windows 11`, `customization`, `islands`, `blur`
 - **Features (bullets):**
   - `5 primary materials (Liquid Glass 0-100%, Mica, Mica Alt, WinUI 3 Acrylic, WinUI 3 Blur) + Clear/Solid rendered via Direct3D 11 & DirectComposition`
-  - `4 shapes: Islands, Capsule, Circles, and Full Width with Compact Dock & Wallpaper-Adaptive Color`
+  - `4 layout modes: Docked, ChromebookPill, Islands, IndividualElements; element shapes Default, Circle, Square, Squircle, Capsule`
   - `Zero-polling event-driven rules (Fullscreen, Battery Saver, Start, Search, Maximized, Visible Window)`
   - `True squircle clipping and automatic click-through gaps between floating islands`
   - `Automatic crash-loop Safe Mode and one-click native taskbar restore`
@@ -93,7 +93,8 @@ Windows App Certification Kit требует запуска из консоли 
 
 ```powershell
 # Автоматизированный запуск из PowerShell от имени администратора
-# (сам пересобирает MSIX с -SelfSign, временно ставит сертификат в LocalMachine\TrustedPeople и удаляет его в finally):
+# (сам пересобирает MSIX с -SelfSign, временно ставит сертификат в LocalMachine\TrustedPeople и удаляет только добавленный сертификат в finally;
+#  созданный для одного запуска сертификат удаляется из CurrentUser\My, существующий сертификат сохраняется):
 powershell -ExecutionPolicy Bypass -File .\scripts\run_wack_x64.ps1 -SelfSign -WinAppRuntimeMinVersion 2.7.2.0
 
 # Или сразу с боевыми Partner Center параметрами + -SelfSign / -SignCertThumbprint:
@@ -105,7 +106,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_wack_x64.ps1 `
   -SelfSign
 ```
 
-Критерий приёмки в отчёте `wack_x64.xml` (целевой релиз v1.0 под `x64`; `ARM64` перенесён после v1.0): атрибут `OVERALL_RESULT="PASSED"` в корневом узле отчёта, без критических ошибок API (`Supported APIs`, `Windows Security features`, `App manifest compliance`).
+Критерий приёмки: свежий XML-отчёт `wack_x64_<hash16>_<timestamp>_<guid>.xml` имеет корневой `OVERALL_RESULT="PASSED"`, код `appcert.exe` равен `0`, время отчёта не старше начала теста и пакета. Имя отчёта связывает его с SHA-256 проверенного MSIX. Рядом сохраняется `<report>.meta.json` с хешем, временем и кодом завершения. Старый `PASSED` не принимается. Целевая архитектура: `x64`; `ARM64` подключается после отдельной проверки.
 
 ## 5. Цифровая подпись сборок (Portable / MSIX)
 
@@ -113,3 +114,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_wack_x64.ps1 `
 
 1. При наличии сертификата подписи кода (Authenticode или Microsoft Trusted Signing) подписывать исполняемые файлы до упаковки финального дистрибутива.
 2. Подписывать исполняемые файлы в приватном релизном пайплайне до упаковки финального дистрибутива.
+
+## 6. Релизные ворота CI
+
+- SDK в CI зафиксирован на `10.0.405`; `build_all.ps1` требует эту же версию локально.
+- Все `uses` в workflow закреплены на полных SHA коммитов.
+- Перед выпуском тега выполняются отдельные строгий аппаратный `perf_gate`, WACK и проверка содержимого MSIX/portable ZIP. Совместимость с WARP не заменяет аппаратный допуск.
+- Для строкого аппаратного гейта нужен GPU-адаптер. Если стандартный `windows-2025` не предоставляет его, назначьте job `release_checks` на выделенный Windows runner с GPU. Не ослабляйте пороги `avg < 2.0 ms`, `p95 <= 1.2 ms`, `bench3 < 2.0 ms`, idle `< 0.1%` и working set `< 120 MB`.
+- Неподписанный или недоверенный MSIX не публикуется. Локальный `-SelfSign` предназначен только для WACK и не создаёт доверие для пользователей.

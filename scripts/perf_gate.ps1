@@ -3,7 +3,8 @@ param(
     [string]$Arch = 'x64',
     [int]$IdleSeconds = 5,
     [switch]$SkipBuild,
-    [switch]$LivePresentMon
+    [switch]$LivePresentMon,
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,8 +26,27 @@ if ($dotnetExe) {
 }
 $buildDir = Join-Path $root ("build\${Arch}-release")
 $binDir = Join-Path $buildDir 'bin'
-$settingsExe = Join-Path $root "src\settings\bin\${dotnetPlatform}\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe"
-$settingsTestsExe = Join-Path $root "tests\settings_tests\bin\${dotnetPlatform}\Release\net10.0-windows10.0.26100.0\Roundly.Settings.Tests.exe"
+$settingsBaseDir = Join-Path $root "src\settings\bin\${dotnetPlatform}\Release\net10.0-windows10.0.26100.0"
+$settingsTestsBaseDir = Join-Path $root "tests\settings_tests\bin\${dotnetPlatform}\Release\net10.0-windows10.0.26100.0"
+
+function Get-SettingsReleaseExecutable {
+    param([string]$BaseDirectory, [string]$ExecutableName)
+        if (-not (Test-Path -LiteralPath $BaseDirectory)) { return $null }
+        $candidates = @(
+            (Join-Path $BaseDirectory "win-$Arch"),
+            $BaseDirectory
+        )
+        $candidates += @(Get-ChildItem -LiteralPath $BaseDirectory -Directory -Filter 'win-*' -ErrorAction SilentlyContinue |
+            Sort-Object Name | ForEach-Object { $_.FullName })
+        foreach ($candidate in $candidates) {
+            $executable = Join-Path $candidate $ExecutableName
+            if (Test-Path -LiteralPath $executable) { return (Resolve-Path -LiteralPath $executable).Path }
+        }
+        return $null
+}
+
+$settingsExe = Get-SettingsReleaseExecutable -BaseDirectory $settingsBaseDir -ExecutableName 'Roundly.Settings.exe'
+$settingsTestsExe = Get-SettingsReleaseExecutable -BaseDirectory $settingsTestsBaseDir -ExecutableName 'Roundly.Settings.Tests.exe'
 $contractsTestsExe = Join-Path $buildDir 'tests\contracts_tests\roundly_contracts_tests.exe'
 $renderTestsExe = Join-Path $buildDir 'tests\render_tests\roundly_render_tests.exe'
 $tapTestsExe = Join-Path $buildDir 'tests\tap_tests\roundly_tap_tests.exe'
@@ -40,13 +60,81 @@ function Add-GateResult {
     param(
         [string]$Gate,
         [bool]$Passed,
-        [string]$Detail
+        [string]$Detail,
+        [switch]$Skipped
     )
+    $status = if ($Skipped) { 'SKIP' } elseif ($Passed) { 'PASS' } else { 'FAIL' }
     $script:gates.Add([pscustomobject]@{
         Gate   = $Gate
-        Status = $(if ($Passed) { 'PASS' } else { 'FAIL' })
+        Status = $status
         Detail = $Detail
     })
+}
+
+function Get-SessionLogLines {
+    param(
+        [string]$LogPath,
+        [string]$Marker,
+        [string[]]$ArchivePaths = @()
+    )
+    if ([string]::IsNullOrWhiteSpace($Marker)) { throw 'Session log marker must not be empty.' }
+    $files = @($ArchivePaths) + @($LogPath)
+    $found = $false
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $files) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        foreach ($line in [IO.File]::ReadAllLines($file)) {
+            if ($found) {
+                $lines.Add($line)
+            } elseif ($line.Contains($Marker)) {
+                $found = $true
+            }
+        }
+    }
+    if (-not $found) { throw 'Session log marker was not found in the current log or its archives.' }
+    return $lines.ToArray()
+}
+
+function Invoke-PerfGateSelfTest {
+    $script:gates.Clear()
+    Add-GateResult -Gate 'fixture-skip' -Skipped -Detail 'not executed'
+    if ($gates.Count -ne 1 -or $gates[0].Status -ne 'SKIP') { throw 'SKIP status self-test failed.' }
+    $script:gates.Clear()
+
+    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("roundly-perf-selftest-" + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+        $log = Join-Path $tempRoot 'roundlyd.log'
+        $archive1 = "$log.1"
+        $archive2 = "$log.2"
+        $marker = 'session-FIX-11-L12'
+        [IO.File]::WriteAllLines($archive2, @('old-2', $marker, 'stale-after-rotation'))
+        [IO.File]::WriteAllLines($archive1, @('old-1', 'archive-only'))
+        [IO.File]::WriteAllLines($log, @('new-session-line'))
+        # The marker is unique and belongs to the archive; the current file must be read from its first line.
+        [IO.File]::WriteAllLines($archive2, @('old-2', $marker))
+        $sessionLines = @(Get-SessionLogLines -LogPath $log -Marker $marker -ArchivePaths @($archive2, $archive1))
+        if ($sessionLines.Count -ne 3 -or $sessionLines[0] -ne 'old-1' -or
+            $sessionLines[1] -ne 'archive-only' -or $sessionLines[2] -ne 'new-session-line') {
+            throw 'Rotated session-log self-test failed.'
+        }
+
+        $base = Join-Path $tempRoot 'net10.0-windows'
+        $rid = Join-Path $base 'win-x64'
+        New-Item -ItemType Directory -Force -Path $rid | Out-Null
+        Set-Content -LiteralPath (Join-Path $rid 'Roundly.Settings.exe') -Value 'fixture'
+        if ((Get-SettingsReleaseExecutable -BaseDirectory $base -ExecutableName 'Roundly.Settings.exe') -ne (Join-Path $rid 'Roundly.Settings.exe')) {
+            throw 'Single-RID Settings discovery self-test failed.'
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+    }
+    Write-Host 'perf_gate self-test PASSED (SKIP accounting, rotated session logs, single-RID discovery).'
+}
+
+if ($SelfTest) {
+    Invoke-PerfGateSelfTest
+    exit 0
 }
 
 function Read-IpcExact {
@@ -119,18 +207,35 @@ function Invoke-NativeCaptured {
         [string]$ExePath,
         [string[]]$Arguments = @()
     )
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    $dataRoot = Join-Path ([IO.Path]::GetTempPath()) ("roundly-native-data-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $ExePath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['LOCALAPPDATA'] = $dataRoot
+    foreach ($argument in $Arguments) { $psi.ArgumentList.Add($argument) }
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $psi
     try {
-        # Pipe directly into Out-String so WinExe subprocesses (Roundly.Settings.exe) wait & flush redirected stdout cleanly
-        $text = (& $ExePath @Arguments 2>&1 | ForEach-Object { $_.ToString() } | Out-String)
-        $exitCode = $LASTEXITCODE
+        if (-not $process.Start()) { throw "Failed to start $ExePath" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) {
+            $process.Kill($true)
+            $process.WaitForExit()
+            throw "Native test timed out: $ExePath"
+        }
+        $text = $stdoutTask.GetAwaiter().GetResult() + $stderrTask.GetAwaiter().GetResult()
         return [pscustomobject]@{
-            ExitCode = $exitCode
+            ExitCode = $process.ExitCode
             Output   = $text
         }
     } finally {
-        $ErrorActionPreference = $prevPref
+        $process.Dispose()
+        if (Test-Path -LiteralPath $dataRoot) { Remove-Item -LiteralPath $dataRoot -Recurse -Force }
     }
 }
 
@@ -172,6 +277,14 @@ $tapExit = $tapRes.ExitCode
 Write-Host $tapOut.TrimEnd()
 $tapSummary = (($tapOut -split "`r?`n" | Where-Object { $_ -match 'roundly_tap_tests:' }) | Select-Object -Last 1)
 Add-GateResult -Gate 'TAP Tests + Persistent Tree (D4)' -Passed ($tapExit -eq 0) -Detail ($(if ($tapSummary) { $tapSummary.Trim() } else { "exit=$tapExit" }))
+
+$dockTestsExe = Join-Path $buildDir 'tests\tap_tests\roundly_dock_polish_tests.exe'
+if (Test-Path -LiteralPath $dockTestsExe) {
+    Write-Host "=== [perf_gate] Running roundly_dock_polish_tests.exe ==="
+    $dockRes = Invoke-NativeCaptured -ExePath $dockTestsExe
+    Write-Host $dockRes.Output.TrimEnd()
+    Add-GateResult -Gate 'Dock Polish Tests (E)' -Passed ($dockRes.ExitCode -eq 0) -Detail "exit=$($dockRes.ExitCode)"
+}
 
 # 3. Daemon Tests
 Write-Host "=== [perf_gate] Running roundly_daemon_tests.exe ==="
@@ -228,7 +341,17 @@ Add-GateResult -Gate 'Render --self-test (VRAM & Bench3)' -Passed $selfTestOk -D
 Write-Host "=== [perf_gate] Waiting for isolated roundly_render.exe Ping ready, then measuring idle CPU over ${IdleSeconds}s ==="
 $isolatedPipeShort = "RoundlyPerfGate_$PID"
 $isolatedPipe = "\\.\pipe\$isolatedPipeShort"
-$proc = Start-Process -FilePath $renderExe -ArgumentList @('--pipe', $isolatedPipe) -PassThru -WindowStyle Hidden
+$renderDataRoot = Join-Path ([IO.Path]::GetTempPath()) ("roundly-idle-data-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $renderDataRoot | Out-Null
+$renderStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+$renderStartInfo.FileName = $renderExe
+$renderStartInfo.UseShellExecute = $false
+$renderStartInfo.CreateNoWindow = $true
+$renderStartInfo.EnvironmentVariables['LOCALAPPDATA'] = $renderDataRoot
+foreach ($argument in @('--pipe', $isolatedPipe)) { $renderStartInfo.ArgumentList.Add($argument) }
+$proc = [System.Diagnostics.Process]::new()
+$proc.StartInfo = $renderStartInfo
+if (-not $proc.Start()) { throw "Failed to start isolated render worker: $renderExe" }
 $idleGateOk = $false
 $idleDetail = 'not measured'
 try {
@@ -360,6 +483,8 @@ public static class RoundlyPerfCpuNative
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         $proc.WaitForExit(3000) | Out-Null
     }
+    $proc.Dispose()
+    if (Test-Path -LiteralPath $renderDataRoot) { Remove-Item -LiteralPath $renderDataRoot -Recurse -Force }
 }
 Add-GateResult -Gate 'Isolated Render Idle CPU & RAM' -Passed $idleGateOk -Detail $idleDetail
 
@@ -372,7 +497,7 @@ if ($LivePresentMon) {
         Add-GateResult -Gate 'PresentMon dwm.exe 30s' -Passed ($LASTEXITCODE -eq 0) -Detail "exit=$LASTEXITCODE"
     } else {
         Write-Warning "PresentMon requested via -LivePresentMon but not found in PATH."
-        Add-GateResult -Gate 'PresentMon dwm.exe 30s' -Passed $true -Detail 'skipped (PresentMon not in PATH)'
+        Add-GateResult -Gate 'PresentMon dwm.exe 30s' -Skipped -Detail 'SKIP: PresentMon not in PATH; no measurement performed'
     }
 }
 

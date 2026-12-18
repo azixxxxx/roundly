@@ -16,7 +16,7 @@
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\live_soak.ps1 -IdleSeconds 15
    ```
-4. Проверить `%LOCALAPPDATA%\Roundly\logs\roundlyd.log`:
+4. Проверить `%LOCALAPPDATA%\Roundly\logs\roundlyd.log` (portable) или `LocalCache\Local\Roundly\logs\roundlyd.log` внутри каталога MSIX. Packaged-журнал не расположен по portable-пути:
    - строка `Selected profile '...'` должна содержать `observe=0, supported=1` на известных профилях или `observe=1` на новом диапазоне билдов;
    - строка `TAP RoleHealth` должна показывать все критичные роли (`kCriticalRoleMask`: биты `0x1 | 0x2 | 0x4 | 0x8` = `15`, то есть `TaskbarFrame`, `BackgroundControl`, `BackgroundFill`, `ItemsRepeater`).
 
@@ -40,12 +40,13 @@
 
 ## 3. Обновление `profiles/win11_profiles.json`
 
+Контракт схемы `1`: корень содержит `schemaVersion` и непустой массив `profiles`. Профиль требует `id`, `minBuild`, `maxBuild` и `selectors`; `displayName` необязателен и по умолчанию равен `id`. Необязательны `minUbr`, `maxUbr`, `xamlDiagnostics.maxConnectionIndex` (1..64) и `compositionCapabilities` (булевы поля). Все значения `selectors`, кроме `systemTrayStacks`, должны быть объектами со строковыми непустыми полями; `systemTrayStacks` - массив непустых строк. Неизвестные метаданные корня и профиля игнорируются, неизвестная будущая `schemaVersion` отклоняется. При ошибке база остаётся пустой, частично разобранные профили не публикуются.
+
 1. Откройте [`profiles/win11_profiles.json`](../profiles/win11_profiles.json).
-2. Добавьте новый объект профиля или скорректируйте верхнюю границу `maxBuild` / `maxUbr`:
+2. Добавьте новый объект профиля или скорректируйте верхнюю границу `maxBuild` / `maxUbr`. `schemaVersion` должен быть `1`; отсутствие версии, неверный тип поля и неизвестная будущая схема отклоняются. Повторяющиеся `id` также отклоняются.
    - `id`: короткий ASCII-идентификатор (например, `win11-26h2-qfe`);
    - `minBuild`, `minUbr`, `maxBuild`, `maxUbr`: точный диапазон проверенных сборок без перекрытий;
-   - `flags`: побитовая комбинация флагов (`kProfileFlagAllowStyleOnHealthy` и др.);
-   - `selectors`: правила `Type#Name`, `>`, `>>`, `[AutomationId=...]` / `[AutomationId^=...]`.
+   - `selectors`: объекты полей `type`, `name`, `automationId` и связанных строковых атрибутов. Формат правил задаёт `profile_loader.cpp`; `flags` в JSON не задаются.
 3. Добавьте модульный тест граничных значений `build + UBR` и новых селекторов в `tests/daemon_tests/daemon_tests.cpp` и `tests/tap_tests/tap_tests.cpp`.
 4. Прогоните полную проверку:
    ```powershell
@@ -69,5 +70,5 @@
 1. Обновите версию в файле `VERSION` (например, `1.1.1.0`) и проверьте, что манифесты и метаданные обновлены синхронно.
 2. После прохождения всех тестов и живого прогона соберите релизный артефакт (`.\scripts\verify_x64_release.ps1` и/или публичный CI по тегу `v*`):
    - проверьте `SHA256SUMS.txt` и `0` PDB внутри `packaging/out/portable_x64/`;
-   - опубликуйте GitHub Release по тегу `v*` (CI прикладывает portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`) и обновите манифест `azixxxxx.Roundly` в `microsoft/winget-pkgs`;
+   - опубликуйте GitHub Release по тегу `v*` (CI прикладывает portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`). Перед публикацией CI проверяет строгий аппаратный `perf_gate`, WACK и содержимое пакетов. Внешние каналы дистрибуции, включая winget, проверяйте отдельно: наличие внешней публикации этим репозиторием не подтверждается.
    - при публикации MSIX в Microsoft Partner Center загрузите обновлённые `.msix` и `.appxsym`.
