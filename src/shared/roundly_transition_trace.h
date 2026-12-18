@@ -7,7 +7,7 @@
 // window/app titles, automation names, XAML pointers or any other user text.
 //
 // Stages owned by stream A are marked with kTraceFlagLocal until stream D
-// routes the trace through IPC (messages 21..24, gated by MotionCaps). Local
+// routes the trace through IPC (messages 25..28, gated by MotionCaps). Local
 // events live in a fixed-size lock-protected ring so logging stays bounded and
 // allocation-free on the steady path.
 

@@ -56,6 +56,144 @@ DynamicStateId resolve_dynamic_state(const StateSignals& signals) noexcept;
 // Pure deterministic config resolver applying state override if enabled.
 EffectiveConfig resolve_effective_config(const RoundlyConfigSnapshot& cfg, const StateSignals& signals) noexcept;
 
+// Effective style comparison: equal styles must produce zero material/layout rebuilds.
+bool materials_effectively_equal(const GlassMaterialParams& a, const GlassMaterialParams& b) noexcept;
+bool layouts_effectively_equal(const LayoutGeometryParams& a, const LayoutGeometryParams& b) noexcept;
+bool effective_configs_style_equal(const EffectiveConfig& a, const EffectiveConfig& b) noexcept;
+// True when two raw snapshots resolve to the same effective visual style for render push.
+bool config_snapshots_style_equal(const RoundlyConfigSnapshot& a, const RoundlyConfigSnapshot& b) noexcept;
+// Dedupe gate for SetConfig forwarding: repeated signals with unchanged effective style do not push.
+bool effective_config_push_needed(
+    bool hasPrevious,
+    const EffectiveConfig& previous,
+    const EffectiveConfig& next) noexcept;
+bool config_snapshot_push_needed(
+    bool hasPrevious,
+    const RoundlyConfigSnapshot& previous,
+    const RoundlyConfigSnapshot& next) noexcept;
+
+struct StateMotionPlan {
+    bool styleChanged = false;
+    bool stopDecorations = false;
+    bool motionAllowed = true;
+    bool useSpring = false;
+    uint32_t durationMs = 0u;
+    DynamicStateId fromState = DynamicStateId::Desktop;
+    DynamicStateId toState = DynamicStateId::Desktop;
+};
+
+// Pure state transition motion policy:
+// - equal effective styles -> no rebuild, duration 0
+// - Start/Search light-tone change 120-160 ms
+// - Maximized full-width expansion 180-220 ms without spring
+// - Fullscreen/BatterySaver/HighContrast/system motion off -> stop decorations immediately
+StateMotionPlan plan_state_motion(
+    const EffectiveConfig& previous,
+    const EffectiveConfig& next,
+    const StateSignals& nextSignals,
+    bool systemAnimationsEnabled) noexcept;
+
+enum class MotionPeer : uint32_t {
+    Tap = 0,
+    Render = 1
+};
+
+enum class MotionRejectReason : uint32_t {
+    None = 0,
+    Invalid = 1,
+    NoCaps = 2,
+    StaleEpoch = 3,
+    StaleGeneration = 4,
+    DuplicateTransition = 5,
+    Expired = 6,
+    StaleReady = 7,
+    SurfaceNotPrepared = 8,
+    DuplicateReady = 9,
+    SurfaceNotInUse = 10
+};
+
+struct MotionPeerCapsState {
+    bool negotiated = false;
+    bool queryFailed = false;
+    uint32_t version = 0u;
+    uint32_t flags = 0u;
+    uint32_t notReadyAttempts = 0u;
+    uint32_t readinessGeneration = 0u;
+};
+
+// Bounded retries for peers that are simply not ready yet (worker still starting).
+inline constexpr uint32_t kMotionCapsMaxNotReadyAttempts = 3u;
+
+struct MotionMonitorState {
+    uint32_t epoch = 0u;
+    uint32_t generation = 0u;
+    uint64_t lastTransitionId = 0u;
+    bool hasPlan = false;
+    bool hasPreparedSurface = false;
+    uint64_t preparedTransitionId = 0u;
+    bool surfaceReady = false;
+    uint64_t readyTransitionId = 0u;
+    bool surfaceInUse = false;
+    bool surfaceReleased = false;
+    uint64_t releasedTransitionId = 0u;
+};
+
+struct MotionRouteDecision {
+    bool accepted = false;
+    bool forward = false;
+    bool staticFallback = false;
+    MotionRejectReason reason = MotionRejectReason::None;
+};
+
+// Daemon-side motion router: caps negotiation, epoch/generation ordering, duplicate suppression,
+// surface Prepare/Ready/Released gate. Pure logic (no IPC, no threads) for deterministic tests.
+class MotionRouter {
+public:
+    void reset_all() noexcept;
+    // Connection/session break: caps and epochs must be renegotiated; in-use surface guard remains.
+    void reset_connection() noexcept;
+
+    void note_peer_caps(MotionPeer peer, bool ok, const RoundlyMotionCapsPayload& caps) noexcept;
+    // Transport failure / peer not listening yet: retry is bounded per readiness generation.
+    void note_peer_not_ready(MotionPeer peer) noexcept;
+    // Readiness signal (heartbeat, worker analysis event, successful status/prep):
+    // advances generation and re-enables bounded retries for a not-ready peer.
+    void note_peer_ready(MotionPeer peer) noexcept;
+    // Forwarding to the peer failed or was refused: drop caps until renegotiation.
+    void note_delivery_failure(MotionPeer peer) noexcept;
+    bool should_query_caps(MotionPeer peer) const noexcept;
+    MotionPeerCapsState peer_caps(MotionPeer peer) const noexcept;
+    bool can_forward_plan() const noexcept;
+    bool can_forward_pointer() const noexcept;
+    bool can_forward_surface_state() const noexcept;
+
+    MotionRouteDecision route_plan(
+        const RoundlyMotionPlanHeader& header,
+        const RoundlyMotionPlanRecord* records,
+        size_t payloadBytes,
+        uint64_t nowQpc,
+        uint64_t qpcHz = kMotionQpcHzDefault) noexcept;
+    MotionRouteDecision route_pointer(const RoundlyMotionPointerPayload& pointer) noexcept;
+    bool note_surface_prepare(
+        uint32_t monitorKey,
+        uint32_t epoch,
+        uint32_t generation,
+        uint64_t transitionId) noexcept;
+    MotionRouteDecision route_surface_state(const RoundlySurfaceStatePayload& state) noexcept;
+    bool can_release_surface(uint32_t monitorKey, uint64_t transitionId) const noexcept;
+    bool has_monitor(uint32_t monitorKey) const noexcept;
+    MotionMonitorState monitor_state(uint32_t monitorKey) const noexcept;
+
+private:
+    MotionPeerCapsState& peer_slot(MotionPeer peer) noexcept;
+    const MotionPeerCapsState& peer_slot(MotionPeer peer) const noexcept;
+    static bool caps_allow(const MotionPeerCapsState& c, uint32_t flag) noexcept;
+
+    MotionPeerCapsState tapCaps_{};
+    MotionPeerCapsState renderCaps_{};
+    std::unordered_map<uint32_t, MotionMonitorState> monitors_;
+};
+
 // Query current taskbar edge via SHAppBarMessage.
 TaskbarEdge query_taskbar_edge() noexcept;
 
@@ -287,7 +425,11 @@ enum class DispatchKind {
     SyncMonitorAnalysis,
     PushMonitorAppearance,
     RemoveMonitorAppearance,
-    ResetAll
+    ResetAll,
+    NegotiateMotionCaps,
+    ForwardMotionPlan,
+    ForwardMotionPointer,
+    ForwardSurfaceState
 };
 
 struct DispatchItem {
@@ -296,6 +438,8 @@ struct DispatchItem {
     RoundlySelectorProfile selectorProfile{};
     RoundlyLayoutFrame layout{};
     RoundlySurfaceTransferPayload surface{};
+    std::vector<uint8_t> motionPlanBytes;
+    RoundlySurfaceStatePayload surfaceState{};
     uint32_t targetPid = 0;
     uint32_t monitorKey = 0;
     uint32_t widthPx = 0;
@@ -314,8 +458,10 @@ public:
     size_t size() const noexcept { return items_.size(); }
     bool contains(DispatchKind kind, uint32_t monitorKey) const noexcept;
     void push_front(const DispatchItem& item);
-    void enqueue(const DispatchItem& item);
+    void enqueue(const DispatchItem& item, uint32_t* evictedWakeMonitor = nullptr);
     bool pop_front(DispatchItem& out);
+    auto begin() const noexcept { return items_.begin(); }
+    auto end() const noexcept { return items_.end(); }
 
     static bool is_replaceable(DispatchKind kind) noexcept;
     static bool is_control(DispatchKind kind) noexcept;

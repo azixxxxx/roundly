@@ -1030,6 +1030,11 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_glass = compositor.CreateContainerVisual();
         m_glass.Offset(wfn::float3{ 0.0f, 0.0f, 0.0f });
 
+        // Dedicated content layer: clip-transition opacity animates here, while motionOpacity
+        // stays the single owner of m_glass.Opacity.
+        m_content = compositor.CreateContainerVisual();
+        m_content.Offset(wfn::float3{ 0.0f, 0.0f, 0.0f });
+
         // Layer 1: Out-of-process D3D11/DirectComposition surface (T2/T3)
         m_externalBrush = compositor.CreateSurfaceBrush();
         m_externalBrush.Stretch(wuc::CompositionStretch::Fill);
@@ -1096,13 +1101,16 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_highlightSprite.Opacity(0.0f);
         m_highlightSprite.IsVisible(false);
 
+        auto contentChildren = m_content.Children();
+        contentChildren.InsertAtTop(m_externalSprite);
+        contentChildren.InsertAtTop(m_backdropSprite);
+        contentChildren.InsertAtTop(m_tintSprite);
+        contentChildren.InsertAtTop(m_noiseSprite);
+        contentChildren.InsertAtTop(m_bodyVisual);
+        contentChildren.InsertAtTop(m_highlightSprite);
+
         auto glassChildren = m_glass.Children();
-        glassChildren.InsertAtTop(m_externalSprite);
-        glassChildren.InsertAtTop(m_backdropSprite);
-        glassChildren.InsertAtTop(m_tintSprite);
-        glassChildren.InsertAtTop(m_noiseSprite);
-        glassChildren.InsertAtTop(m_bodyVisual);
-        glassChildren.InsertAtTop(m_highlightSprite);
+        glassChildren.InsertAtTop(m_content);
 
         // Tier C: Crisp vector AA rim overlay (3 concentric strokes per island/circle)
         m_outerFrameBrush = compositor.CreateColorBrush(winrt::Windows::UI::Color{ 76, 0, 0, 0 });
@@ -1139,6 +1147,17 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_clipAttached = false;
         m_lastShadowVisible = false;
         m_isHovered = false;
+        m_pressed = false;
+        m_systemEffectsBlocked = false;
+        m_hoverBaseOpacity = 0.0f;
+        m_highlightScale = 1.0f;
+        m_reflectionGain = 1.0f;
+        m_lastMotionOffsetX = 0.0f;
+        m_lastMotionOffsetY = 0.0f;
+        m_lastMotionScale = 1.0f;
+        m_lastMotionOpacity = 1.0f;
+        m_motionApplyCount = 0;
+        m_clipTransitionCount = 0;
         ++m_creationCount;
         return true;
     } catch (...) {
@@ -1187,6 +1206,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
 
     // 1. Update inner glass CompositionGeometricClip
     if (hasClip) {
+        const bool clipPathChanged = !m_clipPathGeo || !m_clip ||
+            !squircle_rects_approx_equal(params.clipRects, m_lastClipRects);
         auto clipSrc = make_squircle_geometry_source(params.clipRects);
         wuc::CompositionPath clipPath(clipSrc);
         if (!m_clipPathGeo || !m_clip) {
@@ -1194,6 +1215,25 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
             m_clip = m_compositor.CreateGeometricClip(m_clipPathGeo);
         } else {
             m_clipPathGeo.Path(clipPath);
+        }
+        // Stream D: explicit clip transition on the dedicated content layer only when requested
+        // and system motion is allowed. Never touches m_glass.Opacity (motionOpacity owner).
+        const bool clipMotionAllowed = should_enable_motion_effects(
+            params.animationsEnabled,
+            (params.appearanceFlags & kAppearanceSaver) != 0u,
+            (params.appearanceFlags & kAppearanceHighContrast) != 0u);
+        if (clipPathChanged && params.motionClipTransition && clipMotionAllowed && m_content) {
+            try {
+                auto settle = m_compositor.CreateScalarKeyFrameAnimation();
+                settle.Duration(std::chrono::milliseconds(kMotionAppearDurationMs));
+                auto ease = m_compositor.CreateCubicBezierEasingFunction(
+                    wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
+                settle.InsertKeyFrame(0.0f, kMotionBackdropScaleFrom);
+                settle.InsertKeyFrame(1.0f, 1.0f, ease);
+                m_content.StartAnimation(L"Opacity", settle);
+                ++m_clipTransitionCount;
+            } catch (...) {
+            }
         }
 
         // 2. Update DropShadow cutout mask & inverse clip
@@ -1676,9 +1716,47 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
 
         apply_implicit_animations(params.animationsEnabled);
 
+        // Stream D: reduced motion, High Contrast or Battery Saver immediately cancel all decorative effects.
+        const bool saverActive = ((params.appearanceFlags & kAppearanceSaver) != 0u);
+        const bool highContrastActive = ((params.appearanceFlags & kAppearanceHighContrast) != 0u);
+        m_systemEffectsBlocked = saverActive || highContrastActive;
+        const bool motionEffectsAllowed = should_enable_motion_effects(
+            params.animationsEnabled, saverActive, highContrastActive);
+        if (!motionEffectsAllowed) {
+            reset_interaction(false);
+            if (m_content) {
+                try {
+                    m_content.StopAnimation(L"Opacity");
+                    m_content.Opacity(1.0f);
+                } catch (...) {
+                }
+            }
+        }
+
         m_root.Size(fullSize);
         m_glass.Size(fullSize);
         if (m_shadowSprite) m_shadowSprite.Size(fullSize);
+
+        {
+            if (!motionEffectsAllowed) {
+                // VD08: forbidden motion always resets own-layer motion to neutral values.
+                apply_motion_visual(0.0f, 0.0f, 1.0f, 1.0f, false);
+            } else {
+                const float targetScale = std::clamp(params.motionScale, 0.5f, 1.5f);
+                const float targetOpacity = std::clamp(params.motionOpacity, 0.0f, 1.0f);
+                if (std::fabs(params.motionOffsetX - m_lastMotionOffsetX) > 1e-4f ||
+                    std::fabs(params.motionOffsetY - m_lastMotionOffsetY) > 1e-4f ||
+                    std::fabs(targetScale - m_lastMotionScale) > 1e-4f ||
+                    std::fabs(targetOpacity - m_lastMotionOpacity) > 1e-4f) {
+                    apply_motion_visual(
+                        params.motionOffsetX,
+                        params.motionOffsetY,
+                        targetScale,
+                        targetOpacity,
+                        true);
+                }
+            }
+        }
 
         const bool usingExternal = params.useExternalSurface && (params.externalSurface != nullptr);
         const bool isDisabled = ((params.appearanceFlags & kAppearanceDisabled) != 0u);
@@ -1995,6 +2073,158 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
     }
 }
 
+void PersistentGlassVisualTree::apply_highlight_scale(
+    float targetScale,
+    uint32_t durationMs,
+    bool animationsEnabled,
+    bool spring) noexcept {
+    if (!m_highlightSprite) return;
+    m_highlightScale = targetScale;
+    try {
+        if (!animationsEnabled || !m_compositor) {
+            m_highlightSprite.StopAnimation(L"Scale");
+            m_highlightSprite.Scale(wfn::float3{ targetScale, targetScale, 1.0f });
+            return;
+        }
+        if (spring) {
+            auto anim = m_compositor.CreateSpringVector3Animation();
+            const MotionHoverSpring p = motion_hover_spring_clamped(MotionHoverSpring{});
+            anim.DampingRatio(p.dampingRatio);
+            anim.Period(std::chrono::milliseconds(static_cast<int32_t>(std::lround(p.periodMs))));
+            anim.FinalValue(winrt::box_value(wfn::float3{ targetScale, targetScale, 1.0f })
+                                .as<winrt::Windows::Foundation::IReference<wfn::float3>>());
+            m_highlightSprite.StartAnimation(L"Scale", anim);
+            return;
+        }
+        auto anim = m_compositor.CreateVector3KeyFrameAnimation();
+        anim.Duration(std::chrono::milliseconds(durationMs));
+        auto ease = m_compositor.CreateCubicBezierEasingFunction(
+            wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
+        anim.InsertKeyFrame(1.0f, wfn::float3{ targetScale, targetScale, 1.0f }, ease);
+        m_highlightSprite.StartAnimation(L"Scale", anim);
+    } catch (...) {
+        try {
+            m_highlightSprite.Scale(wfn::float3{ targetScale, targetScale, 1.0f });
+        } catch (...) {
+        }
+    }
+}
+
+void PersistentGlassVisualTree::apply_motion_visual(
+    float offsetX,
+    float offsetY,
+    float scale,
+    float opacity,
+    bool animationsEnabled) noexcept {
+    if (!m_glass) return;
+    try {
+        const float safeScale = std::clamp(scale, 0.5f, 1.5f);
+        const float safeOpacity = std::clamp(opacity, 0.0f, 1.0f);
+        const wfn::float3 center{ m_widthDips * 0.5f, m_heightDips * 0.5f, 0.0f };
+        const wfn::float3 offset{ offsetX, offsetY, 0.0f };
+        const wfn::float3 scaleVec{ safeScale, safeScale, 1.0f };
+        // VD11: shadow, glass content and rim share one transform so the three layers stay
+        // aligned on intermediate frames of offset/scale motion.
+        auto applyLayer = [&](const winrt::Windows::UI::Composition::Visual& layer) {
+            if (!layer) return;
+            if (!animationsEnabled) {
+                layer.StopAnimation(L"Offset");
+                layer.StopAnimation(L"Scale");
+                layer.StopAnimation(L"Opacity");
+            }
+            layer.CenterPoint(center);
+            layer.Offset(offset);
+            layer.Scale(scaleVec);
+            layer.Opacity(safeOpacity);
+        };
+        applyLayer(m_glass);
+        applyLayer(m_shadowSprite);
+        applyLayer(m_rimVisual);
+        m_lastMotionOffsetX = offsetX;
+        m_lastMotionOffsetY = offsetY;
+        m_lastMotionScale = safeScale;
+        m_lastMotionOpacity = safeOpacity;
+        ++m_motionApplyCount;
+    } catch (...) {
+    }
+}
+
+void PersistentGlassVisualTree::set_press_active(bool pressed, bool animationsEnabled) noexcept {
+    if (!m_highlightSprite) return;
+    if (m_systemEffectsBlocked) {
+        m_pressed = false;
+        m_reflectionGain = 1.0f;
+        return;
+    }
+    m_pressed = pressed;
+    if (!m_isHovered) {
+        if (!pressed) {
+            m_reflectionGain = 1.0f;
+            m_highlightScale = 1.0f;
+        }
+        return;
+    }
+    try {
+        if (pressed) {
+            m_reflectionGain = kMotionPressReflectionGain;
+            apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, animationsEnabled, false);
+            const float targetOpacity = m_hoverBaseOpacity * kMotionPressReflectionGain;
+            if (animationsEnabled && m_compositor) {
+                auto anim = m_compositor.CreateScalarKeyFrameAnimation();
+                anim.Duration(std::chrono::milliseconds(kMotionPressDurationMs));
+                auto ease = m_compositor.CreateCubicBezierEasingFunction(
+                    wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
+                anim.InsertKeyFrame(1.0f, targetOpacity, ease);
+                m_highlightSprite.StartAnimation(L"Opacity", anim);
+            } else {
+                m_highlightSprite.StopAnimation(L"Opacity");
+                m_highlightSprite.Opacity(targetOpacity);
+            }
+        } else {
+            m_reflectionGain = 1.0f;
+            apply_highlight_scale(kMotionHoverScaleTarget, kMotionHoverExitDefaultMs, animationsEnabled, true);
+            if (animationsEnabled && m_compositor) {
+                auto anim = m_compositor.CreateScalarKeyFrameAnimation();
+                anim.Duration(std::chrono::milliseconds(motion_hover_exit_duration_ms(kMotionHoverExitDefaultMs)));
+                auto ease = m_compositor.CreateCubicBezierEasingFunction(
+                    wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
+                anim.InsertKeyFrame(1.0f, m_hoverBaseOpacity, ease);
+                m_highlightSprite.StartAnimation(L"Opacity", anim);
+            } else {
+                m_highlightSprite.StopAnimation(L"Opacity");
+                m_highlightSprite.Opacity(m_hoverBaseOpacity);
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void PersistentGlassVisualTree::reset_interaction(bool animationsEnabled) noexcept {
+    if (!m_highlightSprite) {
+        m_isHovered = false;
+        m_pressed = false;
+        m_highlightScale = 1.0f;
+        m_reflectionGain = 1.0f;
+        return;
+    }
+    try {
+        m_highlightSprite.StopAnimation(L"Offset");
+        m_highlightSprite.StopAnimation(L"Scale");
+        m_highlightSprite.StopAnimation(L"Opacity");
+        m_highlightSprite.Opacity(0.0f);
+        m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
+        if (!animationsEnabled) {
+            m_highlightSprite.IsVisible(false);
+        }
+    } catch (...) {
+    }
+    m_isHovered = false;
+    m_pressed = false;
+    m_highlightScale = 1.0f;
+    m_reflectionGain = 1.0f;
+    m_hoverBaseOpacity = 0.0f;
+}
+
 void PersistentGlassVisualTree::set_hover_active(
     bool hovered,
     const wuc::CompositionPropertySet& pointerProps,
@@ -2003,8 +2233,9 @@ void PersistentGlassVisualTree::set_hover_active(
     if (!m_highlightSprite || !m_compositor) return;
     try {
         apply_implicit_animations(animationsEnabled);
+        const bool effectiveAnimations = animationsEnabled && !m_systemEffectsBlocked;
 
-        if (hovered && animationsEnabled && pointerProps && specularIntensity > 0.01f) {
+        if (hovered && effectiveAnimations && pointerProps && specularIntensity > 0.01f) {
             const float minDim = std::max(24.0f, std::min(
                 (m_widthDips > 1.0f) ? m_widthDips : 48.0f,
                 (m_heightDips > 1.0f) ? m_heightDips : 48.0f));
@@ -2013,7 +2244,8 @@ void PersistentGlassVisualTree::set_hover_active(
 
             m_highlightSprite.Size(wfn::float2{ hlW, hlH });
             m_highlightSprite.IsVisible(true);
-            m_highlightSprite.Opacity(std::clamp(specularIntensity * 0.12f, 0.02f, kT1HoverMaxOpacity));
+            m_hoverBaseOpacity = std::clamp(specularIntensity * 0.12f, 0.02f, kT1HoverMaxOpacity);
+            m_highlightSprite.Opacity(m_hoverBaseOpacity);
 
             if (!m_hoverOffsetExpr) {
                 m_hoverOffsetExpr = m_compositor.CreateExpressionAnimation(
@@ -2023,17 +2255,34 @@ void PersistentGlassVisualTree::set_hover_active(
             m_hoverOffsetExpr.SetScalarParameter(L"halfW", hlW * 0.5f);
             m_hoverOffsetExpr.SetScalarParameter(L"halfH", hlH * 0.5f);
             m_highlightSprite.StartAnimation(L"Offset", m_hoverOffsetExpr);
+            if (m_pressed) {
+                m_reflectionGain = kMotionPressReflectionGain;
+                m_highlightSprite.Opacity(m_hoverBaseOpacity * kMotionPressReflectionGain);
+                apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, effectiveAnimations, false);
+            } else {
+                m_reflectionGain = 1.0f;
+                apply_highlight_scale(kMotionHoverScaleTarget, 200u, effectiveAnimations, true);
+            }
             m_isHovered = true;
         } else {
             m_highlightSprite.StopAnimation(L"Offset");
+            m_highlightSprite.StopAnimation(L"Scale");
             m_highlightSprite.Opacity(0.0f);
+            m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
             if (!animationsEnabled) {
                 m_highlightSprite.IsVisible(false);
             }
             m_isHovered = false;
+            m_pressed = false;
+            m_highlightScale = 1.0f;
+            m_reflectionGain = 1.0f;
+            m_hoverBaseOpacity = 0.0f;
         }
     } catch (...) {
         m_isHovered = false;
+        m_pressed = false;
+        m_highlightScale = 1.0f;
+        m_reflectionGain = 1.0f;
     }
 }
 
@@ -2046,6 +2295,10 @@ void PersistentGlassVisualTree::reset() noexcept {
             m_glass.Clip(nullptr);
             m_glass.ImplicitAnimations(nullptr);
             m_glass.Children().RemoveAll();
+        }
+        if (m_content) {
+            m_content.StopAnimation(L"Opacity");
+            m_content.Children().RemoveAll();
         }
         if (m_shadowSprite) {
             m_shadowSprite.Clip(nullptr);
@@ -2071,6 +2324,17 @@ void PersistentGlassVisualTree::reset() noexcept {
     m_highlightSprite = nullptr;
     m_highlightBrush = nullptr;
     m_bodyVisual = nullptr;
+    m_content = nullptr;
+    m_lastMotionOffsetX = 0.0f;
+    m_lastMotionOffsetY = 0.0f;
+    m_lastMotionScale = 1.0f;
+    m_lastMotionOpacity = 1.0f;
+    m_isHovered = false;
+    m_pressed = false;
+    m_systemEffectsBlocked = false;
+    m_hoverBaseOpacity = 0.0f;
+    m_highlightScale = 1.0f;
+    m_reflectionGain = 1.0f;
     m_lastBodySpecular = -1.0f;
     m_lastBodyLightX = -99.0f;
     m_lastBodyLightY = -99.0f;

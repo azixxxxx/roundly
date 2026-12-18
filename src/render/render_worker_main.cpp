@@ -26,6 +26,7 @@
 #include "roundly_log.h"
 #include "glass_renderer.h"
 #include "wallpaper_baker.h"
+#include "motion_scheduler.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +52,91 @@ namespace {
 constexpr ULONGLONG kWallpaperDebounceMs = 300ULL;
 constexpr ULONGLONG kCrossfadeDurationMs = 300ULL;
 constexpr uint32_t kDefaultBlurMarginPx = 48u;
+
+bool query_system_animations_enabled() noexcept {
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
+        return enabled != FALSE;
+    }
+    return true;
+}
+
+bool query_battery_saver_active() noexcept {
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps)) {
+        return sps.SystemStatusFlag != 0;
+    }
+    return false;
+}
+
+bool query_high_contrast_active() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)) {
+        return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    return false;
+}
+
+bool render_material_style_equal(const roundly::GlassMaterialParams& a, const roundly::GlassMaterialParams& b) noexcept {
+    const auto nearEq = [](float x, float y) { return std::fabs(x - y) <= 1e-4f; };
+    return a.material == b.material &&
+           a.preferredTier == b.preferredTier &&
+           nearEq(a.refraction, b.refraction) &&
+           nearEq(a.edgeWidth, b.edgeWidth) &&
+           nearEq(a.dispersion, b.dispersion) &&
+           nearEq(a.blur, b.blur) &&
+           nearEq(a.saturation, b.saturation) &&
+           nearEq(a.smoothK, b.smoothK) &&
+           nearEq(a.tintR, b.tintR) &&
+           nearEq(a.tintG, b.tintG) &&
+           nearEq(a.tintB, b.tintB) &&
+           nearEq(a.tintOpacity, b.tintOpacity) &&
+           nearEq(a.rimDarkening, b.rimDarkening) &&
+           nearEq(a.specularIntensity, b.specularIntensity) &&
+           nearEq(a.specularSharpness, b.specularSharpness) &&
+           nearEq(a.fresnel, b.fresnel) &&
+           nearEq(a.lightDirX, b.lightDirX) &&
+           nearEq(a.lightDirY, b.lightDirY) &&
+           a.aeroReflections == b.aeroReflections;
+}
+
+bool render_element_style_equal(const roundly::ElementStyleParams& a, const roundly::ElementStyleParams& b) noexcept {
+    const auto nearEq = [](float x, float y) { return std::fabs(x - y) <= 1e-4f; };
+    return a.shape == b.shape &&
+           nearEq(a.cornerRadius, b.cornerRadius) &&
+           nearEq(a.squircleExp, b.squircleExp) &&
+           nearEq(a.padding, b.padding) &&
+           nearEq(a.margin, b.margin) &&
+           a.showOwnBackdrop == b.showOwnBackdrop;
+}
+
+bool render_layout_style_equal(const roundly::LayoutGeometryParams& a, const roundly::LayoutGeometryParams& b) noexcept {
+    const auto nearEq = [](float x, float y) { return std::fabs(x - y) <= 1e-4f; };
+    return a.mode == b.mode &&
+           a.sizeMode == b.sizeMode &&
+           nearEq(a.customThicknessPx, b.customThicknessPx) &&
+           nearEq(a.outerMarginEdge, b.outerMarginEdge) &&
+           nearEq(a.outerMarginEnds, b.outerMarginEnds) &&
+           nearEq(a.islandGap, b.islandGap) &&
+           nearEq(a.capsuleCornerRadius, b.capsuleCornerRadius) &&
+           nearEq(a.squircleExp, b.squircleExp) &&
+           a.clickThroughBetweenIslands == b.clickThroughBetweenIslands &&
+           a.clickThroughBetweenIcons == b.clickThroughBetweenIcons &&
+           a.fittsEdgeExtend == b.fittsEdgeExtend &&
+           a.styleTrayOverflow == b.styleTrayOverflow &&
+           render_element_style_equal(a.startButton, b.startButton) &&
+           render_element_style_equal(a.appButtons, b.appButtons) &&
+           render_element_style_equal(a.trayArea, b.trayArea) &&
+           render_element_style_equal(a.notificationArea, b.notificationArea);
+}
+
+bool render_config_style_equal(const roundly::RoundlyConfigSnapshot& a, const roundly::RoundlyConfigSnapshot& b) noexcept {
+    return a.enabled == b.enabled &&
+           a.activePresetIndex == b.activePresetIndex &&
+           render_material_style_equal(a.baseMaterial, b.baseMaterial) &&
+           render_layout_style_equal(a.baseLayout, b.baseLayout);
+}
 
 std::atomic<bool> g_stopRequested{ false };
 std::atomic<HANDLE> g_stopEvent{ nullptr };
@@ -1734,9 +1820,21 @@ private:
         NotifyWallpaperAnalysisChanged(pipe.monitorKey, pipe.analysis.generation, changeFlags);
     }
 
+    bool system_motion_allowed_for_appearance(bool hasAppearance, uint32_t appearanceFlags) const noexcept {
+        const bool saver = query_battery_saver_active() ||
+            (hasAppearance && (appearanceFlags & roundly::kAppearanceSaver) != 0u);
+        const bool highContrast = query_high_contrast_active() ||
+            (hasAppearance && (appearanceFlags & roundly::kAppearanceHighContrast) != 0u);
+        return roundly::motion_crossfade_allowed(query_system_animations_enabled(), saver, highContrast);
+    }
+
     roundly::RenderTier ResolveMonitorTier(const MonitorPipeline& pipe) const {
-        SYSTEM_POWER_STATUS sps{};
-        const bool batterySaver = (GetSystemPowerStatus(&sps) && sps.SystemStatusFlag != 0);
+        const bool batterySaver = query_battery_saver_active() ||
+            (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceSaver) != 0u);
+        if (query_high_contrast_active() ||
+            (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceHighContrast) != 0u)) {
+            return roundly::RenderTier::T0_Static;
+        }
 
         const auto& wp = pipe.renderer.CurrentWallpaper();
         const bool hasStaticWallpaper = pipe.hasWallpaperSourceKnown
@@ -1763,11 +1861,18 @@ private:
             if ((pipe.appearance.flags & roundly::kAppearanceDisabled) != 0u) {
                 return roundly::RenderTier::T0_Static;
             }
+            if ((pipe.appearance.flags & roundly::kAppearanceHighContrast) != 0u) {
+                return roundly::RenderTier::T0_Static;
+            }
             if (pipe.appearance.effectiveTier <= static_cast<uint32_t>(roundly::RenderTier::T3_LiveExact)) {
                 const auto daemonTier = static_cast<roundly::RenderTier>(pipe.appearance.effectiveTier);
                 const auto localTier = ResolveMonitorTier(pipe);
                 if (localTier == roundly::RenderTier::T0_Static || localTier == roundly::RenderTier::T1_CompositionLive) {
                     return localTier;
+                }
+                if ((pipe.appearance.flags & roundly::kAppearanceSaver) != 0u &&
+                    static_cast<uint32_t>(daemonTier) > static_cast<uint32_t>(roundly::RenderTier::T1_CompositionLive)) {
+                    return roundly::RenderTier::T1_CompositionLive;
                 }
                 return daemonTier;
             }
@@ -1888,9 +1993,16 @@ private:
         const roundly::render::UvRect& oldUv,
         const roundly::render::UvRect& oldMicaUv) {
         const ULONGLONG now = GetTickCount64();
+        const bool systemAnimations = query_system_animations_enabled();
+        const bool systemSaver = query_battery_saver_active();
+        const bool systemHighContrast = query_high_contrast_active();
+        const bool motionAllowed = roundly::motion_crossfade_allowed(
+            systemAnimations,
+            systemSaver || (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceSaver) != 0u),
+            systemHighContrast || (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceHighContrast) != 0u));
         if (pipe.effectiveTier == roundly::RenderTier::T0_Static ||
             pipe.effectiveTier == roundly::RenderTier::T1_CompositionLive ||
-            m_config.enabled == 0) {
+            m_config.enabled == 0 || !motionAllowed) {
             pipe.renderer.ClearCrossfade();
             pipe.prevWallpaper = {};
             pipe.crossfading = false;
@@ -2380,17 +2492,32 @@ private:
 
     void StepCrossfades() {
         const ULONGLONG now = GetTickCount64();
+        const bool systemAnimations = query_system_animations_enabled();
+        const bool systemSaver = query_battery_saver_active();
+        const bool systemHighContrast = query_high_contrast_active();
         for (auto& [key, pipePtr] : m_pipelines) {
             (void)key;
             if (!pipePtr || !pipePtr->crossfading) continue;
             MonitorPipeline& pipe = *pipePtr;
 
             pipe.effectiveTier = EffectiveRenderTierForPipeline(pipe);
-            const bool finished = pipe.crossfadeTiming.FinishedAt(now, kCrossfadeDurationMs);
-
-            if (finished || m_config.enabled == 0 ||
-                pipe.effectiveTier == roundly::RenderTier::T0_Static ||
-                pipe.effectiveTier == roundly::RenderTier::T1_CompositionLive) {
+            const ULONGLONG elapsed = (now >= pipe.crossfadeTiming.startTickMs) ? (now - pipe.crossfadeTiming.startTickMs) : 0ULL;
+            const uint32_t elapsedMs = static_cast<uint32_t>(std::min<ULONGLONG>(elapsed, 0xFFFFFFFFULL));
+            const bool tierSupports = (pipe.effectiveTier == roundly::RenderTier::T2_BakedExact ||
+                                       pipe.effectiveTier == roundly::RenderTier::T3_LiveExact);
+            const bool saver = systemSaver ||
+                (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceSaver) != 0u);
+            const bool highContrast = systemHighContrast ||
+                (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceHighContrast) != 0u);
+            const bool completeNow = roundly::motion_crossfade_should_complete(
+                systemAnimations,
+                saver,
+                highContrast,
+                m_config.enabled != 0,
+                tierSupports,
+                elapsedMs,
+                static_cast<uint32_t>(kCrossfadeDurationMs));
+            if (completeNow) {
                 pipe.renderer.ClearCrossfade();
                 pipe.prevWallpaper = {};
                 pipe.crossfading = false;
@@ -2529,13 +2656,26 @@ private:
         for (auto& [key, pipePtr] : m_pipelines) {
             (void)key;
             if (!pipePtr) continue;
-            pipePtr->hasAppearance = false;
-            pipePtr->renderer.ClearAppearance();
-            pipePtr->renderer.SetMaterial(m_config.baseMaterial);
-            if (!pipePtr->hasExplicitLayout) {
-                pipePtr->renderer.SetConfigForInitial(m_config);
+            MonitorPipeline& pipe = *pipePtr;
+            // R12: rebuild geometry/config without dropping daemon appearance. When an
+            // appearance is active it is re-applied before the single render, so no
+            // intermediate transparent frame is presented.
+            if (!pipe.hasExplicitLayout) {
+                pipe.renderer.SetConfigForPreview(m_config);
             }
-            RefreshBackdropAndRender(*pipePtr);
+            if (pipe.hasAppearance) {
+                pipe.renderer.SetMaterial(pipe.appearance.material);
+                pipe.renderer.SetAppearance(pipe.appearance);
+            } else {
+                pipe.renderer.SetMaterial(m_config.baseMaterial);
+            }
+            pipe.effectiveTier = EffectiveRenderTierForPipeline(pipe);
+            if (!system_motion_allowed_for_appearance(pipe.hasAppearance, pipe.appearance.flags)) {
+                pipe.crossfading = false;
+                pipe.prevWallpaper = {};
+                pipe.renderer.ClearCrossfade();
+            }
+            RefreshBackdropAndRender(pipe);
         }
     }
 
@@ -2589,8 +2729,12 @@ private:
                         ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
+                    const bool styleSame = render_config_style_equal(m_config, incoming);
                     m_config = incoming;
-                    RefreshAllPipelines();
+                    // R12: repeated signal with the same effective style does not re-render.
+                    if (!styleSame) {
+                        RefreshAllPipelines();
+                    }
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
@@ -2856,6 +3000,13 @@ private:
                     pipe->renderer.SetMaterial(ap.material);
                     pipe->renderer.SetAppearance(ap);
                     pipe->effectiveTier = EffectiveRenderTierForPipeline(*pipe);
+                    // R11/R12: accessibility constraints apply immediately, finishing any
+                    // running crossfade without extra fade frames.
+                    if (!system_motion_allowed_for_appearance(pipe->hasAppearance, pipe->appearance.flags)) {
+                        pipe->crossfading = false;
+                        pipe->prevWallpaper = {};
+                        pipe->renderer.ClearCrossfade();
+                    }
                     RefreshBackdropAndRender(*pipe);
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;

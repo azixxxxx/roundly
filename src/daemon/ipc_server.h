@@ -30,6 +30,9 @@ struct DaemonIpcHandlers {
     std::function<bool(const RoundlyMonitorQueryPayload& query, RoundlyMonitorAppearancePayload& outAppearance, std::string& outError)> onGetMonitorAppearance;
     // Optional role/identity gate invoked before any state change; production daemon sets this.
     std::function<bool(DWORD clientPid, uint32_t msgType)> authorizeClient;
+    std::function<bool(const RoundlyMotionPlanHeader&, const std::vector<RoundlyMotionPlanRecord>&)> onMotionPlan;
+    std::function<bool(const RoundlyMotionPointerPayload&)> onMotionPointer;
+    std::function<bool(const RoundlySurfaceStatePayload&)> onSurfaceState;
 };
 
 class DaemonIpcServer {

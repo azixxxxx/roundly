@@ -4212,6 +4212,137 @@ void test_anim_sync_contracts() {
     }
 }
 
+// =============================================================================
+// v1.2 FIX-8: VD08, VD09, VD11 composition tree motion regressions
+// =============================================================================
+void test_v12_motion_composition_tree() {
+    std::printf("--- v1.2 FIX-8 composition tree motion (VD08/VD09/VD11) ---\n");
+
+    winrt::Windows::System::DispatcherQueueController dqc{ nullptr };
+    if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
+        DispatcherQueueOptions dqOpt{ sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+        HRESULT hrDqc = CreateDispatcherQueueController(
+            dqOpt, reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(winrt::put_abi(dqc)));
+        CHECK(SUCCEEDED(hrDqc) && dqc != nullptr);
+    }
+
+    winrt::Windows::UI::Composition::Compositor compositor;
+    PersistentGlassVisualTree tree;
+    CHECK(tree.ensure_initialized(compositor));
+
+    const auto nearf = [](float a, float b) { return std::fabs(a - b) <= 0.01f; };
+    const std::vector<SquircleRect> clipA = { { 12.0f, 6.0f, 160.0f, 36.0f, 10.0f, 3.8f } };
+    const std::vector<SquircleRect> clipB = { { 16.0f, 6.0f, 160.0f, 36.0f, 10.0f, 3.8f } };
+
+    VisualUpdateParams vp{};
+    vp.widthDips = 1200.0f;
+    vp.heightDips = 48.0f;
+    vp.dpiScale = 1.0f;
+    vp.materialKind = MaterialKind::LiquidGlassIos26;
+    vp.tintColor = winrt::Windows::UI::Color{ 90, 200, 220, 255 };
+    vp.tintOpacity = 0.2f;
+    vp.specularIntensity = 0.6f;
+    vp.strokeOpacity = 0.08f;
+    vp.hasResolvedAppearance = true;
+    vp.clipEnabled = true;
+    vp.clipRects = clipA;
+    vp.animationsEnabled = true;
+    vp.hoverEligible = true;
+    vp.motionOffsetX = 12.0f;
+    vp.motionOffsetY = -8.0f;
+    vp.motionScale = 0.94f;
+    vp.motionOpacity = 0.4f;
+    tree.update(vp);
+
+    auto glass = tree.glass_visual();
+    auto shadow = tree.shadow_visual();
+    auto rim = tree.rim_visual();
+    CHECK(glass != nullptr && shadow != nullptr && rim != nullptr);
+    const auto go = glass.Offset();
+    const auto so = shadow.Offset();
+    const auto ro = rim.Offset();
+    const auto gs = glass.Scale();
+    const auto ss = shadow.Scale();
+    const auto rs = rim.Scale();
+    const auto gc = glass.CenterPoint();
+    const auto sc = shadow.CenterPoint();
+    const auto rc = rim.CenterPoint();
+    // VD11: shadow, glass and rim share the same transform on intermediate frames.
+    CHECK(nearf(go.x, 12.0f) && nearf(go.y, -8.0f));
+    CHECK(nearf(so.x, go.x) && nearf(so.y, go.y));
+    CHECK(nearf(ro.x, go.x) && nearf(ro.y, go.y));
+    CHECK(nearf(gs.x, 0.94f) && nearf(ss.x, gs.x) && nearf(rs.x, gs.x));
+    CHECK(nearf(gc.x, 600.0f) && nearf(sc.x, gc.x) && nearf(rc.x, gc.x));
+    CHECK(nearf(glass.Opacity(), 0.4f) && nearf(shadow.Opacity(), 0.4f) && nearf(rim.Opacity(), 0.4f));
+
+    // VD09: clip transition uses the dedicated content layer and keeps motionOpacity intact.
+    const uint32_t clipBefore = tree.clip_transition_count();
+    VisualUpdateParams vpClip = vp;
+    vpClip.clipRects = clipB;
+    vpClip.motionClipTransition = true;
+    tree.update(vpClip);
+    CHECK(tree.clip_transition_count() == clipBefore + 1u);
+    CHECK(tree.content_visual() != nullptr);
+    CHECK(nearf(tree.glass_visual().Opacity(), 0.4f));
+
+    // VD08: High Contrast forbids motion -> neutral own-layer values and interaction reset.
+    auto ptrProps = compositor.CreatePropertySet();
+    ptrProps.InsertVector3(L"Position", winrt::Windows::Foundation::Numerics::float3{ 160.0f, 24.0f, 0.0f });
+    tree.set_hover_active(true, ptrProps, 0.8f, true);
+    CHECK(tree.is_hovered());
+
+    VisualUpdateParams vpHc = vpClip;
+    vpHc.appearanceFlags = kAppearanceHighContrast;
+    vpHc.motionOffsetX = 20.0f;
+    vpHc.motionOffsetY = 10.0f;
+    vpHc.motionScale = 0.9f;
+    vpHc.motionOpacity = 0.3f;
+    tree.update(vpHc);
+    CHECK(!tree.is_hovered());
+    CHECK(tree.highlight_visual().Opacity() == 0.0f);
+    CHECK(nearf(tree.glass_visual().Offset().x, 0.0f) && nearf(tree.glass_visual().Offset().y, 0.0f));
+    CHECK(nearf(tree.glass_visual().Scale().x, 1.0f));
+    CHECK(nearf(tree.glass_visual().Opacity(), 1.0f));
+    CHECK(nearf(tree.shadow_visual().Offset().x, 0.0f) && nearf(tree.shadow_visual().Opacity(), 1.0f));
+    CHECK(nearf(tree.rim_visual().Offset().x, 0.0f) && nearf(tree.rim_visual().Opacity(), 1.0f));
+    CHECK(nearf(tree.content_visual().Opacity(), 1.0f));
+
+    // Battery Saver separately resets motion to neutral.
+    VisualUpdateParams vpSaver = vpClip;
+    vpSaver.appearanceFlags = kAppearanceSaver;
+    vpSaver.motionOffsetX = 5.0f;
+    vpSaver.motionScale = 0.9f;
+    vpSaver.motionOpacity = 0.5f;
+    tree.update(vpSaver);
+    CHECK(nearf(tree.glass_visual().Offset().x, 0.0f));
+    CHECK(nearf(tree.glass_visual().Scale().x, 1.0f));
+    CHECK(nearf(tree.glass_visual().Opacity(), 1.0f));
+
+    // Reduced Motion separately resets motion and suppresses clip transition.
+    VisualUpdateParams vpRed = vpClip;
+    vpRed.animationsEnabled = false;
+    vpRed.motionOffsetX = 5.0f;
+    vpRed.motionScale = 0.9f;
+    vpRed.motionOpacity = 0.5f;
+    vpRed.motionClipTransition = true;
+    const uint32_t clipBeforeRed = tree.clip_transition_count();
+    tree.update(vpRed);
+    CHECK(tree.clip_transition_count() == clipBeforeRed);
+    CHECK(nearf(tree.glass_visual().Offset().x, 0.0f));
+    CHECK(nearf(tree.glass_visual().Scale().x, 1.0f));
+    CHECK(nearf(tree.glass_visual().Opacity(), 1.0f));
+
+    // After cancellation the same motionOpacity target 0.4 can be applied again (cache reset).
+    VisualUpdateParams vpBack = vpClip;
+    vpBack.motionClipTransition = false;
+    tree.update(vpBack);
+    CHECK(nearf(tree.glass_visual().Offset().x, 12.0f));
+    CHECK(nearf(tree.glass_visual().Opacity(), 0.4f));
+
+    tree.reset();
+}
+
+
 } // namespace
 
 int wmain() {
@@ -4235,6 +4366,8 @@ int wmain() {
     test_fitcheck_settle_window();
     test_fix4_appearance_epoch_cache();
     test_anim_sync_contracts();
+
+    test_v12_motion_composition_tree();
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -217,6 +217,463 @@ EffectiveConfig resolve_effective_config(const RoundlyConfigSnapshot& cfg, const
     return eff;
 }
 
+namespace {
+
+bool motion_near_eq(float a, float b, float eps = 1e-4f) noexcept {
+    return std::fabs(a - b) <= eps;
+}
+
+bool element_style_equal(const ElementStyleParams& a, const ElementStyleParams& b) noexcept {
+    return a.shape == b.shape &&
+           motion_near_eq(a.cornerRadius, b.cornerRadius) &&
+           motion_near_eq(a.squircleExp, b.squircleExp) &&
+           motion_near_eq(a.padding, b.padding) &&
+           motion_near_eq(a.margin, b.margin) &&
+           a.showOwnBackdrop == b.showOwnBackdrop;
+}
+
+} // namespace
+
+bool materials_effectively_equal(const GlassMaterialParams& a, const GlassMaterialParams& b) noexcept {
+    return a.material == b.material &&
+           a.preferredTier == b.preferredTier &&
+           motion_near_eq(a.refraction, b.refraction) &&
+           motion_near_eq(a.edgeWidth, b.edgeWidth) &&
+           motion_near_eq(a.dispersion, b.dispersion) &&
+           motion_near_eq(a.blur, b.blur) &&
+           motion_near_eq(a.saturation, b.saturation) &&
+           motion_near_eq(a.smoothK, b.smoothK) &&
+           motion_near_eq(a.tintR, b.tintR) &&
+           motion_near_eq(a.tintG, b.tintG) &&
+           motion_near_eq(a.tintB, b.tintB) &&
+           motion_near_eq(a.tintOpacity, b.tintOpacity) &&
+           motion_near_eq(a.rimDarkening, b.rimDarkening) &&
+           motion_near_eq(a.specularIntensity, b.specularIntensity) &&
+           motion_near_eq(a.specularSharpness, b.specularSharpness) &&
+           motion_near_eq(a.fresnel, b.fresnel) &&
+           motion_near_eq(a.lightDirX, b.lightDirX) &&
+           motion_near_eq(a.lightDirY, b.lightDirY) &&
+           a.aeroReflections == b.aeroReflections;
+}
+
+bool layouts_effectively_equal(const LayoutGeometryParams& a, const LayoutGeometryParams& b) noexcept {
+    return a.mode == b.mode &&
+           a.sizeMode == b.sizeMode &&
+           motion_near_eq(a.customThicknessPx, b.customThicknessPx) &&
+           motion_near_eq(a.outerMarginEdge, b.outerMarginEdge) &&
+           motion_near_eq(a.outerMarginEnds, b.outerMarginEnds) &&
+           motion_near_eq(a.islandGap, b.islandGap) &&
+           motion_near_eq(a.capsuleCornerRadius, b.capsuleCornerRadius) &&
+           motion_near_eq(a.squircleExp, b.squircleExp) &&
+           a.clickThroughBetweenIslands == b.clickThroughBetweenIslands &&
+           a.clickThroughBetweenIcons == b.clickThroughBetweenIcons &&
+           a.fittsEdgeExtend == b.fittsEdgeExtend &&
+           a.styleTrayOverflow == b.styleTrayOverflow &&
+           element_style_equal(a.startButton, b.startButton) &&
+           element_style_equal(a.appButtons, b.appButtons) &&
+           element_style_equal(a.trayArea, b.trayArea) &&
+           element_style_equal(a.notificationArea, b.notificationArea);
+}
+
+bool effective_configs_style_equal(const EffectiveConfig& a, const EffectiveConfig& b) noexcept {
+    return a.enabled == b.enabled &&
+           materials_effectively_equal(a.material, b.material) &&
+           layouts_effectively_equal(a.layout, b.layout);
+}
+
+bool config_snapshots_style_equal(const RoundlyConfigSnapshot& a, const RoundlyConfigSnapshot& b) noexcept {
+    return a.enabled == b.enabled &&
+           a.activePresetIndex == b.activePresetIndex &&
+           materials_effectively_equal(a.baseMaterial, b.baseMaterial) &&
+           layouts_effectively_equal(a.baseLayout, b.baseLayout);
+}
+
+bool effective_config_push_needed(
+    bool hasPrevious,
+    const EffectiveConfig& previous,
+    const EffectiveConfig& next) noexcept {
+    return !hasPrevious || !effective_configs_style_equal(previous, next);
+}
+
+bool config_snapshot_push_needed(
+    bool hasPrevious,
+    const RoundlyConfigSnapshot& previous,
+    const RoundlyConfigSnapshot& next) noexcept {
+    return !hasPrevious || !config_snapshots_style_equal(previous, next);
+}
+
+StateMotionPlan plan_state_motion(
+    const EffectiveConfig& previous,
+    const EffectiveConfig& next,
+    const StateSignals& nextSignals,
+    bool systemAnimationsEnabled) noexcept {
+    StateMotionPlan out{};
+    out.fromState = previous.state;
+    out.toState = next.state;
+    out.motionAllowed = should_enable_motion_effects(
+        systemAnimationsEnabled, nextSignals.batterySaver, nextSignals.highContrast) &&
+        !nextSignals.fullscreenApp;
+    out.stopDecorations = nextSignals.fullscreenApp ||
+                          nextSignals.batterySaver ||
+                          nextSignals.highContrast ||
+                          !systemAnimationsEnabled;
+    out.styleChanged = !effective_configs_style_equal(previous, next);
+    out.useSpring = false;
+    if (!out.styleChanged || !out.motionAllowed || out.stopDecorations) {
+        out.durationMs = 0u;
+        return out;
+    }
+    if (next.state == DynamicStateId::StartOpen || next.state == DynamicStateId::SearchOpen) {
+        out.durationMs = 140u; // 120-160 ms light/tone change
+    } else if (next.state == DynamicStateId::MaximizedWindow) {
+        out.durationMs = 200u; // 180-220 ms full-width expansion, no spring
+    } else {
+        out.durationMs = 160u;
+    }
+    return out;
+}
+
+void MotionRouter::reset_all() noexcept {
+    tapCaps_ = MotionPeerCapsState{};
+    renderCaps_ = MotionPeerCapsState{};
+    monitors_.clear();
+}
+
+void MotionRouter::reset_connection() noexcept {
+    tapCaps_ = MotionPeerCapsState{};
+    renderCaps_ = MotionPeerCapsState{};
+    for (auto& [key, st] : monitors_) {
+        st.epoch = 0u;
+        st.generation = 0u;
+        st.lastTransitionId = 0u;
+        st.hasPlan = false;
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        st.surfaceReady = false;
+        // Keep surfaceInUse / readyTransitionId / releasedTransitionId until Released arrives.
+    }
+}
+
+MotionPeerCapsState& MotionRouter::peer_slot(MotionPeer peer) noexcept {
+    return (peer == MotionPeer::Tap) ? tapCaps_ : renderCaps_;
+}
+
+const MotionPeerCapsState& MotionRouter::peer_slot(MotionPeer peer) const noexcept {
+    return (peer == MotionPeer::Tap) ? tapCaps_ : renderCaps_;
+}
+
+bool MotionRouter::caps_allow(const MotionPeerCapsState& c, uint32_t flag) noexcept {
+    return c.negotiated && !c.queryFailed && c.version == kMotionCapsVersion && ((c.flags & flag) != 0u);
+}
+
+void MotionRouter::note_peer_caps(MotionPeer peer, bool ok, const RoundlyMotionCapsPayload& caps) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    if (ok && is_valid_motion_caps_payload(caps)) {
+        slot.negotiated = true;
+        slot.queryFailed = false;
+        slot.version = caps.version;
+        slot.flags = caps.flags;
+        slot.notReadyAttempts = 0u;
+    } else {
+        slot.negotiated = false;
+        slot.queryFailed = true; // answered but incompatible/legacy: no retries until reconnect
+        slot.version = 0u;
+        slot.flags = 0u;
+        slot.notReadyAttempts = 0u;
+    }
+}
+
+void MotionRouter::note_peer_not_ready(MotionPeer peer) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    if (slot.negotiated || slot.queryFailed) {
+        return;
+    }
+    if (slot.notReadyAttempts < kMotionCapsMaxNotReadyAttempts) {
+        ++slot.notReadyAttempts;
+    }
+    slot.version = 0u;
+    slot.flags = 0u;
+}
+
+void MotionRouter::note_peer_ready(MotionPeer peer) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    ++slot.readinessGeneration;
+    if (slot.negotiated || slot.queryFailed) {
+        return;
+    }
+    slot.notReadyAttempts = 0u;
+}
+
+void MotionRouter::note_delivery_failure(MotionPeer peer) noexcept {
+    MotionPeerCapsState& slot = peer_slot(peer);
+    slot.negotiated = false;
+    slot.queryFailed = false;
+    slot.version = 0u;
+    slot.flags = 0u;
+    // Stop forwarding until the next readiness signal or reconnect re-negotiates caps.
+    slot.notReadyAttempts = kMotionCapsMaxNotReadyAttempts;
+}
+
+bool MotionRouter::should_query_caps(MotionPeer peer) const noexcept {
+    const MotionPeerCapsState& slot = peer_slot(peer);
+    return !slot.negotiated && !slot.queryFailed &&
+           slot.notReadyAttempts < kMotionCapsMaxNotReadyAttempts;
+}
+
+MotionPeerCapsState MotionRouter::peer_caps(MotionPeer peer) const noexcept {
+    return peer_slot(peer);
+}
+
+bool MotionRouter::can_forward_plan() const noexcept {
+    return caps_allow(tapCaps_, kMotionCapsFlagPlan) && caps_allow(renderCaps_, kMotionCapsFlagPlan);
+}
+
+bool MotionRouter::can_forward_pointer() const noexcept {
+    return caps_allow(tapCaps_, kMotionCapsFlagPointer) && caps_allow(renderCaps_, kMotionCapsFlagPointer);
+}
+
+bool MotionRouter::can_forward_surface_state() const noexcept {
+    return caps_allow(tapCaps_, kMotionCapsFlagSurface) && caps_allow(renderCaps_, kMotionCapsFlagSurface);
+}
+
+MotionRouteDecision MotionRouter::route_plan(
+    const RoundlyMotionPlanHeader& header,
+    const RoundlyMotionPlanRecord* records,
+    size_t payloadBytes,
+    uint64_t nowQpc,
+    uint64_t qpcHz) noexcept {
+    MotionRouteDecision out{};
+    if (!is_valid_motion_plan(header, records, payloadBytes)) {
+        out.reason = MotionRejectReason::Invalid;
+        return out;
+    }
+    if (!can_forward_plan()) {
+        out.reason = MotionRejectReason::NoCaps;
+        out.staticFallback = true;
+        return out;
+    }
+    const uint64_t maxLead = motion_ms_to_qpc(5000u, qpcHz);
+    if (header.startQpc > nowQpc && (header.startQpc - nowQpc) > maxLead) {
+        out.reason = MotionRejectReason::Invalid;
+        return out;
+    }
+    const uint64_t deadline = motion_plan_deadline_qpc(header, qpcHz);
+    if (nowQpc >= deadline) {
+        out.reason = MotionRejectReason::Expired;
+        out.staticFallback = true;
+        return out;
+    }
+    MotionMonitorState& st = monitors_[header.monitorKey];
+    if (st.epoch != 0u && header.epoch < st.epoch) {
+        out.reason = MotionRejectReason::StaleEpoch;
+        return out;
+    }
+    if (header.epoch == st.epoch) {
+        if (st.lastTransitionId != 0u && header.transitionId == st.lastTransitionId) {
+            out.reason = MotionRejectReason::DuplicateTransition;
+            return out;
+        }
+        if (st.hasPlan && header.generation <= st.generation) {
+            out.reason = MotionRejectReason::StaleGeneration;
+            return out;
+        }
+    } else {
+        // New epoch: reset plan progression but keep in-use surface guard.
+        st.epoch = header.epoch;
+        st.generation = 0u;
+        st.lastTransitionId = 0u;
+        st.hasPlan = false;
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        st.surfaceReady = false;
+        st.surfaceReleased = false;
+        st.releasedTransitionId = 0u;
+    }
+    if (st.lastTransitionId != 0u && header.transitionId == st.lastTransitionId) {
+        out.reason = MotionRejectReason::DuplicateTransition;
+        return out;
+    }
+    st.generation = header.generation;
+    st.lastTransitionId = header.transitionId;
+    st.hasPlan = true;
+    if (st.readyTransitionId != header.transitionId) {
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        st.surfaceReady = false;
+    }
+    out.accepted = true;
+    out.forward = true;
+    out.reason = MotionRejectReason::None;
+    return out;
+}
+
+MotionRouteDecision MotionRouter::route_pointer(const RoundlyMotionPointerPayload& pointer) noexcept {
+    MotionRouteDecision out{};
+    if (!is_valid_motion_pointer(pointer)) {
+        out.reason = MotionRejectReason::Invalid;
+        return out;
+    }
+    if (!can_forward_pointer()) {
+        out.reason = MotionRejectReason::NoCaps;
+        out.staticFallback = true;
+        return out;
+    }
+    MotionMonitorState& st = monitors_[pointer.monitorKey];
+    if (st.epoch == 0u) {
+        st.epoch = pointer.epoch;
+        st.generation = pointer.generation;
+    } else if (pointer.epoch < st.epoch) {
+        out.reason = MotionRejectReason::StaleEpoch;
+        return out;
+    } else if (pointer.epoch == st.epoch && pointer.generation < st.generation) {
+        out.reason = MotionRejectReason::StaleGeneration;
+        return out;
+    } else if (pointer.epoch > st.epoch) {
+        out.reason = MotionRejectReason::StaleEpoch;
+        return out;
+    }
+    out.accepted = true;
+    out.forward = true;
+    return out;
+}
+
+bool MotionRouter::note_surface_prepare(
+    uint32_t monitorKey,
+    uint32_t epoch,
+    uint32_t generation,
+    uint64_t transitionId) noexcept {
+    if (monitorKey == 0u || epoch == 0u || generation == 0u || transitionId == 0u) {
+        return false;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return false;
+    }
+    MotionMonitorState& st = it->second;
+    if (!st.hasPlan || st.epoch != epoch || st.generation != generation ||
+        st.lastTransitionId != transitionId) {
+        return false;
+    }
+    st.hasPreparedSurface = true;
+    st.preparedTransitionId = transitionId;
+    st.surfaceReady = false;
+    st.surfaceReleased = false;
+    return true;
+}
+
+MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStatePayload& state) noexcept {
+    MotionRouteDecision out{};
+    if (!is_valid_surface_state(state)) {
+        out.reason = MotionRejectReason::Invalid;
+        return out;
+    }
+    if (!can_forward_surface_state()) {
+        out.reason = MotionRejectReason::NoCaps;
+        out.staticFallback = true;
+        return out;
+    }
+    auto it = monitors_.find(state.monitorKey);
+    if (it == monitors_.end()) {
+        out.reason = MotionRejectReason::StaleReady;
+        return out;
+    }
+    MotionMonitorState& st = it->second;
+    const SurfaceStateKind kind = static_cast<SurfaceStateKind>(state.state);
+    if (kind == SurfaceStateKind::Prepare) {
+        if (!note_surface_prepare(state.monitorKey, state.epoch, state.generation, state.transitionId)) {
+            out.reason = MotionRejectReason::StaleReady;
+            return out;
+        }
+        out.accepted = true;
+        out.forward = true;
+        return out;
+    }
+    if (kind == SurfaceStateKind::Ready) {
+        if (state.transitionId == st.readyTransitionId && st.surfaceReady) {
+            out.reason = MotionRejectReason::DuplicateReady;
+            return out;
+        }
+        if (!st.hasPreparedSurface) {
+            out.reason = MotionRejectReason::SurfaceNotPrepared;
+            return out;
+        }
+        if (st.preparedTransitionId != state.transitionId) {
+            out.reason = MotionRejectReason::StaleReady;
+            return out;
+        }
+        if (st.epoch != state.epoch || st.generation != state.generation ||
+            st.lastTransitionId != state.transitionId || st.surfaceReleased) {
+            out.reason = MotionRejectReason::StaleReady;
+            return out;
+        }
+        st.surfaceReady = true;
+        st.readyTransitionId = state.transitionId;
+        st.surfaceInUse = true;
+        st.surfaceReleased = false;
+        out.accepted = true;
+        out.forward = true;
+        return out;
+    }
+    if (kind == SurfaceStateKind::Failed) {
+        if (st.hasPreparedSurface && st.preparedTransitionId == state.transitionId) {
+            st.hasPreparedSurface = false;
+            st.preparedTransitionId = 0u;
+            st.surfaceReady = false;
+            out.accepted = true;
+            out.forward = true;
+            return out;
+        }
+        if (st.readyTransitionId == state.transitionId) {
+            // Failure after ready: fall back to T1 but keep in-use flag until Released.
+            st.surfaceReady = false;
+            out.accepted = true;
+            out.forward = true;
+            return out;
+        }
+        out.reason = MotionRejectReason::StaleReady;
+        return out;
+    }
+    if (kind == SurfaceStateKind::Released) {
+        if (!st.surfaceInUse) {
+            out.reason = MotionRejectReason::SurfaceNotInUse;
+            return out;
+        }
+        if (state.transitionId != st.readyTransitionId && state.transitionId != st.preparedTransitionId) {
+            out.reason = MotionRejectReason::StaleReady;
+            return out;
+        }
+        st.surfaceInUse = false;
+        st.surfaceReady = false;
+        st.surfaceReleased = true;
+        st.releasedTransitionId = state.transitionId;
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        out.accepted = true;
+        out.forward = true;
+        return out;
+    }
+    out.reason = MotionRejectReason::Invalid;
+    return out;
+}
+
+bool MotionRouter::can_release_surface(uint32_t monitorKey, uint64_t transitionId) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return false;
+    }
+    const MotionMonitorState& st = it->second;
+    return st.surfaceReleased && st.releasedTransitionId == transitionId && !st.surfaceInUse;
+}
+
+bool MotionRouter::has_monitor(uint32_t monitorKey) const noexcept {
+    return monitors_.find(monitorKey) != monitors_.end();
+}
+
+MotionMonitorState MotionRouter::monitor_state(uint32_t monitorKey) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    return (it == monitors_.end()) ? MotionMonitorState{} : it->second;
+}
+
 TaskbarEdge query_taskbar_edge() noexcept {
     APPBARDATA abd{};
     abd.cbSize = sizeof(abd);
@@ -936,7 +1393,8 @@ bool DaemonDispatchQueue::pop_front(DispatchItem& out) {
     return true;
 }
 
-void DaemonDispatchQueue::enqueue(const DispatchItem& item) {
+void DaemonDispatchQueue::enqueue(const DispatchItem& item, uint32_t* evictedWakeMonitor) {
+    if (evictedWakeMonitor) *evictedWakeMonitor = 0;
     if (is_replaceable(item.kind)) {
         const uint32_t key = item_key(item);
         for (auto it = items_.begin(); it != items_.end(); ++it) {
@@ -948,11 +1406,26 @@ void DaemonDispatchQueue::enqueue(const DispatchItem& item) {
     }
     if (items_.size() >= kMaxItems) {
         bool evicted = false;
-        for (auto it = items_.begin(); it != items_.end(); ++it) {
-            if (!is_control(it->kind)) {
-                items_.erase(it);
-                evicted = true;
-                break;
+        if (item.kind == DispatchKind::ForwardMotionPointer) {
+            // VD05: protect queued pointer wakeups; evict another job first.
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->kind != DispatchKind::ForwardMotionPointer && !is_control(it->kind)) {
+                    items_.erase(it);
+                    evicted = true;
+                    break;
+                }
+            }
+        }
+        if (!evicted) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (!is_control(it->kind)) {
+                    if (evictedWakeMonitor && it->kind == DispatchKind::ForwardMotionPointer) {
+                        *evictedWakeMonitor = it->monitorKey;
+                    }
+                    items_.erase(it);
+                    evicted = true;
+                    break;
+                }
             }
         }
         if (!evicted) {
