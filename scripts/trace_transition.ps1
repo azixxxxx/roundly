@@ -76,13 +76,15 @@ function Get-TransitionLatencySummary {
     )
     if ($QpcFrequency -le 0) { $QpcFrequency = 10000000.0 }
     $byTid = @{}
-    foreach ($ev in $Events) {
-        $key = [string]$ev.TransitionId
+    # Local TAP events have process-local counters and must never be merged
+    # into a cross-process chain. Shared events are keyed by full context.
+    foreach ($ev in @($Events | Where-Object { ($_.Flags -band 1) -eq 0 })) {
+        $key = '{0}|{1}|{2}' -f $ev.MonitorKey, $ev.Generation, $ev.TransitionId
         if (-not $byTid.ContainsKey($key)) { $byTid[$key] = New-Object System.Collections.ArrayList }
         [void]$byTid[$key].Add($ev)
     }
     $summary = @()
-    foreach ($key in ($byTid.Keys | Sort-Object { [uint64]$_ })) {
+    foreach ($key in ($byTid.Keys | Sort-Object { [uint64]($_ -split '\|')[2] })) {
         $list = @($byTid[$key] | Sort-Object Qpc)
         $firstByStage = @{}
         $monotonic = $true
@@ -153,27 +155,42 @@ function Get-StartTopY {
     }
 }
 
+function Test-PathWithin {
+    param([string]$Path, [string]$Root)
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    if ($fullRoot -eq [System.IO.Path]::GetPathRoot($fullRoot)) {
+        return $fullPath.Equals($fullRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $fullPath.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    return $fullPath.Equals($fullRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $fullPath.StartsWith($fullRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function Invoke-SelfTest {
     $freq = 10000000.0
     $lines = @(
-        '[TRACE] stage=xaml_mut mon=7 gen=1 tid=42 qpc=1000000 v=1.000 f=1',
-        '[TRACE] stage=solver mon=7 gen=1 tid=42 qpc=1200000 v=0.000 f=1',
-        '[TRACE] stage=geom mon=7 gen=1 tid=42 qpc=1300000 v=3.000 f=1',
-        '[TRACE] stage=hrgn mon=7 gen=1 tid=42 qpc=1400000 v=3.000 f=1',
-        '[TRACE] stage=layout_q mon=7 gen=1 tid=42 qpc=1500000 v=3.000 f=1',
-        '[TRACE] stage=layout_sent mon=7 gen=1 tid=42 qpc=1700000 v=3.000 f=1'
+        '[TRACE] stage=xaml_mut mon=7 gen=1 tid=42 qpc=1000000 v=1.000 f=0',
+        '[TRACE] stage=solver mon=7 gen=1 tid=42 qpc=1200000 v=0.000 f=0',
+        '[TRACE] stage=geom mon=7 gen=1 tid=42 qpc=1300000 v=3.000 f=0',
+        '[TRACE] stage=hrgn mon=7 gen=1 tid=42 qpc=1400000 v=3.000 f=0',
+        '[TRACE] stage=layout_q mon=7 gen=1 tid=42 qpc=1500000 v=3.000 f=0',
+        '[TRACE] stage=layout_sent mon=7 gen=1 tid=42 qpc=1700000 v=3.000 f=0',
+        '[TRACE] stage=solver mon=7 gen=1 tid=42 qpc=1800000 v=9.000 f=1',
+        '[TRACE] stage=solver mon=8 gen=1 tid=42 qpc=1900000 v=4.000 f=0'
     )
     $events = @()
     foreach ($l in $lines) { $events += ConvertFrom-TraceLine -Line $l }
-    if ($events.Count -ne 6) { throw 'SelfTest: expected 6 events' }
+    if ($events.Count -ne 8) { throw 'SelfTest: expected 8 events' }
 
     $rejected = $false
     try { [void](ConvertFrom-TraceLine -Line '[TRACE] stage=solver hwnd=0x1234') } catch { $rejected = $true }
     if (-not $rejected) { throw 'SelfTest: privacy guard did not reject hwnd/hex line' }
 
     $summary = Get-TransitionLatencySummary -Events $events -QpcFrequency $freq
-    if ($summary.Count -ne 1) { throw 'SelfTest: expected 1 transition' }
-    $s = $summary[0]
+    if ($summary.Count -ne 2) { throw 'SelfTest: expected 2 context-separated transitions' }
+    $s = @($summary | Where-Object { $_.MonitorKey -eq 7 })[0]
+    if ($null -eq $s -or $s.Events -ne 6) { throw 'SelfTest: local event was merged into shared transition' }
     if (-not $s.MonotonicQpc) { throw 'SelfTest: QPC should be monotonic' }
     if ([math]::Abs($s.XamlToSolverMs - 20.0) -gt 0.01) { throw "SelfTest: XamlToSolverMs=$($s.XamlToSolverMs)" }
     if ([math]::Abs($s.LayoutQToSentMs - 20.0) -gt 0.01) { throw "SelfTest: LayoutQToSentMs=$($s.LayoutQToSentMs)" }
@@ -194,7 +211,9 @@ function Invoke-SelfTest {
     } finally {
         Remove-Item -LiteralPath $tmpCsv -Force -ErrorAction SilentlyContinue
     }
-    Write-Host 'trace_transition.ps1 SelfTest: PASS (privacy, QPC deltas, CSV offsets)'
+    if (-not (Test-PathWithin -Path 'C:\audit\frames' -Root 'C:\audit')) { throw 'SelfTest: child path rejected' }
+    if (Test-PathWithin -Path 'C:\audit-old\frames' -Root 'C:\audit') { throw 'SelfTest: prefix sibling accepted' }
+    Write-Host 'trace_transition.ps1 SelfTest: PASS (privacy, context isolation, QPC deltas, CSV offsets, path boundary)'
     return 0
 }
 
@@ -206,7 +225,7 @@ function Invoke-AuditAnalysis {
     if (-not [string]::IsNullOrWhiteSpace($Out)) {
         $fullAudit = [System.IO.Path]::GetFullPath($Dir)
         $fullOut = [System.IO.Path]::GetFullPath($Out)
-        if ($fullOut.StartsWith($fullAudit, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (Test-PathWithin -Path $fullOut -Root $fullAudit) {
             throw 'OutDir must not be inside AuditDir (audit data is read-only).'
         }
         New-Item -ItemType Directory -Force -Path $Out | Out-Null

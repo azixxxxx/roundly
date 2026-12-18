@@ -1431,7 +1431,16 @@ void test_m4_persistent_composition_tree() {
     CHECK(tree.highlight_visual().Opacity() == 0.0f);
     CHECK(!tree.highlight_visual().IsVisible());
 
+    // FIX-6 T19: Reduced Motion must not start the hover expression.
+    tree.set_hover_active(true, ptrProps, 0.8f, false);
+    CHECK(!tree.is_hovered());
+    CHECK(tree.highlight_visual().Opacity() == 0.0f);
+    CHECK(!tree.highlight_visual().IsVisible());
+
+    tree.set_hover_active(true, ptrProps, 0.8f, true);
+    CHECK(tree.is_hovered());
     tree.reset();
+    CHECK(!tree.is_hovered());
     CHECK(tree.root_visual() == nullptr);
 }
 
@@ -2027,7 +2036,7 @@ void test_compact_dock_solver_and_controller() {
     {
         HWND dummyHwnd = CreateWindowExW(
             0, L"STATIC", L"RoundlyCompactControllerTest",
-            0, 0, 0, 1920, 48, HWND_MESSAGE, nullptr, nullptr, nullptr);
+            0, 0, 0, 1920, 48, nullptr, nullptr, nullptr, nullptr);
         CHECK(dummyHwnd != nullptr);
         if (dummyHwnd) {
             const RoundlyConfigSnapshot cfg = make_default_config();
@@ -2103,6 +2112,25 @@ void test_compact_dock_solver_and_controller() {
             const int rgnType = GetWindowRgn(dummyHwnd, checkNull);
             DeleteObject(checkNull);
             CHECK(rgnType == ERROR);
+
+            // FIX-6 T17: a pre-existing custom region survives Roundly apply/unapply.
+            HRGN original = CreateRectRgn(10, 10, 30, 30);
+            CHECK(original && SetWindowRgn(dummyHwnd, original, TRUE));
+            HwndRgnDeduplicator customDedup;
+            RgnResult customApplied;
+            customApplied.useCustomRgn = true;
+            customApplied.hrgn = CreateRectRgn(0, 0, 100, 20);
+            CHECK(customDedup.apply_rgn(dummyHwnd, customApplied));
+            RgnResult fullWindow;
+            CHECK(customDedup.apply_rgn(dummyHwnd, fullWindow));
+            HRGN restored = CreateRectRgn(0, 0, 0, 0);
+            RECT restoredBox{};
+            CHECK(GetWindowRgn(dummyHwnd, restored) == SIMPLEREGION);
+            CHECK(GetRgnBox(restored, &restoredBox) != NULLREGION);
+            CHECK(restoredBox.left == 10 && restoredBox.top == 10 && restoredBox.right == 30 && restoredBox.bottom == 30);
+            DeleteObject(restored);
+            customDedup.restore_hwnd(dummyHwnd);
+            SetWindowRgn(dummyHwnd, nullptr, TRUE);
 
             DestroyWindow(dummyHwnd);
         }
@@ -3582,6 +3610,9 @@ void test_anim_sync_contracts() {
         in.animationSuppressed = true;
         in.nowMs = 4000;
         d = rt3.evaluate(in);
+        CHECK(d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive);
+        in.glyph = anim_sync::GlyphVisibility::Visible;
+        d = rt3.evaluate(in);
         CHECK(d.mode == anim_sync::BackingMode::Element && d.opacity == 1.0f && d.scale == 1.0f && d.hitTestActive);
         in.validContentBox = false;
         d = rt3.evaluate(in);
@@ -3652,6 +3683,14 @@ void test_anim_sync_contracts() {
         ff.emptyActiveCircle = true;
         dec = anim_sync::evaluate_first_frame_entry(ff);
         CHECK(!dec.checkRequired && dec.passed);
+
+        // A hidden glyph on one token is not masked by a visible neighbor.
+        ff = {};
+        ff.structuralTransition = true;
+        ff.glyphVisible = true;
+        ff.emptyActiveCircleViolation = true;
+        dec = anim_sync::evaluate_first_frame_entry(ff);
+        CHECK(!dec.passed && dec.emptyActiveCircleViolation);
     }
 
     // 5. CompensationTracker: 190 ms decay, retarget continuity, safety cancels, bounds clamp
@@ -3765,6 +3804,51 @@ void test_anim_sync_contracts() {
         CHECK(dec.readyForFitcheck && !dec.firstFrameViolation);
     }
 
+    // 6b. FIX-6: measured fit input, indicator limits and drag ownership
+    {
+        LayoutCalcInput empty{};
+        empty.edge = TaskbarEdge::Bottom;
+        empty.dpi = 96u;
+        empty.widthPx = 1920u;
+        empty.heightPx = 48u;
+        empty.layout = make_default_layout(LayoutMode::Islands);
+        LayoutCalcInput measured = empty;
+        MeasuredElement app{};
+        app.handle = 12;
+        app.kind = TaskbarElementKind::AppButton;
+        app.visible = true;
+        app.x = 600.0f; app.y = 4.0f; app.w = 40.0f; app.h = 40.0f;
+        app.content = { 600.0f, 4.0f, 40.0f, 40.0f };
+        MeasuredElement clock{};
+        clock.handle = 60;
+        clock.kind = TaskbarElementKind::Clock;
+        clock.visible = true;
+        clock.isText = true;
+        clock.x = 1600.0f; clock.y = 4.0f; clock.w = 120.0f; clock.h = 40.0f;
+        clock.content = { 1608.0f, 6.0f, 104.0f, 36.0f };
+        measured.elements = { app, clock };
+        const ChromeFitPlan emptyPlan = RgnCalculator::compute_chrome_fit_plan(empty);
+        const ChromeFitPlan measuredPlan = RgnCalculator::compute_chrome_fit_plan(measured);
+        CHECK(measuredPlan.sysChromePx > emptyPlan.sysChromePx);
+        const RoundlyLayoutFrame measuredFrame = RgnCalculator::compute_layout_frame(measured);
+        CHECK(measuredFrame.shapeCount > 0);
+
+        anim_sync::RunningIndicatorLimitState nativeAuto{ 3, -1.0, -1.0 };
+        CHECK(anim_sync::resolve_running_indicator_thickness(nativeAuto, false, 2) == 3);
+        CHECK(anim_sync::resolve_running_indicator_thickness(nativeAuto, true, 2) == 2);
+        nativeAuto.appliedMainDips = 10.0;
+        CHECK(std::isnan(anim_sync::resolve_running_indicator_main_limit(nativeAuto, 10.0, 18.0)));
+        anim_sync::RunningIndicatorLimitState nativeExplicit{ 3, 16.0, 10.0 };
+        CHECK(anim_sync::resolve_running_indicator_main_limit(nativeExplicit, 10.0, 18.0) == 16.0);
+        CHECK(anim_sync::resolve_running_indicator_main_limit(nativeExplicit, 10.0, 8.0) == 8.0);
+
+        CHECK(anim_sync::compact_drag_freeze_allowed(true, true, true, false, false, false, false, false));
+        CHECK(!anim_sync::compact_drag_freeze_allowed(true, true, true, false, false, false, true, false));
+        CHECK(!anim_sync::compact_drag_freeze_allowed(true, true, true, false, false, false, false, true));
+        CHECK(anim_sync::make_transition_id(0x1111ull, 7ull) != anim_sync::make_transition_id(0x2222ull, 7ull));
+        CHECK(anim_sync::make_transition_id(0x1111ull, 7ull) != anim_sync::make_transition_id(0x1111ull, 8ull));
+    }
+
     // 7. HRGN guard: generated region stays inside allowed bounds; expansion into gaps is rejected
     {
         HWND dummyHwnd = CreateWindowExW(
@@ -3804,6 +3888,17 @@ void test_anim_sync_contracts() {
         RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
         CHECK(rgn.useCustomRgn && !rgn.rgnRects.empty());
         CHECK(RgnCalculator::rgn_within_allowed_bounds(rgn, in, frame));
+
+        if (frame.shapeCount >= 2u) {
+            const auto& a = frame.shapes[0];
+            const auto& b = frame.shapes[1];
+            const int gapStart = static_cast<int>(std::floor(a.y + a.h));
+            const int gapEnd = static_cast<int>(std::ceil(b.y));
+            RgnResult gapOnly;
+            gapOnly.useCustomRgn = true;
+            gapOnly.rgnRects.push_back(RECT{ 0, gapStart, 48, gapEnd });
+            CHECK(!RgnCalculator::rgn_within_allowed_bounds(gapOnly, in, frame));
+        }
 
         // Region rectangle spanning an empty gap between islands must be rejected
         RgnResult bad;

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -151,7 +152,8 @@ public:
 
         if (in.animationSuppressed) {
             // No animation replay on DPI change, reorder, resume or initial bind.
-            if (in.validContentBox) {
+            // A valid box alone is not a glyph signal: Hidden must stay inactive.
+            if (in.validContentBox && in.glyph == GlyphVisibility::Visible) {
                 out.mode = BackingMode::Element;
                 out.opacity = 1.0f;
                 out.scale = 1.0f;
@@ -245,6 +247,7 @@ struct FirstFrameInput {
     bool glyphUnknown = false;
     bool neutralCommonBacking = false;
     bool emptyActiveCircle = false; // active hit-test backing without glyph
+    bool emptyActiveCircleViolation = false; // per-token violation, never masked by a visible neighbor
 };
 
 struct FirstFrameDecision {
@@ -261,10 +264,9 @@ inline FirstFrameDecision evaluate_first_frame_entry(const FirstFrameInput& in) 
         return out;
     }
     out.neutralFallbackUsed = !in.glyphVisible && in.glyphUnknown && in.neutralCommonBacking;
-    if (in.emptyActiveCircle && !in.glyphVisible && !in.neutralCommonBacking) {
-        out.emptyActiveCircleViolation = true;
-        out.passed = false;
-    }
+    out.emptyActiveCircleViolation = in.emptyActiveCircleViolation ||
+        (in.emptyActiveCircle && !in.glyphVisible && !in.neutralCommonBacking);
+    out.passed = !out.emptyActiveCircleViolation;
     return out;
 }
 
@@ -647,5 +649,62 @@ private:
     uint64_t m_nextToken = 1ull;
     uint64_t m_recycleCount = 0ull;
 };
+
+inline bool dip_values_equal(double a, double b, double eps = 0.05) noexcept {
+    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
+    return std::fabs(a - b) <= eps;
+}
+
+struct RunningIndicatorLimitState {
+    int nativeThickPx = 0;
+    double nativeMainDips = -1.0; // -1 means native Auto (NaN)
+    double appliedMainDips = -1.0;
+};
+
+inline int resolve_running_indicator_thickness(
+    const RunningIndicatorLimitState& state,
+    bool reduce,
+    int reducedPx) noexcept {
+    if (!reduce) return (std::max)(1, state.nativeThickPx);
+    return std::clamp(reducedPx, 1, (std::max)(1, state.nativeThickPx));
+}
+
+inline double resolve_running_indicator_main_limit(
+    const RunningIndicatorLimitState& state,
+    double currentExplicitDips,
+    double maxDips) noexcept {
+    const bool owned = state.appliedMainDips > 0.0 &&
+        dip_values_equal(currentExplicitDips, state.appliedMainDips);
+    if (owned) {
+        if (state.nativeMainDips < 0.0) return std::numeric_limits<double>::quiet_NaN();
+        return (std::min)(state.nativeMainDips, maxDips);
+    }
+    if (std::isfinite(currentExplicitDips) && currentExplicitDips > 0.5 && currentExplicitDips < maxDips - 0.05) {
+        return currentExplicitDips;
+    }
+    return maxDips;
+}
+
+inline bool compact_drag_freeze_allowed(
+    bool pointerHeld,
+    bool hasLastHash,
+    bool lastSolutionActive,
+    bool appsClobbered,
+    bool startClobbered,
+    bool trayClobbered,
+    bool showDesktopClobbered,
+    bool clockClobbered) noexcept {
+    return pointerHeld && hasLastHash && lastSolutionActive &&
+        !appsClobbered && !startClobbered && !trayClobbered &&
+        !showDesktopClobbered && !clockClobbered;
+}
+
+inline uint64_t make_transition_id(uint64_t sessionKey, uint64_t sequence) noexcept {
+    uint64_t z = sessionKey + 0x9e3779b97f4a7c15ull * (sequence + 1ull);
+    z = (z ^ (z >> 30ull)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27ull)) * 0x94d049bb133111ebull;
+    z ^= z >> 31ull;
+    return z == 0ull ? 1ull : z;
+}
 
 } // namespace roundly::tap::anim_sync

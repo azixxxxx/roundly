@@ -1986,7 +1986,7 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
             m_lastUseExternalSurface = usingExternal;
         }
 
-        const bool effectiveHover = params.hoverEligible && !usingExternal && !isDisabled && !isOpaqueFallback &&
+        const bool effectiveHover = params.animationsEnabled && params.hoverEligible && !usingExternal && !isDisabled && !isOpaqueFallback &&
             !isClear && !isSolid && !isMica;
         if (!effectiveHover && m_isHovered) {
             set_hover_active(false, nullptr, 0.0f, params.animationsEnabled);
@@ -2004,7 +2004,7 @@ void PersistentGlassVisualTree::set_hover_active(
     try {
         apply_implicit_animations(animationsEnabled);
 
-        if (hovered && pointerProps && specularIntensity > 0.01f) {
+        if (hovered && animationsEnabled && pointerProps && specularIntensity > 0.01f) {
             const float minDim = std::max(24.0f, std::min(
                 (m_widthDips > 1.0f) ? m_widthDips : 48.0f,
                 (m_heightDips > 1.0f) ? m_heightDips : 48.0f));

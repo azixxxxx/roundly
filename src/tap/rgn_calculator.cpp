@@ -1185,6 +1185,22 @@ bool RgnCalculator::rgn_within_allowed_bounds(
         rc.bottom = static_cast<int>(std::ceil(s.y + s.h + guard));
         add_allowed_rect(rc);
     }
+
+    // Protected click-through cores are checked against the candidate below.
+    // Partial bleed is allowed; covering an entire core is not.
+    const bool vertical = is_vertical_edge(input.edge);
+    std::vector<AxisSpan> spans;
+    spans.reserve(frame.shapeCount);
+    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+        const auto& s = frame.shapes[i];
+        spans.push_back(to_axis(s.x, s.y, s.w, s.h, vertical));
+    }
+    std::sort(spans.begin(), spans.end(), [](const AxisSpan& a, const AxisSpan& b) {
+        return a.mainStart < b.mainStart;
+    });
+    const float minClickPx = std::ceil(kMinClickThroughDips * dpiScale);
+    const bool protectShapeGaps = !(static_cast<LayoutMode>(input.layout.mode) == LayoutMode::IndividualElements &&
+        input.layout.clickThroughBetweenIcons == 0u);
     for (const auto& el : input.elements) {
         if (el.kind != TaskbarElementKind::ShowDesktop || !el.visible || el.w <= 0.5f || el.h <= 0.5f) {
             continue;
@@ -1198,6 +1214,49 @@ bool RgnCalculator::rgn_within_allowed_bounds(
     }
 
     bool ok = true;
+    if (protectShapeGaps) {
+        for (size_t i = 1; i < spans.size() && ok; ++i) {
+            const float gap = spans[i].mainStart - spans[i - 1].mainEnd;
+            if (gap <= 0.0f) continue;
+            const float margin = (std::max)(0.0f, (gap - minClickPx) * 0.5f);
+            int coreStart = static_cast<int>(std::ceil(spans[i - 1].mainEnd + margin));
+            int coreEnd = static_cast<int>(std::floor(spans[i].mainStart - margin));
+            if (coreEnd <= coreStart && gap < 2.0f * minClickPx) {
+                coreStart = static_cast<int>(std::floor(spans[i - 1].mainEnd));
+                coreEnd = static_cast<int>(std::ceil(spans[i].mainStart));
+            }
+            RECT gapRc = vertical
+                ? RECT{ 0, coreStart, winW, coreEnd }
+                : RECT{ coreStart, 0, coreEnd, winH };
+            gapRc.left = std::clamp<LONG>(gapRc.left, 0, winW);
+            gapRc.top = std::clamp<LONG>(gapRc.top, 0, winH);
+            gapRc.right = std::clamp<LONG>(gapRc.right, 0, winW);
+            gapRc.bottom = std::clamp<LONG>(gapRc.bottom, 0, winH);
+            if (gapRc.right <= gapRc.left || gapRc.bottom <= gapRc.top) continue;
+            HRGN core = CreateRectRgn(gapRc.left, gapRc.top, gapRc.right, gapRc.bottom);
+            HRGN uncovered = core ? CreateRectRgn(0, 0, 0, 0) : nullptr;
+            if (!core || !uncovered) {
+                if (core) DeleteObject(core);
+                if (uncovered) DeleteObject(uncovered);
+                ok = false;
+                break;
+            }
+            CombineRgn(uncovered, core, nullptr, RGN_COPY);
+            for (const RECT& rc : rgn.rgnRects) {
+                if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+                if (HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom)) {
+                    CombineRgn(piece, piece, core, RGN_AND);
+                    CombineRgn(uncovered, uncovered, piece, RGN_DIFF);
+                    DeleteObject(piece);
+                }
+            }
+            RECT uncoveredBox{};
+            const int uncoveredType = GetRgnBox(uncovered, &uncoveredBox);
+            DeleteObject(uncovered);
+            DeleteObject(core);
+            if (uncoveredType == NULLREGION || uncoveredType == ERROR) ok = false;
+        }
+    }
     for (const RECT& rc : rgn.rgnRects) {
         if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
         HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
