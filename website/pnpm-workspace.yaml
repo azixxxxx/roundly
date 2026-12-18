@@ -1,0 +1,3 @@
+# Vite uses the platform binary installed via esbuild's optional dependencies.
+allowBuilds:
+  esbuild: false

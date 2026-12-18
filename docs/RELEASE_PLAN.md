@@ -23,22 +23,22 @@
   - Сборка `build_all.ps1 -RunTests`: `0` предупреждений в WinUI 3, `roundly_render_tests` `7/7` (`avgGpuMs=0.9111 ms`), `roundly_tap_tests` `663/663`, `roundly_daemon_tests` `374/374`, `Roundly.Settings.Tests` `2362/2362`.
   - Гейт производительности `perf_gate.ps1 -SkipBuild -IdleSeconds 5`: `8/8 PASS` (`avg=0.5911 ms`, `p95=1.1434 ms`, `bench3=1.395 ms`, `stripVram=1.05 MB`, `ABI=15/15`, `idleCpu=0.0000%`, `ws=71.65 MB`).
   - Упаковка: `Roundly_x64.msix` (`66623435` байт, `0` `.pdb` в layout, единый `resources.pri` с `en-US` + `ru-RU`, `984` кандидата по `makepri dump`) + `Roundly_x64.appxsym` (`20247542` байт, `5` PDB).
-- Базовая версия задаётся в едином файле [VERSION](../VERSION) (`1.1.0.0`; ранее `1.0.0.0` на M0–M6).
+- Базовая версия задаётся в едином файле [VERSION](../VERSION) (`1.2.0.0`; ранее `1.0.0.0` на M0–M6).
 - Подтверждённые факты окружения:
   - В NuGet `Microsoft.WindowsAppSDK.Runtime 2.7.2` имя framework-пакета: `Microsoft.WindowsAppRuntime.2`, издатель `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US`, целевая версия NuGet `2.7.2.0` (локально установлен `2.7.0.0`).
   - Локально установлен MSVC BuildTools `Hostx64\x64` (`14.44.35207`); кросс-скрипт `vcvarsamd64_arm64.bat` на рабочей машине не установлен (для сборки ARM64 требуется доустановка компонента ARM64 BuildTools или CI на `windows-2025` / `windows-11-arm`).
   - Живое внедрение в `explorer.exe` и живой стресс-прогон согласованы пользователем на следующий этап после M5 (со снятием прежнего запрета на остановку `TranslucentTB` ради замены на Roundly), при сохранении строгой изоляции для автотестов.
-- Актуальная модель распространения и лицензирования (`v1.1.0.0+`):
+- Актуальная модель распространения и лицензирования (`v1.2.0.0+`):
   - Свободная лицензия: **GNU GPL v3.0** ([LICENSE](../LICENSE)).
   - Каналы дистрибуции: **GitHub Releases** (публичный репозиторий, portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`) и **winget** (`azixxxxx.Roundly`).
 
 ---
 
-## 1. Объём релиза: v1.0 / v1.1 (GPL-3.0, GitHub Releases + winget)
+## 1. Объём релиза: v1.2 (GPL-3.0, GitHub Releases + winget)
 
 | Область | Актуальная архитектура (x64) | Следующие итерации |
 |---|---|---|
-| Упаковка и дистрибуция | Portable x64 раскладка (`0` PDB в рантайме), единая версия `VERSION` (`1.1.0.0`), публичный GitHub Actions CI и `.msix`/`.appxsym` | ARM64 и дополнительные каналы |
+| Упаковка и дистрибуция | Portable x64 раскладка (`0` PDB в рантайме), единая версия `VERSION` (`1.2.0.0`), публичный GitHub Actions CI и `.msix`/`.appxsym` | ARM64 и дополнительные каналы |
 | Жизненный цикл TAP | Отслеживание смерти демона в TAP с авто-откатом меньше 1 с; версионно-независимые `Hello`/`Detach`/`Ping` | Безопасная самовыгрузка DLL (`FreeLibraryAndExitThread`) |
 | Совместимость Win11 | Загрузка `win11_profiles.json` в демоне и передача таблицы в TAP; режим наблюдения и `RoleHealth` на неизвестных билдах; детект `ExplorerPatcher` и `StartAllBack` | Онлайн-обновление профилей |
 | Мультимонитор | Разделение дерева XAML по панелям задач (`TaskbarInstance`); стекло и регион на всех `Shell_SecondaryTrayWnd`; N конвейеров в одном `roundly_render.exe` | Независимые пресеты на каждый монитор |

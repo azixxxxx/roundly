@@ -313,7 +313,7 @@ public static partial class DiagnosticsExportService
 
         writer.WriteStartObject();
         writer.WriteString("exportedAtUtc", DateTimeOffset.UtcNow.ToString("O"));
-        writer.WriteString("appVersion", typeof(DiagnosticsExportService).Assembly.GetName().Version?.ToString() ?? "1.1.0.0");
+        writer.WriteString("appVersion", typeof(DiagnosticsExportService).Assembly.GetName().Version?.ToString() ?? "1.2.0.0");
         writer.WriteString("osVersion", Environment.OSVersion.VersionString);
         writer.WriteString("osArchitecture", RuntimeInformation.OSArchitecture.ToString());
         writer.WriteString("processArchitecture", RuntimeInformation.ProcessArchitecture.ToString());

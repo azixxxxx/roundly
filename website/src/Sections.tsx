@@ -1,0 +1,203 @@
+import { useState, type CSSProperties } from 'react';
+import { ArrowDown, ArrowUpRight, Check, ChevronRight, ChevronsLeftRight, Cpu, Layers, Maximize2, Plus, Radio, ZoomIn } from 'lucide-react';
+import { initial, logo, materialNames, photoUrl, shapeNames, type Demo, type Locale } from './demo';
+import { Taskbar } from './Taskbar';
+import { ROUNDLY_LINKS as links } from './config/links';
+
+type Props = { locale: Locale };
+
+export function Brand() {
+  return <a className="brand" href="#top"><img src={logo} alt="" width="29" height="29"/>Roundly</a>;
+}
+
+export function Comparison({locale}: Props) {
+  const ru = locale === 'ru';
+  const [split, setSplit] = useState(49);
+  return <section className="wrap proof" id="compare">
+    <div className="architecture">
+      <div><Cpu/><h3>{ru ? 'Нативный рендеринг' : 'Native rendering'}</h3><p>C++/WinRT · D3D11 · DirectComposition</p></div>
+      <div><Radio/><h3>{ru ? 'Реакция на события' : 'Event-driven updates'}</h3><p>{ru ? 'WinEvent без опроса по таймеру' : 'WinEvent hooks without polling'}</p></div>
+      <div><Layers/><h3>{ru ? 'Оптика стекла' : 'Glass optics'}</h3><p>{ru ? 'Блик Френеля в каждом пикселе грани' : 'Per-pixel Fresnel highlights along the rim'}</p></div>
+    </div>
+    <div className="heading">
+      <h2>{ru ? 'Те же приложения.' : 'The same apps.'}<br/><span>{ru ? 'Другая панель.' : 'A different edge.'}</span></h2>
+      <p>{ru ? 'Потяните разделитель и сравните стандартную панель Windows 11 с островками Liquid Glass.' :
+        'Drag the divider to compare the Windows 11 taskbar with floating Liquid Glass islands.'}</p>
+    </div>
+    <div className="compare" style={{'--split': split+'%'} as CSSProperties}>
+      <div className="slice"><Taskbar demo={{...initial, shape:'full'}} mode="stock"/></div>
+      <div className="slice"><Taskbar demo={initial} mode="static"/></div>
+      <span>{ru ? 'Стандартная' : 'Stock Win11'}</span><span>Roundly Liquid Glass</span>
+      <input type="range" min="0" max="100" value={split} aria-label={ru ? 'Доля стандартной панели' : 'Stock taskbar share'}
+        aria-valuetext={split + '% Windows, ' + (100-split) + '% Roundly'} onChange={event => setSplit(event.target.valueAsNumber)}/>
+      <div className="divider"><ChevronsLeftRight size={20}/></div>
+    </div>
+  </section>;
+}
+
+type Rule = { id: string; label: [string, string]; trigger: [string, string]; material: Demo['material'] | 'clear'; shape: Demo['shape'] };
+const rules: Rule[] = [
+  {id:'FullscreenApp', label:['Fullscreen App', 'Полноэкранное приложение'], trigger:['The highest-priority state when a full-screen window runs. If enabled, it switches the taskbar to Clear / T0.', 'Высший по приоритету режим при активном полноэкранном окне. Если правило включено, панель переходит в Clear / T0.'], material:'clear', shape:'islands'},
+  {id:'BatterySaver', label:['Battery Saver', 'Экономия заряда'], trigger:['Matched when Windows enables Energy Saver. Default rule disables glass blur; disabling the rule keeps base optics.', 'Срабатывает при экономии заряда Windows. По умолчанию отключает стекло; при выключенном правиле остаётся база.'], material:'clear', shape:'islands'},
+  {id:'StartOpen', label:['Start Open', 'Открыто меню «Пуск»'], trigger:['Active while the Start menu holds focus. Example override places a muted capsule beneath the menu.', 'Активно, пока меню «Пуск» в фокусе. В этом примере под меню выводится сдержанная капсула.'], material:'micaAlt', shape:'capsule'},
+  {id:'SearchOpen', label:['Search Open', 'Открыт поиск'], trigger:['Active when Windows Search is open. Example override wraps each icon in translucent Acrylic orbs.', 'Активно при открытом поиске Windows. В этом примере под значками появляются акриловые круги.'], material:'acrylic', shape:'circles'},
+  {id:'MaximizedWindow', label:['Maximized Window', 'Развёрнутое окно'], trigger:['Matched when the foreground window is maximized. Example rule docks full-width and keeps Liquid Glass.', 'Срабатывает при развёрнутом окне на мониторе. В примере панель стыкуется на всю ширину с Liquid Glass.'], material:'liquid', shape:'full'},
+  {id:'VisibleWindow', label:['Visible Window', 'Открытое окно'], trigger:['Active when a normal window overlaps the desktop. Example uses a blurred capsule to anchor the icons.', 'Активно при наличии обычного окна на рабочем столе. В примере размытая капсула собирает значки.'], material:'blur', shape:'capsule'},
+  {id:'Desktop', label:['Desktop', 'Рабочий стол'], trigger:['Fallback baseline state when no higher-priority condition matches. Applies your chosen base material and shape.', 'Базовое состояние, если выше нет активных условий. Всегда применяет выбранные в настройках материал и форму.'], material:'liquid', shape:'islands'},
+];
+
+export function Behavior({locale}: Props) {
+  const [index, select] = useState(0);
+  const ru = locale === 'ru';
+  const {id, trigger, material, shape} = rules[index];
+  return <section className="paper" id="behavior"><div className="wrap block">
+    <div className="heading">
+      <h2>{ru ? 'Одна панель.' : 'One taskbar.'}<br/><em>{ru ? 'Семь состояний.' : 'Seven states.'}</em></h2>
+      <p>{ru ? 'Roundly сначала выбирает высшее по приоритету активное состояние Windows, затем проверяет его правило. Если правило выключено, остаётся базовая настройка.' :
+        'Roundly resolves the highest-priority active Windows state first, then applies its rule if enabled. A disabled rule keeps your base settings.'}</p>
+    </div>
+    <div className="rules">
+      <div className="rule-list">{rules.map((rule,i) => <button key={rule.id} aria-pressed={i===index} onClick={() => select(i)}>
+        <small>0{i+1}</small>{rule.label[ru ? 1 : 0]}<ChevronRight size={17}/></button>)}</div>
+      <div className="rule-preview" aria-live="polite">
+        <div className="simulation">
+          <div className={'context ' + id}>
+            {index === 0 && <Maximize2 size={26}/>}
+            {index === 1 && <BatterySaverIcon/>}
+            {index > 1 && index < 6 && <div className="window"><i/><i/><i/><span/></div>}
+          </div>
+          <Taskbar mode={material === 'clear' ? 'clear' : 'static'} demo={{...initial, shape, material: material === 'clear' ? 'liquid' : material}}/>
+        </div>
+        <div className="readout"><h3>{material === 'clear' ? 'Clear / T0' : materialNames[material]} · {shapeNames[locale][shape]}</h3>
+          <p>{trigger[ru ? 1 : 0]}</p></div>
+      </div>
+    </div>
+  </div></section>;
+}
+
+function BatterySaverIcon() {
+  return <svg width="37" height="22" viewBox="0 0 37 22" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+    <rect x="1" y="1" width="30" height="20" rx="4"/><path d="M35 8v6M6 6h3v10H6Z"/>
+  </svg>;
+}
+
+const shots = ['dark-en','dark-ru','light-en','circles-dark'];
+export function Settings({locale}: Props) {
+  const ru = locale === 'ru';
+  const [choice, choose] = useState<number | null>(null);
+  const current = choice ?? (ru ? 1 : 0);
+  const labels = ru ? ['Тёмная · EN','Тёмная · RU','Светлая · EN','Круги'] : ['Dark · EN','Dark · RU','Light · EN','Circles'];
+  const src = './media/workbench-' + shots[current] + '.png';
+  const metrics = [
+    ['0.084%', ru ? 'CPU в простое¹' : 'Idle render CPU¹'],
+    ['0.74 ms', 'GPU p95¹'],
+    ['<= 4 MB', ru ? 'Бюджет VRAM на полосу' : 'VRAM budget per strip'],
+    ['0', ru ? 'Таймеров опроса' : 'Polling timers'],
+    ['24H2+', 'Windows 11'],
+    ['100%', ru ? 'Офлайн · без телеметрии' : 'Offline · zero telemetry'],
+  ];
+  const showcaseCards: { backdrop: 'terraces' | 'coral' | 'dunes'; material: Demo['material']; shape: Demo['shape']; caption: [string, string] }[] = [
+    {backdrop:'terraces', material:'liquid', shape:'islands', caption:['Liquid Glass · Islands', 'Liquid Glass · Островки']},
+    {backdrop:'coral', material:'liquid', shape:'circles', caption:['Liquid Glass · Circles', 'Liquid Glass · Круги']},
+    {backdrop:'dunes', material:'acrylic', shape:'capsule', caption:['Acrylic · Capsule', 'Acrylic · Капсула']},
+  ];
+  return <section id="settings" className="light"><div className="wrap block">
+    <div className="heading">
+      <h2>{ru ? 'Настройте панель' : 'Make it yours'}<br/><span>{ru ? 'до мелочей.' : 'down to the pixel.'}</span></h2>
+      <p>{ru ? 'В приложении на WinUI 3 виден результат каждой правки. Закройте настройки, и редактор выгрузится из памяти.' :
+        'Preview each change in the native WinUI 3 settings window. Close it and the editor unloads from memory.'}</p>
+    </div>
+    <div className="gallery">
+      <div className="gallery-tabs">{labels.map((label,i) => <button key={i} aria-pressed={i===current} onClick={() => choose(i)}>{label}</button>)}</div>
+      <a href={src} target="_blank" rel="noreferrer" className="screen">
+        <img loading="lazy" width="1164" height="811" src={src} alt={'Roundly · WinUI 3 · ' + labels[current]}/>
+        <ZoomIn size={18}/>
+      </a>
+    </div>
+    <div className="closeups">
+      {showcaseCards.map((card) => (
+        <div key={card.caption[0]} className="closeup-card" style={{backgroundImage:'linear-gradient(#0808091a,#08080952),url('+photoUrl(card.backdrop)+')'}}>
+          <Taskbar mode="static" demo={{...initial, backdrop:card.backdrop, material:card.material, shape:card.shape, adaptive:card.backdrop !== 'terraces'}}/>
+          <span>{card.caption[ru ? 1 : 0]}</span>
+        </div>
+      ))}
+    </div>
+    <div className="metrics">{metrics.map(([value,caption]) => <div key={value}><strong>{value}</strong><span>{caption}</span></div>)}</div>
+    <small className="note">{ru ? '¹ Изолированные тесты x64. CPU указан в долях одного ядра. Результаты зависят от оборудования.' :
+      '¹ Isolated x64 tests. CPU is measured against a single core. Results vary by hardware.'}</small>
+  </div></section>;
+}
+
+const faq = {
+  en: [
+    ['Why might SmartScreen show a warning?', 'Windows may not recognize a new download. Check the source and compare the file hash with the published release checksum before running it.'],
+    ['How does Roundly interact with Explorer?', 'Roundly applies reversible changes to the taskbar through XAML Diagnostics. A watchdog can enter Safe Mode after repeated startup failures. Reset Taskbar restores the original styling.'],
+    ['What is the performance impact?', 'The renderer used 0.084% of one CPU core at idle in an isolated test. GPU time was 0.74 ms at the 95th percentile in the render test. Hardware, wallpaper and material affect the result.'],
+    ['Which versions of Windows are supported?', 'Windows 11 24H2 or newer, starting at build 26100. On unfamiliar builds, Roundly checks the taskbar structure before enabling effects.'],
+    ['How do I restore the taskbar and uninstall?', 'Use Reset Taskbar in Roundly, then exit from the tray. Disable launch at sign-in if enabled. For a portable copy, remove the extracted app folder.'],
+    ['When and how will Roundly be released?', 'Roundly v1.2.0.0 is available on GitHub Releases. The winget package azixxxxx.Roundly follows moderation. Roundly is licensed under GPL-3.0.'],
+  ],
+  ru: [
+    ['Почему SmartScreen может показать предупреждение?', 'Windows может не распознать новый файл. Перед запуском проверьте источник и сверьте хеш файла с контрольной суммой релиза.'],
+    ['Как Roundly взаимодействует с Проводником?', 'Roundly применяет обратимые изменения через XAML Diagnostics. При повторных сбоях запуска предусмотрен безопасный режим. Команда сброса возвращает стандартное оформление панели.'],
+    ['Какова нагрузка на систему?', 'В изолированном тесте рендерер в простое занимал 0,084% одного ядра. В тесте отрисовки 95-й процентиль времени GPU составил 0,74 мс. Результат зависит от оборудования, обоев и материала.'],
+    ['Какие версии Windows поддерживаются?', 'Windows 11 24H2 и новее, начиная со сборки 26100. На незнакомых сборках Roundly проверяет структуру панели перед включением эффектов.'],
+    ['Как восстановить панель и удалить Roundly?', 'Сбросьте панель задач в настройках Roundly. Отключите автозапуск, если он включён, и закройте приложение через трей. Для портативной версии удалите папку с распакованными файлами.'],
+    ['Когда и как выйдет Roundly?', 'Roundly v1.2.0.0 доступен на GitHub Releases. Пакет winget azixxxxx.Roundly появится после модерации. Roundly распространяется под лицензией GPL-3.0.'],
+  ],
+};
+
+export function Distribution({locale}: Props) {
+  const ru = locale === 'ru';
+  const release = links.download || links.githubRelease;
+  const support = [['Boosty',links.supportBoosty],['Tribute',links.supportTribute],['Lava',links.supportLava]] as const;
+  const features = ru ? ['Приложение для Windows 11', '5 материалов и 4 формы','Компактный док и адаптивный цвет','Лицензия GPL-3.0'] :
+    ['Native Windows 11 app','All 5 materials and 4 shapes','Compact Dock and Adaptive Color','GPL-3.0 license'];
+  return <section className="wrap block distribution" id="download">
+    <h2>{release ? (ru ? 'Скачать' : 'Get') : (ru ? 'Выпуск' : 'Release')} <em>Roundly.</em></h2>
+    <div className="cards">
+      <article>
+        <div className="card-title"><h3>{ru ? 'Релиз v1.2.0.0' : 'v1.2.0.0 release'}</h3><span>GitHub Releases</span></div>
+        <strong>v1.2.0.0</strong>
+        <ul>{features.map(text => <li key={text}><Check size={16}/>{text}</li>)}</ul>
+        {release ? <a href={release} className="button">{ru ? 'Скачать сборку' : 'Download build'}<ArrowDown size={16}/></a> :
+          <p className="pending">{ru ? 'Сборка v1.2.0.0 готовится к публикации' : 'Build v1.2.0.0 is being prepared for release'}</p>}
+        <p className="pending">{ru ? 'Portable x64 доступен на GitHub Releases. Пакет winget azixxxxx.Roundly появится после модерации.' :
+          'Portable x64 is available on GitHub Releases. The winget package azixxxxx.Roundly follows moderation.'}</p>
+      </article>
+      <article id="support">
+        <div className="card-title"><h3>{ru ? 'Поддержать Roundly' : 'Support Roundly'}</h3><span>{ru ? 'По желанию' : 'Voluntary'}</span></div>
+        <p>{ru ? 'Добровольные взносы помогают тестировать новые сборки Windows и развивать Roundly.' :
+          'Voluntary contributions help test new Windows builds and improve Roundly.'}</p>
+        <div className="channels">{support.map(([name,url]) => url ? <a key={name} href={url}>{name}<ArrowUpRight size={14}/></a> : <span key={name}>{name}</span>)}</div>
+        {!support.some(([,url]) => url) && <p className="pending">{ru ? 'Ссылки для поддержки появятся позже' : 'Support links opening soon'}</p>}
+      </article>
+    </div>
+    <div id="faq"><h2>FAQ</h2><div>{faq[locale].map(([q,a]) => <details key={q}><summary>{q}<Plus size={19}/></summary><p>{a}</p></details>)}</div></div>
+    <div className="closing" style={{backgroundImage:'linear-gradient(#08080954,#08080988), url('+photoUrl('coral')+')'}}>
+      <h2>{ru ? 'Рабочий стол.' : 'Your desktop,'}<br/><em>{ru ? 'Чище и спокойнее.' : 'calmer and clearer.'}</em></h2>
+      <div className="actions">
+        <a className="button" href={release || '#download'}>
+          {release ? (ru ? 'Скачать' : 'Download') : (ru ? 'Статус выпуска' : 'Release status')}
+          <ArrowDown size={16}/>
+        </a>
+        <a className="subtle" href="#support">{ru ? 'Поддержать' : 'Support Roundly'}</a>
+      </div>
+    </div>
+  </section>;
+}
+
+export function Footer({locale}: Props) {
+  const ru = locale === 'ru';
+  return <footer>
+    <div className="wrap footer-links">
+      <div><Brand/><p>© 2026 Roundly · {ru ? 'Работает офлайн' : 'Works offline'}</p></div>
+      <div><strong>{ru ? 'Продукт' : 'Product'}</strong>
+        <a href="#optics">{ru ? 'Оптика' : 'Optics'}</a><a href="#behavior">{ru ? 'Поведение' : 'Behavior'}</a></div>
+      <div><strong>{ru ? 'Ресурсы' : 'Resources'}</strong>
+        <a href="#settings">{ru ? 'Настройки' : 'Settings'}</a><a href="#faq">FAQ</a></div>
+      <div><strong>{ru ? 'Релиз' : 'Release'}</strong><a href="#download">v1.2.0.0</a><a href="#support">{ru ? 'Поддержать' : 'Support'}</a></div>
+    </div>
+    <div className="wordmark" aria-hidden="true">Roundly</div>
+  </footer>;
+}

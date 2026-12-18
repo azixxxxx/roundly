@@ -1,0 +1,135 @@
+.definitions { position: absolute; pointer-events: none }
+.taskbar {
+  --motion: .52s var(--ease);
+  --blur: calc(1px + 17px * var(--f));
+  --layer: rgb(var(--pigment) / calc(.092 + .17 * var(--f)));
+  --rim: .85;
+  --grain: 0;
+  --edge: #ffffff5c;
+  --base: linear-gradient(135deg, rgba(16,18,22,.46), rgba(10,12,16,.34) 48%, rgba(8,10,14,.52));
+  position: absolute; inset: auto 0 30%; height: 1em;
+  font-size: min(6.6cqw,76px); color: white; line-height: 1;
+  transition: bottom var(--motion);
+}
+.taskbar[data-material=mica] {
+  --blur: 24px;
+  --layer: rgb(var(--pigment) / .22);
+  --base: linear-gradient(#343435eb,#252527f2);
+  --rim: .12; --edge: #ffffff26;
+}
+.taskbar[data-material=micaAlt] {
+  --blur: 20px;
+  --layer: rgb(var(--pigment) / .08);
+  --base: linear-gradient(#161618fa,#101012fc);
+  --rim: .055; --edge: #ffffff26;
+}
+.taskbar[data-material=acrylic] {
+  --blur: calc(6px + 18px * var(--d));
+  --layer: rgb(var(--pigment) / calc(.22 + .24 * var(--d)));
+  --base: linear-gradient(#1818199c,#222224b3);
+  --grain: .26; --rim: .32; --edge: #ffffff39;
+}
+.taskbar[data-material=blur] {
+  --blur: calc(6px + 18px * var(--d));
+  --layer: rgb(var(--pigment) / calc(.025 + .14 * var(--d)));
+  --base: linear-gradient(#0808094f,#08080942);
+  --rim: .08; --edge: #ffffff20;
+}
+.taskbar[data-adaptive=true] { --layer: rgb(var(--pigment) / calc(.30 + .21 * var(--f))) }
+.taskbar[data-adaptive=true][data-material=mica] { --layer: rgb(var(--pigment) / .36) }
+.taskbar[data-adaptive=true][data-material=micaAlt] { --layer: rgb(var(--pigment) / .14) }
+.taskbar[data-adaptive=true][data-material=acrylic] { --layer: rgb(var(--pigment) / calc(.41 + .25 * var(--d))) }
+.taskbar[data-adaptive=true][data-material=blur] { --layer: rgb(var(--pigment) / calc(.12 + .15 * var(--d))) }
+.cluster, .start, .apps, .tile, .tray {
+  height: 1em; position: relative; display: flex; justify-content: center; align-items: center;
+  transition: width var(--motion), gap var(--motion), padding var(--motion);
+}
+.cluster { margin: auto; width: 10.36em; justify-content: space-between }
+.start, .tile { width: 1em; flex: none }
+.apps { gap: .04em; padding-inline: .18em }
+.tile { width: .88em }
+.tray { width: 3.18em; gap: .115em; font-weight: 500; text-shadow: 0 1px 4px rgba(0,0,0,.84), 0 0 12px rgba(0,0,0,.44) }
+:is(.taskbar[data-material=liquid],.taskbar[data-material=blur]) .tray > .lens {
+  background: linear-gradient(var(--layer),var(--layer)), linear-gradient(180deg, rgba(8,10,14,.32), rgba(8,10,14,.42)), var(--base);
+}
+.tray span, .tray time { position: relative; font-size: .203em; letter-spacing: -.025em }
+.tray time { margin-left: .25em; font-size: .238em; font-variant-numeric: tabular-nums }
+.taskbar svg, .taskbar img { position: relative; width: .48em; height: .48em; transition: transform .32s var(--ease); filter: drop-shadow(0 1px 2px #0002) }
+.tray svg { width: .289em; height: .289em; stroke-width: 1.9; filter: drop-shadow(0 1px 3px rgba(0,0,0,.78)) }
+.tray svg:first-of-type { width: .22em; margin-right: .04em }
+.tray svg:last-of-type { width: .336em; height: .336em }
+.tile:before { content: ''; position: absolute; width: .75em; height: .75em; border-radius: .2em; background: #ffffff28; opacity: 0; transition: opacity .25s, border-radius var(--motion) }
+.tile.explorer:before { opacity: 1 }
+.tile.explorer:after, .tile.browser:after { content: ''; position: absolute; bottom: .112em; width: .245em; height: .048em; border-radius: 2em; background: #f5f5f2 }
+.tile.browser:after { width: .07em; opacity: .7 }
+@media(hover:hover) {
+  .preview .tile:hover:before { opacity: 1 }
+  .preview :is(.tile,.start):hover :is(img,svg) { transform: translateY(-.1em) scale(1.13) }
+}
+.lens {
+  position: absolute; inset: 0; border-radius: 1em; overflow: hidden; pointer-events: none;
+  background: linear-gradient(var(--layer),var(--layer)),var(--base);
+  border: 1px solid var(--edge);
+  box-shadow: 0 .11em .22em #0003, inset 0 1px 1px #fff2;
+  backdrop-filter: blur(var(--blur)) saturate(1.42) contrast(1.06);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.42) contrast(1.06);
+  transition: opacity .32s, inset var(--motion), border-radius var(--motion), backdrop-filter .25s, border-color .3s, transform var(--motion), visibility .32s;
+}
+.lens:before, .lens:after, .lens i, .lens b { content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none }
+.lens:before {
+  box-shadow: inset 0 1px 1px #ffffffc8, inset 0 -1px 1px #ffffff58,
+    inset .055em 0 .08em -.04em #ffffff8c, inset -.055em 0 .08em -.04em #ffffff44, inset 0 -.08em .09em -.08em #ffffff38;
+  opacity: var(--rim); transition: opacity .35s;
+}
+.lens:after {
+  opacity: var(--rim);
+  background: radial-gradient(ellipse 1.5em .46em at var(--beam,30%) 0, #ffffff6b,transparent),
+    radial-gradient(ellipse 1.4em 3px at var(--beam,30%) 0, white,transparent);
+}
+.lens i {
+  background: linear-gradient(125deg, #ffffff4d, transparent 24%, transparent 74%, #ffffff26);
+  mask-image: linear-gradient(black,transparent 20% 82%,black); opacity: calc(var(--rim) * .85);
+  backdrop-filter: blur(calc(var(--blur) * .35 + 2px)) saturate(1.7);
+  -webkit-backdrop-filter: blur(calc(var(--blur) * .35 + 2px)) saturate(1.7);
+  filter: url(#rim);
+}
+.lens b { filter: url(#grain); opacity: var(--grain) }
+.cluster > .lens, .tile > .lens { opacity: 0; transform: scale(.8); visibility: hidden }
+.taskbar[data-compact=false] .cluster { width: 94% }
+[data-shape=circles] .tile > .lens:before {
+  box-shadow: inset .05em .05em .06em -.03em #ffffffb8, inset -.03em -.04em .06em -.03em #ffffff34;
+}
+[data-shape=circles] .apps { gap: .12em; padding: 0 }
+[data-shape=circles] .tile { width: 1em }
+[data-shape=circles] .tile:before { border-radius: 50% }
+[data-shape=circles] .cluster { width: 11.02em }
+[data-shape=circles] .tile > .lens,
+:is([data-shape=capsule],[data-shape=full]) .cluster > .lens { opacity: 1; visibility: visible; transform: none; animation: appear .5s var(--ease) }
+@keyframes appear { from { opacity: 0; transform: scale(.94) } }
+[data-shape=circles] .apps > .lens, :is([data-shape=capsule],[data-shape=full]) :is(.start,.apps,.tray) > .lens,
+.clear .lens { opacity: 0; visibility: hidden }
+:is([data-shape=capsule],[data-shape=full]) .apps:before, :is([data-shape=capsule],[data-shape=full]) .apps:after {
+  content: ''; position: absolute; width: 1px; height: .46em; background: #ffffff40; left: -.08em;
+}
+:is([data-shape=capsule],[data-shape=full]) .apps:after { left: auto; right: -.08em }
+.taskbar[data-shape=full] { bottom: 0 }
+[data-shape=full] .cluster > .lens { inset-inline: calc(50% - 50cqw); border-radius: 0; border-inline: 0 }
+.taskbar.stock .cluster > .lens { background: #202023f2; border-color: #ffffff20; box-shadow: none; backdrop-filter: none }
+.stock .lens > *, .stock .lens:before, .stock .lens:after, .stock .apps:before, .stock .apps:after { display: none }
+@container (max-width: 720px) {
+  .taskbar { font-size: 7.72cqw }
+  .tray span { display: none }
+  .tray { gap: .14em }
+  .tray time { font-size: .27em }
+  .tray svg { width: .33em; height: .33em }
+  .taskbar :is(.tile,.start) :is(svg,img) { width: .56em; height: .56em }
+}
+@container (max-width: 460px) {
+  .taskbar { font-size: 8.25cqw }
+  .tray svg:first-of-type { display: none }
+  .tray time { font-size: .34em }
+  .taskbar[data-compact=false] .cluster { width: 98% }
+}
+@supports not (backdrop-filter: blur(1px)) {
+  .lens { background-color: #15151899 }
+}

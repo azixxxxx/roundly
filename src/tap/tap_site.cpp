@@ -60,7 +60,7 @@
 #include <mutex>
 
 #ifndef ROUNDLY_VERSION_STR
-#define ROUNDLY_VERSION_STR "1.1.0.0"
+#define ROUNDLY_VERSION_STR "1.2.0.0"
 #endif
 #include <optional>
 #include <string>

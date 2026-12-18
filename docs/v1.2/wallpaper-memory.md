@@ -2,6 +2,8 @@
 
 Ветка `v1.2/wallpaper-memory`. База `main@3748a95`. Поток B: CPU-подготовка обоев вне цикла IPC, ограниченный расход памяти, байткод шейдеров без D3DCompiler в Release, лёгкий путь T0/T1 и освобождение GPU в простое.
 
+Статус интеграции: B слит в `v1.2/integration`; изменения включены в общий worker. Актуальный итог и оставшиеся live-проверки: [INTEGRATION.md](INTEGRATION.md).
+
 ## Что изменено
 
 ### 1. Асинхронная CPU-подготовка обоев
@@ -50,7 +52,7 @@
 
 ## Контракты и совместимость
 
-- Публичные экспорты `roundly_render_api.h` и сигнатуры не изменены. `GlassParamsGpu` остаётся `272 Б`, `GlassShapeGpu` `64 Б`.
+- Публичные экспорты `roundly_render_api.h` и сигнатуры не изменены. После интеграции C `GlassParamsGpu` расширен до `288 Б` за счёт `motionOptics`; `GlassShapeGpu` остаётся `64 Б`.
 - Схема IPC, `RoundlyConfigSnapshot` (`1804 Б`), `RoundlyLayoutFrame` (`2084 Б`) и 19 структур ABI не изменены.
 - `BakedWallpaper`, `CpuBakedBackdrop` и `WallpaperJobSnapshot` расширены только внутренними полями; `DecodeStripFromImageFileCpu` получила параметры по умолчанию, старые вызовы совместимы.
 - Новые флаги воркера: `--decode-delay-ms`, `--idle-release-ms`, `--tier t1`. Значения по умолчанию сохраняют штатное поведение.

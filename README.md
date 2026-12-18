@@ -4,7 +4,7 @@
   <p><strong>Free and open-source Windows 11 taskbar customization engine with Liquid Glass, Mica materials, modular islands, and event-driven dynamic states.</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
-    <img src="https://img.shields.io/badge/Version-1.1.0.0-0A84FF.svg" alt="Version 1.1.0.0">
+    <img src="https://img.shields.io/badge/Version-1.2.0.0-0A84FF.svg" alt="Version 1.2.0.0">
     <img src="https://img.shields.io/badge/Windows%2011-24H2%20%7C%2025H2%20%7C%2026H2%20%7C%2026H1-0078D4.svg" alt="Windows 11 24H2+">
     <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%C2%B7%20HLSL%20%C2%B7%20WinUI%203%20(.NET%2010)-5C2D91.svg" alt="Stack">
   </p>
@@ -12,12 +12,24 @@
 
 Roundly shapes, rounds, and renders hardware-accelerated glass materials on the native Windows 11 taskbar (`Shell_TrayWnd` and secondary taskbars) using non-destructive XAML Diagnostics (`IVisualTreeServiceCallback2`), out-of-process Direct3D 11 / DirectComposition rendering, and a responsive WinUI 3 Settings Workbench that unloads completely when closed.
 
+## What is new in 1.2.0.0
+
+Version `1.2.0.0` integrates eleven audit fix batches and five v1.2 workstreams:
+
+- Coordinated appearance, removal, layout, hover and press motion with static fallback for older peers and accessibility restrictions.
+- Asynchronous wallpaper preparation with cancellation, bounded scratch memory, lightweight T0/T1 paths and idle GPU release.
+- Continuous Liquid Glass optics with the integrated `motionOptics` 288 B cbuffer and synchronized Settings preview behavior.
+- Eleven FIX batches covering configuration safety, IPC ownership, TAP shutdown, restart state, GPU lifecycle, layout measurement, diagnostics, motion coordination, optics parity, Settings responsiveness and release gates.
+- Offline build, test and performance gates pass. Live desktop validation remains `PENDING_LIVE`.
+
+FIX-12 is deferred without behavior changes. See [docs/v1.2/INTEGRATION.md](docs/v1.2/INTEGRATION.md) for the integration order, deferred IDs and live checks.
+
 ---
 
 ## Features
 
 ### Orthogonal Material x Shape Architecture (Schema v4)
-Roundly `1.1.0.0` separates taskbar styling cleanly into **Materials** and **Shapes** encoded via `Schema v4` (`(Schema[31..24]=4) | Reserved[23..19] | Adaptive[18] | CompactPref[17..16] | Variant[15..8] | MaterialId[7..0]`):
+Roundly `1.2.0.0` separates taskbar styling cleanly into **Materials** and **Shapes** encoded via `Schema v4` (`(Schema[31..24]=4) | Reserved[23..19] | Adaptive[18] | CompactPref[17..16] | Variant[15..8] | MaterialId[7..0]`):
 
 - **5 Primary Materials (+ 2 Advanced Rules):**
   - **Liquid Glass** (`0..100%` Frost, physical lens rim refraction, contrast-clamped highlight optics)
@@ -59,7 +71,7 @@ flowchart LR
 | **TAP Module** | [`src/tap`](src/tap) | COM `IObjectWithSite` + `IVisualTreeServiceCallback2` host inside `explorer.exe`, LIFO `PropertyRollbackJournal`, `CompactDockSolver` / `CompactDockController`, `FitSettleState` (`600 ms`), `SquircleGeometrySource`, `RgnCalculator`, `RoleHealth` reporter |
 | **Render Engine** | [`src/render`](src/render) | Out-of-process D3D11/DirectComposition surface generator (`roundly_render.exe`), HLSL shader [`roundly_glass.hlsl`](src/render/shaders/roundly_glass.hlsl), wallpaper `OklabColor` strip analyzer, shared C ABI library `roundly_render_core.dll` |
 | **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 Workbench (.NET 10, `{x:Bind}` AOT-ready, `Appearance`, `Behavior`, `App`), DIP-synced `SwapChainPanel` GPU preview, `Schema v4` `PresetCodec`, ABI verifier (`--verify-structs` `19/19`) |
-| **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC (`1..20, 100, 101`) & appearance/preset contracts (`roundly_types.h`, `roundly_ipc.h`, `roundly_appearance.h`, `roundly_preset_codec.h`), rotating file logger & MiniDump crash handler (`roundly_log.{h,cpp}`) |
+| **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC (`1..20`, `25..28`, `100`, `101`) & appearance/preset/motion contracts (`roundly_types.h`, `roundly_ipc.h`, `roundly_appearance.h`, `roundly_preset_codec.h`, `roundly_motion.h`), rotating file logger & MiniDump crash handler (`roundly_log.{h,cpp}`) |
 
 ---
 
@@ -127,8 +139,14 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_portable_zip.ps1 -Arc
 
 ## Distribution & License
 
-`v1.1.0.0` is distributed as a free, open-source Windows x64 utility:
+`v1.2.0.0` is distributed as a free, open-source Windows x64 utility:
 - **GitHub Releases** (portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`)
-- **winget** (`azixxxxx.Roundly`)
+- **winget** (`azixxxxx.Roundly`, package publication follows moderation)
 
 Roundly is free software licensed under the **GNU General Public License v3.0** (GPL-3.0). See [`LICENSE`](LICENSE) and [`PRIVACY.md`](PRIVACY.md) for terms and privacy commitments.
+
+## Deferred FIX-12
+
+FIX-12 is intentionally deferred for `v1.2.0.0`; no behavior was changed for these items: `D06`, `D10`, `D14`, `D15`, `D16`, `I12`, `K09`, `P13`, `P19`, `P20`, `R16`, `R19`, `R20`, `R21`, `R22`, `R24`, `R25`, `R32`, `R35`, `T18`, `U11`, `U19`, `U20`, `VE01`.
+
+The deferred set contains experiments, product policy decisions, unverified hypotheses and WGC-T3 work. Each item needs its own reproduction or agreed product behavior before implementation. The Dock Polish experiment remains disabled by default because no reliable button-identification event is available. The persistent IPC channel is also deferred. Full rationale is recorded in [docs/v1.2/INTEGRATION.md](docs/v1.2/INTEGRATION.md).

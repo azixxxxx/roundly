@@ -1,0 +1,151 @@
+.block { padding-block: clamp(88px,9vw,150px) }
+.architecture, .metrics { display: grid; grid-template-columns: repeat(3,1fr); margin: 70px auto 125px; border-block: 1px solid var(--line); padding-block: 36px }
+.architecture > div, .metrics > div { padding-inline: clamp(16px,2.4vw,36px); border-left: 1px solid var(--line) }
+.architecture > div:first-child, .metrics > div:first-child { padding-left: 0; border-left: none }
+.architecture > div:last-child, .metrics > div:last-child { padding-right: 0 }
+.architecture svg { margin-bottom: 24px; stroke-width: 1.4 }
+h3 { font-size: 21px; line-height: 1.22; letter-spacing: -.042em; font-weight: 520 }
+.architecture p { color: var(--soft); font-size: 14px; margin-top: 8px }
+.heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 48px; margin-bottom: 54px }
+h2 { font-size: clamp(48px,4.7vw,72px); line-height: 1.07 }
+h2 span { color: #8a8a93 }
+.heading p, .readout p, article p, details p { color: var(--soft); font-size: 16px; line-height: 1.6; text-wrap: pretty }
+.heading p { max-width: 360px; width: 36%; padding-bottom: 3px }
+.proof { padding-bottom: clamp(88px,10vw,156px) }
+.compare, .simulation, .closing { position: relative; overflow: hidden; border-radius: 22px; background-size: cover; background-position: center; container-type: inline-size }
+.compare { height: clamp(300px,34vw,480px); background-image: linear-gradient(#08080924,transparent),url('/backdrops/coral-dusk.jpg') }
+.slice { position: absolute; inset: 0; background: inherit }
+.slice:first-child { clip-path: inset(0 calc(100% - var(--split)) 0 0) }
+.slice:nth-child(2) { clip-path: inset(0 0 0 var(--split)) }
+.compare .taskbar, .simulation .taskbar { font-size: min(7.5cqw,63px) }
+.compare .taskbar { bottom: .38em }
+.compare .stock .cluster > .lens { top: -.08em; bottom: -.38em; inset-inline: calc(50% - 50cqw); border-radius: 0; border-inline: 0 }
+.simulation .taskbar:not([data-shape=full]) { bottom: 1.05em }
+.compare > span { position: absolute; top: 24px; left: 24px; border-radius: 100px; background: #08080975; backdrop-filter: blur(15px); padding: 8px 15px; font-size: 12px }
+.compare > span + span { left: auto; right: 24px }
+.compare input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; cursor: ew-resize; opacity: 0; appearance: none; touch-action: pan-y }
+.compare input::-webkit-slider-thumb { width: 1px; height: 100%; appearance: none }
+.compare input::-moz-range-thumb { width: 1px; height: 100%; border: 0 }
+.divider { position: absolute; left: var(--split); top: 0; bottom: 0; width: 1px; background: white; display: grid; align-items: center }
+.divider svg { position: relative; right: 50%; width: 46px; height: 46px; padding: 12px; color: #09090b; background: var(--white); border-radius: 50%; box-shadow: 0 2px 12px #0002 }
+.compare input:focus-visible + .divider svg { outline: 3px solid #09090b; outline-offset: 3px }
+.paper, .light { color: #0b0b0d; --soft: #5c5c64; --line: #0b0b0d1a; background: var(--paper) }
+.light { background: white }
+.light h2 span { color: #77777e }
+.rules { display: grid; grid-template-columns: 35% 58%; justify-content: space-between; align-items: center }
+.rule-list button { width: 100%; display: flex; align-items: center; gap: 22px; padding: 20px 10px 20px 0; color: var(--soft);
+  border-top: 1px solid var(--line); font-size: clamp(17px,1.54vw,23px); letter-spacing: -.046em }
+.rule-list button:last-child { border-bottom: 1px solid var(--line) }
+.rule-list small { font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: 0 }
+.rule-list button:is([aria-pressed=true],:hover) { color: #0b0b0d }
+.rule-list button[aria-pressed=true] { font-weight: 580; border-color: #0b0b0d }
+.rule-list svg { margin-left: auto; opacity: 0; transition: opacity .25s }
+.rule-list button[aria-pressed=true] svg { opacity: 1 }
+.rule-preview { background: white; border: 1px solid var(--line); border-radius: 23px; padding: 7px }
+.simulation { height: clamp(280px,26vw,386px); background-image: linear-gradient(#0808091a, #08080940),url('/backdrops/desert-dunes.jpg'); border-radius: 17px }
+.context { position: absolute; inset: 0 0 30%; display: grid; place-items: center; color: white }
+.context svg { filter: drop-shadow(0 2px 8px #0005) }
+.window { width: 52%; height: 72%; padding: 15px; background: #19191bcc; backdrop-filter: blur(30px); border: 1px solid #fff4; border-radius: 12px; display: flex; gap: 6px; box-shadow: 0 12px 30px #0003 }
+.window i { height: 6px; width: 6px; background: #ffffff60; border-radius: 50% }
+.window span { background: #ffffff13; position: absolute; inset: 34px 12px 12px 24%; border-radius: 6px }
+.StartOpen .window { width: 44%; height: 80%; align-self: end; border-radius: 12px; background: #242426e8 }
+.StartOpen .window span { inset: 40px 18% 18%; background: radial-gradient(circle, #fff5 0 4px,transparent 5px) 0 0/20% 33.33% }
+.SearchOpen .window { width: 65%; height: 52px; border-radius: 40px; align-items: center }
+.SearchOpen .window span { inset: 22px 35% 22px 25% }
+.MaximizedWindow .window { width: 100%; height: 100%; border-radius: 0 }
+.context.MaximizedWindow { bottom: 7.5cqw }
+.readout { padding: 27px 24px 23px }
+.readout p { margin-top: 9px; font-size: 14px; min-height: 3.2em }
+.gallery { background: #ededea; padding: 32px 7% 0; border-radius: 22px; overflow: hidden }
+.gallery-tabs { display: flex; margin: 0 auto 30px; border-radius: 30px; width: fit-content; background: white; padding: 4px }
+.gallery-tabs button { font-size: 13px; padding: 10px 19px; border-radius: inherit; color: var(--soft); transition: transform .2s var(--ease) }
+.gallery-tabs button[aria-pressed=true] { color: white; background: #141417 }
+.screen { width: min(100%,850px); display: block; position: relative; margin: 0 auto 5%; border-radius: 10px; overflow: hidden; box-shadow: 0 20px 44px #0002,0 1px 5px #0002; cursor: zoom-in }
+.screen img { width: 100%; height: auto }
+.screen svg { position: absolute; right: 12px; bottom: 12px; background: #080809a6; color: white; border-radius: 50%; width: 36px; height: 36px; padding: 9px }
+.closeups { display: grid; grid-template-columns: repeat(3,1fr); gap: 14px; margin-top: 16px }
+.closeup-card { position: relative; overflow: hidden; border-radius: 16px; aspect-ratio: 16/10; background-size: cover; background-position: center 62%; container-type: inline-size; border: 1px solid #0b0b0d14 }
+.closeup-card .taskbar { font-size: min(7.4cqw,28px); bottom: 36% }
+.closeup-card > span { position: absolute; left: 14px; bottom: 11px; font-size: 12px; font-weight: 510; color: rgba(255,255,255,.92); text-shadow: 0 1px 6px rgba(0,0,0,.85) }
+.metrics { grid-template-columns: repeat(6,1fr); margin: 74px 0 16px }
+.metrics > div { padding-inline: 1.65vw }
+.metrics strong { font-size: clamp(22px,2.3vw,34px); font-weight: 490; letter-spacing: -.062em; font-variant-numeric: tabular-nums; white-space: nowrap }
+.metrics span { display: block; font-size: 12px; color: var(--soft); margin-top: 5px }
+.note { color: var(--soft); font-size: 12px }
+.cards { display: grid; grid-template-columns: 1.12fr 1fr; gap: 18px; margin-top: 52px }
+article { background: #0d0d10; border: 1px solid var(--line); border-radius: 22px; padding: clamp(24px,3vw,44px); display: flex; flex-direction: column; align-items: flex-start }
+article:first-child { background: #141417 }
+.card-title { display: flex; flex-wrap: wrap; align-items: center; width: 100%; justify-content: space-between; gap: 14px; margin-bottom: 30px }
+.card-title h3 { font-size: 26px }
+.card-title span { font-size: 12px; padding: 5px 12px; border-radius: 40px; border: 1px solid #fff3; color: #d3d3d5 }
+article strong { font-size: 60px; line-height: 1; letter-spacing: -.065em; font-weight: 450 }
+ul { padding: 0; list-style: none; margin-block: 28px 40px }
+li, .channels, .channels a { display: flex; align-items: center; gap: 11px; font-size: 15px }
+li + li { margin-top: 12px }
+li svg { color: #d0d0d1 }
+.channels { flex-wrap: wrap; gap: 17px; margin: 32px 0 58px; color: #b7b7ba }
+.channels a { gap: 4px; color: white }
+.pending, article .button { margin-top: auto }
+.pending { font-size: 14px; border-top: 1px solid var(--line); width: 100%; padding-top: 24px }
+#faq { display: grid; grid-template-columns: 1fr 2fr; margin-block: clamp(88px,10vw,160px) }
+details { border-top: 1px solid var(--line) }
+details:last-child { border-bottom: 1px solid var(--line) }
+summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-block: 25px; font-size: 19px; letter-spacing: -.034em; list-style: none }
+summary::-webkit-details-marker { display: none }
+summary svg { transition: transform .3s }
+details[open] svg { transform: rotate(45deg) }
+details p { padding: 0 8% 28px 0 }
+.closing { text-align: center; padding: clamp(76px,9vw,134px) 18px; background-position: 50% 49% }
+.closing .actions { margin-top: 38px }
+footer { position: relative; isolation: isolate; overflow: hidden }
+footer:before { content: ''; position: absolute; z-index: -1; inset: 0; background: linear-gradient(#080809 22%, rgba(8,8,9,.86) 58%, rgba(8,8,9,.24) 88%), url('/backdrops/twilight-mountains.jpg') center 38%/cover; filter: saturate(.55) }
+.footer-links { display: grid; grid-template-columns: 2.7fr repeat(3,1fr); gap: 24px; padding-bottom: 6vw; font-size: 14px }
+.footer-links > div { display: flex; flex-direction: column; align-items: start; gap: 11px }
+.footer-links a:not(.brand), .footer-links p { color: #c4c4c7 }
+.footer-links a:hover { color: white }
+.footer-links strong { font-weight: 550; margin-bottom: 5px }
+.wordmark { font: 440 25vw/.99 var(--serif); letter-spacing: -.085em; margin: 0 0 -.19em -.08em; color: #f5f5f2d9; text-align: center }
+@media(max-width:950px) {
+  .heading p { font-size: 15px; width: 40% }
+  .metrics { grid-template-columns: repeat(3,1fr); gap: 30px 0 }
+  .metrics > div { padding-inline: 20px }
+  .metrics > div:nth-child(4) { border: none; padding-left: 0 }
+  .rule-list button { padding-block: 18px; gap: 12px }
+  .heading h2 { font-size: 42px }
+  .readout { padding: 20px 15px }
+  .readout p { min-height: 4.8em }
+}
+@media(max-width:760px) {
+  .architecture { grid-template-columns: 1fr; margin: 40px 0 80px; gap: 24px; padding: 30px 12px }
+  .architecture > div { padding: 0; border: 0; display: grid; grid-template-columns: 38px 1fr }
+  .architecture svg { margin: 0; grid-row: span 2; align-self: center; width: 21px }
+  .architecture p { font-size: 12px; margin-top: 4px }
+  h3 { font-size: 18px }
+  .heading { display: block; margin-bottom: 30px }
+  h2, .heading h2 { font-size: clamp(34px,8.8vw,48px) }
+  .heading p { width: 100%; max-width: 460px; margin-top: 19px }
+  .compare { height: 240px; border-radius: 15px }
+  .compare > span { top: 14px; left: 12px; font-size: 10px; padding: 6px 10px }
+  .compare > span + span { right: 12px }
+  .divider svg { height: 36px; width: 36px; padding: 8px }
+  .rules, .cards, #faq { grid-template-columns: 1fr; gap: 28px }
+  .rule-list button { padding-block: 13px }
+  .simulation { height: 230px }
+  .gallery { padding: 16px 3% 0; border-radius: 15px }
+  .gallery-tabs { margin-bottom: 15px; width: 100% }
+  .gallery-tabs button { flex: auto; font-size: 10px; padding: 8px 2px }
+  .closeups { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 82%; gap: 10px; margin-top: 12px; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 4px }
+  .closeup-card { scroll-snap-align: start; border-radius: 12px }
+  .metrics { margin: 42px 0 12px; padding-block: 22px }
+  .metrics > div { padding-inline: 9px }
+  .metrics strong { font-size: clamp(19px,4.3vw,24px) }
+  .metrics span, .note { font-size: 11px }
+  .cards { margin-top: 32px; gap: 15px }
+  .card-title h3 { font-size: 21px }
+  .card-title { margin-bottom: 24px }
+  article p, li, .channels, details p { font-size: 14px }
+  summary { font-size: 16px; padding-block: 20px }
+  .footer-links { grid-template-columns: repeat(3,1fr); gap: 36px 10px; font-size: 12px; padding-bottom: 16vw }
+  .footer-links > div:first-child { grid-column: 1/-1 }
+  .wordmark { font-size: 25vw }
+}
