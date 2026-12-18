@@ -58,6 +58,15 @@
                     <SolidColorBrush x:Key="RoundlyPillBorderBrush" Color="#30FFFFFF" />
                     <SolidColorBrush x:Key="RoundlyActivePillBackgroundBrush" Color="#FF0284C7" />
                     <SolidColorBrush x:Key="RoundlyActivePillTextBrush" Color="#FFFFFFFF" />
+
+                    <SolidColorBrush x:Key="RoundlyActiveOutlineBrush" Color="#FF4CC2FF" />
+                    <SolidColorBrush x:Key="RoundlyIdleOutlineBrush" Color="#4094A3B8" />
+                    <SolidColorBrush x:Key="RoundlyEdgeActiveBackgroundBrush" Color="#DC0284C7" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillBackgroundBrush" Color="#FF0284C7" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillForegroundBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBackgroundBrush" Color="#2C4CC2FF" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBorderBrush" Color="#CC4CC2FF" />
+                    <SolidColorBrush x:Key="BehaviorNowTextBrush" Color="#FF4CC2FF" />
                 </ResourceDictionary>
 
                 <ResourceDictionary x:Key="Light">
@@ -108,6 +117,15 @@
                     <SolidColorBrush x:Key="RoundlyPillBorderBrush" Color="#26334155" />
                     <SolidColorBrush x:Key="RoundlyActivePillBackgroundBrush" Color="#FF0067C0" />
                     <SolidColorBrush x:Key="RoundlyActivePillTextBrush" Color="#FFFFFFFF" />
+
+                    <SolidColorBrush x:Key="RoundlyActiveOutlineBrush" Color="#FF0067C0" />
+                    <SolidColorBrush x:Key="RoundlyIdleOutlineBrush" Color="#805B6778" />
+                    <SolidColorBrush x:Key="RoundlyEdgeActiveBackgroundBrush" Color="#FF0067C0" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillBackgroundBrush" Color="#FF0067C0" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillForegroundBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBackgroundBrush" Color="#1A0067C0" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBorderBrush" Color="#E600529B" />
+                    <SolidColorBrush x:Key="BehaviorNowTextBrush" Color="#FF00529B" />
                 </ResourceDictionary>
 
                 <ResourceDictionary x:Key="Default">
@@ -158,6 +176,79 @@
                     <SolidColorBrush x:Key="RoundlyPillBorderBrush" Color="#30FFFFFF" />
                     <SolidColorBrush x:Key="RoundlyActivePillBackgroundBrush" Color="#FF0284C7" />
                     <SolidColorBrush x:Key="RoundlyActivePillTextBrush" Color="#FFFFFFFF" />
+
+                    <SolidColorBrush x:Key="RoundlyActiveOutlineBrush" Color="#FF4CC2FF" />
+                    <SolidColorBrush x:Key="RoundlyIdleOutlineBrush" Color="#4094A3B8" />
+                    <SolidColorBrush x:Key="RoundlyEdgeActiveBackgroundBrush" Color="#DC0284C7" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillBackgroundBrush" Color="#FF0284C7" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillForegroundBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBackgroundBrush" Color="#2C4CC2FF" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBorderBrush" Color="#CC4CC2FF" />
+                    <SolidColorBrush x:Key="BehaviorNowTextBrush" Color="#FF4CC2FF" />
+                </ResourceDictionary>
+
+                <ResourceDictionary x:Key="HighContrast">
+                    <Color x:Key="SystemAccentColor">{ThemeResource SystemColorHighlightColor}</Color>
+                    <Color x:Key="SystemAccentColorLight1">{ThemeResource SystemColorHighlightColor}</Color>
+                    <Color x:Key="SystemAccentColorLight2">{ThemeResource SystemColorHighlightColor}</Color>
+                    <Color x:Key="SystemAccentColorLight3">{ThemeResource SystemColorHighlightColor}</Color>
+                    <Color x:Key="SystemAccentColorDark1">{ThemeResource SystemColorHighlightColor}</Color>
+                    <Color x:Key="SystemAccentColorDark2">{ThemeResource SystemColorHighlightColor}</Color>
+
+                    <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+
+                    <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchKnobFillOn" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchKnobFillOnPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchKnobFillOnPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOff" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="ToggleSwitchKnobFillOff" Color="{ThemeResource SystemColorWindowTextColor}" />
+
+                    <SolidColorBrush x:Key="SliderTrackValueFill" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="SliderTrackFill" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="SliderTrackFillPointerOver" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="SliderTrackFillPressed" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="SliderThumbBackground" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}" />
+
+                    <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="CardBackgroundFillColorSecondaryBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="TextFillColorPrimaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="TextFillColorSecondaryBrush" Color="{ThemeResource SystemColorGrayTextColor}" />
+
+                    <SolidColorBrush x:Key="RoundlyWindowTintBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="RoundlyElevatedSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="RoundlySubtleDividerBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="RoundlyPillBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="RoundlyPillBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="RoundlyActivePillBackgroundBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="RoundlyActivePillTextBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+
+                    <SolidColorBrush x:Key="RoundlyActiveOutlineBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="RoundlyIdleOutlineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="RoundlyEdgeActiveBackgroundBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillBackgroundBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="RoundlyCompactPillForegroundBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBackgroundBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="BehaviorNowPillBorderBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="BehaviorNowTextBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+
+                    <SolidColorBrush x:Key="SystemControlFocusVisualPrimaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="SystemControlFocusVisualSecondaryBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="FocusVisualPrimaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="FocusVisualSecondaryBrush" Color="{ThemeResource SystemColorWindowColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
 
@@ -192,6 +283,16 @@
                 <Setter Property="FontSize" Value="12" />
                 <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
                 <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+
+            <Style x:Key="BehaviorNowBadgeStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource BehaviorNowPillBackgroundBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource BehaviorNowPillBorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+            </Style>
+
+            <Style x:Key="BehaviorNowBadgeTextStyle" TargetType="TextBlock">
+                <Setter Property="Foreground" Value="{ThemeResource BehaviorNowTextBrush}" />
             </Style>
         </ResourceDictionary>
     </Application.Resources>

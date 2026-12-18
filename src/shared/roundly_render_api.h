@@ -41,4 +41,23 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetDpi(RoundlyPreviewHandle 
 ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetAppearance(RoundlyPreviewHandle h, const roundly::RoundlyMonitorAppearancePayload* appearance);
 ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_ReloadBackdrop(RoundlyPreviewHandle h);
 
+// Combined monitor+edge update that schedules at most one backdrop decode (U08/R29).
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetBackdropParams(
+    RoundlyPreviewHandle h,
+    uint32_t monitorKey,
+    uint32_t edge);
+
+struct RoundlyPreviewBackdropStats {
+    uint32_t reloadAttempts;
+    uint32_t decodeCount;
+    uint32_t fallbackReason;
+    uint32_t requestedMonitorKey;
+    uint32_t loadedMonitorKey;
+    uint32_t hasLoadedBackdrop;
+};
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_GetBackdropStats(
+    RoundlyPreviewHandle h,
+    RoundlyPreviewBackdropStats* outStats);
+
 } // extern "C"

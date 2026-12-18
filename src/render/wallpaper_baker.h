@@ -41,6 +41,15 @@ struct WallpaperSignature {
     bool operator!=(const WallpaperSignature&) const noexcept = default;
 };
 
+enum class BackdropFallbackReason : uint32_t {
+    None = 0,
+    Synthetic = 1,
+    Solid = 2,
+    DecodeFailed = 3,
+    MonitorUnavailable = 4,
+    ProbeUnavailable = 5
+};
+
 struct StripCropPlan {
     RECT stripRectInMonitor{};
     uint32_t texWidth = 0;
@@ -83,6 +92,7 @@ struct BakedWallpaper {
     bool isSyntheticFallback = false;
     bool isSolidFallback = false;
     bool isPreCroppedStrip = false;
+    uint32_t fallbackReason = 0;
     RECT stripRectInMonitor{};
     UvRect stripUvInTexture{ 0.0f, 0.0f, 1.0f, 1.0f };
     UvRect monitorBackdropUv{ 0.0f, 0.0f, 1.0f, 1.0f };
@@ -98,6 +108,7 @@ struct CpuBakedBackdrop {
     bool isSyntheticFallback = false;
     bool isSolidFallback = false;
     bool isPreCroppedStrip = false;
+    uint32_t fallbackReason = 0;
     DESKTOP_WALLPAPER_POSITION position = DWPOS_FILL;
     COLORREF backgroundColor = RGB(18, 22, 30);
     std::wstring wallpaperPath;
@@ -214,6 +225,23 @@ public:
         TaskbarEdge edge,
         uint32_t stripWidthPx,
         uint32_t stripHeightPx) noexcept;
+
+    // Returns full-monitor UV for synthetic/solid fallbacks (whose Mica is a full-monitor
+    // thumbnail) and the strip sub-rect for real pre-cropped strips (R10).
+    static UvRect ComputeBackdropMicaUv(
+        const BakedWallpaper& wp,
+        TaskbarEdge edge,
+        uint32_t stripWidthPx,
+        uint32_t stripHeightPx) noexcept;
+
+    // Decides whether ReloadBackdrop must start a new decode, including bounded recovery
+    // from synthetic/solid fallback when the wallpaper probe is unavailable (R15).
+    static bool ShouldReloadBackdrop(
+        bool paramsMatchLoaded,
+        bool loadedIsFallback,
+        bool haveSignature,
+        const WallpaperSignature& currentSignature,
+        const WallpaperSignature& loadedSignature) noexcept;
 
     // Computes aspect-preserving preview crop anchored to `edge` and centered along the long axis.
     static PreviewCropPlan ComputePreviewCropPlan(

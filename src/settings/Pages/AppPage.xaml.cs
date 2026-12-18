@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
@@ -17,11 +18,13 @@ public sealed partial class AppPage : Page, IDisposable
     private bool _suppressUiEvents = true;
     private bool _eventsAttached;
     private bool _disposed;
+    private int _autoStartGeneration;
 
     public AppPage()
     {
         InitializeComponent();
         LoadBrandLogo();
+        AutomationProperties.SetName(AutoStartSwitch, StringsService.Get("AppStartupTitle.Text"));
         Loaded += AppPage_Loaded;
         Unloaded += AppPage_Unloaded;
     }
@@ -61,15 +64,12 @@ public sealed partial class AppPage : Page, IDisposable
             _eventsAttached = true;
         }
 
-        _suppressUiEvents = true;
-        AutoStartSwitch.IsOn = StartupRegistrationService.IsAutoStartEnabled();
-        _suppressUiEvents = false;
-
         ApplyResponsiveDiagnosticsLayout(AppRootPanel.ActualWidth);
         RenderStatus();
         RenderAboutInfo();
 
         _ = RefreshAllAsync();
+        _ = RefreshAutoStartAsync();
 
         if (_pollTimer == null)
         {
@@ -141,16 +141,34 @@ public sealed partial class AppPage : Page, IDisposable
 
     private async Task RefreshAllAsync()
     {
-        bool autoStartEnabled = await StartupRegistrationService.IsAutoStartEnabledAsync();
         await AppStateService.Current.RefreshStatusAsync();
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_disposed || !IsLoaded) return;
+            RenderStatus();
+            RenderAboutInfo();
+        });
+    }
+
+    // U12: single async auto-start source with request generation so an older
+    // StartupTask/registry read cannot overwrite a newer toggle state.
+    private async Task RefreshAutoStartAsync()
+    {
+        int generation = Interlocked.Increment(ref _autoStartGeneration);
+        bool autoStartEnabled = await StartupRegistrationService.IsAutoStartEnabledAsync();
+        if (_disposed || generation != Volatile.Read(ref _autoStartGeneration))
+        {
+            return;
+        }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_disposed || !IsLoaded || generation != Volatile.Read(ref _autoStartGeneration))
+            {
+                return;
+            }
             _suppressUiEvents = true;
             AutoStartSwitch.IsOn = autoStartEnabled;
             _suppressUiEvents = false;
-            RenderStatus();
-            RenderAboutInfo();
         });
     }
 
@@ -281,14 +299,30 @@ public sealed partial class AppPage : Page, IDisposable
     private async void AutoStartSwitch_Toggled(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || !IsLoaded) return;
+        int generation = Interlocked.Increment(ref _autoStartGeneration);
         bool desired = AutoStartSwitch.IsOn;
         var (ok, msg) = await StartupRegistrationService.SetAutoStartEnabledAsync(desired);
+        if (_disposed || generation != Volatile.Read(ref _autoStartGeneration))
+        {
+            return;
+        }
         if (!ok)
         {
             bool actual = await StartupRegistrationService.IsAutoStartEnabledAsync();
-            _suppressUiEvents = true;
-            AutoStartSwitch.IsOn = actual;
-            _suppressUiEvents = false;
+            if (_disposed || generation != Volatile.Read(ref _autoStartGeneration))
+            {
+                return;
+            }
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_disposed || !IsLoaded || generation != Volatile.Read(ref _autoStartGeneration))
+                {
+                    return;
+                }
+                _suppressUiEvents = true;
+                AutoStartSwitch.IsOn = actual;
+                _suppressUiEvents = false;
+            });
         }
         ShowFeedback(ok ? InfoBarSeverity.Success : InfoBarSeverity.Error, StringsService.Get("System_AutostartTitle"), msg);
     }

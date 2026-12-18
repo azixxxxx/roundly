@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using Windows.ApplicationModel;
 
@@ -8,13 +9,15 @@ public static class StartupRegistrationService
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "Roundly";
     private const string StartupTaskId = "RoundlyDaemonStartup";
+    private static readonly Lazy<bool> s_isPackaged = new(DetectPackagedApp);
 
     public static bool IsAutoStartEnabled()
     {
         try
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            return key?.GetValue(ValueName) is string value && !string.IsNullOrWhiteSpace(value);
+            string? value = key?.GetValue(ValueName) as string;
+            return IsAutoStartCommandValid(value, ResolveDaemonExecutablePath());
         }
         catch
         {
@@ -26,6 +29,18 @@ public static class StartupRegistrationService
     {
         try
         {
+            return s_isPackaged.Value;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool DetectPackagedApp()
+    {
+        try
+        {
             _ = Package.Current.Id;
             return true;
         }
@@ -34,6 +49,31 @@ public static class StartupRegistrationService
             return false;
         }
     }
+
+    internal static bool IsAutoStartCommandValid(string? command, string? expectedDaemonPath)
+    {
+        if (string.IsNullOrWhiteSpace(command) || string.IsNullOrWhiteSpace(expectedDaemonPath))
+        {
+            return false;
+        }
+
+        string trimmed = command.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            trimmed = trimmed[1..^1];
+        }
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        string expected = expectedDaemonPath.Trim();
+        return string.Equals(trimmed, expected, StringComparison.OrdinalIgnoreCase) &&
+               File.Exists(expected);
+    }
+
+    internal static string GetBuildPresetForArchitecture(Architecture architecture)
+        => architecture == Architecture.Arm64 ? "arm64-release" : "x64-release";
 
     public static async Task<bool> IsAutoStartEnabledAsync()
     {
@@ -148,9 +188,10 @@ public static class StartupRegistrationService
         }
 
         DirectoryInfo? dir = new DirectoryInfo(baseDir);
+        string buildPreset = GetBuildPresetForArchitecture(RuntimeInformation.ProcessArchitecture);
         for (int depth = 0; depth < 6 && dir != null; depth++)
         {
-            string buildBin = Path.Combine(dir.FullName, "build", "x64-release", "bin", "roundlyd.exe");
+            string buildBin = Path.Combine(dir.FullName, "build", buildPreset, "bin", "roundlyd.exe");
             if (File.Exists(buildBin))
             {
                 return buildBin;

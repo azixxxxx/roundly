@@ -9,7 +9,9 @@ using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
+using Roundly.Settings.Pages;
 using Roundly.Settings.Services;
+using Windows.Graphics;
 
 namespace Roundly.Settings.Tests;
 
@@ -1909,6 +1911,348 @@ internal static partial class Program
         Check(!IpcProtocolValidator.TryParseOptionalPresetConfig(shortCfg, out _), "Wrong ApplyPreset payload length must fail");
     }
 
+    private static (double R, double G, double B, double A) ParseColorArgb(string? hex)
+    {
+        if (string.IsNullOrWhiteSpace(hex))
+        {
+            return (0, 0, 0, 0);
+        }
+        string clean = hex.Trim().TrimStart('#');
+        if (clean.Length == 6)
+        {
+            clean = "FF" + clean;
+        }
+        if (clean.Length != 8)
+        {
+            return (0, 0, 0, 0);
+        }
+        uint value = uint.Parse(clean, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+        double a = ((value >> 24) & 0xFF) / 255.0;
+        double r = ((value >> 16) & 0xFF) / 255.0;
+        double g = ((value >> 8) & 0xFF) / 255.0;
+        double b = (value & 0xFF) / 255.0;
+        return (r, g, b, a);
+    }
+
+    private static (double R, double G, double B) CompositeOver(
+        (double R, double G, double B, double A) fg,
+        (double R, double G, double B) bg)
+        => (fg.R * fg.A + bg.R * (1.0 - fg.A),
+            fg.G * fg.A + bg.G * (1.0 - fg.A),
+            fg.B * fg.A + bg.B * (1.0 - fg.A));
+
+    private static double RelativeLuminance((double R, double G, double B) c)
+    {
+        static double Lin(double v) => v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
+        return 0.2126 * Lin(c.R) + 0.7152 * Lin(c.G) + 0.0722 * Lin(c.B);
+    }
+
+    private static double ContrastRatio((double R, double G, double B) a, (double R, double G, double B) b)
+    {
+        double la = RelativeLuminance(a);
+        double lb = RelativeLuminance(b);
+        return (Math.Max(la, lb) + 0.05) / (Math.Min(la, lb) + 0.05);
+    }
+
+    private static Dictionary<string, string> ReadThemeBrushColors(string appXamlPath, string themeKey)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        XDocument doc = XDocument.Load(appXamlPath);
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        XElement? theme = doc.Descendants()
+            .Where(e => e.Name.LocalName == "ResourceDictionary" && (string?)e.Attribute(x + "Key") == themeKey)
+            .FirstOrDefault();
+        if (theme == null)
+        {
+            return map;
+        }
+        foreach (XElement brush in theme.Elements().Where(e => e.Name.LocalName == "SolidColorBrush"))
+        {
+            string? key = (string?)brush.Attribute(x + "Key");
+            string? color = (string?)brush.Attribute("Color");
+            if (!string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(color))
+            {
+                map[key] = color!;
+            }
+        }
+        return map;
+    }
+
+    private static void TestFix10SettingsResponsivenessAndAccessibility(string repoRoot)
+    {
+        Console.WriteLine("[TEST] FIX-10 U01/U02/U03/U05/U06/U08/U12/U13/U14/U15/U16/U17...");
+
+        string settingsDir = Path.Combine(repoRoot, "src", "settings");
+        string appXamlPath = Path.Combine(settingsDir, "App.xaml");
+        string appXaml = File.ReadAllText(appXamlPath, Encoding.UTF8);
+        string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
+        string appearanceXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml"), Encoding.UTF8);
+        string appPageCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppPage.xaml.cs"), Encoding.UTF8);
+        string mainCs = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml.cs"), Encoding.UTF8);
+        string behaviorCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "BehaviorPage.xaml.cs"), Encoding.UTF8);
+
+        // U01: local calculation receives disabled/HC/saver flags and shows paused mode.
+        {
+            RoundlyConfigSnapshot cfg = PresetCatalog.MakeDefaultConfig();
+            cfg.Enabled = 0u;
+            var disabled = AppearanceResolver.BuildLocalAppearancePayload(
+                in cfg, null, false, true, (uint)RenderTier.T2_BakedExact, false, false, true);
+            Check((disabled.Flags & AppearanceFlags.Disabled) != 0u, "U01 disabled local payload must set Disabled flag");
+            Check(disabled.TintOpacity == 0f && disabled.StrokeOpacity == 0f, "U01 disabled local payload must clear tint/stroke");
+
+            cfg.Enabled = 1u;
+            var hc = AppearanceResolver.BuildLocalAppearancePayload(
+                in cfg, null, false, true, (uint)RenderTier.T2_BakedExact, true, false, false);
+            Check((hc.Flags & AppearanceFlags.HighContrast) != 0u && hc.TintOpacity == 1f,
+                "U01 high-contrast local payload must set HC flag and opaque tint");
+
+            var saver = AppearanceResolver.BuildLocalAppearancePayload(
+                in cfg, null, false, true, (uint)RenderTier.T2_BakedExact, false, true, false);
+            Check((saver.Flags & AppearanceFlags.Saver) != 0u, "U01 battery-saver local payload must set Saver flag");
+            Check(appearanceCs.Contains("BuildLocalAppearancePayload(", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("highContrast,", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("batterySaver,", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("effectsDisabled);", StringComparison.Ordinal),
+                "U01 ResolveEffectiveAppearanceForUi must pass flags into local calculation");
+            Check(appearanceCs.Contains("Shell_StatusPaused", StringComparison.Ordinal),
+                "U01 paused preview mode must be labelled");
+        }
+
+        // U02/U03: HighContrast theme dictionary, focus brushes, and badge contrast in both themes.
+        {
+            Check(appXaml.Contains("x:Key=\"HighContrast\"", StringComparison.Ordinal),
+                "U02 App.xaml missing HighContrast ThemeDictionary");
+            Check(appXaml.Contains("SystemColorWindowTextColor", StringComparison.Ordinal) &&
+                  appXaml.Contains("SystemColorHighlightColor", StringComparison.Ordinal),
+                "U02 HighContrast dictionary must use system contrast colors");
+            Check(appXaml.Contains("SystemControlFocusVisualPrimaryBrush", StringComparison.Ordinal) &&
+                  appXaml.Contains("SystemControlFocusVisualSecondaryBrush", StringComparison.Ordinal),
+                "U02 HighContrast dictionary missing focus system brushes");
+            Check(behaviorCs.Contains("BehaviorNowBadgeStyle", StringComparison.Ordinal) &&
+                  !behaviorCs.Contains("s_nowPillBrush", StringComparison.Ordinal),
+                "U03 Now badge must use theme-aware style instead of hardcoded light accent");
+
+            foreach (var (themeKey, baseRgb) in new[]
+            {
+                ("Dark", (0x10 / 255.0, 0x14 / 255.0, 0x1C / 255.0)),
+                ("Light", (0xF4 / 255.0, 0xF6 / 255.0, 0xFA / 255.0))
+            })
+            {
+                var brushes = ReadThemeBrushColors(appXamlPath, themeKey);
+                Check(brushes.ContainsKey("BehaviorNowPillBackgroundBrush") &&
+                      brushes.ContainsKey("BehaviorNowPillBorderBrush") &&
+                      brushes.ContainsKey("BehaviorNowTextBrush"),
+                    $"U03 {themeKey} missing BehaviorNow theme brushes");
+                if (!brushes.TryGetValue("BehaviorNowPillBackgroundBrush", out string? pillBgHex) ||
+                    !brushes.TryGetValue("BehaviorNowPillBorderBrush", out string? borderHex) ||
+                    !brushes.TryGetValue("BehaviorNowTextBrush", out string? textHex) ||
+                    !brushes.TryGetValue("CardBackgroundFillColorDefaultBrush", out string? cardHex))
+                {
+                    continue;
+                }
+                var cardColor = ParseColorArgb(cardHex);
+                var card = CompositeOver(cardColor, baseRgb);
+                var pillBg = CompositeOver(ParseColorArgb(pillBgHex), card);
+                var pillBorder = CompositeOver(ParseColorArgb(borderHex), pillBg);
+                var text = ParseColorArgb(textHex);
+                var textColor = (text.R, text.G, text.B);
+                double textContrast = ContrastRatio(textColor, pillBg);
+                double borderContrast = ContrastRatio(pillBorder, pillBg);
+                Check(textContrast >= 4.5, $"U03 {themeKey} Now text contrast {textContrast:F2} < 4.5");
+                Check(borderContrast >= 3.0, $"U03 {themeKey} Now border contrast {borderContrast:F2} < 3.0");
+            }
+        }
+
+        // U05: slider bursts coalesce storage writes off the calling thread and flush persists latest revision.
+        TestFix10CoalescedSaveAsync().GetAwaiter().GetResult();
+
+        // U06: one decode per key with cancellation.
+        {
+            var gate = new SingleFlightKeyGate<string>();
+            Check(gate.TryBegin("key-a"), "U06 first request for key must start decode");
+            Check(!gate.TryBegin("key-a"), "U06 duplicate request for same key must coalesce");
+            Check(gate.TryBegin("key-b"), "U06 new key must start new decode");
+            gate.Complete("key-a");
+            Check(!gate.TryBegin("key-b"), "U06 stale completion must not clear active key");
+            gate.Complete("key-b");
+            Check(gate.TryBegin("key-b"), "U06 completed key may decode again");
+            gate.Clear();
+            Check(appearanceCs.Contains("_thumbnailGate.TryBegin", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("CancellationTokenSource", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("_thumbnailDecodeCts?.Cancel()", StringComparison.Ordinal),
+                "U06 thumbnails must use single-flight gate and cancellation");
+        }
+
+        // U08: bounded retry and combined initial monitor+edge.
+        {
+            Check(appearanceCs.Contains("_previewInitAttempts < 3", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("PreviewInitRetryTimer_Tick", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("SetBackdropParams", StringComparison.Ordinal),
+                "U08 preview init must retry boundedly and combine monitor+edge");
+        }
+
+        // U12: async single source, path/arch validation and request generation.
+        {
+            string temp = Path.GetTempFileName();
+            try
+            {
+                Check(StartupRegistrationService.IsAutoStartCommandValid($"\"{temp}\"", temp),
+                    "U12 quoted matching command must be valid");
+                Check(StartupRegistrationService.IsAutoStartCommandValid(temp, temp),
+                    "U12 unquoted matching command must be valid");
+                Check(!StartupRegistrationService.IsAutoStartCommandValid($"\"{temp}\" --extra", temp),
+                    "U12 command with extra args must not match expected path");
+                Check(!StartupRegistrationService.IsAutoStartCommandValid("\"C:\\missing\\roundlyd.exe\"", temp),
+                    "U12 command pointing elsewhere must not match");
+                Check(!StartupRegistrationService.IsAutoStartCommandValid("", temp),
+                    "U12 empty command must not match");
+            }
+            finally
+            {
+                File.Delete(temp);
+            }
+            Check(StartupRegistrationService.GetBuildPresetForArchitecture(Architecture.X64) == "x64-release",
+                "U12 x64 dev preset mismatch");
+            Check(StartupRegistrationService.GetBuildPresetForArchitecture(Architecture.Arm64) == "arm64-release",
+                "U12 arm64 dev preset mismatch");
+            Check(!appPageCs.Contains("IsAutoStartEnabled()", StringComparison.Ordinal) &&
+                  appPageCs.Contains("RefreshAutoStartAsync", StringComparison.Ordinal) &&
+                  appPageCs.Contains("_autoStartGeneration", StringComparison.Ordinal),
+                "U12 AppPage must use async startup source with generation");
+        }
+
+        // U13: system theme updates while window is open and unsubscribes on close.
+        {
+            Check(mainCs.Contains("ColorValuesChanged +=", StringComparison.Ordinal) &&
+                  mainCs.Contains("ColorValuesChanged -=", StringComparison.Ordinal) &&
+                  mainCs.Contains("ApplySystemTheme", StringComparison.Ordinal),
+                "U13 MainWindow must subscribe/unsubscribe system theme changes");
+        }
+
+        // U14: accessible names and LabeledBy for icon-only buttons and sliders.
+        {
+            Check(appearanceCs.Contains("InitializeAccessibility", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("AutomationProperties.SetName", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("AutomationProperties.SetLabeledBy", StringComparison.Ordinal),
+                "U14 AppearancePage missing accessibility names/labels");
+            foreach (string name in new[]
+            {
+                "EdgeLeftBtn", "EdgeTopBtn", "EdgeRightBtn", "EdgeBottomBtn", "PreviewInfoBtn", "ResetMaterialDefaultsBtn",
+                "CustomThicknessSlider", "QuickRoundnessSlider", "LiquidFrostSlider", "MaterialDensitySlider", "FresnelSlider"
+            })
+            {
+                Check(appearanceCs.Contains(name, StringComparison.Ordinal), $"U14 accessibility missing control {name}");
+            }
+            Check(appearanceXaml.Contains("x:Name=\"LiquidFrostLabel\"", StringComparison.Ordinal) &&
+                  appearanceXaml.Contains("x:Name=\"Swatch0Btn\"", StringComparison.Ordinal),
+                "U14 XAML labels/swatches need names for LabeledBy");
+        }
+
+        // U15: pointer frame coalescing and motion restrictions.
+        {
+            Check(!AppearancePage.IsPreviewMotionAllowed(false, true, 0u, false, true),
+                "U15 animations disabled must block preview pointer frames");
+            Check(!AppearancePage.IsPreviewMotionAllowed(true, true, (uint)DynamicStateId.BatterySaver, false, true),
+                "U15 battery saver must block preview pointer frames");
+            Check(!AppearancePage.IsPreviewMotionAllowed(true, true, 0u, true, true),
+                "U15 safe mode must block preview pointer frames");
+            Check(!AppearancePage.IsPreviewMotionAllowed(true, true, 0u, false, false),
+                "U15 disabled effects must block preview pointer frames");
+            Check(AppearancePage.IsPreviewMotionAllowed(true, true, 0u, false, true),
+                "U15 normal state must allow preview pointer frames");
+            Check(appearanceCs.Contains("_pointerFrameQueued", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("QueuePointerPreviewFrame", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("DispatcherQueuePriority.Low", StringComparison.Ordinal),
+                "U15 pointer moves must coalesce to one frame");
+        }
+
+        // U16: text scale change invalidates card column layout.
+        {
+            Check(appearanceCs.Contains("TextScaleFactorChanged +=", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("TextScaleFactorChanged -=", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("_cardColumnsApplied = 0", StringComparison.Ordinal),
+                "U16 text scale change must invalidate layout");
+            string[] labels = ["Liquid Glass", "Mica", "Mica Alt", "Acrylic", "Blur"];
+            int cols100 = MaterialCardLayoutHelper.ChooseColumnCount(420.0, labels, null, 11.0, 1.0);
+            int cols200 = MaterialCardLayoutHelper.ChooseColumnCount(420.0, labels, null, 11.0, 2.0);
+            Check(cols200 <= cols100 && cols200 >= 2, $"U16 text scale column layout mismatch {cols100}->{cols200}");
+        }
+
+        // U17: DIP-consistent startup bounds clamped to small/high-DPI work areas.
+        {
+            RectInt32 small = MainWindow.ComputeInitialWindowRect(new RectInt32(0, 0, 1280, 720), 2.0);
+            Check(small.Width <= 1280 && small.Height <= 720 && small.X >= 0 && small.Y >= 0 &&
+                  small.X + small.Width <= 1280 && small.Y + small.Height <= 720,
+                $"U17 small 200% work area overflow: {small.X},{small.Y},{small.Width},{small.Height}");
+            RectInt32 normal = MainWindow.ComputeInitialWindowRect(new RectInt32(0, 0, 1920, 1080), 1.0);
+            Check(normal.Width == 1160 && normal.Height == 780 && normal.X == 380 && normal.Y == 150,
+                $"U17 normal 100% rect mismatch: {normal.X},{normal.Y},{normal.Width},{normal.Height}");
+        }
+    }
+
+    private static async Task TestFix10CoalescedSaveAsync()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"roundly_fix10_save_{Environment.ProcessId}");
+        if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            int saveCount = 0;
+            int mainThread = Environment.CurrentManagedThreadId;
+            var saveThreads = new List<int>();
+            var saveLock = new object();
+            RoundlyConfigSnapshot lastSaved = default;
+            RoundlyConfigSnapshot daemonCfg = PresetCatalog.MakeDefaultConfig();
+            daemonCfg.Revision = 1;
+            var storage = new AppStateStorage
+            {
+                Load = () =>
+                {
+                    RoundlyConfigSnapshot initial = PresetCatalog.MakeDefaultConfig();
+                    initial.Revision = 1;
+                    return initial;
+                },
+                Save = (cfg, syncMain) =>
+                {
+                    lock (saveLock)
+                    {
+                        Interlocked.Increment(ref saveCount);
+                        saveThreads.Add(Environment.CurrentManagedThreadId);
+                        lastSaved = cfg;
+                    }
+                }
+            };
+            var transport = MakeFix1Transport(
+                () => daemonCfg,
+                (_, _) => Task.FromResult(new IpcResult(true, false, "ok")));
+            using var svc = new AppStateService(transport, storage);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 25; i++)
+            {
+                int value = i;
+                svc.UpdateConfig(c => { c.BaseMaterial.Blur = 1.0f + value * 0.1f; return c; }, debouncePush: true);
+            }
+            long enqueueMs = sw.ElapsedMilliseconds;
+            Check(enqueueMs < 1500, $"U05 UpdateConfig burst blocked calling thread ({enqueueMs} ms)");
+            Check(WaitFor(() => Volatile.Read(ref saveCount) >= 1, 2500), "U05 background save did not run");
+            int burstSaves = Volatile.Read(ref saveCount);
+            Check(burstSaves >= 1 && burstSaves < 25,
+                $"U05 slider burst must coalesce writes (saves={burstSaves})");
+            lock (saveLock)
+            {
+                Check(saveThreads.Count > 0 && saveThreads.All(id => id != mainThread),
+                    "U05 coalesced storage writes must run off the calling UI thread");
+            }
+            await svc.FlushPendingSaveAsync();
+            Check(lastSaved.Revision == svc.GetConfig().Revision,
+                $"U05 flush must persist latest revision (saved={lastSaved.Revision}, current={svc.GetConfig().Revision})");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -1930,6 +2274,7 @@ internal static partial class Program
         TestFix1PartialStatesAndValidation();
         TestFix1AppStatePersistence();
         TestFix2IpcValidation();
+        TestFix10SettingsResponsivenessAndAccessibility(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

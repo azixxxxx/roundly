@@ -12,6 +12,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 namespace {
 
@@ -55,6 +56,25 @@ bool detect_os_system_light() noexcept {
     return (st == ERROR_SUCCESS) && (value != 0);
 }
 
+// Self-contained background decode job. Owned by PreviewInstance while active and by
+// the worker thread while running, so Destroy/new requests never join or wait (R29).
+struct BackdropJob {
+    std::mutex mutex;
+    std::atomic<bool> cancelFlag{ false };
+    std::atomic<bool> completed{ false };
+    uint64_t epoch = 0;
+    uint32_t requestedMonitorKey = 0;
+    roundly::TaskbarEdge edge = roundly::TaskbarEdge::Bottom;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    HRESULT hr = E_PENDING;
+    uint32_t actualMonitorKey = 0;
+    bool isSyntheticFallback = false;
+    bool isSolidFallback = false;
+    uint32_t fallbackReason = 0;
+    roundly::render::CpuBakedBackdrop cpu{};
+};
+
 struct PreviewInstance {
     std::mutex mutex;
     roundly::render::GlassRenderer renderer;
@@ -72,32 +92,21 @@ struct PreviewInstance {
     bool hasLoadedBackdrop = false;
     roundly::render::WallpaperSignature loadedSignature{};
     uint32_t loadedMonitorKey = 0;
+    uint32_t loadedRequestedMonitorKey = 0;
     roundly::TaskbarEdge loadedEdge = roundly::TaskbarEdge::Bottom;
     uint32_t loadedWidthPx = 0;
     uint32_t loadedHeightPx = 0;
+    bool loadedIsFallback = false;
+    uint32_t loadedFallbackReason = 0;
     uint64_t uploadedEpoch = 0;
     uint64_t reportedEpoch = 0;
 
-    // Async threadpool decode state (never locks inst->mutex from background thread)
-    std::mutex backdropMutex;
-    std::atomic<bool> cancelFlag{ false };
-    std::atomic<uint64_t> activeEpoch{ 0 };
-    uint64_t pendingMonitorKey = 0;
-    roundly::TaskbarEdge pendingEdge = roundly::TaskbarEdge::Bottom;
-    uint32_t pendingW = 0;
-    uint32_t pendingH = 0;
-    uint64_t pendingEpoch = 0;
-    PTP_WORK pendingWork = nullptr;
-    bool workInFlight = false;
-
-    bool hasCompletedCpu = false;
-    uint64_t completedEpoch = 0;
-    uint32_t completedMonitorKey = 0;
-    roundly::TaskbarEdge completedEdge = roundly::TaskbarEdge::Bottom;
-    uint32_t completedW = 0;
-    uint32_t completedH = 0;
-    HRESULT completedHr = S_FALSE;
-    roundly::render::CpuBakedBackdrop completedCpu{};
+    // Non-blocking async decode state. Worker never touches PreviewInstance.
+    std::shared_ptr<BackdropJob> activeJob;
+    uint64_t nextJobEpoch = 0;
+    uint32_t reloadAttempts = 0;
+    uint32_t decodeCount = 0;
+    uint32_t lastFallbackReason = 0;
 
     void DetachPanel() {
         if (boundWinUI3Panel) {
@@ -111,108 +120,79 @@ struct PreviewInstance {
     }
 };
 
-VOID CALLBACK backdrop_work_callback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK) {
-    auto* inst = static_cast<PreviewInstance*>(context);
-    if (!inst) return;
-
-    uint64_t epoch = 0;
-    uint32_t monKey = 0;
-    roundly::TaskbarEdge edge = roundly::TaskbarEdge::Bottom;
-    uint32_t w = 0;
-    uint32_t h = 0;
-    {
-        std::lock_guard<std::mutex> lock(inst->backdropMutex);
-        epoch = inst->pendingEpoch;
-        monKey = static_cast<uint32_t>(inst->pendingMonitorKey);
-        edge = inst->pendingEdge;
-        w = inst->pendingW;
-        h = inst->pendingH;
-    }
-
-    if (inst->cancelFlag.load(std::memory_order_acquire) ||
-        epoch != inst->activeEpoch.load(std::memory_order_acquire)) {
-        return;
-    }
+void run_backdrop_job(std::shared_ptr<BackdropJob> job) {
+    if (!job) return;
 
     roundly::render::CpuBakedBackdrop cpu{};
-    const HRESULT hr = roundly::render::WallpaperBaker::DecodePreviewMonitorBackdropCpu(
-        monKey,
-        edge,
-        w,
-        h,
-        cpu,
-        &inst->cancelFlag);
-
-    if (inst->cancelFlag.load(std::memory_order_acquire) ||
-        epoch != inst->activeEpoch.load(std::memory_order_acquire)) {
-        return;
+    HRESULT hr = E_ABORT;
+    if (!job->cancelFlag.load(std::memory_order_acquire)) {
+        hr = roundly::render::WallpaperBaker::DecodePreviewMonitorBackdropCpu(
+            job->requestedMonitorKey,
+            job->edge,
+            job->w,
+            job->h,
+            cpu,
+            &job->cancelFlag);
     }
 
-    std::lock_guard<std::mutex> lock(inst->backdropMutex);
-    if (!inst->cancelFlag.load(std::memory_order_acquire) &&
-        epoch == inst->activeEpoch.load(std::memory_order_acquire)) {
-        inst->hasCompletedCpu = true;
-        inst->completedEpoch = epoch;
-        inst->completedMonitorKey = monKey;
-        inst->completedEdge = edge;
-        inst->completedW = w;
-        inst->completedH = h;
-        inst->completedHr = hr;
-        inst->completedCpu = std::move(cpu);
-        inst->workInFlight = false;
+    {
+        std::lock_guard<std::mutex> lock(job->mutex);
+        if (!job->cancelFlag.load(std::memory_order_acquire)) {
+            job->hr = hr;
+            job->actualMonitorKey = cpu.valid ? cpu.monitorKey : 0u;
+            job->isSyntheticFallback = cpu.isSyntheticFallback;
+            job->isSolidFallback = cpu.isSolidFallback;
+            job->fallbackReason = cpu.fallbackReason;
+            job->cpu = std::move(cpu);
+        } else {
+            job->hr = E_ABORT;
+        }
     }
+    job->completed.store(true, std::memory_order_release);
 }
 
-void cancel_and_join_work(PreviewInstance* inst) {
-    if (!inst) return;
-    inst->cancelFlag.store(true, std::memory_order_release);
-    inst->activeEpoch.fetch_add(1u, std::memory_order_acq_rel);
-
-    PTP_WORK work = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(inst->backdropMutex);
-        work = inst->pendingWork;
-        inst->pendingWork = nullptr;
-        inst->workInFlight = false;
-        inst->hasCompletedCpu = false;
-        inst->completedCpu = {};
-    }
-    if (work) {
-        WaitForThreadpoolWorkCallbacks(work, TRUE);
-        CloseThreadpoolWork(work);
-    }
+void cancel_active_job(PreviewInstance* inst) noexcept {
+    if (!inst || !inst->activeJob) return;
+    inst->activeJob->cancelFlag.store(true, std::memory_order_release);
+    inst->activeJob.reset();
 }
 
 void start_async_backdrop_reload(PreviewInstance* inst) {
     if (!inst) return;
-    cancel_and_join_work(inst);
 
-    inst->cancelFlag.store(false, std::memory_order_release);
-    const uint64_t nextEpoch = inst->activeEpoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    {
-        std::lock_guard<std::mutex> lock(inst->backdropMutex);
-        inst->pendingEpoch = nextEpoch;
-        inst->pendingMonitorKey = inst->monitorKey;
-        inst->pendingEdge = inst->edge;
-        inst->pendingW = inst->widthPx;
-        inst->pendingH = inst->heightPx;
-        inst->hasCompletedCpu = false;
-        inst->completedCpu = {};
-        inst->workInFlight = true;
+    if (inst->activeJob) {
+        const auto& current = inst->activeJob;
+        const bool sameParams =
+            !current->cancelFlag.load(std::memory_order_acquire) &&
+            current->requestedMonitorKey == inst->monitorKey &&
+            current->edge == inst->edge &&
+            current->w == inst->widthPx &&
+            current->h == inst->heightPx;
+        if (sameParams) {
+            // One decode per key/geometry; coalesce duplicate requests (R29).
+            return;
+        }
+        current->cancelFlag.store(true, std::memory_order_release);
+        inst->activeJob.reset();
     }
 
-    PTP_WORK work = CreateThreadpoolWork(backdrop_work_callback, inst, nullptr);
-    if (!work) {
-        std::lock_guard<std::mutex> lock(inst->backdropMutex);
-        inst->workInFlight = false;
-        return;
-    }
+    auto job = std::make_shared<BackdropJob>();
+    job->epoch = ++inst->nextJobEpoch;
+    job->requestedMonitorKey = inst->monitorKey;
+    job->edge = inst->edge;
+    job->w = inst->widthPx;
+    job->h = inst->heightPx;
+    inst->activeJob = job;
+    ++inst->reloadAttempts;
+    ++inst->decodeCount;
 
-    {
-        std::lock_guard<std::mutex> lock(inst->backdropMutex);
-        inst->pendingWork = work;
+    try {
+        std::thread(run_backdrop_job, job).detach();
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(job->mutex);
+        job->hr = E_FAIL;
+        job->completed.store(true, std::memory_order_release);
     }
-    SubmitThreadpoolWork(work);
 }
 
 void invalidate_loaded_backdrop(PreviewInstance* inst) noexcept {
@@ -221,51 +201,61 @@ void invalidate_loaded_backdrop(PreviewInstance* inst) noexcept {
     inst->hasLoadedBackdrop = false;
     inst->loadedSignature = {};
     inst->loadedMonitorKey = 0u;
+    inst->loadedRequestedMonitorKey = 0u;
     inst->loadedEdge = roundly::TaskbarEdge::Bottom;
     inst->loadedWidthPx = 0u;
     inst->loadedHeightPx = 0u;
+    inst->loadedIsFallback = false;
+    inst->loadedFallbackReason = 0u;
 }
 
 // Uploads a finished background CPU decode if ready. Returns S_OK if a newly decoded backdrop uploaded,
 // S_FALSE if pending or unchanged/failed without update. Caller must hold inst->mutex.
 HRESULT try_consume_completed_backdrop(PreviewInstance* inst) {
     if (!inst) return E_INVALIDARG;
+    if (!inst->activeJob) return S_FALSE;
+    if (!inst->activeJob->completed.load(std::memory_order_acquire)) return S_FALSE;
 
+    std::shared_ptr<BackdropJob> job = inst->activeJob;
     roundly::render::CpuBakedBackdrop cpu{};
     HRESULT decodeHr = S_FALSE;
     uint64_t compEpoch = 0;
-    uint32_t compMonKey = 0;
+    uint32_t actualKey = 0;
+    uint32_t reqKey = 0;
     roundly::TaskbarEdge compEdge = roundly::TaskbarEdge::Bottom;
     uint32_t compW = 0;
     uint32_t compH = 0;
-    bool ready = false;
+    bool isSyn = false;
+    bool isSolid = false;
+    uint32_t fbReason = 0;
+    bool cancelled = false;
     {
-        std::lock_guard<std::mutex> lock(inst->backdropMutex);
-        const uint64_t curEpoch = inst->activeEpoch.load(std::memory_order_acquire);
-        if (inst->hasCompletedCpu && inst->completedEpoch == curEpoch) {
-            ready = true;
-            decodeHr = inst->completedHr;
-            compEpoch = inst->completedEpoch;
-            compMonKey = inst->completedMonitorKey;
-            compEdge = inst->completedEdge;
-            compW = inst->completedW;
-            compH = inst->completedH;
-            cpu = std::move(inst->completedCpu);
-            inst->hasCompletedCpu = false;
-            inst->completedCpu = {};
+        std::lock_guard<std::mutex> lock(job->mutex);
+        cancelled = job->cancelFlag.load(std::memory_order_acquire);
+        if (!cancelled) {
+            decodeHr = job->hr;
+            compEpoch = job->epoch;
+            actualKey = job->actualMonitorKey;
+            reqKey = job->requestedMonitorKey;
+            compEdge = job->edge;
+            compW = job->w;
+            compH = job->h;
+            isSyn = job->isSyntheticFallback;
+            isSolid = job->isSolidFallback;
+            fbReason = job->fallbackReason;
+            cpu = std::move(job->cpu);
         }
     }
-    if (!ready) {
+    if (inst->activeJob == job) {
+        inst->activeJob.reset();
+    }
+    if (cancelled) {
         return S_FALSE;
     }
-
-    if (inst->pendingWork) {
-        WaitForThreadpoolWorkCallbacks(inst->pendingWork, FALSE);
-        CloseThreadpoolWork(inst->pendingWork);
-        inst->pendingWork = nullptr;
-    }
-
     if (FAILED(decodeHr) || !cpu.valid || !inst->renderer.Device()) {
+        if (FAILED(decodeHr)) {
+            inst->lastFallbackReason = static_cast<uint32_t>(roundly::render::BackdropFallbackReason::DecodeFailed);
+        }
         return S_FALSE;
     }
 
@@ -276,13 +266,21 @@ HRESULT try_consume_completed_backdrop(PreviewInstance* inst) {
         return upHr;
     }
 
+    const uint32_t resolvedKey = actualKey != 0u ? actualKey : cpu.monitorKey;
     inst->loadedSignature = wp.signature;
-    inst->loadedMonitorKey = compMonKey;
+    inst->loadedMonitorKey = resolvedKey;
+    inst->loadedRequestedMonitorKey = reqKey;
     inst->loadedEdge = compEdge;
     inst->loadedWidthPx = compW;
     inst->loadedHeightPx = compH;
+    inst->loadedIsFallback = isSyn || isSolid || fbReason != 0u;
+    inst->loadedFallbackReason = fbReason;
+    if (fbReason != 0u) {
+        inst->lastFallbackReason = fbReason;
+    }
+    const bool keyMatches = (inst->monitorKey == 0u) || (resolvedKey == inst->monitorKey);
     const bool matchesActive =
-        (compMonKey == inst->monitorKey) &&
+        keyMatches &&
         (compEdge == inst->edge) &&
         (compW == inst->widthPx) &&
         (compH == inst->heightPx);
@@ -295,25 +293,41 @@ HRESULT try_consume_completed_backdrop(PreviewInstance* inst) {
     return matchesActive ? S_OK : S_FALSE;
 }
 
-bool query_current_signature_for_key(uint32_t monitorKey, uint32_t w, uint32_t h, roundly::render::WallpaperSignature& outSig) {
+bool query_current_signature_for_key(
+    uint32_t monitorKey,
+    uint32_t w,
+    uint32_t h,
+    roundly::render::WallpaperSignature& outSig,
+    uint32_t& outActualKey,
+    bool& outMatched) {
+    outActualKey = 0u;
+    outMatched = false;
     RECT targetRect{ 0, 0, static_cast<LONG>(std::max(1u, w)), static_cast<LONG>(std::max(1u, h)) };
     const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
     if (!monitors.empty()) {
-        bool matched = false;
         if (monitorKey != 0u) {
             for (const auto& m : monitors) {
                 if (m.monitorKey == monitorKey) {
                     targetRect = m.rcMonitor;
-                    matched = true;
+                    outActualKey = m.monitorKey;
+                    outMatched = true;
                     break;
                 }
             }
         }
-        if (!matched) {
+        if (!outMatched) {
             targetRect = monitors.front().rcMonitor;
+            outActualKey = monitors.front().monitorKey;
+            if (monitorKey == 0u) {
+                outMatched = true;
+            }
         }
     }
-    return roundly::render::WallpaperBaker::QueryCurrentWallpaperSignatureForRect(targetRect, outSig);
+    const bool ok = roundly::render::WallpaperBaker::QueryCurrentWallpaperSignatureForRect(targetRect, outSig);
+    if (!ok) {
+        outMatched = false;
+    }
+    return ok;
 }
 
 PreviewInstance* to_instance(RoundlyPreviewHandle h) {
@@ -489,7 +503,8 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetMonitor(RoundlyPreviewHan
         (monitorKey == inst->monitorKey) &&
         inst->hasLoadedBackdrop &&
         !inst->backdropDirty &&
-        (inst->loadedMonitorKey == monitorKey) &&
+        inst->loadedRequestedMonitorKey == monitorKey &&
+        (monitorKey == 0u || inst->loadedMonitorKey == monitorKey) &&
         (inst->loadedEdge == inst->edge) &&
         (inst->loadedWidthPx == inst->widthPx) &&
         (inst->loadedHeightPx == inst->heightPx);
@@ -497,6 +512,38 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetMonitor(RoundlyPreviewHan
         return S_FALSE;
     }
     inst->monitorKey = monitorKey;
+    invalidate_loaded_backdrop(inst);
+    start_async_backdrop_reload(inst);
+    return S_OK;
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_SetBackdropParams(
+    RoundlyPreviewHandle h,
+    uint32_t monitorKey,
+    uint32_t edge) {
+    auto* inst = to_instance(h);
+    if (!inst || edge > static_cast<uint32_t>(roundly::TaskbarEdge::Bottom)) {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    const auto nextEdge = static_cast<roundly::TaskbarEdge>(edge);
+    const bool changed = (monitorKey != inst->monitorKey) || (nextEdge != inst->edge);
+    const bool matchesLoaded =
+        !changed &&
+        inst->hasLoadedBackdrop &&
+        !inst->backdropDirty &&
+        inst->loadedRequestedMonitorKey == monitorKey &&
+        (monitorKey == 0u || inst->loadedMonitorKey == monitorKey) &&
+        (inst->loadedEdge == nextEdge) &&
+        (inst->loadedWidthPx == inst->widthPx) &&
+        (inst->loadedHeightPx == inst->heightPx);
+    if (matchesLoaded) {
+        return S_FALSE;
+    }
+    inst->monitorKey = monitorKey;
+    inst->edge = nextEdge;
+    inst->renderer.SetPreviewEdge(nextEdge);
     invalidate_loaded_backdrop(inst);
     start_async_backdrop_reload(inst);
     return S_OK;
@@ -540,20 +587,16 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_ReloadBackdrop(RoundlyPrevie
         return hrReady;
     }
 
-    bool inFlight = false;
-    {
-        std::lock_guard<std::mutex> lockBg(inst->backdropMutex);
-        inFlight = inst->workInFlight;
-    }
-    if (inFlight) {
+    if (inst->activeJob && !inst->activeJob->completed.load(std::memory_order_acquire)) {
         return S_FALSE;
     }
 
-    const uint64_t curEpoch = inst->activeEpoch.load(std::memory_order_acquire);
+    const uint64_t curEpoch = inst->activeJob ? inst->activeJob->epoch : inst->nextJobEpoch;
     const bool paramsMatchLoaded =
         inst->hasLoadedBackdrop &&
         !inst->backdropDirty &&
-        (inst->loadedMonitorKey == inst->monitorKey) &&
+        inst->loadedRequestedMonitorKey == inst->monitorKey &&
+        (inst->monitorKey == 0u || inst->loadedMonitorKey == inst->monitorKey) &&
         (inst->loadedEdge == inst->edge) &&
         (inst->loadedWidthPx == inst->widthPx) &&
         (inst->loadedHeightPx == inst->heightPx);
@@ -566,12 +609,55 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_ReloadBackdrop(RoundlyPrevie
     }
 
     roundly::render::WallpaperSignature curSig{};
-    const bool haveSig = query_current_signature_for_key(inst->monitorKey, inst->widthPx, inst->heightPx, curSig);
-    if (!paramsMatchLoaded || (haveSig && !(curSig == inst->loadedSignature))) {
-        invalidate_loaded_backdrop(inst);
+    uint32_t actualKey = 0u;
+    bool matched = false;
+    const bool haveSig = query_current_signature_for_key(
+        inst->monitorKey, inst->widthPx, inst->heightPx, curSig, actualKey, matched);
+    const bool topologyChanged =
+        paramsMatchLoaded &&
+        matched &&
+        actualKey != 0u &&
+        inst->loadedMonitorKey != 0u &&
+        actualKey != inst->loadedMonitorKey;
+
+    const bool needReload =
+        topologyChanged ||
+        roundly::render::WallpaperBaker::ShouldReloadBackdrop(
+            paramsMatchLoaded,
+            inst->loadedIsFallback,
+            haveSig,
+            curSig,
+            inst->loadedSignature);
+    if (needReload) {
+        if (!haveSig && inst->loadedIsFallback) {
+            inst->lastFallbackReason = static_cast<uint32_t>(roundly::render::BackdropFallbackReason::ProbeUnavailable);
+        }
+        // Keep the last actual resolved monitor key/reason for diagnostics while
+        // the replacement decode is pending (R28).
+        inst->backdropDirty = true;
+        inst->hasLoadedBackdrop = false;
+        inst->loadedSignature = {};
         start_async_backdrop_reload(inst);
     }
     return S_FALSE;
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_GetBackdropStats(
+    RoundlyPreviewHandle h,
+    RoundlyPreviewBackdropStats* outStats) {
+    auto* inst = to_instance(h);
+    if (!inst || !outStats) {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    outStats->reloadAttempts = inst->reloadAttempts;
+    outStats->decodeCount = inst->decodeCount;
+    outStats->fallbackReason = inst->lastFallbackReason != 0u ? inst->lastFallbackReason : inst->loadedFallbackReason;
+    outStats->requestedMonitorKey = inst->monitorKey;
+    outStats->loadedMonitorKey = inst->loadedMonitorKey;
+    outStats->hasLoadedBackdrop = inst->hasLoadedBackdrop ? 1u : 0u;
+    return S_OK;
 }
 
 ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderFrame(RoundlyPreviewHandle h, float* outGpuMs) {
@@ -590,10 +676,10 @@ ROUNDLY_RENDER_API void __stdcall RoundlyPreview_Destroy(RoundlyPreviewHandle h)
     if (!inst) {
         return;
     }
-    // Cancel & drain background decode threadpool work BEFORE acquiring mutex or deleting instance.
-    cancel_and_join_work(inst);
+    // Cancel without waiting: the detached job owns its state and exits on its own (R29).
     {
         std::lock_guard<std::mutex> lock(inst->mutex);
+        cancel_active_job(inst);
         inst->DetachPanel();
         inst->renderer.Shutdown();
     }

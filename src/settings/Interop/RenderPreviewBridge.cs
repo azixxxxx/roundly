@@ -70,6 +70,7 @@ public sealed class RenderPreviewBridge : IDisposable
     private static nint _fnSetDpi;
     private static nint _fnSetAppearance;
     private static nint _fnReloadBackdrop;
+    private static nint _fnSetBackdropParams;
 
     private nint _previewHandle;
     private bool _isBound;
@@ -127,6 +128,7 @@ public sealed class RenderPreviewBridge : IDisposable
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetDpi", out _fnSetDpi);
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetAppearance", out _fnSetAppearance);
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_ReloadBackdrop", out _fnReloadBackdrop);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetBackdropParams", out _fnSetBackdropParams);
     }
 
     public bool SupportsMonitorAppearanceApi =>
@@ -134,6 +136,8 @@ public sealed class RenderPreviewBridge : IDisposable
         _fnSetDpi != nint.Zero &&
         _fnSetAppearance != nint.Zero &&
         _fnReloadBackdrop != nint.Zero;
+
+    public bool SupportsCombinedBackdropParamsApi => _fnSetBackdropParams != nint.Zero;
 
     private static nint ResolveRenderCoreDll(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
@@ -348,6 +352,25 @@ public sealed class RenderPreviewBridge : IDisposable
         {
             var cb = (delegate* unmanaged[Stdcall]<nint, uint, int>)fn;
             return cb(_previewHandle, dpi) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public unsafe bool SetBackdropParams(uint monitorKey, uint edge)
+    {
+        nint fn = _fnSetBackdropParams;
+        if (!IsBound || fn == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            var cb = (delegate* unmanaged[Stdcall]<nint, uint, uint, int>)fn;
+            return cb(_previewHandle, monitorKey, edge) >= 0;
         }
         catch
         {

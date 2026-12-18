@@ -12,8 +12,10 @@ using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 using Roundly.Settings.Pages;
 using Roundly.Settings.Services;
+using Windows.Foundation;
 using Windows.Graphics;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 using WinRT.Interop;
 
 namespace Roundly.Settings;
@@ -110,6 +112,8 @@ public sealed partial class MainWindow : Window
     private nint _hwnd;
     private nint _msgHwnd;
     private AppWindow? _appWindow;
+    private UISettings? _uiSettings;
+    private TypedEventHandler<UISettings, object>? _colorValuesChangedHandler;
     private DispatcherQueueTimer? _uncloakSafetyTimer;
     private bool _uncloaked;
     private bool _backendInitStarted;
@@ -178,10 +182,10 @@ public sealed partial class MainWindow : Window
         int cloak = 1;
         _ = DwmSetWindowAttribute(_hwnd, DwmwaCloak, ref cloak, sizeof(int));
 
-        bool isLight = ThemeSettingsHelper.DetectAppsUseLightTheme();
-        int immersiveDark = isLight ? 0 : 1;
-        _ = DwmSetWindowAttribute(_hwnd, DwmwaUseImmersiveDarkMode, ref immersiveDark, sizeof(int));
-        RootGrid.RequestedTheme = isLight ? ElementTheme.Light : ElementTheme.Dark;
+        ApplySystemTheme();
+        _uiSettings = new UISettings();
+        _colorValuesChangedHandler = OnSystemColorValuesChanged;
+        _uiSettings.ColorValuesChanged += _colorValuesChangedHandler;
 
         Microsoft.UI.WindowId windowId = Win32Interop.GetWindowIdFromWindow(_hwnd);
         AppWindow appWindow = AppWindow.GetFromWindowId(windowId);
@@ -208,11 +212,7 @@ public sealed partial class MainWindow : Window
         double scale = dpi > 0 ? dpi / 96.0 : 1.0;
         DisplayArea displayArea = DisplayArea.GetFromWindowId(windowId, DisplayAreaFallback.Primary);
         RectInt32 workArea = displayArea.WorkArea;
-        int targetW = Math.Min((int)Math.Round(1160.0 * scale), (int)Math.Round(workArea.Width * 0.90));
-        int targetH = Math.Min((int)Math.Round(780.0 * scale), (int)Math.Round(workArea.Height * 0.90));
-        int targetX = workArea.X + Math.Max(0, (workArea.Width - targetW) / 2);
-        int targetY = workArea.Y + Math.Max(0, (workArea.Height - targetH) / 2);
-        appWindow.MoveAndResize(new RectInt32(targetX, targetY, Math.Max(640, targetW), Math.Max(480, targetH)));
+        appWindow.MoveAndResize(ComputeInitialWindowRect(workArea, scale));
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleDragRegion);
@@ -225,6 +225,52 @@ public sealed partial class MainWindow : Window
             titleBar.ButtonBackgroundColor = Colors.Transparent;
             titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
         }
+    }
+
+    private void OnSystemColorValuesChanged(UISettings sender, object args)
+    {
+        DispatcherQueue.TryEnqueue(ApplySystemTheme);
+    }
+
+    private void ApplySystemTheme()
+    {
+        if (_isClosing || _hwnd == 0)
+        {
+            return;
+        }
+        bool isLight = ThemeSettingsHelper.DetectAppsUseLightTheme();
+        int immersiveDark = isLight ? 0 : 1;
+        _ = DwmSetWindowAttribute(_hwnd, DwmwaUseImmersiveDarkMode, ref immersiveDark, sizeof(int));
+        ElementTheme theme = isLight ? ElementTheme.Light : ElementTheme.Dark;
+        if (RootGrid.RequestedTheme != theme)
+        {
+            RootGrid.RequestedTheme = theme;
+        }
+    }
+
+    // U17: DIP-consistent startup bounds clamped to the actual work area (including 200% DPI).
+    internal static RectInt32 ComputeInitialWindowRect(
+        RectInt32 workArea,
+        double scale,
+        double desiredWidthDip = 1160.0,
+        double desiredHeightDip = 780.0,
+        double minWidthDip = 640.0,
+        double minHeightDip = 480.0)
+    {
+        double safeScale = scale > 0.01 ? scale : 1.0;
+        int maxW = Math.Max(1, workArea.Width);
+        int maxH = Math.Max(1, workArea.Height);
+        int desiredW = (int)Math.Round(desiredWidthDip * safeScale);
+        int desiredH = (int)Math.Round(desiredHeightDip * safeScale);
+        int targetW = Math.Min(desiredW, (int)Math.Round(maxW * 0.90));
+        int targetH = Math.Min(desiredH, (int)Math.Round(maxH * 0.90));
+        int minW = Math.Min((int)Math.Round(minWidthDip * safeScale), maxW);
+        int minH = Math.Min((int)Math.Round(minHeightDip * safeScale), maxH);
+        targetW = Math.Clamp(targetW, Math.Min(minW, maxW), maxW);
+        targetH = Math.Clamp(targetH, Math.Min(minH, maxH), maxH);
+        int targetX = workArea.X + Math.Max(0, (maxW - targetW) / 2);
+        int targetY = workArea.Y + Math.Max(0, (maxH - targetH) / 2);
+        return new RectInt32(targetX, targetY, targetW, targetH);
     }
 
     private void RootGrid_Loaded(object sender, RoutedEventArgs e)
@@ -510,6 +556,12 @@ public sealed partial class MainWindow : Window
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _uncloakSafetyTimer?.Stop();
+        if (_uiSettings != null && _colorValuesChangedHandler != null)
+        {
+            _uiSettings.ColorValuesChanged -= _colorValuesChangedHandler;
+            _uiSettings = null;
+            _colorValuesChangedHandler = null;
+        }
         if (_appWindow != null)
         {
             _appWindow.Closing -= AppWindow_Closing;

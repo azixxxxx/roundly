@@ -807,6 +807,9 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     const auto savedShapes = m_shapesGpu;
     const auto savedMat = m_material;
     const bool savedSync = m_syncGpuQueries;
+    const bool savedHasDaemonAppearance = m_hasDaemonAppearance;
+    const auto savedDaemonAppearance = m_daemonAppearance;
+    const bool savedCustomOverride = m_customOverride;
     const float w = static_cast<float>(std::max(64u, m_width));
     const float h = static_cast<float>(std::max(16u, m_height));
 
@@ -872,8 +875,15 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     m_shapesGpu = savedShapes;
     m_shapesDirty = true;
     m_material = savedMat;
+    m_hasDaemonAppearance = savedHasDaemonAppearance;
+    m_daemonAppearance = savedDaemonAppearance;
+    m_customOverride = savedCustomOverride;
+    RecomputeLocalAppearance();
 
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        RecordIfDeviceLost(hr);
+        return hr;
+    }
     if (!positive.empty()) {
         // Median of post-warmup samples prevents a single DWM preemption spike on iGPU from downgrading tier
         std::sort(positive.begin(), positive.end());

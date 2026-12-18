@@ -16,10 +16,6 @@ public sealed partial class BehaviorPage : Page
 {
     public static DynamicStateId[] PriorityOrderedStates => DynamicStatePriorityOrder.OrderedStates;
 
-    private static readonly SolidColorBrush s_nowPillBrush = new(Color.FromArgb(44, 76, 194, 255));
-    private static readonly SolidColorBrush s_nowPillBorderBrush = new(Color.FromArgb(140, 76, 194, 255));
-    private static readonly SolidColorBrush s_nowTextBrush = new(Color.FromArgb(255, 76, 194, 255));
-
     private sealed class RuleRowVisual
     {
         public required DynamicStateId StateId { get; init; }
@@ -131,9 +127,7 @@ public sealed partial class BehaviorPage : Page
             {
                 Padding = new Thickness(7, 2, 7, 2),
                 CornerRadius = new CornerRadius(6),
-                Background = s_nowPillBrush,
-                BorderBrush = s_nowPillBorderBrush,
-                BorderThickness = new Thickness(1),
+                Style = (Style)Application.Current.Resources["BehaviorNowBadgeStyle"],
                 Visibility = Visibility.Collapsed,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
@@ -141,7 +135,7 @@ public sealed partial class BehaviorPage : Page
                     Text = nowLabel,
                     FontSize = 11,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Foreground = s_nowTextBrush
+                    Style = (Style)Application.Current.Resources["BehaviorNowBadgeTextStyle"]
                 }
             };
             titlePanel.Children.Add(titleBlock);

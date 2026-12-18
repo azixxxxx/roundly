@@ -56,7 +56,13 @@ public sealed class AppStateService : IDisposable
     private readonly AppStateTransport _transport;
     private readonly AppStateStorage _storage;
     private readonly SemaphoreSlim _pushGate = new(1, 1);
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private RoundlyConfigSnapshot _config;
+    private RoundlyConfigSnapshot _pendingSaveSnapshot;
+    private bool _pendingSaveSyncMain;
+    private bool _hasPendingSave;
+    private long _saveVersion;
+    private Task? _saveLoopTask;
     private RoundlyStatusSnapshot _status;
     private RoundlyMonitorAppearancePayload? _monitorAppearance;
     private CancellationTokenSource? _pushDebounceCts;
@@ -289,7 +295,7 @@ public sealed class AppStateService : IDisposable
             }
             if (accepted)
             {
-                _storage.Save(remoteConfig, false);
+                await SaveLatestNowAsync(remoteConfig, false).ConfigureAwait(false);
                 UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
                 ConfigChanged?.Invoke();
                 SaveStateChanged?.Invoke();
@@ -392,7 +398,7 @@ public sealed class AppStateService : IDisposable
             MarkLocalEditLocked(ref updated);
         }
 
-        _storage.Save(updated, !IsDaemonOnline);
+        ScheduleStorageSave(updated, !IsDaemonOnline);
         ConfigChanged?.Invoke();
         SaveStateChanged?.Invoke();
 
@@ -406,6 +412,123 @@ public sealed class AppStateService : IDisposable
         }
     }
 
+    // U05: coalesce slider-driven cache writes off the UI thread. The latest snapshot
+    // is always persisted by FlushPendingSaveAsync (K04) and SaveLatestNowAsync.
+    private void ScheduleStorageSave(RoundlyConfigSnapshot snapshot, bool syncMain)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            _pendingSaveSnapshot = snapshot;
+            _pendingSaveSyncMain = syncMain;
+            _hasPendingSave = true;
+            _saveVersion++;
+            if (_saveLoopTask == null)
+            {
+                _saveLoopTask = Task.Run(SaveLoopAsync);
+            }
+        }
+    }
+
+    private async Task SaveLoopAsync()
+    {
+        while (true)
+        {
+            long targetVersion;
+            lock (_sync)
+            {
+                if (!_hasPendingSave || _disposed)
+                {
+                    _saveLoopTask = null;
+                    return;
+                }
+                targetVersion = _saveVersion;
+            }
+
+            try
+            {
+                await Task.Delay(80).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            RoundlyConfigSnapshot snapshot;
+            bool syncMain;
+            long version;
+            lock (_sync)
+            {
+                version = _saveVersion;
+                if (version != targetVersion)
+                {
+                    // New edits arrived during the quiet window; keep coalescing.
+                    continue;
+                }
+                if (!_hasPendingSave || _disposed)
+                {
+                    _saveLoopTask = null;
+                    return;
+                }
+                snapshot = _pendingSaveSnapshot;
+                syncMain = _pendingSaveSyncMain;
+                _hasPendingSave = false;
+            }
+
+            await _saveGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                _storage.Save(snapshot, syncMain);
+            }
+            finally
+            {
+                _saveGate.Release();
+            }
+
+            lock (_sync)
+            {
+                if (!_hasPendingSave && _saveVersion == version)
+                {
+                    _saveLoopTask = null;
+                    return;
+                }
+            }
+        }
+    }
+
+    private async Task SaveLatestNowAsync(RoundlyConfigSnapshot snapshot, bool syncMain)
+    {
+        long version;
+        lock (_sync)
+        {
+            _pendingSaveSnapshot = snapshot;
+            _pendingSaveSyncMain = syncMain;
+            _hasPendingSave = false;
+            version = ++_saveVersion;
+        }
+
+        await _saveGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _storage.Save(snapshot, syncMain);
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+
+        lock (_sync)
+        {
+            if (!_hasPendingSave && _saveVersion == version)
+            {
+                _saveLoopTask = null;
+            }
+        }
+    }
+
     public async Task<IpcResult> ApplyMaterialSelectionAsync(MaterialId id, uint variant = PresetCodec.VariantDefault)
     {
         RoundlyConfigSnapshot updated;
@@ -416,7 +539,7 @@ public sealed class AppStateService : IDisposable
             MarkLocalEditLocked(ref updated);
         }
 
-        _storage.Save(updated, !IsDaemonOnline);
+        await SaveLatestNowAsync(updated, !IsDaemonOnline).ConfigureAwait(false);
         ConfigChanged?.Invoke();
         SaveStateChanged?.Invoke();
 
@@ -446,7 +569,7 @@ public sealed class AppStateService : IDisposable
             MarkLocalEditLocked(ref updated);
         }
 
-        _storage.Save(updated, !IsDaemonOnline);
+        await SaveLatestNowAsync(updated, !IsDaemonOnline).ConfigureAwait(false);
         ConfigChanged?.Invoke();
         SaveStateChanged?.Invoke();
 
@@ -931,7 +1054,7 @@ public sealed class AppStateService : IDisposable
                        _activePushTask != null;
         }
 
-        _storage.Save(snapshot, !IsDaemonOnline);
+        await SaveLatestNowAsync(snapshot, !IsDaemonOnline).ConfigureAwait(false);
         if (!needPush)
         {
             return;
@@ -969,6 +1092,10 @@ public sealed class AppStateService : IDisposable
             return;
         }
         _disposed = true;
+        lock (_sync)
+        {
+            _hasPendingSave = false;
+        }
         CancellationTokenSource? cts = Interlocked.Exchange(ref _pushDebounceCts, null);
         if (cts != null)
         {

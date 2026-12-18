@@ -2267,6 +2267,174 @@ bool test_phase3_t2_and_preview_gates() {
     return true;
 }
 
+// ============================================================================
+// Test FIX-10: R10/R13/R15/R28/R29 backdrop UV, benchmark isolation, fallback
+// recovery stats, actual monitor key caching and non-blocking cancellation.
+// ============================================================================
+bool test_fix10_backdrop_and_preview() {
+    const char* kName = "Fix10BackdropAndPreview";
+
+    // R10: synthetic/solid fallbacks keep full-monitor Mica UV; real strips keep sub-rect.
+    {
+        using namespace roundly::render;
+        BakedWallpaper syn{};
+        syn.isSyntheticFallback = true;
+        syn.monitorRect = RECT{ 0, 0, 1000, 500 };
+        UvRect uvSyn = WallpaperBaker::ComputeBackdropMicaUv(syn, roundly::TaskbarEdge::Top, 1000u, 48u);
+        CHECK(kName, near_eq(uvSyn.u0, 0.0f) && near_eq(uvSyn.v0, 0.0f) &&
+                     near_eq(uvSyn.u1, 1.0f) && near_eq(uvSyn.v1, 1.0f),
+            "R10 synthetic fallback Mica UV must stay full-monitor [0,0,1,1]");
+
+        BakedWallpaper solid{};
+        solid.isSolidFallback = true;
+        solid.monitorRect = RECT{ 0, 0, 1000, 500 };
+        UvRect uvSolid = WallpaperBaker::ComputeBackdropMicaUv(solid, roundly::TaskbarEdge::Bottom, 1000u, 48u);
+        CHECK(kName, near_eq(uvSolid.v0, 0.0f) && near_eq(uvSolid.v1, 1.0f),
+            "R10 solid fallback Mica UV must stay full-monitor");
+
+        BakedWallpaper real{};
+        real.monitorRect = RECT{ 0, 0, 1000, 500 };
+        UvRect uvReal = WallpaperBaker::ComputeBackdropMicaUv(real, roundly::TaskbarEdge::Bottom, 1000u, 48u);
+        CHECK(kName, near_eq(uvReal.v0, 1.0f - 48.0f / 500.0f) && near_eq(uvReal.v1, 1.0f),
+            "R10 real strip Mica UV must be taskbar strip sub-rect");
+    }
+
+    // R15: ShouldReloadBackdrop recovers fallback with and without a valid probe.
+    {
+        using namespace roundly::render;
+        WallpaperSignature loaded{};
+        WallpaperSignature cur{};
+        cur.path = L"wallpaper.jpg";
+        cur.fileSize = 12345u;
+        int fallbackAvailable = 0;
+        int fallbackUnavailable = 0;
+        int realUnchanged = 0;
+        int realChanged = 0;
+        for (int i = 0; i < 10; ++i) {
+            if (WallpaperBaker::ShouldReloadBackdrop(true, true, true, cur, loaded)) ++fallbackAvailable;
+            if (WallpaperBaker::ShouldReloadBackdrop(true, true, false, cur, loaded)) ++fallbackUnavailable;
+            if (WallpaperBaker::ShouldReloadBackdrop(true, false, true, cur, cur)) ++realUnchanged;
+            if (WallpaperBaker::ShouldReloadBackdrop(true, false, true, cur, loaded)) ++realChanged;
+        }
+        CHECK(kName, fallbackAvailable == 10, "R15 fallback must reload when a different signature is available");
+        CHECK(kName, fallbackUnavailable == 10, "R15 fallback must retry when probe is unavailable");
+        CHECK(kName, realUnchanged == 0, "R15 loaded real wallpaper with unchanged signature must not reload");
+        CHECK(kName, realChanged == 10, "R15 loaded real wallpaper must reload on changed signature");
+    }
+
+    // R13: mini-benchmark must isolate/restore resolved appearance and material state.
+    {
+        using namespace roundly::render;
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(64u, 64u, false)), "R13 InitializeOffscreen failed");
+        const roundly::GlassMaterialParams mica = roundly::make_material(roundly::MaterialId::Mica);
+        r.SetMaterial(mica);
+        const roundly::ResolvedMaterialAppearance before = r.ResolvedAppearance();
+        double benchMs = 0.0;
+        HRESULT hrBench = r.RunStartupMiniBenchmark(1, benchMs);
+        CHECK(kName, SUCCEEDED(hrBench), "R13 RunStartupMiniBenchmark returned failure");
+        const roundly::ResolvedMaterialAppearance after = r.ResolvedAppearance();
+        CHECK(kName, after.flags == before.flags &&
+                     near_eq(after.tint.r, before.tint.r) && near_eq(after.tint.g, before.tint.g) &&
+                     near_eq(after.tint.b, before.tint.b) && near_eq(after.tintOpacity, before.tintOpacity),
+            "R13 benchmark must not leak its synthetic material resolved appearance");
+        r.Shutdown();
+    }
+
+    // R28/R15/R29: unknown monitor fallback caches actual key and counts reload jobs;
+    // Destroy must not block on an in-flight decode.
+    {
+        RoundlyPreviewHandle h = RoundlyPreview_Create(320u, 88u);
+        CHECK(kName, h != nullptr, "FIX-10 preview create failed");
+
+        RoundlyPreviewBackdropStats st{};
+        for (int tick = 0; tick < 200; ++tick) {
+            Sleep(10);
+            RoundlyPreview_ReloadBackdrop(h);
+            CHECK(kName, SUCCEEDED(RoundlyPreview_GetBackdropStats(h, &st)), "GetBackdropStats failed");
+            if (st.hasLoadedBackdrop != 0u) break;
+        }
+        CHECK(kName, st.hasLoadedBackdrop != 0u, "Initial preview backdrop did not load");
+        const uint32_t initialActualKey = st.loadedMonitorKey;
+        const uint32_t initialDecodeCount = st.decodeCount;
+        CHECK(kName, initialDecodeCount >= 1u, "Initial backdrop decode was not counted");
+
+        const uint32_t unknownKey = 0xDEADBEEFu;
+        CHECK(kName, SUCCEEDED(RoundlyPreview_SetMonitor(h, unknownKey)), "SetMonitor(unknown) failed");
+        bool unknownLoaded = false;
+        for (int tick = 0; tick < 200; ++tick) {
+            Sleep(10);
+            RoundlyPreview_ReloadBackdrop(h);
+            CHECK(kName, SUCCEEDED(RoundlyPreview_GetBackdropStats(h, &st)), "GetBackdropStats(unknown) failed");
+            if (st.loadedMonitorKey != 0u && st.loadedMonitorKey != unknownKey && st.fallbackReason != 0u) {
+                unknownLoaded = true;
+                break;
+            }
+        }
+        CHECK(kName, unknownLoaded, "R28 unknown monitor fallback did not record actual monitor key/reason");
+        CHECK(kName, st.requestedMonitorKey == unknownKey && st.loadedMonitorKey != unknownKey && st.loadedMonitorKey != 0u,
+            "R28 cache must store actual resolved monitor key, not requested unknown key");
+        CHECK(kName, st.hasLoadedBackdrop == 0u, "R28 fallback for unknown monitor must not count as loaded match");
+        CHECK(kName, st.fallbackReason != 0u, "R15 fallback reason must be recorded");
+
+        // Ten probes against unavailable/mismatched monitor source must schedule retries.
+        int startedRetries = 0;
+        uint32_t prevDecode = st.decodeCount;
+        for (int probe = 0; probe < 10; ++probe) {
+            for (int tick = 0; tick < 100; ++tick) {
+                Sleep(10);
+                RoundlyPreview_ReloadBackdrop(h);
+                CHECK(kName, SUCCEEDED(RoundlyPreview_GetBackdropStats(h, &st)), "GetBackdropStats(probe) failed");
+                if (st.decodeCount > prevDecode) {
+                    ++startedRetries;
+                    prevDecode = st.decodeCount;
+                    break;
+                }
+            }
+        }
+        CHECK(kName, startedRetries >= 8, "R15/R28 ten fallback probes must keep counting reload jobs");
+
+        // Available/stable source: repeated probes must not schedule new decode jobs.
+        CHECK(kName, SUCCEEDED(RoundlyPreview_SetMonitor(h, initialActualKey)), "SetMonitor(actual) failed");
+        for (int tick = 0; tick < 200; ++tick) {
+            Sleep(10);
+            RoundlyPreview_ReloadBackdrop(h);
+            CHECK(kName, SUCCEEDED(RoundlyPreview_GetBackdropStats(h, &st)), "GetBackdropStats(actual) failed");
+            if (st.hasLoadedBackdrop != 0u && st.requestedMonitorKey == initialActualKey) break;
+        }
+        CHECK(kName, st.hasLoadedBackdrop != 0u, "R28 actual monitor key must load after fallback");
+        const uint32_t stableDecode = st.decodeCount;
+        for (int probe = 0; probe < 5; ++probe) {
+            Sleep(20);
+            CHECK(kName, SUCCEEDED(RoundlyPreview_ReloadBackdrop(h)), "Stable ReloadBackdrop failed");
+        }
+        CHECK(kName, SUCCEEDED(RoundlyPreview_GetBackdropStats(h, &st)), "GetBackdropStats(stable) failed");
+        CHECK(kName, st.decodeCount == stableDecode, "R15 stable source probes must not schedule extra decode jobs");
+
+        // R29: cancel-before-decode returns E_ABORT, Destroy returns without waiting for WIC.
+        {
+            std::atomic<bool> cancel{ true };
+            roundly::render::CpuBakedBackdrop cpu{};
+            HRESULT hrCancel = roundly::render::WallpaperBaker::DecodePreviewMonitorBackdropCpu(
+                0u, roundly::TaskbarEdge::Bottom, 64u, 64u, cpu, &cancel);
+            CHECK(kName, hrCancel == E_ABORT, "R29 pre-cancelled decode must return E_ABORT");
+        }
+        CHECK(kName, SUCCEEDED(RoundlyPreview_SetMonitor(h, unknownKey)), "SetMonitor(unknown) before destroy failed");
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        RoundlyPreview_Destroy(h);
+        QueryPerformanceCounter(&t1);
+        const double destroyMs = freq.QuadPart > 0
+            ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart)
+            : 0.0;
+        CHECK(kName, destroyMs < 500.0, "R29 Destroy blocked waiting for in-flight backdrop decode");
+    }
+
+    std::printf("[PASS] %s (R10 UV separation, R13 bench isolation, R15 fallback reloads, R28 actual key, R29 non-blocking destroy)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2290,6 +2458,7 @@ int main(int argc, char** argv) {
     test_m3_strip_crop_multimonitor_and_crossfade();
     test_m4_auto_tier_and_startup_benchmark();
     test_phase3_t2_and_preview_gates();
+    test_fix10_backdrop_and_preview();
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");

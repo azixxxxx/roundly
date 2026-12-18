@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -19,14 +20,52 @@ using Windows.UI.ViewManagement;
 
 namespace Roundly.Settings.Pages;
 
+internal sealed class SingleFlightKeyGate<TKey> where TKey : notnull
+{
+    private readonly object _gate = new();
+    private TKey? _inFlight;
+
+    public bool TryBegin(TKey key)
+    {
+        lock (_gate)
+        {
+            if (_inFlight is not null && EqualityComparer<TKey>.Default.Equals(_inFlight, key))
+            {
+                return false;
+            }
+            _inFlight = key;
+            return true;
+        }
+    }
+
+    public void Complete(TKey key)
+    {
+        lock (_gate)
+        {
+            if (_inFlight is not null && EqualityComparer<TKey>.Default.Equals(_inFlight, key))
+            {
+                _inFlight = default;
+            }
+        }
+    }
+
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            _inFlight = default;
+        }
+    }
+}
+
 public sealed partial class AppearancePage : Page, IDisposable
 {
-    private static readonly SolidColorBrush s_activeOutlineBrush = new(Color.FromArgb(255, 76, 194, 255));
-    private static readonly SolidColorBrush s_idleOutlineBrush = new(Color.FromArgb(64, 148, 163, 184));
     private static readonly SolidColorBrush s_transparentBrush = new(Color.FromArgb(0, 0, 0, 0));
-    private static readonly SolidColorBrush s_edgeActiveBgBrush = new(Color.FromArgb(220, 2, 132, 199));
-    private static readonly SolidColorBrush s_compactPillActiveBg = new(Color.FromArgb(255, 2, 132, 199));
-    private static readonly SolidColorBrush s_compactPillActiveFg = new(Color.FromArgb(255, 255, 255, 255));
+    private static readonly Color s_activeOutlineFallback = Color.FromArgb(255, 76, 194, 255);
+    private static readonly Color s_idleOutlineFallback = Color.FromArgb(64, 148, 163, 184);
+    private static readonly Color s_edgeActiveBgFallback = Color.FromArgb(220, 2, 132, 199);
+    private static readonly Color s_compactPillBgFallback = Color.FromArgb(255, 2, 132, 199);
+    private static readonly Color s_compactPillFgFallback = Color.FromArgb(255, 255, 255, 255);
 
     private static readonly FontFamily s_fluentIconFont = new("Segoe Fluent Icons");
 
@@ -54,6 +93,7 @@ public sealed partial class AppearancePage : Page, IDisposable
     private static readonly SolidColorBrush s_miniTrayLightDimBrush = new(Color.FromArgb(196, 48, 58, 72));
     private static readonly SolidColorBrush s_appTileRimBrush = new(Color.FromArgb(52, 255, 255, 255));
     private static readonly UISettings s_uiSettings = new();
+    private static readonly AccessibilitySettings s_accessibilitySettings = new();
 
     private readonly record struct ThumbnailCacheKey(
         string WallpaperPath,
@@ -76,6 +116,8 @@ public sealed partial class AppearancePage : Page, IDisposable
     private TaskbarEdge _previewEdge = TaskbarEdge.Bottom;
     private bool _previewEdgeUserSelected;
     private bool _previewInitAttempted;
+    private int _previewInitAttempts;
+    private DispatcherQueueTimer? _previewInitRetryTimer;
     private bool _cursorHintDismissed;
     private bool _responsiveStateInitialized;
     private bool _isNarrowLayout;
@@ -92,12 +134,19 @@ public sealed partial class AppearancePage : Page, IDisposable
     private bool _decodedCropSystemLight;
     private byte[]? _cachedWallpaperCrop;
     private long _thumbnailRequestSerial;
+    private readonly SingleFlightKeyGate<ThumbnailCacheKey> _thumbnailGate = new();
+    private CancellationTokenSource? _thumbnailDecodeCts;
+    private bool _pointerFrameQueued;
+    private Point _pendingPointerPoint;
+    private bool _pendingPointerExited;
+    private bool _hasPendingPointerPoint;
     private PreviewRectDip _fallbackBarBounds = new(18, 148, 744, 53, 12);
 
     public AppearancePage()
     {
         InitializeComponent();
         InitializeStaticTooltips();
+        InitializeAccessibility();
         InitializeSaveStateIndicator();
 
         Loaded += AppearancePage_Loaded;
@@ -161,6 +210,100 @@ public sealed partial class AppearancePage : Page, IDisposable
         ToolTipService.SetToolTip(PreviewInfoBtn, StringsService.Get("AppearancePreviewInfoTooltip"));
     }
 
+    private void InitializeAccessibility()
+    {
+        AutomationProperties.SetName(EdgeLeftBtn, StringsService.Get("PreviewEdgeLeft.Content"));
+        AutomationProperties.SetName(EdgeTopBtn, StringsService.Get("PreviewEdgeTop.Content"));
+        AutomationProperties.SetName(EdgeRightBtn, StringsService.Get("PreviewEdgeRight.Content"));
+        AutomationProperties.SetName(EdgeBottomBtn, StringsService.Get("PreviewEdgeBottom.Content"));
+        AutomationProperties.SetName(PreviewInfoBtn, StringsService.Get("AppearancePreviewInfoTooltip"));
+        AutomationProperties.SetName(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
+        AutomationProperties.SetName(AdaptiveColorSwitch, StringsService.Get("AppearanceAdaptiveTitle.Text"));
+
+        LinkAccessibleLabel(CustomThicknessSlider, CustomThicknessLabel, "LayoutCustomThicknessLabel.Text");
+        LinkAccessibleLabel(QuickRoundnessSlider, QuickRoundnessLabel, "AppearanceSliderRoundness.Text");
+        LinkAccessibleLabel(IslandGapSlider, IslandGapLabel, "AppearanceCompactGapLabel.Text");
+        LinkAccessibleLabel(OuterMarginEdgeSlider, OuterMarginEdgeLabel, "LayoutOuterMarginEdgeLabel.Text");
+        LinkAccessibleLabel(OuterMarginEndsSlider, OuterMarginEndsLabel, "LayoutOuterMarginEndsLabel.Text");
+        LinkAccessibleLabel(SquircleExpSlider, SquircleExpLabel, "LayoutSquircleExpLabel.Text");
+        LinkAccessibleLabel(StartRadiusSlider, StartRadiusLabel, "LayoutElemStartTitle.Text");
+        LinkAccessibleLabel(AppRadiusSlider, AppRadiusLabel, "LayoutElemAppsTitle.Text");
+        LinkAccessibleLabel(TrayRadiusSlider, TrayRadiusLabel, "LayoutElemTrayTitle.Text");
+        LinkAccessibleLabel(NotifRadiusSlider, NotifRadiusLabel, "LayoutElemClockTitle.Text");
+        LinkAccessibleLabel(QuickOpacitySlider, QuickOpacityLabel, "AppearanceSliderOpacity.Text");
+        LinkAccessibleLabel(QuickBlurSlider, QuickBlurLabel, "AppearanceSliderBlur.Text");
+        LinkAccessibleLabel(RefractionSlider, RefractionLabel, "MaterialRefractionLabel.Text");
+        LinkAccessibleLabel(EdgeWidthSlider, EdgeWidthLabel, "MaterialEdgeWidthLabel.Text");
+        LinkAccessibleLabel(DispersionSlider, DispersionLabel, "MaterialDispersionLabel.Text");
+        LinkAccessibleLabel(SmoothKSlider, SmoothKLabel, "MaterialSmoothKLabel.Text");
+        LinkAccessibleLabel(QuickSpecularSlider, QuickSpecularLabel, "AppearanceSliderHighlight.Text");
+        LinkAccessibleLabel(SaturationSlider, SaturationLabel, "MaterialSaturationLabel.Text");
+        LinkAccessibleLabel(RimDarkeningSlider, RimDarkeningLabel, "MaterialRimDarkeningLabel.Text");
+        LinkAccessibleLabel(SpecularSharpnessSlider, SpecularSharpnessLabel, "MaterialSpecularSharpnessLabel.Text");
+        LinkAccessibleLabel(FresnelSlider, FresnelLabel, "MaterialFresnelLabel.Text");
+        LinkAccessibleLabel(LiquidFrostSlider, LiquidFrostLabel, "AppearanceLiquidFrostTitle.Text");
+        LinkAccessibleLabel(MaterialDensitySlider, MaterialDensityLabel, "AppearanceMaterialDensityTitle.Text");
+
+        Button[] swatches = [Swatch0Btn, Swatch1Btn, Swatch2Btn, Swatch3Btn, Swatch4Btn, Swatch5Btn];
+        for (int i = 0; i < swatches.Length; i++)
+        {
+            AutomationProperties.SetName(swatches[i], $"{StringsService.Get("AppearanceTintLabel.Text")} {i + 1}");
+            AutomationProperties.SetLabeledBy(swatches[i], TintLabel);
+        }
+    }
+
+    private static void LinkAccessibleLabel(FrameworkElement control, FrameworkElement label, string nameKey)
+    {
+        AutomationProperties.SetName(control, StringsService.Get(nameKey));
+        AutomationProperties.SetLabeledBy(control, label);
+    }
+
+    private static bool IsHighContrast()
+    {
+        try
+        {
+            return s_accessibilitySettings.HighContrast;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private Brush ResolveThemeBrush(string key, Color fallback)
+    {
+        string dictKey = IsHighContrast()
+            ? "HighContrast"
+            : (ActualTheme == ElementTheme.Light ? "Light" : "Dark");
+        if (Application.Current.Resources.ThemeDictionaries.TryGetValue(dictKey, out object? dictObj) &&
+            dictObj is ResourceDictionary dict &&
+            dict.TryGetValue(key, out object? value) &&
+            value is Brush brush)
+        {
+            return brush;
+        }
+        if (Application.Current.Resources.TryGetValue(key, out object? fallbackValue) &&
+            fallbackValue is Brush fallbackBrush)
+        {
+            return fallbackBrush;
+        }
+        return new SolidColorBrush(fallback);
+    }
+
+    private void OnTextScaleFactorChanged(UISettings sender, object args)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_disposed || !IsLoaded)
+            {
+                return;
+            }
+            // U16: invalidate cached column layout without waiting for a resize.
+            _cardColumnsApplied = 0;
+            UpdateMaterialCardsGridColumns();
+        });
+    }
+
     private void AppearancePage_Loaded(object sender, RoutedEventArgs e)
     {
         if (!_eventsAttached)
@@ -170,6 +313,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.AppearanceChanged += OnAppearanceChanged;
             AppStateService.Current.SaveStateChanged += OnSaveStateChanged;
             ActualThemeChanged += AppearancePage_ActualThemeChanged;
+            s_uiSettings.TextScaleFactorChanged += OnTextScaleFactorChanged;
             _eventsAttached = true;
         }
 
@@ -194,6 +338,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.AppearanceChanged -= OnAppearanceChanged;
             AppStateService.Current.SaveStateChanged -= OnSaveStateChanged;
             ActualThemeChanged -= AppearancePage_ActualThemeChanged;
+            s_uiSettings.TextScaleFactorChanged -= OnTextScaleFactorChanged;
             _eventsAttached = false;
         }
 
@@ -204,7 +349,12 @@ public sealed partial class AppearancePage : Page, IDisposable
     {
         if (_disposed || !IsLoaded) return;
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
         RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
+        UpdateMaterialCardsUi(decoded.MaterialId);
+        UpdateShapeButtons((LayoutMode)cfg.BaseLayout.Mode);
+        UpdatePreviewEdgeButtons();
+        UpdateSwatchSelection(cfg.BaseMaterial.TintR, cfg.BaseMaterial.TintG, cfg.BaseMaterial.TintB);
         EnsureMaterialThumbnailsUpdated(in cfg, in ap);
     }
 
@@ -475,8 +625,7 @@ public sealed partial class AppearancePage : Page, IDisposable
 
     private RoundlyMonitorAppearancePayload ResolveEffectiveAppearanceForUi(in RoundlyConfigSnapshot cfg)
     {
-        if (AppStateService.Current.IsMonitorAppearanceCurrent(out RoundlyMonitorAppearancePayload live) &&
-            (live.Flags & AppearanceFlags.Disabled) == 0u)
+        if (AppStateService.Current.IsMonitorAppearanceCurrent(out RoundlyMonitorAppearancePayload live))
         {
             return live;
         }
@@ -484,9 +633,14 @@ public sealed partial class AppearancePage : Page, IDisposable
         RoundlyMonitorAppearancePayload? baseDaemon = AppStateService.Current.GetMonitorAppearance();
         bool systemLight = ThemeSettingsHelper.DetectSystemUsesLightTheme();
         bool transparencyOn = ThemeSettingsHelper.DetectTransparencyEnabled();
+        bool online = AppStateService.Current.IsDaemonOnline;
+        RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
+        bool effectsDisabled = cfg.Enabled == 0u;
+        bool highContrast = IsHighContrast();
+        bool batterySaver = online && st.ActiveState == (uint)DynamicStateId.BatterySaver;
         uint fallbackTier = cfg.BaseMaterial.PreferredTier == (uint)RenderTier.Auto
-            ? (uint)(AppStateService.Current.IsDaemonOnline
-                ? AppStateService.Current.GetStatus().ActiveRenderTier
+            ? (uint)(online
+                ? st.ActiveRenderTier
                 : (uint)RenderTier.T2_BakedExact)
             : cfg.BaseMaterial.PreferredTier;
         if (fallbackTier == (uint)RenderTier.Auto || fallbackTier >= (uint)RenderTier.T3_LiveExact)
@@ -499,7 +653,10 @@ public sealed partial class AppearancePage : Page, IDisposable
             baseDaemon,
             systemLight,
             transparencyOn,
-            fallbackTier);
+            fallbackTier,
+            highContrast,
+            batterySaver,
+            effectsDisabled);
     }
 
     private void TryInitializeNativePreview()
@@ -529,13 +686,27 @@ public sealed partial class AppearancePage : Page, IDisposable
         if (!bound)
         {
             bridge.Dispose();
+            _previewInitAttempted = false;
+            _previewInitAttempts++;
             FallbackPreviewLayer.Visibility = Visibility.Visible;
             NativePreviewIconCanvas.Visibility = Visibility.Collapsed;
             PreviewModeBadgeText.Text = StringsService.Get("Preview_BadgeFallback");
             UpdatePreviewOverlaysAndFallback(in cfg, in ap);
+            if (_previewInitAttempts < 3 && !_disposed)
+            {
+                // U08: bounded retry once layout/swapchain readiness settles.
+                _previewInitRetryTimer ??= DispatcherQueue.CreateTimer();
+                _previewInitRetryTimer.Stop();
+                _previewInitRetryTimer.Interval = TimeSpan.FromMilliseconds(150);
+                _previewInitRetryTimer.Tick -= PreviewInitRetryTimer_Tick;
+                _previewInitRetryTimer.Tick += PreviewInitRetryTimer_Tick;
+                _previewInitRetryTimer.Start();
+            }
             return;
         }
 
+        _previewInitAttempts = 0;
+        _previewInitRetryTimer?.Stop();
         _previewBridge = bridge;
         FallbackPreviewLayer.Visibility = Visibility.Collapsed;
         NativePreviewIconCanvas.Visibility = Visibility.Visible;
@@ -546,8 +717,13 @@ public sealed partial class AppearancePage : Page, IDisposable
 
         _previewBridge.SetScale(invScale, invScale);
         _previewBridge.SetDpi(dpi);
-        _previewBridge.SetMonitor(_lastPreviewMonitorKey);
-        _previewBridge.SetEdge((uint)_previewEdge);
+        // U08: combine initial monitor+edge so only one backdrop decode is scheduled.
+        if (!_previewBridge.SupportsCombinedBackdropParamsApi ||
+            !_previewBridge.SetBackdropParams(_lastPreviewMonitorKey, (uint)_previewEdge))
+        {
+            _previewBridge.SetMonitor(_lastPreviewMonitorKey);
+            _previewBridge.SetEdge((uint)_previewEdge);
+        }
         _previewBridge.UpdateConfig(in cfg);
         _previewBridge.SetAppearance(in ap);
 
@@ -563,8 +739,26 @@ public sealed partial class AppearancePage : Page, IDisposable
         StartGpuWarmupProbe();
     }
 
+    private void PreviewInitRetryTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        sender.Stop();
+        if (_disposed || !IsLoaded || _previewBridge is { IsBound: true })
+        {
+            return;
+        }
+        TryInitializeNativePreview();
+    }
+
     private void TeardownPreview()
     {
+        if (_previewInitRetryTimer is not null)
+        {
+            _previewInitRetryTimer.Stop();
+            _previewInitRetryTimer.Tick -= PreviewInitRetryTimer_Tick;
+            _previewInitRetryTimer = null;
+        }
+        _previewInitAttempts = 0;
+
         if (_gpuWarmupTimer is not null)
         {
             _gpuWarmupTimer.Stop();
@@ -670,7 +864,12 @@ public sealed partial class AppearancePage : Page, IDisposable
 
     private void UpdatePreviewModeBadge(float gpuMs)
     {
-        if (_previewBridge is { IsBound: true })
+        bool paused = AppStateService.Current.GetConfig().Enabled == 0u;
+        if (paused)
+        {
+            PreviewModeBadgeText.Text = StringsService.Get("Shell_StatusPaused");
+        }
+        else if (_previewBridge is { IsBound: true })
         {
             PreviewModeBadgeText.Text = gpuMs > 0.0001f
                 ? StringsService.Format("Material_PreviewGpuFormat", gpuMs)
@@ -1015,7 +1214,9 @@ public sealed partial class AppearancePage : Page, IDisposable
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        string tierShort = ((RenderTier)activeTier) switch
+        string tierShort = cfg.Enabled == 0u
+            ? StringsService.Get("Shell_StatusPaused")
+            : ((RenderTier)activeTier) switch
         {
             RenderTier.T0_Static => StringsService.Get("Appearance_MetaTierT0"),
             RenderTier.T1_CompositionLive => StringsService.Get("Appearance_MetaTierT1"),
@@ -1071,18 +1272,22 @@ public sealed partial class AppearancePage : Page, IDisposable
         SetEdgeOverlayButton(EdgeBottomBtn, _previewEdge == TaskbarEdge.Bottom);
     }
 
-    private static void SetEdgeOverlayButton(Button btn, bool active)
+    private void SetEdgeOverlayButton(Button btn, bool active)
     {
-        btn.Background = active ? s_edgeActiveBgBrush : s_transparentBrush;
-        btn.BorderBrush = active ? s_activeOutlineBrush : s_transparentBrush;
+        btn.Background = active
+            ? ResolveThemeBrush("RoundlyEdgeActiveBackgroundBrush", s_edgeActiveBgFallback)
+            : s_transparentBrush;
+        btn.BorderBrush = active
+            ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
+            : s_transparentBrush;
     }
 
-    private static void SetSegmentButtonState(Button btn, bool active)
+    private void SetSegmentButtonState(Button btn, bool active)
     {
         if (active)
         {
-            btn.Background = s_compactPillActiveBg;
-            btn.Foreground = s_compactPillActiveFg;
+            btn.Background = ResolveThemeBrush("RoundlyCompactPillBackgroundBrush", s_compactPillBgFallback);
+            btn.Foreground = ResolveThemeBrush("RoundlyCompactPillForegroundBrush", s_compactPillFgFallback);
         }
         else
         {
@@ -1506,18 +1711,32 @@ public sealed partial class AppearancePage : Page, IDisposable
             ApplyThumbnailsFromCrop(placeholderCrop, in ap, key);
         }
 
+        // U06: one decode task per cache key; duplicate requests coalesce and stale ones cancel.
+        if (!_thumbnailGate.TryBegin(key))
+        {
+            return;
+        }
+        _thumbnailDecodeCts?.Cancel();
+        _thumbnailDecodeCts?.Dispose();
+        var decodeCts = new CancellationTokenSource();
+        _thumbnailDecodeCts = decodeCts;
         long reqSerial = Interlocked.Increment(ref _thumbnailRequestSerial);
-        _ = DecodeWallpaperAndRefreshThumbnailsAsync(reqSerial, key);
+        _ = DecodeWallpaperAndRefreshThumbnailsAsync(reqSerial, key, decodeCts.Token);
     }
 
-    private async Task DecodeWallpaperAndRefreshThumbnailsAsync(long reqSerial, ThumbnailCacheKey key)
+    private async Task DecodeWallpaperAndRefreshThumbnailsAsync(
+        long reqSerial,
+        ThumbnailCacheKey key,
+        CancellationToken cancellationToken)
     {
         byte[]? crop = null;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var fs = new FileStream(key.WallpaperPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using IRandomAccessStream ras = fs.AsRandomAccessStream();
             BitmapDecoder decoder = await BitmapDecoder.CreateAsync(ras);
+            cancellationToken.ThrowIfCancellationRequested();
 
             uint origW = decoder.PixelWidth;
             uint origH = decoder.PixelHeight;
@@ -1550,6 +1769,7 @@ public sealed partial class AppearancePage : Page, IDisposable
                     transform,
                     ExifOrientationMode.IgnoreExifOrientation,
                     ColorManagementMode.DoNotColorManage);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 byte[] decodedBgra = provider.DetachPixelData();
                 crop = MaterialCardThumbnailRenderer.PickContrastingCrop(
@@ -1566,6 +1786,18 @@ public sealed partial class AppearancePage : Page, IDisposable
             crop = null;
         }
 
+        if (cancellationToken.IsCancellationRequested)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (Volatile.Read(ref _thumbnailRequestSerial) == reqSerial)
+                {
+                    _thumbnailGate.Complete(key);
+                }
+            });
+            return;
+        }
+
         crop ??= MaterialCardThumbnailRenderer.BuildSyntheticDepthCrop(
             MaterialCardThumbnailRenderer.ThumbWidth,
             MaterialCardThumbnailRenderer.ThumbHeight,
@@ -1574,6 +1806,10 @@ public sealed partial class AppearancePage : Page, IDisposable
 
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (Volatile.Read(ref _thumbnailRequestSerial) == reqSerial)
+            {
+                _thumbnailGate.Complete(key);
+            }
             if (_disposed || !IsLoaded || Volatile.Read(ref _thumbnailRequestSerial) != reqSerial)
             {
                 return;
@@ -1664,9 +1900,11 @@ public sealed partial class AppearancePage : Page, IDisposable
         return fallback;
     }
 
-    private static void SetButtonOutline(Button btn, bool active)
+    private void SetButtonOutline(Button btn, bool active)
     {
-        btn.BorderBrush = active ? s_activeOutlineBrush : s_idleOutlineBrush;
+        btn.BorderBrush = active
+            ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
+            : ResolveThemeBrush("RoundlyIdleOutlineBrush", s_idleOutlineFallback);
         btn.BorderThickness = active ? new Thickness(2) : new Thickness(1);
     }
 
@@ -1692,7 +1930,9 @@ public sealed partial class AppearancePage : Page, IDisposable
         foreach (var (ring, sr, sg, sb) in swatches)
         {
             bool match = Math.Abs(r - sr) < 0.04f && Math.Abs(g - sg) < 0.04f && Math.Abs(b - sb) < 0.04f;
-            ring.BorderBrush = match ? s_activeOutlineBrush : s_transparentBrush;
+            ring.BorderBrush = match
+                ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
+                : s_transparentBrush;
         }
     }
 
@@ -2296,36 +2536,116 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
 
         Point pt = e.GetCurrentPoint(PreviewHostGrid).Position;
-        double scale = XamlRoot?.RasterizationScale ?? 1.0;
-
-        if (_previewBridge is { IsBound: true })
-        {
-            _previewBridge.UpdateCursor((float)(pt.X * scale), (float)(pt.Y * scale));
-            _previewBridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
-        }
-        else if (_previewEdge is TaskbarEdge.Left or TaskbarEdge.Right)
-        {
-            double maxTop = Math.Max(_fallbackBarBounds.Y, _fallbackBarBounds.Y + _fallbackBarBounds.H - FallbackSpecularGlow.Height);
-            double top = Math.Clamp(pt.Y - FallbackSpecularGlow.Height * 0.5, _fallbackBarBounds.Y, maxTop);
-            FallbackSpecularGlow.Margin = new Thickness(_fallbackBarBounds.X, top, 0, 0);
-        }
-        else
-        {
-            double maxLeft = Math.Max(_fallbackBarBounds.X, _fallbackBarBounds.X + _fallbackBarBounds.W - FallbackSpecularGlow.Width);
-            double left = Math.Clamp(pt.X - FallbackSpecularGlow.Width * 0.5, _fallbackBarBounds.X, maxLeft);
-            FallbackSpecularGlow.Margin = new Thickness(left, _fallbackBarBounds.Y, 0, 0);
-        }
+        _pendingPointerPoint = pt;
+        _hasPendingPointerPoint = true;
+        _pendingPointerExited = false;
+        QueuePointerPreviewFrame();
     }
 
     private void PreviewHostGrid_PointerExited(object sender, PointerRoutedEventArgs e)
     {
+        _hasPendingPointerPoint = false;
+        _pendingPointerExited = true;
+        QueuePointerPreviewFrame();
+    }
+
+    private void QueuePointerPreviewFrame()
+    {
+        if (_pointerFrameQueued)
+        {
+            return;
+        }
+        _pointerFrameQueued = true;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, FlushPointerPreviewFrame);
+    }
+
+    private void FlushPointerPreviewFrame()
+    {
+        _pointerFrameQueued = false;
+        if (_disposed || !IsLoaded)
+        {
+            return;
+        }
+
+        bool exited = _pendingPointerExited;
+        bool hasPoint = _hasPendingPointerPoint;
+        Point pt = _pendingPointerPoint;
+        _pendingPointerExited = false;
+        _hasPendingPointerPoint = false;
+
+        bool animationsEnabled = true;
+        try
+        {
+            animationsEnabled = s_uiSettings.AnimationsEnabled;
+        }
+        catch
+        {
+        }
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
+        bool online = AppStateService.Current.IsDaemonOnline;
+        bool motionAllowed = IsPreviewMotionAllowed(
+            animationsEnabled,
+            online,
+            st.ActiveState,
+            st.SafeModeActive != 0,
+            cfg.Enabled != 0);
+
         if (_previewBridge is { IsBound: true })
         {
-            _previewBridge.UpdateCursor(-1000f, -1000f);
+            if (!motionAllowed && !exited)
+            {
+                return;
+            }
+            if (exited)
+            {
+                _previewBridge.UpdateCursor(-1000f, -1000f);
+            }
+            else if (hasPoint)
+            {
+                double scale = XamlRoot?.RasterizationScale ?? 1.0;
+                _previewBridge.UpdateCursor((float)(pt.X * scale), (float)(pt.Y * scale));
+            }
+            else
+            {
+                return;
+            }
             _previewBridge.RenderFrame(out float gpuMs);
             UpdatePreviewModeBadge(gpuMs);
         }
+        else if (hasPoint && !exited && motionAllowed)
+        {
+            if (_previewEdge is TaskbarEdge.Left or TaskbarEdge.Right)
+            {
+                double maxTop = Math.Max(_fallbackBarBounds.Y, _fallbackBarBounds.Y + _fallbackBarBounds.H - FallbackSpecularGlow.Height);
+                double top = Math.Clamp(pt.Y - FallbackSpecularGlow.Height * 0.5, _fallbackBarBounds.Y, maxTop);
+                FallbackSpecularGlow.Margin = new Thickness(_fallbackBarBounds.X, top, 0, 0);
+            }
+            else
+            {
+                double maxLeft = Math.Max(_fallbackBarBounds.X, _fallbackBarBounds.X + _fallbackBarBounds.W - FallbackSpecularGlow.Width);
+                double left = Math.Clamp(pt.X - FallbackSpecularGlow.Width * 0.5, _fallbackBarBounds.X, maxLeft);
+                FallbackSpecularGlow.Margin = new Thickness(left, _fallbackBarBounds.Y, 0, 0);
+            }
+        }
+    }
+
+    internal static bool IsPreviewMotionAllowed(
+        bool animationsEnabled,
+        bool daemonOnline,
+        uint activeState,
+        bool safeModeActive,
+        bool effectsEnabled)
+    {
+        if (!animationsEnabled || safeModeActive || !effectsEnabled)
+        {
+            return false;
+        }
+        if (daemonOnline && activeState == (uint)DynamicStateId.BatterySaver)
+        {
+            return false;
+        }
+        return true;
     }
 
     public void Dispose()
@@ -2344,6 +2664,10 @@ public sealed partial class AppearancePage : Page, IDisposable
             ActualThemeChanged -= AppearancePage_ActualThemeChanged;
             _eventsAttached = false;
         }
+        _thumbnailDecodeCts?.Cancel();
+        _thumbnailDecodeCts?.Dispose();
+        _thumbnailDecodeCts = null;
+        _thumbnailGate.Clear();
         _cachedWallpaperCrop = null;
         _thumbnailCacheKey = null;
         TeardownPreview();

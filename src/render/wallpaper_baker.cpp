@@ -575,8 +575,10 @@ HRESULT decode_image_bgra_cpu(
     uint32_t& outImgW,
     uint32_t& outImgH,
     uint32_t& outTexW,
-    uint32_t& outTexH) {
+    uint32_t& outTexH,
+    const std::atomic<bool>* cancelFlag = nullptr) {
     if (filePath.empty()) return E_INVALIDARG;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
 
     ScopedComInit comInit;
     if (!comInit.ok()) {
@@ -591,11 +593,13 @@ HRESULT decode_image_bgra_cpu(
             CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wicFactory.put()));
     }
     if (FAILED(hr)) return hr;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
 
     winrt::com_ptr<IWICBitmapDecoder> decoder;
     hr = wicFactory->CreateDecoderFromFilename(
-        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.put());
+        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put());
     if (FAILED(hr)) return hr;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
 
     winrt::com_ptr<IWICBitmapFrameDecode> frame;
     hr = decoder->GetFrame(0, frame.put());
@@ -632,6 +636,7 @@ HRESULT decode_image_bgra_cpu(
             }
         }
     }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
 
     winrt::com_ptr<IWICFormatConverter> converter;
     hr = wicFactory->CreateFormatConverter(converter.put());
@@ -645,13 +650,53 @@ HRESULT decode_image_bgra_cpu(
         0.0f,
         WICBitmapPaletteTypeCustom);
     if (FAILED(hr)) return hr;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
 
     const uint32_t stride = texW * 4u;
-    outPixels.resize(static_cast<size_t>(stride) * static_cast<size_t>(texH));
-    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
+    const size_t totalBytes = static_cast<size_t>(stride) * static_cast<size_t>(texH);
+    if (totalBytes == 0 || totalBytes > 0xFFFFFFFFull) return E_OUTOFMEMORY;
+    outPixels.resize(totalBytes);
+
+    // Copy in bounded row bands so cancellation can interrupt long WIC decodes (R29).
+    constexpr uint32_t kRowsPerChunk = 64u;
+    const bool chunked = texH > kRowsPerChunk;
+    if (chunked) {
+        bool fallbackToFullCopy = false;
+        for (uint32_t y = 0; y < texH; y += kRowsPerChunk) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                outPixels.clear();
+                return E_ABORT;
+            }
+            const uint32_t rows = std::min(kRowsPerChunk, texH - y);
+            const UINT cbChunk = rows * stride;
+            WICRect rc{ 0, static_cast<INT>(y), static_cast<INT>(texW), static_cast<INT>(rows) };
+            hr = converter->CopyPixels(&rc, stride, cbChunk, outPixels.data() + static_cast<size_t>(y) * stride);
+            if (FAILED(hr)) {
+                if (hr == E_INVALIDARG || hr == WINCODEC_ERR_UNSUPPORTEDOPERATION) {
+                    fallbackToFullCopy = true;
+                    break;
+                }
+                outPixels.clear();
+                return hr;
+            }
+        }
+        if (fallbackToFullCopy) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                outPixels.clear();
+                return E_ABORT;
+            }
+            hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(totalBytes), outPixels.data());
+        }
+    } else {
+        hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(totalBytes), outPixels.data());
+    }
     if (FAILED(hr)) {
         outPixels.clear();
         return hr;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        outPixels.clear();
+        return E_ABORT;
     }
 
     outTexW = texW;
@@ -1133,6 +1178,37 @@ UvRect WallpaperBaker::ComputeMicaUvRect(
     }
 }
 
+UvRect WallpaperBaker::ComputeBackdropMicaUv(
+    const BakedWallpaper& wp,
+    TaskbarEdge edge,
+    uint32_t stripWidthPx,
+    uint32_t stripHeightPx) noexcept {
+    if (wp.isSyntheticFallback || wp.isSolidFallback) {
+        return UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    }
+    return ComputeMicaUvRect(wp, edge, stripWidthPx, stripHeightPx);
+}
+
+bool WallpaperBaker::ShouldReloadBackdrop(
+    bool paramsMatchLoaded,
+    bool loadedIsFallback,
+    bool haveSignature,
+    const WallpaperSignature& currentSignature,
+    const WallpaperSignature& loadedSignature) noexcept {
+    if (!paramsMatchLoaded) {
+        return true;
+    }
+    if (loadedIsFallback) {
+        // Fallback must recover both when a real source appears and when the probe
+        // itself is temporarily unavailable (R15).
+        if (!haveSignature) {
+            return true;
+        }
+        return !(currentSignature == loadedSignature);
+    }
+    return haveSignature && !(currentSignature == loadedSignature);
+}
+
 PreviewCropPlan WallpaperBaker::ComputePreviewCropPlan(
     const RECT& monRect,
     TaskbarEdge edge,
@@ -1283,6 +1359,7 @@ void build_solid_cpu_backdrop(
 
     outCpu.valid = true;
     outCpu.isSolidFallback = true;
+    outCpu.fallbackReason = static_cast<uint32_t>(BackdropFallbackReason::Solid);
     outCpu.isPreCroppedStrip = true;
     outCpu.position = pos;
     outCpu.backgroundColor = color;
@@ -1331,6 +1408,7 @@ void build_synthetic_cpu_backdrop(
 
     outCpu.valid = true;
     outCpu.isSyntheticFallback = true;
+    outCpu.fallbackReason = static_cast<uint32_t>(BackdropFallbackReason::Synthetic);
     outCpu.isPreCroppedStrip = true;
     outCpu.position = DWPOS_STRETCH;
     outCpu.backgroundColor = RGB(20, 29, 46);
@@ -1379,7 +1457,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
 
     std::vector<uint8_t> srcPixels;
     uint32_t origImgW = 0, origImgH = 0, srcTexW = 0, srcTexH = 0;
-    HRESULT hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origImgW, origImgH, srcTexW, srcTexH);
+    HRESULT hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origImgW, origImgH, srcTexW, srcTexH, cancelFlag);
     if (FAILED(hr) || srcTexW == 0 || srcTexH == 0) {
         return FAILED(hr) ? hr : E_FAIL;
     }
@@ -1592,12 +1670,20 @@ HRESULT WallpaperBaker::DecodePreviewMonitorBackdropCpu(
     DESKTOP_WALLPAPER_POSITION pos = DWPOS_FILL;
     COLORREF bgColor = RGB(18, 22, 30);
     if (!query_wallpaper_info_for_rect(targetMonRect, resolvedRect, wpPath, pos, bgColor)) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
         build_synthetic_cpu_backdrop(targetMonRect, edge, safeW, safeH, UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, outCpu);
+        if (outCpu.valid && monitorKey != 0u && !matchedMon) {
+            outCpu.fallbackReason = static_cast<uint32_t>(BackdropFallbackReason::MonitorUnavailable);
+        }
         return outCpu.valid ? S_OK : E_OUTOFMEMORY;
     }
 
-    return DecodePreviewFromImageFileCpu(
+    HRESULT hr = DecodePreviewFromImageFileCpu(
         wpPath, pos, bgColor, resolvedRect, edge, safeW, safeH, outCpu, cancelFlag);
+    if (SUCCEEDED(hr) && outCpu.valid && monitorKey != 0u && !matchedMon) {
+        outCpu.fallbackReason = static_cast<uint32_t>(BackdropFallbackReason::MonitorUnavailable);
+    }
+    return hr;
 }
 
 HRESULT WallpaperBaker::DecodePreviewFromImageFileCpu(
@@ -1632,7 +1718,10 @@ HRESULT WallpaperBaker::DecodePreviewFromImageFileCpu(
 
     std::vector<uint8_t> srcPixels;
     uint32_t origImgW = 0, origImgH = 0, srcTexW = 0, srcTexH = 0;
-    HRESULT hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origImgW, origImgH, srcTexW, srcTexH);
+    HRESULT hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origImgW, origImgH, srcTexW, srcTexH, cancelFlag);
+    if (hr == E_ABORT || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+        return E_ABORT;
+    }
     if (FAILED(hr) || srcTexW == 0 || srcTexH == 0) {
         build_synthetic_cpu_backdrop(resolvedRect, edge, safeW, safeH, UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, outCpu);
         return outCpu.valid ? S_OK : hr;
@@ -1861,6 +1950,7 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
     wp.isTiled = cpu.isTiled;
     wp.isSyntheticFallback = cpu.isSyntheticFallback;
     wp.isSolidFallback = cpu.isSolidFallback;
+    wp.fallbackReason = cpu.fallbackReason;
     wp.isPreCroppedStrip = cpu.isPreCroppedStrip;
     wp.stripRectInMonitor = cpu.stripRectInMonitor;
     wp.stripUvInTexture = cpu.stripUvInTexture;
@@ -1893,7 +1983,7 @@ HRESULT WallpaperBaker::LoadImageFileToTexture(
     }
 
     std::vector<uint8_t> pixels;
-    HRESULT hr = decode_image_bgra_cpu(filePath, maxDim, pixels, outImgW, outImgH, outTexW, outTexH);
+    HRESULT hr = decode_image_bgra_cpu(filePath, maxDim, pixels, outImgW, outImgH, outTexW, outTexH, nullptr);
     if (FAILED(hr)) return hr;
 
     const uint32_t stride = outTexW * 4u;
@@ -1956,7 +2046,7 @@ HRESULT WallpaperBaker::LoadStripForMonitor(
             outBaked.monitorRect = targetMonRect;
             outBaked.isPreCroppedStrip = true;
             outBaked.stripUvInTexture = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
-            outBaked.monitorBackdropUv = ComputeMicaUvRect(outBaked, edge, taskbarWidthPx, taskbarHeightPx);
+            outBaked.monitorBackdropUv = ComputeBackdropMicaUv(outBaked, edge, taskbarWidthPx, taskbarHeightPx);
             outBaked.vramBytes = static_cast<uint64_t>(outBaked.textureWidth) * outBaked.textureHeight * 4ULL;
             outBaked.monitorKey = ComputeMonitorKey(targetMonRect);
             outBaked.analysis.monitorKey = outBaked.monitorKey;
@@ -1975,7 +2065,7 @@ HRESULT WallpaperBaker::LoadStripForMonitor(
             outBaked.position = pos;
             outBaked.isPreCroppedStrip = true;
             outBaked.stripUvInTexture = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
-            outBaked.monitorBackdropUv = ComputeMicaUvRect(outBaked, edge, taskbarWidthPx, taskbarHeightPx);
+            outBaked.monitorBackdropUv = ComputeBackdropMicaUv(outBaked, edge, taskbarWidthPx, taskbarHeightPx);
             outBaked.vramBytes = static_cast<uint64_t>(outBaked.textureWidth) * outBaked.textureHeight * 4ULL;
             outBaked.signature = WallpaperSignature{ {}, 0, 0, pos, bgColor };
             outBaked.monitorKey = ComputeMonitorKey(resolvedRect);
@@ -2003,7 +2093,7 @@ HRESULT WallpaperBaker::LoadStripForMonitor(
             outBaked.monitorRect = resolvedRect;
             outBaked.isPreCroppedStrip = true;
             outBaked.stripUvInTexture = plan.taskbarUvInStrip;
-            outBaked.monitorBackdropUv = ComputeMicaUvRect(outBaked, edge, taskbarWidthPx, taskbarHeightPx);
+            outBaked.monitorBackdropUv = ComputeBackdropMicaUv(outBaked, edge, taskbarWidthPx, taskbarHeightPx);
             outBaked.vramBytes = static_cast<uint64_t>(outBaked.textureWidth) * outBaked.textureHeight * 4ULL;
             outBaked.monitorKey = ComputeMonitorKey(resolvedRect);
             outBaked.analysis.monitorKey = outBaked.monitorKey;

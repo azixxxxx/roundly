@@ -970,7 +970,12 @@ public:
             return false;
         }
         m_liveWallpaperDetected = roundly::render::WallpaperBaker::DetectLiveWallpaper();
-        primary->renderer.RunStartupMiniBenchmark(3, m_startupBenchAvgMs);
+        HRESULT hrBench = primary->renderer.RunStartupMiniBenchmark(3, m_startupBenchAvgMs);
+        if (FAILED(hrBench)) {
+            fwprintf(stderr, L"[roundly_render] Startup mini-benchmark failed: 0x%08X\n",
+                static_cast<unsigned>(hrBench));
+            m_startupBenchAvgMs = 0.0;
+        }
         BuildPipelineAnalysis(*primary);
         primary->effectiveTier = ResolveMonitorTier(*primary);
         RefreshBackdropAndRender(*primary);

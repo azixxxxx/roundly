@@ -484,7 +484,10 @@ public static class AppearanceResolver
         RoundlyMonitorAppearancePayload? daemonBase,
         bool systemLight,
         bool transparencyEnabled,
-        uint fallbackEffectiveTier)
+        uint fallbackEffectiveTier,
+        bool highContrast = false,
+        bool batterySaver = false,
+        bool effectsDisabled = false)
     {
         DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
         bool customOverride = decoded.Variant == PresetCodec.VariantCustom;
@@ -502,7 +505,10 @@ public static class AppearanceResolver
             systemLight,
             decoded.AdaptiveWallpaperColor,
             customOverride,
-            transparencyEnabled);
+            transparencyEnabled,
+            highContrast,
+            batterySaver,
+            effectsDisabled);
 
         return new RoundlyMonitorAppearancePayload
         {
