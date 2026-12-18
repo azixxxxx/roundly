@@ -1213,6 +1213,137 @@ void test_appearance_contracts(const std::string& appearanceJson) {
     }
 }
 
+void test_glass_optics_contracts() {
+    // v1.2 glass-optics (C1-C4): pure optics ranges, normalization, luma adaptation and motion contract.
+    // ABI/snapshot layout is untouched (verified by the static_asserts above).
+
+    // C1: broad dome amplitude at Frost 35% is 0.3-0.8 DIP and weakens toward 100%.
+    const GlassMaterialParams f0 = make_liquid_glass_material(0u);
+    const GlassMaterialParams f35 = make_liquid_glass_material(35u);
+    const GlassMaterialParams f50 = make_liquid_glass_material(50u);
+    const GlassMaterialParams f100 = make_liquid_glass_material(100u);
+    const float dome0 = compute_liquid_dome_amplitude_dip(f0.refraction, f0.blur, f0.tintOpacity);
+    const float dome35 = compute_liquid_dome_amplitude_dip(f35.refraction, f35.blur, f35.tintOpacity);
+    const float dome50 = compute_liquid_dome_amplitude_dip(f50.refraction, f50.blur, f50.tintOpacity);
+    const float dome100 = compute_liquid_dome_amplitude_dip(f100.refraction, f100.blur, f100.tintOpacity);
+    CHECK(dome35 >= 0.30f && dome35 <= 0.80f);
+    CHECK(dome100 < dome35 && dome100 < 0.25f);
+    CHECK(dome50 > dome100);
+    CHECK(dome0 > dome35);
+    CHECK(near_eq(liquid_dome_profile(0.0f), 0.0f, 1e-5f));
+    CHECK(near_eq(liquid_dome_profile(1.0f), 0.0f, 1e-5f));
+    CHECK(near_eq(liquid_dome_profile(0.5773502f), kLiquidDomeProfileMax, 2e-3f));
+    CHECK(near_eq(compute_liquid_dome_shift_dip(0.0f, dome35), 0.0f, 1e-5f));
+    CHECK(near_eq(compute_liquid_dome_shift_dip(1.0f, dome35), 0.0f, 1e-5f));
+    CHECK(compute_liquid_dome_shift_dip(0.5773502f, dome35) > 0.30f);
+    CHECK(compute_liquid_dome_press_scale(0.0f) == 1.0f);
+    CHECK(compute_liquid_dome_press_scale(1.0f) < 0.5f && compute_liquid_dome_press_scale(1.0f) > 0.3f);
+
+    // C2: normalized deviations and energy ranges.
+    CHECK(near_eq(normalize_liquid_edge_scale(10.0f), 1.0f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_edge_scale(8.0f), 0.85f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_edge_scale(12.0f), 1.15f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_edge_scale(0.0f), 0.85f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_edge_scale(99.0f), 1.15f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_specular_exponent(19.0f), 19.0f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_specular_exponent(14.0f), 14.0f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_specular_exponent(24.0f), 24.0f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_specular_exponent(0.0f), 14.0f, 1e-5f));
+    CHECK(near_eq(normalize_liquid_specular_exponent(100.0f), 24.0f, 1e-5f));
+    CHECK(kLiquidLineEnergyScale >= 0.60f && kLiquidLineEnergyScale <= 0.75f);
+    CHECK(kLiquidSoftLightMinDip >= 2.0f && kLiquidSoftLightMaxDip <= 4.0f);
+    CHECK(kLiquidInnerShadowMin >= 0.03f && kLiquidInnerShadowMax <= 0.06f);
+
+    // C3: strip luma P10/P50/P90 adaptation (Liquid only; other materials stay unchanged).
+    auto make_luma_analysis = [](uint32_t flags, float p10, float p50, float p90) {
+        WallpaperAnalysis a{};
+        a.flags = flags;
+        a.stripLumaP10 = p10;
+        a.stripLumaP50 = p50;
+        a.stripLumaP90 = p90;
+        return a;
+    };
+    const WallpaperAnalysis noLuma = make_luma_analysis(kAnalysisValid, 0.0f, 0.0f, 0.0f);
+    const WallpaperAnalysis darkLuma = make_luma_analysis(kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma, 0.0f, 0.05f, 0.10f);
+    const WallpaperAnalysis lightLuma = make_luma_analysis(kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma, 0.75f, 0.90f, 1.00f);
+    const WallpaperAnalysis gradientLuma = make_luma_analysis(kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma, 0.20f, 0.45f, 0.70f);
+    const WallpaperAnalysis blackSolid = make_luma_analysis(kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma, 0.0f, 0.0f, 0.0f);
+
+    const LiquidLumaAdaptation aNone = compute_liquid_luma_adaptation(noLuma);
+    CHECK(!aNone.valid);
+    CHECK(near_eq(aNone.reflectionGain, 1.0f));
+    CHECK(near_eq(aNone.shadowGain, 1.0f));
+    CHECK(near_eq(aNone.noiseOpacity, 0.0f));
+
+    const LiquidLumaAdaptation aDark = compute_liquid_luma_adaptation(darkLuma);
+    const LiquidLumaAdaptation aLight = compute_liquid_luma_adaptation(lightLuma);
+    const LiquidLumaAdaptation aGrad = compute_liquid_luma_adaptation(gradientLuma);
+    CHECK(aDark.valid && aLight.valid && aGrad.valid);
+    CHECK(aLight.lightBackground && !aLight.darkBackground);
+    CHECK(aDark.darkBackground && !aDark.lightBackground);
+    CHECK(aLight.reflectionGain < aDark.reflectionGain);
+    CHECK(aLight.shadowGain > aDark.shadowGain);
+    CHECK(aGrad.noiseOpacity > 0.0f && aGrad.noiseOpacity <= (1.0f / 255.0f) + 1e-6f);
+    CHECK(aGrad.noiseOpacity * 0.5f <= 0.5f / 255.0f + 1e-6f);
+    CHECK(compute_liquid_luma_adaptation(blackSolid).noiseOpacity == 0.0f);
+
+    AppearanceContext ctxLight{};
+    ctxLight.systemLight = true;
+    ctxLight.transparencyEnabled = true;
+    AppearanceContext ctxDark = ctxLight;
+    ctxDark.systemLight = false;
+    const ResolvedMaterialAppearance rNoLuma = resolve_material_appearance(f35, noLuma, ctxLight);
+    const ResolvedMaterialAppearance rLight = resolve_material_appearance(f35, lightLuma, ctxLight);
+    const ResolvedMaterialAppearance rDark = resolve_material_appearance(f35, darkLuma, ctxDark);
+    CHECK((rNoLuma.flags & kAppearanceLumaAdapted) == 0u);
+    CHECK((rLight.flags & kAppearanceLumaAdapted) != 0u && (rLight.flags & kAppearanceLumaLightBg) != 0u);
+    CHECK((rDark.flags & kAppearanceLumaAdapted) != 0u && (rDark.flags & kAppearanceLumaDarkBg) != 0u);
+    CHECK(rLight.strokeOpacity < rDark.strokeOpacity);
+    CHECK(near_eq(rNoLuma.minBackgroundY, 0.195f, 1e-5f));
+    CHECK(near_eq(rNoLuma.maxBackgroundY, 1.0f, 1e-5f));
+    const ResolvedMaterialAppearance rGrad = resolve_material_appearance(f35, gradientLuma, ctxLight);
+    CHECK(rGrad.noiseOpacity > 0.0f && rGrad.noiseOpacity <= (1.0f / 255.0f) + 1e-6f);
+
+    // Other materials must not get Liquid luma adaptation flags or altered strokeOpacity.
+    const MaterialId otherMats[] = { MaterialId::Mica, MaterialId::MicaAlt, MaterialId::Acrylic, MaterialId::Blur, MaterialId::Solid, MaterialId::Clear };
+    for (MaterialId mid : otherMats) {
+        const GlassMaterialParams m = make_material(mid, 0u);
+        const ResolvedMaterialAppearance base = resolve_material_appearance(m, noLuma, ctxLight);
+        const ResolvedMaterialAppearance withLuma = resolve_material_appearance(m, lightLuma, ctxLight);
+        CHECK((withLuma.flags & (kAppearanceLumaAdapted | kAppearanceLumaLightBg | kAppearanceLumaDarkBg)) == 0u);
+        CHECK(near_eq(base.strokeOpacity, withLuma.strokeOpacity, 1e-5f));
+        CHECK(near_eq(base.noiseOpacity, withLuma.noiseOpacity, 1e-5f));
+        CHECK(near_eq(base.tintOpacity, withLuma.tintOpacity, 1e-5f));
+    }
+
+    // C4: bevel-only dispersion cap and motionOptics default contract.
+    CHECK(near_eq(compute_liquid_dispersion_px(0.55f, 1.0f), kLiquidDispersionMaxPx, 1e-5f));
+    CHECK(near_eq(compute_liquid_dispersion_px(0.55f, 0.30f), 0.0f, 1e-5f));
+    CHECK(compute_liquid_dispersion_px(0.55f, 0.70f) > 0.0f);
+    const float disp35 = compute_liquid_dispersion_px(f35.dispersion, 1.0f);
+    CHECK(disp35 >= 0.25f && disp35 <= 0.45f);
+    const LiquidMotionOptics mExternal = compute_liquid_motion_optics(1.0f, 0.0f, true);
+    CHECK(mExternal.hover == 0.0f && mExternal.press == 0.0f && mExternal.parallaxDip == 0.0f && mExternal.shaderGlintEnabled == 0.0f);
+    const LiquidMotionOptics mHover = compute_liquid_motion_optics(1.0f, 0.0f, false);
+    CHECK(near_eq(mHover.hover, 1.0f) && mHover.parallaxDip >= 0.4f && mHover.parallaxDip <= 0.8f && near_eq(mHover.shaderGlintEnabled, 1.0f));
+    const LiquidMotionOptics mHalf = compute_liquid_motion_optics(0.5f, 0.6f, false);
+    CHECK(mHalf.parallaxDip >= 0.4f && mHalf.parallaxDip <= 0.8f && near_eq(mHalf.press, 0.6f));
+    const LiquidMotionOptics mIdle = compute_liquid_motion_optics(0.0f, 0.0f, false);
+    CHECK(near_eq(mIdle.parallaxDip, 0.0f));
+
+    // Old/custom configs: render-boundary normalization clamps to preset ranges without mutating IDs.
+    const GlassMaterialParams legacy = normalize_liquid_render_optics(detail::make_legacy0_ios26());
+    CHECK(near_eq(legacy.edgeWidth, 12.0f));
+    CHECK(near_eq(legacy.specularSharpness, 14.0f));
+    CHECK(near_eq(legacy.dispersion, 0.55f));
+    CHECK(legacy.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos26));
+    const GlassMaterialParams acrylicNorm = normalize_liquid_render_optics(make_material(MaterialId::Acrylic, 0u));
+    CHECK(near_eq(acrylicNorm.edgeWidth, make_material(MaterialId::Acrylic, 0u).edgeWidth));
+    CHECK(near_eq(f35.edgeWidth, make_material(MaterialId::LiquidGlass, 35u).edgeWidth));
+    CHECK(near_eq(f35.specularSharpness, make_material(MaterialId::LiquidGlass, 35u).specularSharpness));
+    CHECK(near_eq(f0.dispersion, 0.55f));
+}
+
 void test_render_api_types() {
     // Compile-time check that all 4 preview C-API extensions match exact pointer types without linking RoundlyRender.dll.
     using SetMonitorFn = HRESULT(__stdcall*)(RoundlyPreviewHandle, uint32_t);
@@ -1242,6 +1373,7 @@ int main() {
     test_frost_curve_and_presets(appearanceJson);
     test_migration(migrationJson);
     test_appearance_contracts(appearanceJson);
+    test_glass_optics_contracts();
     test_render_api_types();
 
     std::printf("roundly_contracts_tests: checks=%d failures=%d\n", g_checks, g_failures);

@@ -84,6 +84,41 @@ struct ResolvedMaterialAppearance {
     uint32_t flags = 0u;
 };
 
+// v1.2 glass-optics constants (C1-C4). Pure optics helpers live here so the shader math and
+// contract tests share the same bounded ranges without changing any snapshot or ABI layout.
+inline constexpr float kLiquidLineEnergyScale       = 0.68f;  // 32% reduction of constant hairline energy (target 25-40%)
+inline constexpr float kLiquidSoftLightMinDip       = 2.0f;   // soft reflected light width range (DIP)
+inline constexpr float kLiquidSoftLightMaxDip       = 4.0f;
+inline constexpr float kLiquidInnerShadowMin        = 0.03f;  // opposite-edge inner shadow range (3-6%)
+inline constexpr float kLiquidInnerShadowMax        = 0.06f;
+inline constexpr float kLiquidDispersionMaxPx       = 0.45f;  // bevel-only dispersion cap (physical px, down from 0.55)
+inline constexpr float kLiquidDomeAmplitudeBaseDip  = 0.60f;  // broad dome displacement base at Frost 0-35%
+inline constexpr float kLiquidDomeProfileMax        = 1.5396f;
+inline constexpr float kLiquidDomePressFlatten      = 0.55f;
+inline constexpr float kLiquidMotionParallaxMinDip  = 0.4f;
+inline constexpr float kLiquidMotionParallaxMaxDip  = 0.8f;
+
+// Internal appearance flag bits for C3 strip-luma adaptation (bits 11..13 are free in roundly_ipc.h).
+inline constexpr uint32_t kAppearanceLumaAdapted = 1u << 11;
+inline constexpr uint32_t kAppearanceLumaLightBg = 1u << 12;
+inline constexpr uint32_t kAppearanceLumaDarkBg  = 1u << 13;
+
+struct LiquidLumaAdaptation {
+    bool valid = false;
+    bool lightBackground = false;
+    bool darkBackground = false;
+    float reflectionGain = 1.0f;
+    float shadowGain = 1.0f;
+    float noiseOpacity = 0.0f;
+};
+
+struct LiquidMotionOptics {
+    float hover = 0.0f;
+    float press = 0.0f;
+    float parallaxDip = 0.0f;
+    float shaderGlintEnabled = 0.0f;
+};
+
 inline float srgb_to_linear(float c) noexcept {
     c = std::clamp(c, 0.0f, 1.0f);
     return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
@@ -300,6 +335,14 @@ inline void accumulate_view(const BgraImageView& view, HistAccum& acc) noexcept 
 
 inline constexpr float lerpf(float a, float b, float t) noexcept {
     return a + (b - a) * t;
+}
+
+inline float smoothstep01(float e0, float e1, float x) noexcept {
+    if (e1 <= e0) {
+        return (x >= e1) ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
 }
 
 } // namespace appearance_detail
@@ -600,6 +643,32 @@ inline ResolvedMaterialAppearance appearance_from_payload(const RoundlyMonitorAp
     return r;
 }
 
+inline LiquidLumaAdaptation compute_liquid_luma_adaptation(const WallpaperAnalysis& analysis) noexcept {
+    LiquidLumaAdaptation out{};
+    if ((analysis.flags & kAnalysisHasLuma) == 0u) {
+        return out;
+    }
+    const float p10 = std::clamp(analysis.stripLumaP10, 0.0f, 1.0f);
+    const float p50 = std::clamp(analysis.stripLumaP50, 0.0f, 1.0f);
+    const float p90 = std::clamp(analysis.stripLumaP90, 0.0f, 1.0f);
+    const float lo = (std::min)(p10, (std::min)(p50, p90));
+    const float hi = (std::max)(p10, (std::max)(p50, p90));
+    const float spread = hi - lo;
+    const float brightnessT = appearance_detail::smoothstep01(0.15f, 0.75f, p50);
+    const float contrastT = appearance_detail::smoothstep01(0.05f, 0.50f, spread);
+
+    out.valid = true;
+    out.lightBackground = (p50 >= 0.55f);
+    out.darkBackground = (p50 <= 0.15f);
+    out.reflectionGain = appearance_detail::lerpf(1.15f, 0.62f, brightnessT) * (1.0f - 0.10f * contrastT);
+    out.shadowGain = appearance_detail::lerpf(0.75f, 1.35f, brightnessT);
+    // Static screen-space dither only on mid-tone gradients where banding can appear: +/-0.5 sRGB level max.
+    out.noiseOpacity = (spread > 0.04f && spread < 0.85f && p50 > 0.03f && p50 < 0.97f)
+        ? (1.0f / 255.0f)
+        : 0.0f;
+    return out;
+}
+
 inline ResolvedMaterialAppearance resolve_material_appearance(
     const GlassMaterialParams& material,
     const WallpaperAnalysis& analysis,
@@ -797,6 +866,19 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
         flags |= kAppearanceTransparencyOff;
     }
 
+    if (kind == MaterialKind::LiquidGlassIos26 || kind == MaterialKind::LiquidGlassIos27) {
+        const LiquidLumaAdaptation luma = compute_liquid_luma_adaptation(analysis);
+        if (luma.valid) {
+            res.strokeOpacity = std::clamp(res.strokeOpacity * luma.reflectionGain, 0.0f, 1.0f);
+            if (res.noiseOpacity <= 0.0005f) {
+                res.noiseOpacity = luma.noiseOpacity;
+            }
+            flags |= kAppearanceLumaAdapted;
+            if (luma.lightBackground) flags |= kAppearanceLumaLightBg;
+            if (luma.darkBackground)  flags |= kAppearanceLumaDarkBg;
+        }
+    }
+
     res.flags = flags;
     return res;
 }
@@ -844,6 +926,73 @@ inline float compute_liquid_lens_shift_dip(
     const float rawShift = (tx * h / (std::max)(-tz, 0.1f)) * opticalStrength;
     const float limit = 0.22f * minDimDip;
     return std::clamp(rawShift, -limit, limit);
+}
+
+// C1: broad dome amplitude (DIP) from current preset fields. 0.49 DIP at Frost 35%, 0.09 DIP at 100%.
+inline float compute_liquid_frost_t(float blur, float tintOpacity) noexcept {
+    return std::clamp(
+        (std::max)((blur - 1.2f) / 8.8f, (tintOpacity - 0.08f) / 0.30f),
+        0.0f,
+        1.0f);
+}
+
+inline float compute_liquid_dome_amplitude_dip(float refraction, float blur, float tintOpacity) noexcept {
+    const float opticalStrength = std::clamp(refraction, 0.0f, 1.0f);
+    const float frostT = compute_liquid_frost_t(blur, tintOpacity);
+    const float baseDip = kLiquidDomeAmplitudeBaseDip *
+        (1.0f - kLiquidDomePressFlatten * appearance_detail::smoothstep01(0.45f, 1.0f, frostT));
+    return baseDip * opticalStrength;
+}
+
+inline float liquid_dome_profile(float q) noexcept {
+    q = std::clamp(q, 0.0f, 1.0f);
+    return 4.0f * q * (1.0f - q * q);
+}
+
+inline float compute_liquid_dome_shift_dip(float q, float amplitudeDip) noexcept {
+    const float prof = liquid_dome_profile(q) / kLiquidDomeProfileMax;
+    return std::clamp(amplitudeDip, 0.0f, 1.0f) * prof;
+}
+
+inline float compute_liquid_dome_press_scale(float press) noexcept {
+    return 1.0f - kLiquidDomePressFlatten * std::clamp(press, 0.0f, 1.0f);
+}
+
+// C2: normalized deviation of edgeWidth from preset range [8..12] DIP, bounded to +/-15%.
+inline float normalize_liquid_edge_scale(float edgeWidth) noexcept {
+    const float dev = std::clamp((std::clamp(edgeWidth, 8.0f, 12.0f) - 10.0f) / 2.0f, -1.0f, 1.0f);
+    return 1.0f + 0.15f * dev;
+}
+
+// C2: normalized specular exponent from preset range [14..24].
+inline float normalize_liquid_specular_exponent(float sharpness) noexcept {
+    const float dev = std::clamp((sharpness - 19.0f) / 5.0f, -1.0f, 1.0f);
+    return 19.0f + 5.0f * dev;
+}
+
+// C4: bevel-only dispersion in physical px, capped at 0.45 px (down from 0.55).
+inline float compute_liquid_dispersion_px(float dispersion, float uLens) noexcept {
+    const float mask = appearance_detail::smoothstep01(0.55f, 0.85f, std::clamp(uLens, 0.0f, 1.0f));
+    return std::clamp(dispersion, 0.0f, kLiquidDispersionMaxPx) * mask;
+}
+
+// C4: motionOptics contract for the future 288 B cbuffer extension (B/C integration step).
+// Returns all zeros when an external WUC glint owns the highlight (default 0,0,0,0).
+inline LiquidMotionOptics compute_liquid_motion_optics(
+    float hover,
+    float press,
+    bool externalGlintActive) noexcept {
+    LiquidMotionOptics out{};
+    if (externalGlintActive) {
+        return out;
+    }
+    out.hover = std::clamp(hover, 0.0f, 1.0f);
+    out.press = std::clamp(press, 0.0f, 1.0f);
+    out.parallaxDip = (out.hover > 0.001f)
+        ? appearance_detail::lerpf(kLiquidMotionParallaxMinDip, kLiquidMotionParallaxMaxDip, out.hover)
+        : 0.0f;
+    out.shaderGlintEnabled = 1.0f;
+    return out;
 }
 
 } // namespace roundly

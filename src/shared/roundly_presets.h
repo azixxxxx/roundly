@@ -44,6 +44,20 @@ inline constexpr float eval_quad(float y0, float yMid, float y1, float t) noexce
 
 } // namespace detail
 
+// v1.2 glass-optics (C): render-boundary normalization for Liquid Glass parameters.
+// Keeps old/custom configs inside the preset ranges used by the HLSL optics without changing
+// snapshot layout, preset IDs, defaults, or migration semantics.
+inline GlassMaterialParams normalize_liquid_render_optics(GlassMaterialParams m) noexcept {
+    const bool isLiquidKind = (m.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos26)) ||
+                              (m.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos27));
+    if (isLiquidKind) {
+        m.edgeWidth = std::clamp(m.edgeWidth, 8.0f, 12.0f);
+        m.specularSharpness = std::clamp(m.specularSharpness, 14.0f, 24.0f);
+        m.dispersion = std::clamp(m.dispersion, 0.0f, 0.55f);
+    }
+    return m;
+}
+
 // Continuous quadratic frost curve across 0..100 without a 50% discontinuity:
 // blur: 1.2 -> 4.5 -> 10.0 DIP; refraction: 1.00 -> 0.72 -> 0.32;
 // tintOpacity: 0.08 -> 0.18 -> 0.38; dispersion: 0.55 -> 0.30 -> 0.08; saturation: 1.08 -> 1.03 -> 1.00.
@@ -74,7 +88,7 @@ inline GlassMaterialParams make_liquid_glass_material(
     m.lightDirX = -0.52f;
     m.lightDirY = -0.85f;
     m.aeroReflections = 0u;
-    return m;
+    return normalize_liquid_render_optics(m);
 }
 
 inline GlassMaterialParams make_material_ios26() noexcept {

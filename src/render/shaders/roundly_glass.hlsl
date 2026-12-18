@@ -119,7 +119,8 @@ float evalSceneSdf(
     out float2 outLocalUv,
     out float outMinSide,
     out float outOrbMask,
-    out float outCornerBias) {
+    out float outCornerBias,
+    out float2 outRectSize) {
     int count = clamp(gShapeCount, 0, 64);
     if (count <= 0) {
         outNrm = float2(0.0f, -1.0f);
@@ -129,6 +130,7 @@ float evalSceneSdf(
         outMinSide = 48.0f;
         outOrbMask = 0.0f;
         outCornerBias = 0.0f;
+        outRectSize = float2(48.0f, 48.0f);
         return 1e6f;
     }
 
@@ -138,6 +140,7 @@ float evalSceneSdf(
     float bestMinSide = 48.0f;
     float bestOrbMask = 0.0f;
     float bestCornerBias = 0.0f;
+    float2 bestRectSize = float2(48.0f, 48.0f);
     outGroupId = 0.0f;
     outFlags = 0.0f;
 
@@ -145,6 +148,7 @@ float evalSceneSdf(
     float2 curGroupNrm = float2(0.0f, -1.0f);
     float2 curGroupLocalUv = float2(0.5f, 0.5f);
     float curGroupMinSide = 48.0f;
+    float2 curGroupRectSize = float2(48.0f, 48.0f);
     float curGroupId = 0.0f;
     float curGroupFlags = 0.0f;
     float curOrbMask = 0.0f;
@@ -174,6 +178,7 @@ float evalSceneSdf(
             curGroupNrm = nrm;
             curGroupLocalUv = localUv;
             curGroupMinSide = s.minSide;
+            curGroupRectSize = s.rect.zw;
             curGroupId = s.groupId;
             curGroupFlags = s.flags;
             curOrbMask = s.orbMask;
@@ -187,6 +192,7 @@ float evalSceneSdf(
                 curGroupFlags = s.flags;
                 curGroupLocalUv = localUv;
                 curGroupMinSide = s.minSide;
+                curGroupRectSize = s.rect.zw;
             }
             float h = 1.0f;
             curGroupD = sminBlend(curGroupD, d, effK, h);
@@ -203,6 +209,7 @@ float evalSceneSdf(
                 bestMinSide = curGroupMinSide;
                 bestOrbMask = curOrbMask;
                 bestCornerBias = curCornerBias;
+                bestRectSize = curGroupRectSize;
                 outGroupId = curGroupId;
                 outFlags = curGroupFlags;
             }
@@ -210,6 +217,7 @@ float evalSceneSdf(
             curGroupNrm = nrm;
             curGroupLocalUv = localUv;
             curGroupMinSide = s.minSide;
+            curGroupRectSize = s.rect.zw;
             curGroupId = s.groupId;
             curGroupFlags = s.flags;
             curOrbMask = s.orbMask;
@@ -224,6 +232,7 @@ float evalSceneSdf(
         bestMinSide = curGroupMinSide;
         bestOrbMask = curOrbMask;
         bestCornerBias = curCornerBias;
+        bestRectSize = curGroupRectSize;
         outGroupId = curGroupId;
         outFlags = curGroupFlags;
     }
@@ -233,6 +242,7 @@ float evalSceneSdf(
     outMinSide = bestMinSide;
     outOrbMask = bestOrbMask;
     outCornerBias = bestCornerBias;
+    outRectSize = bestRectSize;
     return bestD;
 }
 
@@ -427,7 +437,8 @@ float4 PSMain(VSOut inp) : SV_Target {
     float minDimPx = 48.0f;
     float orbMask = 0.0f;
     float cornerBias = 0.0f;
-    float d = evalSceneSdf(px, cullLimit, grad, gid, flags, localUv, minDimPx, orbMask, cornerBias);
+    float2 rectSizePx = float2(48.0f, 48.0f);
+    float d = evalSceneSdf(px, cullLimit, grad, gid, flags, localUv, minDimPx, orbMask, cornerBias, rectSizePx);
 
     float aa = clamp(fwidth(d), 0.75f, 1.5f);
     float alpha = saturate(0.5f - d / aa);
@@ -526,36 +537,78 @@ float4 PSMain(VSOut inp) : SV_Target {
     float edgeT = 0.0f;
     float uLens = 0.0f;
     float frostT = 0.0f;
+    float edgeDistDip = 0.0f;
     float3 domeN = float3(0.0f, 0.0f, 1.0f);
     float2 shiftPx = float2(0.0f, 0.0f);
     float2 invVp = 1.0f / max(gViewportSize, float2(1.0f, 1.0f));
 
+    // C1: broad zero-slope-center dome coordinates from localUv. Radial for circles,
+    // transverse across the short axis for long shapes with a smooth radial transition at the ends.
+    float domeQ = 0.0f;
+    float2 domeDir = float2(0.0f, 0.0f);
+    {
+        float2 rectPx = max(rectSizePx, float2(1.0f, 1.0f));
+        float2 localPx = (localUv - 0.5f) * rectPx;
+        float halfShort = 0.5f * min(rectPx.x, rectPx.y);
+        float halfLong = 0.5f * max(rectPx.x, rectPx.y);
+        float safeHalfShort = max(halfShort, 1e-3f);
+        bool wide = (rectPx.x >= rectPx.y);
+        float pShort = wide ? localPx.y : localPx.x;
+        float pLong = wide ? localPx.x : localPx.y;
+        float2 shortAxis = wide ? float2(0.0f, 1.0f) : float2(1.0f, 0.0f);
+        float radialLen = length(localPx);
+        float2 radialDir = (radialLen > 1e-4f) ? (localPx / radialLen) : float2(0.0f, 0.0f);
+        float qRad = saturate(radialLen / safeHalfShort);
+        float qShort = saturate(abs(pShort) / safeHalfShort);
+        float2 dirShort = shortAxis * ((pShort >= 0.0f) ? 1.0f : -1.0f);
+        bool isRadial = (orbMask > 0.5f) || (halfLong <= halfShort * 1.02f);
+        float endStart = saturate((halfLong - halfShort) / max(halfLong, 1e-3f));
+        float endT = isRadial ? 1.0f : smoothstep(endStart, 1.0f, abs(pLong) / max(halfLong, 1e-3f));
+        domeQ = saturate(lerp(qShort, qRad, endT));
+        float2 mixedDir = lerp(dirShort, radialDir, endT);
+        float mixedLen = length(mixedDir);
+        domeDir = (mixedLen > 1e-4f) ? (mixedDir / mixedLen) : float2(0.0f, 0.0f);
+    }
+    // Profile 4*q*(1-q^2): zero slope at center and at the edge, max 1.5396 at q = 1/sqrt(3).
+    float domeProfile = 4.0f * domeQ * (1.0f - domeQ * domeQ);
+
     if (isLiquid) {
         float minDimDip = max(minDimPx, 16.0f) / dpiScale;
-        float edgeDistDip = edgeDist / dpiScale;
+        edgeDistDip = edgeDist / dpiScale;
         float opticalStrength = saturate(gRefraction);
-        float wDip = clamp(minDimDip * (orbMask > 0.5f ? 0.18f : 0.20f), 6.0f, 9.5f);
+        frostT = saturate(max((gBlur - 1.2f) / 8.8f, (effTintOpacity - 0.08f) / 0.30f));
+
+        // C2: normalized deviation of gEdgeWidth from the current preset range [8..12] DIP, bounded to +/-15%.
+        float edgeDev = clamp((clamp(gEdgeWidth, 8.0f, 12.0f) - 10.0f) / 2.0f, -1.0f, 1.0f);
+        float wDip = clamp(minDimDip * (orbMask > 0.5f ? 0.18f : 0.20f), 6.0f, 9.5f) * (1.0f + 0.15f * edgeDev);
+        wDip = clamp(wDip, 6.0f, 9.5f);
         uLens = saturate(1.0f - edgeDistDip / wDip);
         edgeT = uLens;
 
-        if (uLens > 0.0f && opticalStrength > 1e-4f) {
-            float qLens = max(1.0f - uLens * uLens * uLens, 1e-4f);
-            float rLens = pow(qLens, 1.0f / 3.0f);
-            float hDip = wDip * (0.15f + 0.85f * rLens);
-            float slope = 0.85f * uLens * uLens / (rLens * rLens);
-            domeN = normalize(float3(grad * slope, 1.0f));
+        // C1: dome amplitude 0.3-0.8 DIP at Frost 35%, weakening toward 100%.
+        float domeAmpBaseDip = 0.60f * (1.0f - 0.55f * smoothstep(0.45f, 1.0f, frostT));
+        float domeSlopeMax = domeAmpBaseDip / (0.324f * max(wDip, 1.0f) * 1.5396f);
+
+        float qLens = max(1.0f - uLens * uLens * uLens, 1e-4f);
+        float rLens = pow(qLens, 1.0f / 3.0f);
+        float hDip = wDip * (0.15f + 0.85f * rLens);
+        float slopeBevel = 0.85f * uLens * uLens / (rLens * rLens);
+        float2 slopeVec = grad * slopeBevel + domeDir * (domeSlopeMax * domeProfile);
+        domeN = normalize(float3(slopeVec, 1.0f));
+        float slopeLen = length(slopeVec);
+
+        if (opticalStrength > 1e-4f && slopeLen > 1e-5f) {
             float3 rayT = refract(float3(0.0f, 0.0f, -1.0f), domeN, 1.0f / 1.48f);
             float rayLen = length(rayT.xy);
             float rawShiftDip = rayLen * hDip / max(-rayT.z, 0.1f);
             float limitDip = 0.22f * minDimDip;
-            float2 lensDir = (rayLen > 1e-6f) ? (rayT.xy / rayLen) : (-grad);
+            float2 lensDir = (rayLen > 1e-6f) ? (rayT.xy / rayLen) : float2(0.0f, 0.0f);
             float shiftDip = clamp(rawShiftDip * opticalStrength, -limitDip, limitDip);
             shiftPx = lensDir * (shiftDip * dpiScale);
             // NEVER saturate primaryUv before gBackdropUvRect mapping so 48px blur margin is preserved.
             primaryUv = inp.uv + shiftPx * invVp;
         }
 
-        frostT = saturate(max((gBlur - 1.2f) / 8.8f, (effTintOpacity - 0.08f) / 0.30f));
         float midBell = smoothstep(0.08f, 0.25f, frostT) * (1.0f - smoothstep(0.55f, 0.85f, frostT));
         float centerBlurScale = lerp(0.85f, 0.36f, midBell);
         float edgeBlurScale = lerp(1.0f, 1.12f, uLens * uLens);
@@ -567,8 +620,9 @@ float4 PSMain(VSOut inp) : SV_Target {
         ? sampleMicaBackdrop(inp.uv, (gMaterialKind == 5) ? 26.0f : 22.0f)
         : samplePyramidBackdrop(primaryUv, blurPhysPx);
 
-    if (isLiquid && uLens > 0.02f) {
-        float dispPx = clamp(gDispersion, 0.0f, 0.55f) * pow(uLens, 1.4f);
+    if (isLiquid) {
+        // C4: dispersion only on the outer bevel, capped at 0.45 physical px (down from 0.55).
+        float dispPx = clamp(gDispersion, 0.0f, 0.45f) * smoothstep(0.55f, 0.85f, uLens);
         float shiftLen = length(shiftPx);
         if (dispPx > 0.02f && shiftLen > 0.05f) {
             float2 dispDir = shiftPx / shiftLen;
@@ -612,6 +666,14 @@ float4 PSMain(VSOut inp) : SV_Target {
         float whiteHeadroom = 1.0f - smoothstep(0.55f, 0.95f, colLumPre);
         float spanGain = lerp(0.35f, 1.0f, cornerBias);
 
+        // C3: combine resolver strip-luma flags with local background luminance for reflection/shadow balance.
+        bool lumaLightBg = ((appBits & 4096) != 0);
+        bool lumaDarkBg = ((appBits & 8192) != 0);
+        float localBrightT = smoothstep(0.25f, 0.75f, bgY);
+        float reflectTone = lumaLightBg ? max(localBrightT, 0.65f) : (lumaDarkBg ? min(localBrightT, 0.35f) : localBrightT);
+        float2 nLat = (length(domeN.xy) > 1e-4f) ? normalize(domeN.xy) : grad;
+        float edgeLightEnergy = saturate(gResolvedStroke.a);
+
         // Dielectric Fresnel (F0 = 0.037) attenuated by bright-surface headroom + frosted ambient scatter
         float ndotv = saturate(domeN.z);
         float fresnelDielectric = 0.037f + (1.0f - 0.037f) * pow(max(1.0f - ndotv, 0.0f), 5.0f);
@@ -619,20 +681,19 @@ float4 PSMain(VSOut inp) : SV_Target {
         float frostScatter = (isLightTheme > 0.5f) ? 0.0f : (0.013f * frostT);
         colLin += fresnelDielectric * envY * saturate(gFresnel) * whiteHeadroom + frostScatter;
 
-        // Sharp twin-pole directional rim glint concentrated in outer bevel [0.72..1.0]
+        // C2/C4: single shared-normal glint lobe; gSpecularSharpness normalized to [14..24].
         float glintBand = smoothstep(0.72f, 0.92f, uLens);
         float3 light3 = normalize(float3(light2, 0.65f));
-        float3 oppLight3 = normalize(float3(-light2, 0.45f));
         float3 half1 = normalize(light3 + float3(0.0f, 0.0f, 1.0f));
-        float3 half2 = normalize(oppLight3 + float3(0.0f, 0.0f, 1.0f));
-        float spec1 = pow(saturate(dot(domeN, half1)), 14.0f);
-        float spec2 = pow(saturate(dot(domeN, half2)), 18.0f) * 0.72f;
+        float specSharpDev = clamp((gSpecularSharpness - 19.0f) / 5.0f, -1.0f, 1.0f);
+        float specExp = 19.0f + 5.0f * specSharpDev;
+        float spec1 = pow(saturate(dot(domeN, half1)), specExp);
         float specMod = saturate(gSpecularIntensity) * (0.4f + 0.6f * saturate(gFresnel));
-        float glintMag = (spec1 + spec2) * 0.12f * specMod * glintBand * spanGain * whiteHeadroom;
+        float glintMag = spec1 * 0.14f * specMod * glintBand * spanGain * whiteHeadroom;
 
-        // Narrow opposite-edge internal caustic with sharp directional falloff and 35% straight-span damping
+        // Narrow opposite-edge internal caustic tied to the same shared normal
         float causticBand = smoothstep(0.40f, 0.69f, uLens) * (1.0f - smoothstep(0.76f, 0.94f, uLens));
-        float opposite = pow(saturate(dot(grad, -light2)), 5.0f);
+        float opposite = pow(saturate(dot(nLat, -light2)), 5.0f);
         float causticGain = lerp(0.075f, 0.035f, frostT);
         float tintChroma = max(max(tintLin.r, tintLin.g), tintLin.b) - min(min(tintLin.r, tintLin.g), tintLin.b);
         float3 normTintDir = (tintChroma > 1e-4f)
@@ -646,14 +707,26 @@ float4 PSMain(VSOut inp) : SV_Target {
         float meniscusGain = ((isLightTheme > 0.5f) ? 0.006f : 0.012f) * meniscusMask * (0.5f + 0.5f * gFresnel) * whiteHeadroom;
         float3 meniscusCol = lerp(float3(1.0f, 1.0f, 1.0f), saturate(sampledBg), 0.35f) * meniscusGain;
 
+        // C2: soft reflected light 2-4 DIP on the light side, opposite inner shadow 3-6% with smooth falloff.
+        float softWidthDip = clamp(lerp(2.4f, 3.6f, reflectTone), 2.0f, 4.0f);
+        float softGain = lerp(1.35f, 0.55f, reflectTone);
+        float softLight = exp(-edgeDistDip / max(softWidthDip, 1.0f)) * saturate(rimLightDot)
+            * edgeLightEnergy * 0.35f * softGain * whiteHeadroom;
+        float3 softCol = lerp(float3(1.0f, 1.0f, 1.0f), saturate(sampledBg), 0.25f) * softLight;
+        float shadowGain = lerp(0.75f, 1.40f, reflectTone);
+        float shadowAmt = clamp(0.045f * shadowGain, 0.03f, 0.06f);
+        float shadowMask = exp(-edgeDistDip / 3.0f) * saturate(dot(nLat, -light2));
+
         float cursorDist = length(px - gCursorPos);
         float cursorGlint = exp(-cursorDist / (42.0f * dpiScale)) * (0.20f + 0.80f * uLens) * gSpecularIntensity * 0.06f * glintBand;
-        colLin += caustic + meniscusCol + glintMag + cursorGlint;
+        // C4: never sum two strong highlights; keep a single glint source at any moment.
+        float glintTotal = max(glintMag, cursorGlint);
+        colLin = colLin * (1.0f - shadowAmt * shadowMask) + caustic + meniscusCol + glintTotal + softCol;
     }
 
     // Final post-lighting linear luminance clamp guaranteeing white/black glyph contrast headroom (3B.2.D)
     {
-        float centerMask = isLiquid ? (1.0f - smoothstep(0.35f, 0.78f, uLens)) : 1.0f;
+        float centerMask = isLiquid ? (1.0f - smoothstep(0.30f, 0.88f, uLens)) : 1.0f;
         float effMaxFinal = (isAcrylic && gMaterialOptics.y > 0.0005f) ? max(0.0f, gMaterialOptics.w - 0.015f) : gMaterialOptics.w;
         float yFin = luma709(colLin);
         float targetY = clamp(yFin, gMaterialOptics.z, effMaxFinal);
@@ -678,7 +751,9 @@ float4 PSMain(VSOut inp) : SV_Target {
         float dirFactor = isLiquid
             ? lerp(0.32f, 1.0f, max(rimLightDot, oppDotRim * 0.65f))
             : 1.0f;
-        float strokeAlpha = saturate(gResolvedStroke.a) * dirFactor;
+        // C2: reduce constant hairline line energy by 32% for Liquid Glass (25-40% target).
+        float strokeScale = isLiquid ? 0.68f : 1.0f;
+        float strokeAlpha = saturate(gResolvedStroke.a) * dirFactor * strokeScale;
         if (strokeAlpha > 0.001f) {
             float strokeBand = thinLineBand(max(0.0f, edgeDist - 0.15f * px1), px1, aa);
             float3 strokeLin = srgbToLinear(gResolvedStroke.rgb);
