@@ -31,7 +31,13 @@ target_link_libraries(roundly_tap_core PUBLIC
 
 add_library(RoundlyTAP SHARED
     tap_clsid.h
+    tap_site_internal.h
     tap_site.cpp
+    tap_site_layout_measure.cpp
+    tap_site_surface_sync.cpp
+    tap_site_motion_plan.cpp
+    tap_site_chrome_fit.cpp
+    tap_site_ipc.cpp
     RoundlyTAP.def
 )
 
