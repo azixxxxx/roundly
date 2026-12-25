@@ -12,6 +12,7 @@
 #include "compact_dock_solver.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
+#include "roundly_motion.h"
 #include "roundly_types.h"
 #include "selector_engine.h"
 
@@ -42,6 +43,9 @@ struct CompactDockRootRequest {
     bool hasNativeOverflow = false;
     bool compactRequested = false;
     bool hasUnarrangedElement = false;
+    // Calm Physics profile + system animation permission for compositor springs.
+    MotionProfile motionProfile = MotionProfile::Fluid;
+    bool animationsEnabled = true;
     // Production evaluates the target layout first and commits native transforms only
     // after TapLayoutCommitGate accepts that frame. Tests keep the legacy immediate mode.
     bool deferTransforms = false;
@@ -251,6 +255,7 @@ private:
         bool pointerDragActive = false;
         bool showDesktopCounterShifted = false;
         std::string diagNote;
+        std::unordered_set<uint64_t> springAnimatedHandles;
         PendingTransformBatch pendingBatch;
         PendingTransformBatch committedBatch;
 

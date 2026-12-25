@@ -215,12 +215,18 @@ struct TapRootApplyContext {
     std::vector<std::pair<uint64_t, wux::FrameworkElement>> trayChromeTargets;
     std::vector<RunningIndicatorTarget> runningIndicatorTargets;
     bool anyLayoutPropWritten = false;
+    MotionProfile motionProfile = MotionProfile::Fluid;
+    std::unordered_map<uint64_t, anim_sync::GlyphVisibility> glyphProbeByHandle;
 
     bool belongs_to_taskbar_frame(uint64_t h);
     bool is_effectively_visible(const wux::FrameworkElement& fe);
     Box measure_box_in_ref(const wux::FrameworkElement& fe);
     Box find_descendant_chrome(const wux::DependencyObject& rootObj);
     Box find_descendant_content(const wux::DependencyObject& rootObj, bool preferText);
+    Box find_descendant_content_with_element(
+        const wux::DependencyObject& rootObj,
+        bool preferText,
+        wux::FrameworkElement& outElement);
 };
 
 class RoundlyTapSite final : public IObjectWithSite, public IVisualTreeServiceCallback2 {
@@ -395,7 +401,8 @@ private:
         const std::unordered_set<uint64_t>& readyTokens,
         bool docked,
         bool surfaceRequested,
-        bool prepareSurface) noexcept;
+        bool prepareSurface,
+        MotionProfile motionProfile) noexcept;
     void maybe_emit_static_surface_plan(
         uint32_t monitorKey,
         const RoundlyLayoutFrame& layoutFrame) noexcept;
@@ -532,6 +539,7 @@ private:
 
     std::mutex m_timerMutex;
     PTP_TIMER m_timer = nullptr;
+    ULONGLONG m_timerDueTick = 0ull;
     std::atomic<DWORD> m_timerThreadId{ 0 };
 
     uint32_t m_configRevision = 1;

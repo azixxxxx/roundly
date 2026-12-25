@@ -1492,11 +1492,118 @@ void PersistentGlassVisualTree::apply_implicit_animations(bool enable) noexcept 
     }
 }
 
-void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdateParams& params) {
+wuc::CompositionSpriteShape PersistentGlassVisualTree::acquire_shape_slot(
+    std::vector<GeoSlot>& pool,
+    size_t& used,
+    const std::vector<SquircleRect>& rects,
+    bool allowRounded,
+    bool inPlace) {
+    if (rects.empty() || !m_compositor) return nullptr;
+    const bool canRounded = allowRounded && rects.size() == 1u &&
+        rects[0].squircleExp <= 2.01f && rects[0].w > 0.0f && rects[0].h > 0.0f;
+    if (inPlace) {
+        if (used >= pool.size()) return nullptr;
+        GeoSlot& slot = pool[used++];
+        if (!slot.shape || !slot.geometry) return nullptr;
+        try {
+            if (canRounded) {
+                auto rr = slot.geometry.try_as<wuc::CompositionRoundedRectangleGeometry>();
+                if (!rr) return nullptr;
+                const auto& r = rects[0];
+                rr.Offset(wfn::float2{ r.x, r.y });
+                rr.Size(wfn::float2{ r.w, r.h });
+                rr.CornerRadius(wfn::float2{ r.cornerRadius, r.cornerRadius });
+            } else {
+                auto pg = slot.geometry.try_as<wuc::CompositionPathGeometry>();
+                if (!pg) return nullptr;
+                pg.Path(wuc::CompositionPath(make_squircle_geometry_source(rects)));
+            }
+            return slot.shape;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    wuc::CompositionGeometry geo{ nullptr };
+    if (canRounded) {
+        auto rr = m_compositor.CreateRoundedRectangleGeometry();
+        const auto& r = rects[0];
+        rr.Offset(wfn::float2{ r.x, r.y });
+        rr.Size(wfn::float2{ r.w, r.h });
+        rr.CornerRadius(wfn::float2{ r.cornerRadius, r.cornerRadius });
+        geo = rr;
+    } else {
+        geo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source(rects)));
+    }
+    auto shape = m_compositor.CreateSpriteShape(geo);
+    pool.push_back(GeoSlot{ shape, geo });
+    return shape;
+}
+
+bool PersistentGlassVisualTree::can_update_geometry_in_place(const VisualUpdateParams& params) const noexcept {
+    if (!m_geoPoolsBuilt || m_lastClipRects.empty() || params.clipRects.empty()) return false;
+    if (!m_lastClipEnabled || !params.clipEnabled) return false;
+    if (m_lastClipRects.size() != params.clipRects.size()) return false;
+    if (m_lastUseExternalSurface != (params.useExternalSurface && params.externalSurface != nullptr)) return false;
+    if (m_lastMaterialKind != params.materialKind) return false;
+    if (m_lastIsDocked != params.isDocked) return false;
+    if (std::fabs(m_lastGeoWidth - m_widthDips) > 0.5f ||
+        std::fabs(m_lastGeoHeight - m_heightDips) > 0.5f) return false;
+    if (std::fabs(params.dpiScale - m_lastDpiScale) > 0.001f) return false;
+    if (std::fabs(params.fresnel - m_lastFresnel) > 0.02f) return false;
+    if (std::fabs(params.specularIntensity - m_lastBodySpecular) > 0.02f) return false;
+    if (std::fabs(params.tintOpacity - m_lastTintOpacity) > 0.01f) return false;
+    if (std::fabs(params.rimDarkening - m_lastRimDarkening) > 0.02f) return false;
+    if (std::fabs(params.blurDips - m_lastBlurDips) > 0.10f) return false;
+    if (std::fabs(params.luminosityOpacity - m_lastLumOpacity) > 0.01f) return false;
+    if (std::fabs(params.noiseOpacity - m_lastNoiseOpacity) > 0.005f) return false;
+    if (std::fabs(params.strokeOpacity - m_lastStrokeOpacity) > 0.01f) return false;
+    if (m_lastAppearanceFlags != params.appearanceFlags) return false;
+    if (m_lastHasResolvedAppearance != params.hasResolvedAppearance) return false;
+    if (std::fabs(params.minBackgroundY - m_lastMinBgY) > 0.002f) return false;
+    if (std::fabs(params.maxBackgroundY - m_lastMaxBgY) > 0.002f) return false;
+    if (std::fabs(params.lightDirX - m_lastBodyLightX) > 0.02f) return false;
+    if (std::fabs(params.lightDirY - m_lastBodyLightY) > 0.02f) return false;
+    if (m_lastTintColor.R != params.tintColor.R ||
+        m_lastTintColor.G != params.tintColor.G ||
+        m_lastTintColor.B != params.tintColor.B) return false;
+    if (m_lastStrokeColor.R != params.strokeColor.R ||
+        m_lastStrokeColor.G != params.strokeColor.G ||
+        m_lastStrokeColor.B != params.strokeColor.B) return false;
+    // Island template (circle/elongated/minDim) must stay identical so cached slots match.
+    for (size_t i = 0; i < params.clipRects.size(); ++i) {
+        const auto& a = m_lastClipRects[i];
+        const auto& b = params.clipRects[i];
+        const float minA = std::min(a.w, a.h);
+        const float maxA = std::max(a.w, a.h);
+        const float minB = std::min(b.w, b.h);
+        const float maxB = std::max(b.w, b.h);
+        const bool cirA = (std::fabs(a.w - a.h) <= 1.5f) && (a.cornerRadius >= minA * 0.45f);
+        const bool cirB = (std::fabs(b.w - b.h) <= 1.5f) && (b.cornerRadius >= minB * 0.45f);
+        const bool elA = !cirA && (maxA > minA * 1.45f);
+        const bool elB = !cirB && (maxB > minB * 1.45f);
+        if (cirA != cirB || elA != elB) return false;
+        if ((minA > 8.0f) != (minB > 8.0f)) return false;
+        if ((a.squircleExp <= 2.01f) != (b.squircleExp <= 2.01f)) return false;
+    }
+    return true;
+}
+
+bool PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdateParams& params, bool inPlace) {
     const wfn::float2 fullSize{ m_widthDips, m_heightDips };
     const float safeDpi = std::clamp(params.dpiScale, 0.5f, 4.0f);
     const float px1 = std::clamp(1.0f / safeDpi, 0.25f, 2.0f);
     const bool hasClip = params.clipEnabled && !params.clipRects.empty();
+    size_t maskUsed = 0u;
+    size_t bodyUsed = 0u;
+    size_t innerUsed = 0u;
+    size_t rimUsed = 0u;
+    if (!inPlace) {
+        m_maskShapeCache.clear();
+        m_bodyShapeCache.clear();
+        m_innerShapeCache.clear();
+        m_rimShapeCache.clear();
+        m_geoPoolsBuilt = false;
+    }
     const bool isDisabled = ((params.appearanceFlags & kAppearanceDisabled) != 0u);
     const bool isOpaqueFallback = ((params.appearanceFlags & (kAppearanceHighContrast | kAppearanceTransparencyOff)) != 0u);
     const bool isClear = (params.materialKind == MaterialKind::Clear);
@@ -1549,12 +1656,12 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                 m_maskSurface.SourceSize(fullSize);
             }
             auto maskChildren = m_maskShapes.Shapes();
-            maskChildren.Clear();
+            if (!inPlace) maskChildren.Clear();
             for (const auto& r : params.clipRects) {
-                auto geo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
-                auto sp = m_compositor.CreateSpriteShape(geo);
+                auto sp = acquire_shape_slot(m_maskShapeCache, maskUsed, { r }, true, inPlace);
+                if (!sp) return false;
                 sp.FillBrush(m_maskFillBrush);
-                maskChildren.Append(sp);
+                if (!inPlace) maskChildren.Append(sp);
             }
             auto invSrc = make_inverse_squircle_geometry_source(m_widthDips, m_heightDips, params.clipRects);
             wuc::CompositionPath invPath(invSrc);
@@ -1604,7 +1711,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
     };
     auto append_body = [&](const wuc::CompositionShape& shape, float mul) {
         scale_sprite_shape_gradient_alpha(shape, mul);
-        m_bodyVisual.Shapes().Append(shape);
+        if (!inPlace) m_bodyVisual.Shapes().Append(shape);
     };
     auto append_rim = [&](const wuc::CompositionShape& shape, float mul) {
         scale_sprite_shape_gradient_alpha(shape, mul);
@@ -1623,14 +1730,14 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
             }
         } catch (...) {
         }
-        m_rimVisual.Shapes().Append(shape);
+        if (!inPlace) m_rimVisual.Shapes().Append(shape);
     };
 
     // 2b. Per-island subtle optical depth, top specular cap & opposite-side caustic (ONLY for Liquid Glass T1 inside clip)
     if (m_bodyVisual) {
         m_bodyVisual.Size(fullSize);
         auto bodyShapes = m_bodyVisual.Shapes();
-        bodyShapes.Clear();
+        if (!inPlace) bodyShapes.Clear();
 
         if (!isDisabled && !isOpaqueFallback && isLiquid && !params.useExternalSurface && hasClip) {
             const float frostNorm = (params.blurDips > 0.001f)
@@ -1662,15 +1769,12 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                 const float bodyMul = body_mul_for(bodyShapeIndex);
                 const float capMul = cap_mul_for(bodyShapeIndex);
                 ++bodyShapeIndex;
-                auto shapePath = wuc::CompositionPath(make_squircle_geometry_source({ r }));
-                auto bodyGeo = m_compositor.CreatePathGeometry(shapePath);
-                auto capGeo = m_compositor.CreatePathGeometry(shapePath);
-
                 const float minDim = std::min(r.w, r.h);
                 const float maxDim = std::max(r.w, r.h);
                 const bool isCircle = (std::fabs(r.w - r.h) <= 1.5f) && (r.cornerRadius >= minDim * 0.45f);
                 const bool isElongated = !isCircle && (maxDim > minDim * 1.45f);
-                auto volShape = m_compositor.CreateSpriteShape(bodyGeo);
+                auto volShape = acquire_shape_slot(m_bodyShapeCache, bodyUsed, { r }, true, inPlace);
+                if (!volShape) return false;
                 if (isCircle) {
                     const float cx = r.x + r.w * 0.5f;
                     const float cy = r.y + r.h * 0.5f;
@@ -1746,7 +1850,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                         ? wfn::float2{ endRadMajor * 0.90f, endRadMinor * 0.90f }
                         : wfn::float2{ endRadMinor * 0.90f, endRadMajor * 0.90f };
 
-                    auto capPriShape = m_compositor.CreateSpriteShape(capGeo);
+                    auto capPriShape = acquire_shape_slot(m_bodyShapeCache, bodyUsed, { r }, true, inPlace);
+                    if (!capPriShape) return false;
                     auto capPriBrush = m_compositor.CreateRadialGradientBrush();
                     capPriBrush.MappingMode(wuc::CompositionMappingMode::Absolute);
                     capPriBrush.EllipseCenter(wfn::float2{ priCx - dx * endInset * 0.40f, priCy - dy * endInset * 0.40f });
@@ -1758,8 +1863,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     capPriShape.FillBrush(capPriBrush);
                     append_body(capPriShape, capMul);
 
-                    auto secCapGeo = m_compositor.CreatePathGeometry(shapePath);
-                    auto capSecShape = m_compositor.CreateSpriteShape(secCapGeo);
+                    auto capSecShape = acquire_shape_slot(m_bodyShapeCache, bodyUsed, { r }, true, inPlace);
+                    if (!capSecShape) return false;
                     auto capSecBrush = m_compositor.CreateRadialGradientBrush();
                     capSecBrush.MappingMode(wuc::CompositionMappingMode::Absolute);
                     capSecBrush.EllipseCenter(wfn::float2{ secCx + dx * endInset * 0.40f, secCy + dy * endInset * 0.40f });
@@ -1772,7 +1877,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     append_body(capSecShape, capMul);
                 } else {
                     const uint8_t capSecAlpha = isCircle ? capSecAlphaCircle : capSecAlphaRect;
-                    auto capShape = m_compositor.CreateSpriteShape(capGeo);
+                    auto capShape = acquire_shape_slot(m_bodyShapeCache, bodyUsed, { r }, true, inPlace);
+                    if (!capShape) return false;
                     const float csx = (dx >= 0.0f) ? r.x : (r.x + r.w);
                     const float csy = (dy >= 0.0f) ? r.y : (r.y + r.h);
                     const float cox = (dx >= 0.0f) ? (r.x + r.w) : r.x;
@@ -1801,7 +1907,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
     if (m_innerShadowVisual) {
         m_innerShadowVisual.Size(fullSize);
         auto innerShapes = m_innerShadowVisual.Shapes();
-        innerShapes.Clear();
+        if (!inPlace) innerShapes.Clear();
         if (!isDisabled && !isOpaqueFallback && isLiquid && !params.useExternalSurface && hasClip) {
             const float frostNorm = (params.blurDips > 0.001f)
                 ? std::clamp((params.blurDips - 1.2f) / 8.8f, 0.0f, 1.0f)
@@ -1823,8 +1929,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                 }
                 const float inset = std::clamp(minDim * 0.06f, 1.0f, 3.0f);
                 const auto innerRects = offset_squircle_rects({ r }, -inset);
-                auto innerGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source(innerRects)));
-                auto innerShape = m_compositor.CreateSpriteShape(innerGeo);
+                auto innerShape = acquire_shape_slot(m_innerShapeCache, innerUsed, innerRects, true, inPlace);
+                if (!innerShape) return false;
                 const float sx = (dx >= 0.0f) ? r.x : (r.x + r.w);
                 const float sy = (dy >= 0.0f) ? r.y : (r.y + r.h);
                 const float ox = (dx >= 0.0f) ? (r.x + r.w) : r.x;
@@ -1841,7 +1947,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                 innerShape.StrokeBrush(shadowGrad);
                 innerShape.StrokeThickness(inset * 2.0f);
                 innerShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                innerShapes.Append(innerShape);
+                if (!inPlace) innerShapes.Append(innerShape);
             }
         }
     }
@@ -1850,7 +1956,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
     if (m_rimVisual) {
         m_rimVisual.Size(fullSize);
         auto shapes = m_rimVisual.Shapes();
-        shapes.Clear();
+        if (!inPlace) shapes.Clear();
 
         if (!isDisabled && !isClear && !params.useExternalSurface) {
             const bool isFlatElevation = isMica || isAcrylic || isBlur || isSolid || isOpaqueFallback;
@@ -1879,8 +1985,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                         auto strokeBrush = m_compositor.CreateColorBrush(strokeRgb);
                         for (size_t i = 0; i < params.clipRects.size(); ++i) {
                             const auto& r = params.clipRects[i];
-                            auto rGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
-                            auto rShape = m_compositor.CreateSpriteShape(rGeo);
+                            auto rShape = acquire_shape_slot(m_rimShapeCache, rimUsed, { r }, true, inPlace);
+                            if (!rShape) return false;
                             rShape.StrokeBrush(strokeBrush);
                             rShape.StrokeThickness(px1);
                             rShape.IsStrokeNonScaling(true);
@@ -1938,8 +2044,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
 
                         // 1 phys px outer contour hairline
                         if (outerCol.A > 0u) {
-                            auto oGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ outerRects[i] })));
-                            auto oShape = m_compositor.CreateSpriteShape(oGeo);
+                            auto oShape = acquire_shape_slot(m_rimShapeCache, rimUsed, { outerRects[i] }, true, inPlace);
+                            if (!oShape) return false;
                             oShape.StrokeBrush(m_outerFrameBrush);
                             oShape.StrokeThickness(px1);
                             oShape.IsStrokeNonScaling(true);
@@ -1950,8 +2056,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                         if (hiAlpha > 0) {
                             if (isElongated) {
                                 // Faint perimeter baseline + local per-endcap radial specular rims (no flat straight stretch)
-                                auto baseGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
-                                auto baseShape = m_compositor.CreateSpriteShape(baseGeo);
+                                auto baseShape = acquire_shape_slot(m_rimShapeCache, rimUsed, { r }, true, inPlace);
+                                if (!baseShape) return false;
                                 baseShape.StrokeBrush(m_compositor.CreateColorBrush(winrt::Windows::UI::Color{ loAlpha, 224, 236, 255 }));
                                 baseShape.StrokeThickness(px1);
                                 baseShape.IsStrokeNonScaling(true);
@@ -1960,8 +2066,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
 
                                 const float endRimRad = std::min(maxDim * 0.40f, minDim * 1.35f);
 
-                                auto priGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
-                                auto priShape = m_compositor.CreateSpriteShape(priGeo);
+                                auto priShape = acquire_shape_slot(m_rimShapeCache, rimUsed, { r }, true, inPlace);
+                                if (!priShape) return false;
                                 auto priBrush = m_compositor.CreateRadialGradientBrush();
                                 priBrush.MappingMode(wuc::CompositionMappingMode::Absolute);
                                 priBrush.EllipseCenter(wfn::float2{ sx, sy });
@@ -1976,8 +2082,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 priShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
                                 append_rim(priShape, rimMul);
 
-                                auto secGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
-                                auto secShape = m_compositor.CreateSpriteShape(secGeo);
+                                auto secShape = acquire_shape_slot(m_rimShapeCache, rimUsed, { r }, true, inPlace);
+                                if (!secShape) return false;
                                 auto secBrush = m_compositor.CreateRadialGradientBrush();
                                 secBrush.MappingMode(wuc::CompositionMappingMode::Absolute);
                                 secBrush.EllipseCenter(wfn::float2{ ox, oy });
@@ -1992,8 +2098,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 secShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
                                 append_rim(secShape, rimMul);
                             } else {
-                                auto rGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
-                                auto rShape = m_compositor.CreateSpriteShape(rGeo);
+                                auto rShape = acquire_shape_slot(m_rimShapeCache, rimUsed, { r }, true, inPlace);
+                                if (!rShape) return false;
                                 auto grad = m_compositor.CreateLinearGradientBrush();
                                 grad.MappingMode(wuc::CompositionMappingMode::Absolute);
                                 grad.StartPoint(wfn::float2{ sx, sy });
@@ -2036,8 +2142,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                             const uint8_t arcPeakAlpha = (specAmt >= 0.05f) ? scale_alpha(arcPeak) : 0u;
 
                             if (arcPeakAlpha > 0u) {
-                                auto innerGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source(innerRects)));
-                                auto innerShape = m_compositor.CreateSpriteShape(innerGeo);
+                                auto innerShape = acquire_shape_slot(m_rimShapeCache, rimUsed, innerRects, true, inPlace);
+                                if (!innerShape) return false;
                                 auto innerBrush = m_compositor.CreateRadialGradientBrush();
                                 innerBrush.MappingMode(wuc::CompositionMappingMode::Absolute);
                                 innerBrush.EllipseCenter(wfn::float2{ arcCenterX, arcCenterY });
@@ -2081,6 +2187,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     dockedCol = winrt::Windows::UI::Color{ dockedAlpha, 255, 255, 255 };
                 }
                 if (dockedCol.A > 0) {
+                    if (inPlace) return false;
                     auto lg = m_compositor.CreateLineGeometry();
                     lg.Start(p0);
                     lg.End(p1);
@@ -2092,6 +2199,20 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                 }
             }
         }
+    }
+
+    if (inPlace) {
+        if (maskUsed != m_maskShapeCache.size() ||
+            bodyUsed != m_bodyShapeCache.size() ||
+            innerUsed != m_innerShapeCache.size() ||
+            rimUsed != m_rimShapeCache.size()) {
+            return false;
+        }
+        m_geoPoolsBuilt = true;
+        ++m_geometryInplaceUpdateCount;
+    } else {
+        m_geoPoolsBuilt = true;
+        ++m_geometryFullRebuildCount;
     }
 
     m_lastClipRects = hasClip ? params.clipRects : std::vector<SquircleRect>{};
@@ -2117,6 +2238,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
     m_lastStrokeColor = params.strokeColor;
     m_lastLocalShapeStates = hasLocalStates ? params.localShapeStates : std::vector<T1LocalShapeState>{};
     ++m_clipUpdateCount;
+    return true;
 }
 
 void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcept {
@@ -2625,7 +2747,13 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params, uint64_
                  m_lastStrokeColor.B != geomParams.strokeColor.B) ||
                 !t1_local_shape_states_approx_equal(geomParams.localShapeStates, m_lastLocalShapeStates);
             if (geoChanged) {
-                rebuild_geometry_and_rims(geomParams);
+                bool updatedInPlace = false;
+                if (can_update_geometry_in_place(geomParams)) {
+                    updatedInPlace = rebuild_geometry_and_rims(geomParams, true);
+                }
+                if (!updatedInPlace) {
+                    rebuild_geometry_and_rims(geomParams, false);
+                }
             }
             if (hasClip) {
                 if (!m_clipAttached && m_clip) {
@@ -3214,7 +3342,8 @@ void PersistentGlassVisualTree::apply_highlight_scale(
     float targetScale,
     uint32_t durationMs,
     bool animationsEnabled,
-    bool spring) noexcept {
+    bool spring,
+    float dampingRatio) noexcept {
     if (!m_highlightSprite) return;
     m_highlightScale = targetScale;
     m_lastHighlightDurationMs = durationMs;
@@ -3227,9 +3356,8 @@ void PersistentGlassVisualTree::apply_highlight_scale(
         }
         if (spring) {
             auto anim = m_compositor.CreateSpringVector3Animation();
-            const MotionHoverSpring p = motion_hover_spring_clamped(MotionHoverSpring{});
-            anim.DampingRatio(p.dampingRatio);
-            anim.Period(std::chrono::milliseconds(static_cast<int32_t>(std::lround(p.periodMs))));
+            anim.DampingRatio(std::clamp(dampingRatio, 0.1f, 1.0f));
+            anim.Period(std::chrono::milliseconds(static_cast<int32_t>((std::max)(1u, durationMs))));
             anim.FinalValue(winrt::box_value(wfn::float3{ targetScale, targetScale, 1.0f })
                                 .as<winrt::Windows::Foundation::IReference<wfn::float3>>());
             m_highlightSprite.StartAnimation(L"Scale", anim);
@@ -3308,10 +3436,10 @@ void PersistentGlassVisualTree::set_press_active(bool pressed, bool animationsEn
         try {
             m_reflectionGain = kMotionPressReflectionGain;
             configure_highlight_radius(true);
-            apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, effectiveAnimations, false);
+            apply_highlight_scale(kMotionPressScale, kCalmPressDownDurationMs, effectiveAnimations, false, kCalmSpringDampingCritical);
             animate_highlight_opacity(
                 t1_interaction_highlight_opacity(m_lastSpecular, m_hoverWeight, m_pressWeight),
-                kMotionPressDurationMs,
+                kCalmPressDownDurationMs,
                 effectiveAnimations);
             apply_layer_interaction_opacity();
         } catch (...) {
@@ -3334,10 +3462,10 @@ void PersistentGlassVisualTree::set_press_active(bool pressed, bool animationsEn
         }
         try {
             configure_highlight_radius(false);
-            apply_highlight_scale(kMotionHoverScaleTarget, kT1PressReleaseDurationMs, effectiveAnimations, false);
+            apply_highlight_scale(kMotionHoverScaleTarget, kCalmPressUpDurationMs, effectiveAnimations, true, kCalmPressUpDamping);
             animate_highlight_opacity(
                 t1_interaction_highlight_opacity(m_lastSpecular, m_hoverWeight, 0.0f),
-                kT1PressReleaseDurationMs,
+                kCalmPressUpDurationMs,
                 effectiveAnimations);
             apply_layer_interaction_opacity();
         } catch (...) {
@@ -3399,7 +3527,21 @@ void PersistentGlassVisualTree::set_hover_active(
             const float targetOpacity = t1_interaction_highlight_opacity(
                 specularIntensity, m_hoverWeight, m_pressWeight);
             m_highlightOpacityTarget = targetOpacity;
+            // Base value stays at the target so synchronous Opacity() reads > 0,
+            // while the explicit 165 ms calm fade-in animates the DWM visual.
             m_highlightSprite.Opacity(targetOpacity);
+            if (effectiveAnimations) {
+                try {
+                    auto fadeIn = m_compositor.CreateScalarKeyFrameAnimation();
+                    fadeIn.Duration(std::chrono::milliseconds(static_cast<int32_t>(kCalmHoverDurationMs)));
+                    auto ease = m_compositor.CreateCubicBezierEasingFunction(
+                        wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
+                    fadeIn.InsertKeyFrame(0.0f, 0.0f);
+                    fadeIn.InsertKeyFrame(1.0f, targetOpacity, ease);
+                    m_highlightSprite.StartAnimation(L"Opacity", fadeIn);
+                } catch (...) {
+                }
+            }
 
             if (!m_hoverOffsetExpr) {
                 m_hoverOffsetExpr = m_compositor.CreateExpressionAnimation(
@@ -3413,11 +3555,11 @@ void PersistentGlassVisualTree::set_hover_active(
             if (m_pressed) {
                 m_pressWeight = 1.0f;
                 m_reflectionGain = kMotionPressReflectionGain;
-                apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, effectiveAnimations, false);
+                apply_highlight_scale(kMotionPressScale, kCalmPressDownDurationMs, effectiveAnimations, false, kCalmSpringDampingCritical);
             } else {
                 m_pressWeight = 0.0f;
                 m_reflectionGain = 1.0f;
-                apply_highlight_scale(kMotionHoverScaleTarget, 200u, effectiveAnimations, true);
+                apply_highlight_scale(kMotionHoverScaleTarget, kCalmHoverDurationMs, effectiveAnimations, true, kCalmHoverDamping);
             }
             m_isHovered = true;
             apply_layer_interaction_opacity();
@@ -3507,6 +3649,11 @@ void PersistentGlassVisualTree::reset() noexcept {
     m_highlightBrush = nullptr;
     m_bodyVisual = nullptr;
     m_content = nullptr;
+    m_maskShapeCache.clear();
+    m_bodyShapeCache.clear();
+    m_innerShapeCache.clear();
+    m_rimShapeCache.clear();
+    m_geoPoolsBuilt = false;
     m_lastMotionOffsetX = 0.0f;
     m_lastMotionOffsetY = 0.0f;
     m_lastMotionScale = 1.0f;

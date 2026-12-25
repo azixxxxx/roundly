@@ -642,6 +642,8 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                 vp.appearanceFlags |= kAppearanceDisabled;
             }
             const bool isOpaqueFlag = ((vp.appearanceFlags & (kAppearanceHighContrast | kAppearanceTransparencyOff | kAppearanceDisabled)) != 0u);
+            const bool instantProfile = (ctx.motionProfile == MotionProfile::Instant);
+            const bool calmProfile = (ctx.motionProfile == MotionProfile::Calm);
             const bool hoverEligible = !ctx.useExternalSurface &&
                 !isOpaqueFlag &&
                 matKind != MaterialKind::Clear &&
@@ -669,7 +671,7 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
             vp.lightDirY = effMaterial.lightDirY;
             vp.isDocked = (pass.mode == LayoutMode::Docked);
             vp.blurDips = effMaterial.blur;
-            vp.animationsEnabled = pass.animEnabled;
+            vp.animationsEnabled = pass.animEnabled && !instantProfile;
             vp.hoverEligible = hoverEligible;
             vp.motionClipTransition = false;
 
@@ -693,7 +695,7 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                 ctx.layoutFrame, localReadyElements, ctx.monitorKey, pass.mode == LayoutMode::Docked);
             std::vector<TapLayoutShape> visualLayoutShapes = localLayout.shapes;
             const bool keepT1RemovalOutlines = !ctx.useExternalSurface && pass.animEnabled &&
-                !pass.batterySaverActive && !isOpaqueFlag;
+                !pass.batterySaverActive && !isOpaqueFlag && !instantProfile;
             if (keepT1RemovalOutlines) {
                 visualLayoutShapes = tap_t1_visual_shapes_with_removals(localLayout, motionSample);
             }
@@ -731,7 +733,7 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                 }
             }
             const bool localInteractionAllowed = !ctx.useExternalSurface && hoverEligible &&
-                pass.animEnabled && !pass.batterySaverActive && !isOpaqueFlag;
+                pass.animEnabled && !pass.batterySaverActive && !isOpaqueFlag && !instantProfile;
             slot.localPointerState.set_qpc_frequency(tap_qpc_frequency());
             slot.localPointerState.set_motion_allowed(localInteractionAllowed, frameNowQpc);
             MotionLocalSample localInteraction{};
@@ -753,11 +755,29 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                     vp.motionOffsetY = tapVm.offsetY;
                     vp.motionScale = tapVm.scale;
                     vp.motionOpacity = tapVm.opacity;
-                    vp.motionClipTransition = tapMotionActive;
+                    vp.motionClipTransition = tapMotionActive && !calmProfile && !instantProfile;
+                }
+                // Calm profile disables spatial shift/scale: only the light/material
+                // presence fade remains. Instant forces a 0 ms immediate snap.
+                if (calmProfile) {
+                    for (auto& st : vp.localShapeStates) {
+                        st.scale = 1.0f;
+                    }
+                    vp.motionOffsetX = 0.0f;
+                    vp.motionOffsetY = 0.0f;
+                    vp.motionScale = 1.0f;
+                    vp.motionClipTransition = false;
+                }
+                if (instantProfile) {
+                    vp.motionOffsetX = 0.0f;
+                    vp.motionOffsetY = 0.0f;
+                    vp.motionScale = 1.0f;
+                    vp.motionOpacity = 1.0f;
+                    vp.motionClipTransition = false;
                 }
             }
-            if (!pass.animEnabled || pass.batterySaverActive || isOpaqueFlag) {
-                slot.tree.reset_interaction(pass.animEnabled);
+            if (!pass.animEnabled || pass.batterySaverActive || isOpaqueFlag || instantProfile) {
+                slot.tree.reset_interaction(pass.animEnabled && !instantProfile);
             }
 
             vp.externalSurfacePending = externalRequested && ctx.extSurface != nullptr && !ctx.useExternalSurface;

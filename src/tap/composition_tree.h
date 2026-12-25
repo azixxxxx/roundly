@@ -57,7 +57,7 @@ inline constexpr float kT1HoverBodyGain             = 0.05f;
 inline constexpr float kT1PressBrightnessGain       = 0.80f;
 inline constexpr float kT1PresenceCoverageEdge      = 0.15f;
 inline constexpr float kT1PresenceScaleFrom         = 0.94f;
-inline constexpr float kT1RemoveScaleTo             = 0.96f;
+inline constexpr float kT1RemoveScaleTo             = 0.94f;
 
 enum class T1GlintOwner : uint32_t {
     None = 0,
@@ -292,6 +292,8 @@ public:
 
     uint32_t creation_count() const noexcept { return m_creationCount; }
     uint32_t clip_update_count() const noexcept { return m_clipUpdateCount; }
+    uint32_t geometry_full_rebuild_count() const noexcept { return m_geometryFullRebuildCount; }
+    uint32_t geometry_inplace_update_count() const noexcept { return m_geometryInplaceUpdateCount; }
     uint32_t noise_creation_count() const noexcept { return m_noiseCreationCount; }
     bool native_mica_active() const noexcept { return m_nativeMicaActive; }
     bool native_mica_attempted() const noexcept { return m_micaBrushAttempted; }
@@ -365,7 +367,12 @@ public:
 
 private:
     void apply_implicit_animations(bool enable) noexcept;
-    void apply_highlight_scale(float targetScale, uint32_t durationMs, bool animationsEnabled, bool spring) noexcept;
+    void apply_highlight_scale(
+        float targetScale,
+        uint32_t durationMs,
+        bool animationsEnabled,
+        bool spring,
+        float dampingRatio = kCalmHoverDamping) noexcept;
     void animate_highlight_opacity(float targetOpacity, uint32_t durationMs, bool animationsEnabled) noexcept;
     void configure_highlight_radius(bool pressed) noexcept;
     void apply_layer_interaction_opacity() noexcept;
@@ -373,7 +380,18 @@ private:
     void try_init_blend_graph() noexcept;
     void try_init_blurred_wallpaper_brush() noexcept;
     void try_init_noise_layer() noexcept;
-    void rebuild_geometry_and_rims(const VisualUpdateParams& params);
+    struct GeoSlot {
+        winrt::Windows::UI::Composition::CompositionSpriteShape shape{ nullptr };
+        winrt::Windows::UI::Composition::CompositionGeometry geometry{ nullptr };
+    };
+    winrt::Windows::UI::Composition::CompositionSpriteShape acquire_shape_slot(
+        std::vector<GeoSlot>& pool,
+        size_t& used,
+        const std::vector<SquircleRect>& rects,
+        bool allowRounded,
+        bool inPlace);
+    bool can_update_geometry_in_place(const VisualUpdateParams& params) const noexcept;
+    bool rebuild_geometry_and_rims(const VisualUpdateParams& params, bool inPlace);
     void advance_source_switch(uint64_t nowQpc) noexcept;
     void settle_source_switch(T1SourceKind newKind) noexcept;
     void cancel_source_switch_for_policy(T1SourceFallbackReason reason) noexcept;
@@ -528,6 +546,13 @@ private:
     uint32_t m_clipUpdateCount = 0;
     uint32_t m_noiseCreationCount = 0;
     uint32_t m_capabilitiesMask = 0;
+    std::vector<GeoSlot> m_maskShapeCache;
+    std::vector<GeoSlot> m_bodyShapeCache;
+    std::vector<GeoSlot> m_innerShapeCache;
+    std::vector<GeoSlot> m_rimShapeCache;
+    uint32_t m_geometryFullRebuildCount = 0;
+    uint32_t m_geometryInplaceUpdateCount = 0;
+    bool m_geoPoolsBuilt = false;
 };
 
 } // namespace roundly::tap

@@ -466,6 +466,7 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
     ctx.startGroupElements.clear();
     ctx.appGroupElements.clear();
     ctx.inRepeaterHandles.clear();
+    ctx.glyphProbeByHandle.clear();
     ctx.hasUnarrangedElement = false;
 
     std::unordered_set<uint64_t> measuredHandles;
@@ -532,7 +533,30 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
                 me.handle = h;
                 if (const auto obj = fe.try_as<wux::DependencyObject>()) {
                     me.chrome = offset_box(ctx.find_descendant_chrome(obj), ctx.bgOriginX, ctx.bgOriginY);
-                    me.content = offset_box(ctx.find_descendant_content(obj, treatAsText), ctx.bgOriginX, ctx.bgOriginY);
+                    wux::FrameworkElement contentFe{ nullptr };
+                    const Box rawContent = ctx.find_descendant_content_with_element(obj, treatAsText, contentFe);
+                    me.content = offset_box(rawContent, ctx.bgOriginX, ctx.bgOriginY);
+                    anim_sync::CompositorGlyphProbe probe{};
+                    if (contentFe) {
+                        try {
+                            const auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(contentFe);
+                            if (vis) {
+                                probe.hasVisual = true;
+                                probe.visualIsVisible = vis.IsVisible();
+                                probe.visualOpacity = vis.Opacity();
+                                const auto off = vis.Offset();
+                                probe.offsetXPx = off.x * ctx.dpiScale;
+                                probe.offsetYPx = off.y * ctx.dpiScale;
+                                const auto sc = vis.Scale();
+                                probe.scaleX = sc.x;
+                                probe.scaleY = sc.y;
+                            }
+                        } catch (...) {
+                            probe = anim_sync::CompositorGlyphProbe{};
+                        }
+                    }
+                    const anim_sync::RectF slot{ me.content.x, me.content.y, me.content.w, me.content.h };
+                    ctx.glyphProbeByHandle[h] = anim_sync::evaluate_compositor_glyph_visibility(probe, slot);
                 }
                 ctx.winElements.push_back(me);
                 measuredHandles.insert(h);
@@ -632,8 +656,14 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     ctx.fitPlan = RgnCalculator::compute_chrome_fit_plan(ctx.bgCalcInput);
 
     // Compact Dock physical-pixel RenderTransform solver (single source of truth before geometry)
+    const bool appHighContrast = ctx.optApp.has_value() &&
+        ((ctx.optApp->flags & kAppearanceHighContrast) != 0u);
+    ctx.motionProfile = resolve_effective_motion_profile(
+        pass.cfg.activePresetIndex, pass.animEnabled, pass.batterySaverActive, appHighContrast);
     CompactDockRootRequest cdReq{};
     cdReq.rootH = ctx.rootH;
+    cdReq.motionProfile = ctx.motionProfile;
+    cdReq.animationsEnabled = pass.animEnabled;
     cdReq.tbHwnd = ctx.tbHwnd;
     cdReq.hasConfirmedHwndBinding = ctx.hasConfirmedHwndBinding;
     cdReq.monitorKey = ctx.monitorKey;
@@ -702,8 +732,11 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         fi.content = anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h };
         fi.visible = me.visible;
         fi.validContentBox = me.content.valid();
-        fi.glyphVisible = fi.validContentBox && me.visible;
-        fi.glyphUnknown = !fi.validContentBox;
+        const auto gvIt = ctx.glyphProbeByHandle.find(me.handle);
+        const anim_sync::GlyphVisibility gv = (gvIt != ctx.glyphProbeByHandle.end())
+            ? gvIt->second : anim_sync::GlyphVisibility::Unknown;
+        fi.glyphVisible = fi.validContentBox && gv == anim_sync::GlyphVisibility::Visible;
+        fi.glyphUnknown = !fi.validContentBox || gv == anim_sync::GlyphVisibility::Unknown;
         animInputs.push_back(fi);
     }
     const uint64_t animHwndToken = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx.tbHwnd));
@@ -716,6 +749,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     bool animAnyGlyphUnknown = false;
     bool animAnyValidContent = false;
     uint32_t animNewSeen = 0;
+    bool animNeedFastRefresh = false;
     std::unordered_set<uint64_t> animLiveTokens;
     animLiveTokens.reserve(animInputs.size());
     ctx.animReadyTokens.reserve(animInputs.size());
@@ -741,10 +775,18 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         if (rdec.glyphReady) ctx.animReadyTokens.insert(rec->token);
         if (rec->newInstance && animNewSeen < 64u) ++animNewSeen;
         if (rdec.mode == anim_sync::BackingMode::NeutralCommon) animNeutralBacking = true;
+        // Fast 8 ms refresh while a newly opened element is still held in NeutralCommon
+        // or waiting for its first visible compositor glyph frame (bounded).
+        if (rdec.mode == anim_sync::BackingMode::NeutralCommon || tracker.pending(animNowMs)) {
+            animNeedFastRefresh = true;
+        }
         if (rdec.hitTestActive && !fi.glyphVisible) {
             animEmptyActiveCircle = true;
             animEmptyActiveCircleViolation = true;
         }
+    }
+    if (animNeedFastRefresh) {
+        schedule_layout_refresh(8);
     }
     for (auto itR = m_animRevealByToken.begin(); itR != m_animRevealByToken.end();) {
         if (animLiveTokens.find(itR->first) == animLiveTokens.end()) {
@@ -830,6 +872,15 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         ? nullptr : &lastValidIt->second;
     const bool unchangedFromCommitted =
         fallbackFrame != nullptr && tap_layout_frames_equal(ctx.layoutFrame, *fallbackFrame);
+    bool externalSettled = false;
+    {
+        std::lock_guard<std::mutex> mlock(m_motionMutex);
+        auto swIt = m_sourceSwitchByMonitor.find(ctx.monitorKey);
+        if (swIt != m_sourceSwitchByMonitor.end() &&
+            swIt->second.source.phase == SourceSwitchPhase::Settled) {
+            externalSettled = true;
+        }
+    }
     if (ctx.prepareSurface && !unchangedFromCommitted) {
         const auto coverageReadyElements = build_ready_motion_elements(
             ctx.rootH, ctx.bgCalcInput.elements, ctx.animReadyTokens);
@@ -838,14 +889,17 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         const auto previousCoverageIt = m_lastMotionLayoutByMonitor.find(ctx.monitorKey);
         const TapLayoutSnapshot* previousCoverage = previousCoverageIt == m_lastMotionLayoutByMonitor.end()
             ? nullptr : &previousCoverageIt->second;
+        // Cold start / not yet settled external surface uses static geometry; once T2 is
+        // settled the morph plan is validated at its final settled coverage only.
         const auto coverageRecords = build_tap_layout_motion_records(
-            previousCoverage, coverageSnapshot, ctx.monitorKey, true);
+            previousCoverage, coverageSnapshot, ctx.monitorKey, !externalSettled);
         const bool tokenlessShapes = tap_layout_snapshot_has_tokenless_shape(coverageSnapshot);
         const auto protectedBoxes = tap_collect_protected_boxes(ctx.bgCalcInput.elements, &ctx.layoutFrame);
         const bool coverageOk = !tokenlessShapes &&
             tap_motion_plan_covers_protected_boxes(
                 coverageRecords, kMotionAppearDurationMs, ctx.layoutFrame,
-                protectedBoxes, anim_sync::fitcheck_tolerance_px(1.5f, ctx.dpiScale));
+                protectedBoxes, anim_sync::fitcheck_tolerance_px(1.5f, ctx.dpiScale),
+                externalSettled);
         if (!coverageOk) {
             animFirstFrame.passed = false;
             std::string coverageDiag = "protected_span_outside_actual_plan";
@@ -953,7 +1007,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         maybe_emit_motion_plan(
             ctx.monitorKey, ctx.rootH, ctx.animTid, ctx.animNewTransition,
             ctx.layoutFrame, ctx.bgCalcInput.elements, ctx.animReadyTokens, pass.mode == LayoutMode::Docked,
-            ctx.externalTierRequested, ctx.prepareSurface);
+            ctx.externalTierRequested, ctx.prepareSurface, ctx.motionProfile);
     }
 }
 
