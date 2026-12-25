@@ -786,6 +786,7 @@ bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
 }
 
 bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
+    if (readOnly_) return true;
     if (configPath_.empty()) return false;
     if (!validate_config_snapshot(cfg)) return false;
 

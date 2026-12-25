@@ -108,6 +108,122 @@ bool send_msg_ov(
     return true;
 }
 
+struct ScopedKernelHandle {
+    HANDLE h = nullptr;
+    explicit ScopedKernelHandle(HANDLE value = nullptr) noexcept : h(value) {}
+    ~ScopedKernelHandle() {
+        if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    ScopedKernelHandle(const ScopedKernelHandle&) = delete;
+    ScopedKernelHandle& operator=(const ScopedKernelHandle&) = delete;
+    HANDLE get() const noexcept { return h; }
+};
+
+bool do_ipc_roundtrip(
+    HANDLE pipe,
+    HANDLE ioEvent,
+    RoundlyIpcMsgType type,
+    const void* payload,
+    uint32_t payloadSize,
+    RoundlyIpcHeader& outHdr,
+    std::vector<uint8_t>& outPayload,
+    ULONGLONG deadline,
+    HANDLE stopEvent) noexcept {
+    outPayload.clear();
+    return ipc_send_message_overlapped(pipe, type, payload, payloadSize, ioEvent, deadline, stopEvent) &&
+           ipc_recv_message_overlapped(pipe, outHdr, outPayload, ioEvent, deadline, stopEvent);
+}
+
+// Zero-spin named pipe connect with server identity verification.
+// Transient pipe states use WaitNamedPipeW (BUSY) or a kernel wait with
+// progressive 4/8/16/32 ms backoff (no Sleep/spin polling), aborting on stopEvent.
+bool connect_pipe_verified(
+    const std::wstring& pipeName,
+    IpcExpectedServer expectedServer,
+    DWORD expectedServerPid,
+    ULONGLONG deadline,
+    HANDLE stopEvent,
+    HANDLE& outPipe,
+    DWORD& outServerPid) noexcept {
+    outPipe = INVALID_HANDLE_VALUE;
+    outServerPid = 0;
+
+    ScopedKernelHandle waitEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!waitEvent.get()) return false;
+
+    uint32_t backoffMs = 4u;
+    while (true) {
+        if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+            return false;
+        }
+        HANDLE pipe = CreateFileW(
+            pipeName.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            if (!ipc_verify_server_identity(pipe, expectedServer, expectedServerPid)) {
+                CloseHandle(pipe);
+                return false;
+            }
+            DWORD serverPid = 0;
+            ipc_get_named_pipe_server_pid(pipe, serverPid);
+            outPipe = pipe;
+            outServerPid = serverPid;
+            return true;
+        }
+        const DWORD err = GetLastError();
+        const bool transientPipeError =
+            err == ERROR_PIPE_BUSY ||
+            err == ERROR_PIPE_NOT_CONNECTED ||
+            err == ERROR_FILE_NOT_FOUND ||
+            err == ERROR_NO_DATA;
+        if (!transientPipeError) {
+            return false;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        if (err == ERROR_PIPE_BUSY) {
+            DWORD rem = static_cast<DWORD>((deadline - now > 100ull) ? 100ull : (deadline - now));
+            if (WaitNamedPipeW(pipeName.c_str(), rem)) {
+                backoffMs = 4u;
+                continue;
+            }
+            const DWORD waitErr = GetLastError();
+            if (waitErr != ERROR_FILE_NOT_FOUND && waitErr != ERROR_SEM_TIMEOUT) {
+                return false;
+            }
+            now = GetTickCount64();
+            if (now >= deadline) {
+                return false;
+            }
+        }
+        // Progressive kernel wait (never Sleep/spin).
+        DWORD waitMs = backoffMs;
+        const ULONGLONG remaining = deadline - now;
+        if (static_cast<ULONGLONG>(waitMs) > remaining) {
+            waitMs = static_cast<DWORD>(remaining);
+        }
+        bool stop = false;
+        if (stopEvent) {
+            HANDLE waits[2] = { waitEvent.get(), stopEvent };
+            const DWORD w = WaitForMultipleObjects(2, waits, FALSE, waitMs);
+            stop = (w == WAIT_OBJECT_0 + 1);
+        } else {
+            WaitForSingleObject(waitEvent.get(), waitMs);
+        }
+        if (stop) {
+            return false;
+        }
+        backoffMs = (backoffMs < 32u) ? (backoffMs * 2u) : 32u;
+    }
+}
+
 } // namespace
 
 DaemonIpcServer::~DaemonIpcServer() {
@@ -527,73 +643,245 @@ bool ipc_client_request(
     IpcExpectedServer expectedServer,
     DWORD expectedServerPid,
     HANDLE stopEvent) {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
     const ULONGLONG deadline = GetTickCount64() + waitTimeoutMs;
-
-    while (true) {
-        if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
-            return false;
-        }
-        pipe = CreateFileW(
-            pipeName.c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) {
-            break;
-        }
-        const DWORD err = GetLastError();
-        const bool transientPipeError =
-            err == ERROR_PIPE_BUSY ||
-            err == ERROR_PIPE_NOT_CONNECTED ||
-            err == ERROR_FILE_NOT_FOUND ||
-            err == ERROR_NO_DATA;
-        if (!transientPipeError) {
-            return false;
-        }
-        const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) {
-            return false;
-        }
-        DWORD rem = static_cast<DWORD>(deadline - now);
-        if (rem > 100u) rem = 100u;
-        if (err == ERROR_PIPE_BUSY) {
-            // Server may be between accepting a client and publishing its next listening instance.
-            if (!WaitNamedPipeW(pipeName.c_str(), rem)) {
-                const DWORD waitErr = GetLastError();
-                if (waitErr == ERROR_FILE_NOT_FOUND || waitErr == ERROR_SEM_TIMEOUT) {
-                    if (GetTickCount64() >= deadline) {
-                        return false;
-                    }
-                    Sleep(1);
-                    continue;
-                }
-                return false;
-            }
-        } else {
-            Sleep(1);
-        }
-    }
-
-    if (!ipc_verify_server_identity(pipe, expectedServer, expectedServerPid)) {
-        CloseHandle(pipe);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    DWORD verifiedServerPid = 0;
+    if (!connect_pipe_verified(
+            pipeName,
+            expectedServer,
+            expectedServerPid,
+            deadline,
+            stopEvent,
+            pipe,
+            verifiedServerPid)) {
         return false;
     }
+    (void)verifiedServerPid;
+    ScopedKernelHandle pipeGuard(pipe);
 
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) {
+        return false;
+    }
+    ScopedKernelHandle ioGuard(ioEvent);
+
+    return do_ipc_roundtrip(pipe, ioEvent, type, payload, payloadSize, outHdr, outPayload, deadline, stopEvent);
+}
+
+IpcClientPool::~IpcClientPool() {
+    clear();
+}
+
+void IpcClientPool::close_pipe(PooledPipe& slot) noexcept {
+    if (slot.pipe && slot.pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(slot.pipe);
+    }
+    if (slot.ioEvent) {
+        CloseHandle(slot.ioEvent);
+    }
+    slot.pipe = nullptr;
+    slot.ioEvent = nullptr;
+    slot.verifiedServerPid = 0;
+}
+
+void IpcClientPool::prune_expired_locked(ULONGLONG now) noexcept {
+    for (auto it = slots_.begin(); it != slots_.end();) {
+        const ULONGLONG last = it->lastUsedTickMs;
+        const bool expired = (now >= last) && ((now - last) > kIdleTtlMs);
+        if (expired) {
+            close_pipe(*it);
+            it = slots_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+uint64_t IpcClientPool::current_pipe_epoch_locked(const std::wstring& pipeName) const {
+    auto it = invalidateEpochs_.find(pipeName);
+    return (it == invalidateEpochs_.end()) ? 0ull : it->second;
+}
+
+void IpcClientPool::return_to_pool(PooledPipe& slot) noexcept {
+    if (!slot.pipe || !slot.ioEvent) {
+        close_pipe(slot);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (slot.clearEpoch != clearEpoch_ || slot.pipeEpoch != current_pipe_epoch_locked(slot.pipeName)) {
+        close_pipe(slot);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    prune_expired_locked(now);
+    size_t total = 0;
+    size_t perPipe = 0;
+    for (const auto& s : slots_) {
+        ++total;
+        if (s.pipeName == slot.pipeName) {
+            ++perPipe;
+        }
+    }
+    if (total >= kMaxPooledPipes || perPipe >= kMaxHandlesPerPipe) {
+        close_pipe(slot);
+        return;
+    }
+    slot.lastUsedTickMs = now;
+    slots_.push_back(slot);
+    slot.pipe = nullptr;
+    slot.ioEvent = nullptr;
+}
+
+void IpcClientPool::invalidate(const std::wstring& pipeName) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    invalidateEpochs_[pipeName] = current_pipe_epoch_locked(pipeName) + 1ull;
+    for (auto it = slots_.begin(); it != slots_.end();) {
+        if (it->pipeName == pipeName) {
+            close_pipe(*it);
+            it = slots_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void IpcClientPool::clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++clearEpoch_;
+    for (auto& slot : slots_) {
+        close_pipe(slot);
+    }
+    slots_.clear();
+}
+
+IpcClientPoolStats IpcClientPool::stats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    prune_expired_locked(GetTickCount64());
+    IpcClientPoolStats out = stats_;
+    out.activeConnections = slots_.size();
+    return out;
+}
+
+bool IpcClientPool::request(
+    const std::wstring& pipeName,
+    RoundlyIpcMsgType type,
+    const void* payload,
+    uint32_t payloadSize,
+    RoundlyIpcHeader& outHdr,
+    std::vector<uint8_t>& outPayload,
+    DWORD waitTimeoutMs,
+    IpcExpectedServer expectedServer,
+    DWORD expectedServerPid,
+    HANDLE stopEvent) {
+    const ULONGLONG deadline = GetTickCount64() + waitTimeoutMs;
+    outPayload.clear();
+
+    PooledPipe borrowed{};
+    bool haveBorrowed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const ULONGLONG now = GetTickCount64();
+        prune_expired_locked(now);
+        for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+            if (it->pipeName == pipeName &&
+                it->expectedServer == expectedServer &&
+                it->expectedServerPid == expectedServerPid) {
+                borrowed = *it;
+                slots_.erase(it);
+                haveBorrowed = true;
+                break;
+            }
+        }
+    }
+
+    if (haveBorrowed) {
+        DWORD avail = 0;
+        const BOOL peekOk = PeekNamedPipe(borrowed.pipe, nullptr, 0, nullptr, &avail, nullptr);
+        if (!peekOk || avail != 0) {
+            close_pipe(borrowed);
+            haveBorrowed = false;
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.reconnects;
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.hits;
+            }
+            if (do_ipc_roundtrip(
+                    borrowed.pipe,
+                    borrowed.ioEvent,
+                    type,
+                    payload,
+                    payloadSize,
+                    outHdr,
+                    outPayload,
+                    deadline,
+                    stopEvent)) {
+                return_to_pool(borrowed);
+                return true;
+            }
+            // Live handle raced with server disconnect: close and reconnect once.
+            close_pipe(borrowed);
+            haveBorrowed = false;
+            outPayload.clear();
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.reconnects;
+        }
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadline) {
+        return false;
+    }
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    DWORD verifiedPid = 0;
+    if (!connect_pipe_verified(
+            pipeName,
+            expectedServer,
+            expectedServerPid,
+            deadline,
+            stopEvent,
+            pipe,
+            verifiedPid)) {
+        return false;
+    }
     HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ioEvent) {
         CloseHandle(pipe);
         return false;
     }
-    const bool ok =
-        ipc_send_message_overlapped(pipe, type, payload, payloadSize, ioEvent, deadline, stopEvent) &&
-        ipc_recv_message_overlapped(pipe, outHdr, outPayload, ioEvent, deadline, stopEvent);
-    CloseHandle(ioEvent);
-    CloseHandle(pipe);
-    return ok;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++stats_.misses;
+    }
+    PooledPipe fresh{};
+    fresh.pipeName = pipeName;
+    fresh.expectedServer = expectedServer;
+    fresh.expectedServerPid = expectedServerPid;
+    fresh.pipe = pipe;
+    fresh.ioEvent = ioEvent;
+    fresh.verifiedServerPid = verifiedPid;
+    fresh.lastUsedTickMs = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fresh.clearEpoch = clearEpoch_;
+        fresh.pipeEpoch = current_pipe_epoch_locked(pipeName);
+    }
+    if (!do_ipc_roundtrip(
+            fresh.pipe,
+            fresh.ioEvent,
+            type,
+            payload,
+            payloadSize,
+            outHdr,
+            outPayload,
+            deadline,
+            stopEvent)) {
+        close_pipe(fresh);
+        return false;
+    }
+    return_to_pool(fresh);
+    return true;
 }
 
 } // namespace roundly::daemon

@@ -41,10 +41,15 @@ public:
     bool load(RoundlyConfigSnapshot& outCfg) const;
 
     // Atomically write config to disk (temp file -> FlushFileBuffers -> MoveFileExW REPLACE_EXISTING | WRITE_THROUGH).
+    // When read-only (e.g. --try safe preview mode) returns true immediately without touching disk.
     bool save(const RoundlyConfigSnapshot& cfg) const;
+
+    void set_read_only(bool readOnly) noexcept { readOnly_ = readOnly; }
+    bool is_read_only() const noexcept { return readOnly_; }
 
 private:
     std::wstring configPath_;
+    bool readOnly_ = false;
 };
 
 } // namespace roundly::daemon

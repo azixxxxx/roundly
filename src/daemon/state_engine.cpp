@@ -1,4 +1,5 @@
 #include "state_engine.h"
+#include "ipc_server.h"
 #include "roundly_appearance.h"
 #include "roundly_live_wallpaper.h"
 #include "roundly_preset_codec.h"
@@ -1014,7 +1015,8 @@ bool EventDrivenStateMonitor::start(
     HWND hostHwnd,
     StateCallback onStateChanged,
     TaskbarCreatedCallback onTaskbarCreated,
-    WallpaperChangedCallback onWallpaperChanged) {
+    WallpaperChangedCallback onWallpaperChanged,
+    PopupEventCallback onPopupEvent) {
     stop();
 
     if (!hostHwnd || !IsWindow(hostHwnd)) {
@@ -1025,6 +1027,7 @@ bool EventDrivenStateMonitor::start(
     onStateChanged_ = std::move(onStateChanged);
     onTaskbarCreated_ = std::move(onTaskbarCreated);
     onWallpaperChanged_ = std::move(onWallpaperChanged);
+    onPopupEvent_ = std::move(onPopupEvent);
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
     shellHookMsg_ = RegisterWindowMessageW(L"SHELLHOOK");
     shellHookRegistered_ = (RegisterShellHookWindow(hostHwnd_) != FALSE);
@@ -1068,6 +1071,23 @@ bool EventDrivenStateMonitor::start(
         }
     }
 
+    // R13: dedicated EVENT_OBJECT_SHOW hook for compact-dock popup anchoring.
+    // Installed only when a popup callback is supplied; EVENT_OBJECT_SHOW is never
+    // routed into the state evaluation debounce so object-show floods stay isolated.
+    if (onPopupEvent_) {
+        HWINEVENTHOOK hPopup = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            nullptr,
+            &EventDrivenStateMonitor::win_event_proc,
+            0,
+            0,
+            flags);
+        if (hPopup) {
+            hooks_.push_back(hPopup);
+        }
+    }
+
     evaluate_and_notify(true, true);
     return !hooks_.empty();
 }
@@ -1096,6 +1116,11 @@ void EventDrivenStateMonitor::stop() {
     if (activeInstance_ == this) {
         activeInstance_ = nullptr;
     }
+
+    onStateChanged_ = nullptr;
+    onTaskbarCreated_ = nullptr;
+    onWallpaperChanged_ = nullptr;
+    onPopupEvent_ = nullptr;
 
     hostHwnd_ = nullptr;
     {
@@ -1269,7 +1294,18 @@ void EventDrivenStateMonitor::set_cached_taskbar_edge_for_test(TaskbarEdge edge,
     lastEnvRefreshTick_ = lastEnvRefreshTick;
 }
 
-void EventDrivenStateMonitor::on_win_event(DWORD /*event*/, HWND /*hwnd*/, LONG /*idObject*/, LONG /*idChild*/) {
+void EventDrivenStateMonitor::on_win_event(DWORD event, HWND hwnd, LONG idObject, LONG idChild) {
+    if (event == EVENT_OBJECT_SHOW) {
+        // R13: forward top-level object-show events only to the popup anchor engine.
+        // Never schedule a state evaluation for EVENT_OBJECT_SHOW (object-show floods).
+        if (onPopupEvent_ && hwnd != nullptr && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
+            onPopupEvent_(event, hwnd, idObject, idChild);
+        }
+        return;
+    }
+    if (onPopupEvent_) {
+        onPopupEvent_(event, hwnd, idObject, idChild);
+    }
     schedule_debounced_eval(false);
 }
 
@@ -1599,6 +1635,183 @@ size_t RenderRestartBudget::recent_count(uint64_t nowMs) noexcept {
     return timestamps_.size();
 }
 
+bool config_needs_render_worker(
+    const RoundlyConfigSnapshot& cfg,
+    const StateSignals& signals,
+    bool sessionMicaBrushUnavailable,
+    bool analysisPending) noexcept {
+    if (cfg.enabled == 0) return false;
+    if (signals.highContrast) return false;
+    if (!signals.transparencyEnabled) return false;
+    if (analysisPending) return true;
+
+    const EffectiveConfig eff = resolve_effective_config(cfg, signals);
+    if (!eff.enabled) return false;
+
+    // Synthetic static-mica analysis: the decision asks whether the effective
+    // material tier could require render prep once analysis is available.
+    RoundlyWallpaperAnalysisPayload analysis{};
+    analysis.flags = kAnalysisValid | kAnalysisHasMica;
+    const bool liveWallpaper = signals.liveWallpaperDetected;
+    const TierRoutingOutcome outcome = route_material_tier(
+        eff.material,
+        analysis,
+        signals,
+        eff.enabled,
+        liveWallpaper,
+        sessionMicaBrushUnavailable);
+    return outcome.needsRenderPrep;
+}
+
+RenderLifecycleController::LifecycleAction RenderLifecycleController::evaluate(
+    bool needed,
+    bool running,
+    uint64_t nowMs,
+    uint64_t* outRemainingMs) noexcept {
+    if (outRemainingMs) *outRemainingMs = 0ull;
+    running_ = running;
+
+    if (needed && !running) {
+        idleTimerArmed_ = false;
+        idleSinceMs_ = 0ull;
+        return LifecycleAction::StartRender;
+    }
+    if (needed && running) {
+        const bool wasArmed = idleTimerArmed_;
+        idleTimerArmed_ = false;
+        idleSinceMs_ = 0ull;
+        return wasArmed ? LifecycleAction::CancelIdleStop : LifecycleAction::None;
+    }
+    if (!needed && running) {
+        if (!idleTimerArmed_) {
+            idleTimerArmed_ = true;
+            idleSinceMs_ = nowMs;
+        }
+        const uint64_t elapsed = (nowMs >= idleSinceMs_) ? (nowMs - idleSinceMs_) : 0ull;
+        if (elapsed >= kIdleStopDelayMs) {
+            return LifecycleAction::StopRenderIdle;
+        }
+        if (outRemainingMs) {
+            *outRemainingMs = kIdleStopDelayMs - elapsed;
+        }
+        return LifecycleAction::ScheduleIdleStop;
+    }
+    // !needed && !running
+    idleTimerArmed_ = false;
+    idleSinceMs_ = 0ull;
+    return LifecycleAction::None;
+}
+
+void RenderLifecycleController::mark_intentional_stop_started() noexcept {
+    intentionalStopInFlight_ = true;
+}
+
+RenderLifecycleController::ExitClassification RenderLifecycleController::classify_exit() noexcept {
+    const bool intentional = intentionalStopInFlight_;
+    intentionalStopInFlight_ = false;
+    idleTimerArmed_ = false;
+    idleSinceMs_ = 0ull;
+    running_ = false;
+    return intentional ? ExitClassification::IntentionalStop : ExitClassification::UnexpectedCrash;
+}
+
+void RenderLifecycleController::note_process_started() noexcept {
+    running_ = true;
+    intentionalStopInFlight_ = false;
+    idleTimerArmed_ = false;
+    idleSinceMs_ = 0ull;
+}
+
+DaemonCliOptions parse_daemon_cli_args(const std::vector<std::wstring>& args) noexcept {
+    DaemonCliOptions options{};
+    for (const std::wstring& arg : args) {
+        if (arg == L"--self-check") {
+            options.selfCheck = true;
+        } else if (arg == L"--detach-tap") {
+            options.detachTap = true;
+        } else if (arg == L"--install-autostart") {
+            options.installAutostart = true;
+        } else if (arg == L"--uninstall-autostart") {
+            options.uninstallAutostart = true;
+        } else if (arg == L"--try") {
+            options.tryMode = true;
+        }
+    }
+    if (options.tryMode) {
+        // --try safe preview must never mutate autostart registry keys.
+        options.installAutostart = false;
+        options.uninstallAutostart = false;
+    }
+    return options;
+}
+
+RoundlyConfigSnapshot make_try_mode_config() noexcept {
+    RoundlyConfigSnapshot cfg = make_material_config(
+        MaterialId::LiquidGlass,
+        LayoutMode::Islands,
+        35u,
+        CompactDockPref::ThemeDefault,
+        false);
+    cfg.protocolVersion = kProtocolVersion;
+    cfg.revision = 1u;
+    cfg.enabled = 1u;
+    return cfg;
+}
+
+bool execute_try_mode_teardown_ipc(
+    IpcClientPool& pool,
+    const std::wstring& tapPipeName,
+    const std::wstring& renderPipeName,
+    bool tapAttached,
+    bool renderRunning,
+    IpcExpectedServer tapExpected,
+    IpcExpectedServer renderExpected) noexcept {
+    bool allOk = true;
+    RoundlyIpcHeader hdr{};
+    std::vector<uint8_t> payload;
+
+    if (tapAttached) {
+        payload.clear();
+        const bool sent = pool.request(
+            tapPipeName,
+            RoundlyIpcMsgType::ResetTaskbar,
+            nullptr,
+            0,
+            hdr,
+            payload,
+            500,
+            tapExpected);
+        allOk = allOk && sent && hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+    }
+    if (renderRunning) {
+        payload.clear();
+        const bool sent = pool.request(
+            renderPipeName,
+            RoundlyIpcMsgType::ResetTaskbar,
+            nullptr,
+            0,
+            hdr,
+            payload,
+            500,
+            renderExpected);
+        allOk = allOk && sent && hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+    }
+    if (tapAttached) {
+        payload.clear();
+        const bool sent = pool.request(
+            tapPipeName,
+            RoundlyIpcMsgType::Detach,
+            nullptr,
+            0,
+            hdr,
+            payload,
+            500,
+            tapExpected);
+        allOk = allOk && sent;
+    }
+    return allOk;
+}
+
 RenderPeerAction decide_render_peer_action(const RenderPeerFacts& facts) noexcept {
     if (facts.alreadyOwned) {
         return RenderPeerAction::None;
@@ -1654,6 +1867,7 @@ bool DaemonDispatchQueue::is_replaceable(DispatchKind kind) noexcept {
         case DispatchKind::SyncMonitorAnalysis:
         case DispatchKind::PushMonitorAppearance:
         case DispatchKind::RemoveMonitorAppearance:
+        case DispatchKind::RefreshRenderStatus:
             return true;
         case DispatchKind::NotifyWallpaperChanged:
         case DispatchKind::ResetAll:

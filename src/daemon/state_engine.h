@@ -331,6 +331,7 @@ public:
     using StateCallback = std::function<void(const StateSignals&, DynamicStateId)>;
     using TaskbarCreatedCallback = std::function<void()>;
     using WallpaperChangedCallback = std::function<void()>;
+    using PopupEventCallback = std::function<void(DWORD event, HWND hwnd, LONG idObject, LONG idChild)>;
 
     EventDrivenStateMonitor() = default;
     ~EventDrivenStateMonitor();
@@ -342,7 +343,8 @@ public:
         HWND hostHwnd,
         StateCallback onStateChanged,
         TaskbarCreatedCallback onTaskbarCreated = nullptr,
-        WallpaperChangedCallback onWallpaperChanged = nullptr);
+        WallpaperChangedCallback onWallpaperChanged = nullptr,
+        PopupEventCallback onPopupEvent = nullptr);
     void stop();
 
     // Forward host window messages here from WndProc. Returns true if handled.
@@ -400,6 +402,7 @@ private:
     StateCallback onStateChanged_;
     TaskbarCreatedCallback onTaskbarCreated_;
     WallpaperChangedCallback onWallpaperChanged_;
+    PopupEventCallback onPopupEvent_;
 
     static EventDrivenStateMonitor* activeInstance_;
 };
@@ -501,6 +504,76 @@ private:
     std::deque<uint64_t> timestamps_;
 };
 
+// R13: pure lazy-render decision helper. True when a render worker is required
+// either because wallpaper analysis is pending or because the effective material
+// routes to T2_BakedExact / T3_LiveExact (needsRenderPrep).
+bool config_needs_render_worker(
+    const RoundlyConfigSnapshot& cfg,
+    const StateSignals& signals,
+    bool sessionMicaBrushUnavailable,
+    bool analysisPending) noexcept;
+
+// R13: lazy render worker lifecycle state machine (30s idle stop, intentional vs crash exit).
+class RenderLifecycleController {
+public:
+    static constexpr uint64_t kIdleStopDelayMs = 30000ull;
+
+    enum class LifecycleAction {
+        None = 0,
+        StartRender = 1,
+        ScheduleIdleStop = 2,
+        CancelIdleStop = 3,
+        StopRenderIdle = 4
+    };
+
+    enum class ExitClassification {
+        IntentionalStop = 0,
+        UnexpectedCrash = 1
+    };
+
+    LifecycleAction evaluate(
+        bool needed,
+        bool running,
+        uint64_t nowMs,
+        uint64_t* outRemainingMs = nullptr) noexcept;
+
+    void mark_intentional_stop_started() noexcept;
+    void note_process_started() noexcept;
+    ExitClassification classify_exit() noexcept;
+
+    bool idle_timer_armed() const noexcept { return idleTimerArmed_; }
+    bool intentional_stop_in_flight() const noexcept { return intentionalStopInFlight_; }
+
+private:
+    bool running_ = false;
+    bool idleTimerArmed_ = false;
+    uint64_t idleSinceMs_ = 0;
+    bool intentionalStopInFlight_ = false;
+};
+
+// R13: daemon CLI parsing (pure) and --try safe preview helpers.
+struct DaemonCliOptions {
+    bool selfCheck = false;
+    bool detachTap = false;
+    bool installAutostart = false;
+    bool uninstallAutostart = false;
+    bool tryMode = false;
+};
+
+DaemonCliOptions parse_daemon_cli_args(const std::vector<std::wstring>& args) noexcept;
+RoundlyConfigSnapshot make_try_mode_config() noexcept;
+
+class IpcClientPool;
+
+bool execute_try_mode_teardown_ipc(
+    IpcClientPool& pool,
+    const std::wstring& tapPipeName,
+    const std::wstring& renderPipeName,
+    bool tapAttached,
+    bool renderRunning,
+    IpcExpectedServer tapExpected = IpcExpectedServer::Tap,
+    IpcExpectedServer renderExpected = IpcExpectedServer::Render) noexcept;
+
 // D09: separate monitoring from ownership for an already running render worker peer.
 enum class RenderPeerAction {
     None = 0,
@@ -556,7 +629,8 @@ enum class DispatchKind {
     NegotiateMotionCaps,
     ForwardMotionPlan,
     ForwardMotionPointer,
-    ForwardSurfaceState
+    ForwardSurfaceState,
+    RefreshRenderStatus
 };
 
 struct DispatchItem {

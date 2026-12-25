@@ -3,11 +3,13 @@
 #include "roundly_preset_codec.h"
 #include "roundly_types.h"
 
+#include <dwmapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <vector>
@@ -188,7 +190,106 @@ bool try_activate_existing_settings_window() {
     return false;
 }
 
+// R13: safe dynamic uxtheme loader for modern Windows 11 Dark/Light menus.
+struct UxthemeThemeApis {
+    using SetPreferredAppModeFn = PreferredAppMode(WINAPI*)(PreferredAppMode);
+    using FlushMenuThemesFn = void(WINAPI*)();
+    using AllowDarkModeForWindowFn = BOOL(WINAPI*)(HWND, BOOL);
+
+    HMODULE module = nullptr;
+    SetPreferredAppModeFn setPreferredAppMode = nullptr;
+    FlushMenuThemesFn flushMenuThemes = nullptr;
+    AllowDarkModeForWindowFn allowDarkModeForWindow = nullptr;
+
+    bool valid() const noexcept {
+        return setPreferredAppMode != nullptr &&
+               flushMenuThemes != nullptr &&
+               allowDarkModeForWindow != nullptr;
+    }
+};
+
+DWORD query_os_build_number_for_theme() noexcept {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+            0,
+            KEY_READ,
+            &hKey) != ERROR_SUCCESS) {
+        return 0;
+    }
+    wchar_t buf[32]{};
+    DWORD type = 0;
+    DWORD size = sizeof(buf);
+    DWORD build = 0;
+    if (RegQueryValueExW(
+            hKey,
+            L"CurrentBuildNumber",
+            nullptr,
+            &type,
+            reinterpret_cast<LPBYTE>(buf),
+            &size) == ERROR_SUCCESS) {
+        build = static_cast<DWORD>(_wtoi(buf));
+    }
+    RegCloseKey(hKey);
+    return build;
+}
+
+const UxthemeThemeApis& get_uxtheme_theme_apis() noexcept {
+    static const UxthemeThemeApis apis = []() {
+        UxthemeThemeApis out{};
+        if (query_os_build_number_for_theme() < 18362u) {
+            return out;
+        }
+        HMODULE mod = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) {
+            return out;
+        }
+        auto byOrdinal = [mod](int ordinal) -> FARPROC {
+            return GetProcAddress(mod, reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(ordinal)));
+        };
+        out.setPreferredAppMode = reinterpret_cast<UxthemeThemeApis::SetPreferredAppModeFn>(byOrdinal(135));
+        out.flushMenuThemes = reinterpret_cast<UxthemeThemeApis::FlushMenuThemesFn>(byOrdinal(136));
+        out.allowDarkModeForWindow = reinterpret_cast<UxthemeThemeApis::AllowDarkModeForWindowFn>(byOrdinal(133));
+        if (!out.setPreferredAppMode || !out.flushMenuThemes || !out.allowDarkModeForWindow) {
+            out.setPreferredAppMode = nullptr;
+            out.flushMenuThemes = nullptr;
+            out.allowDarkModeForWindow = nullptr;
+            FreeLibrary(mod);
+            return out;
+        }
+        out.module = mod;
+        return out;
+    }();
+    return apis;
+}
+
 } // namespace
+
+PreferredAppMode resolve_tray_menu_app_mode(bool systemUsesLightTheme, bool highContrast) noexcept {
+    (void)systemUsesLightTheme;
+    if (highContrast) {
+        return PreferredAppMode::Default;
+    }
+    return PreferredAppMode::AllowDark;
+}
+
+bool apply_tray_menu_theme(HWND hostHwnd, bool systemUsesLightTheme, bool highContrast) noexcept {
+    const UxthemeThemeApis& apis = get_uxtheme_theme_apis();
+    if (!apis.valid()) {
+        return false;
+    }
+    const PreferredAppMode mode = resolve_tray_menu_app_mode(systemUsesLightTheme, highContrast);
+    (void)apis.setPreferredAppMode(mode);
+    const BOOL dark = (!systemUsesLightTheme && !highContrast) ? TRUE : FALSE;
+    if (hostHwnd && IsWindow(hostHwnd)) {
+        (void)apis.allowDarkModeForWindow(hostHwnd, dark);
+        DWORD darkFlag = dark ? 1u : 0u;
+        (void)DwmSetWindowAttribute(hostHwnd, 20u, &darkFlag, sizeof(darkFlag));
+    }
+    apis.flushMenuThemes();
+    return true;
+}
 
 bool launch_settings_app(const std::wstring& exeDir) {
     if (try_activate_existing_settings_window()) {
@@ -297,6 +398,10 @@ bool TrayIcon::create(HWND hostHwnd, TrayCallbacks callbacks, const TrayMenuStat
 
     hostHwnd_ = hostHwnd;
     configure_menu(std::move(callbacks), initialState);
+    apply_tray_menu_theme(hostHwnd_, state_.systemUsesLightTheme, state_.highContrast);
+    themeFlagsInitialized_ = true;
+    lastSystemUsesLightTheme_ = state_.systemUsesLightTheme;
+    lastHighContrast_ = state_.highContrast;
 
     icon_ = create_roundly_icon();
     if (icon_) {
@@ -353,6 +458,16 @@ bool TrayIcon::add_notify_icon() {
 
 void TrayIcon::update_state(const TrayMenuState& state) {
     state_ = state;
+    if (!themeFlagsInitialized_ ||
+        lastSystemUsesLightTheme_ != state_.systemUsesLightTheme ||
+        lastHighContrast_ != state_.highContrast) {
+        if (hostHwnd_ && IsWindow(hostHwnd_)) {
+            apply_tray_menu_theme(hostHwnd_, state_.systemUsesLightTheme, state_.highContrast);
+        }
+        themeFlagsInitialized_ = true;
+        lastSystemUsesLightTheme_ = state_.systemUsesLightTheme;
+        lastHighContrast_ = state_.highContrast;
+    }
     if (!added_ || !hostHwnd_) return;
 
     NOTIFYICONDATAW nid{};
@@ -465,6 +580,15 @@ HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
         kCmdToggleAdaptiveColor,
         adaptiveText.c_str());
 
+    const std::wstring motionText = state_.motionActive
+        ? load_string_auto(resourceModule, IDS_MENU_MOTION_ACTIVE, L"Motion: Active")
+        : load_string_auto(resourceModule, IDS_MENU_MOTION_STATIC, L"Motion: Static");
+    AppendMenuW(
+        hMenu,
+        MF_STRING | MF_DISABLED | MF_GRAYED,
+        kCmdMotionIndicator,
+        motionText.c_str());
+
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     const std::wstring toggleText = state_.enabled
         ? load_string_auto(resourceModule, IDS_MENU_PAUSE, L"Pause")
@@ -495,6 +619,8 @@ void TrayIcon::show_context_menu() {
     GetCursorPos(&pt);
 
     SetForegroundWindow(hostHwnd_);
+    // Apply theme right before tracking so Dark Mode menus never flash white.
+    apply_tray_menu_theme(hostHwnd_, state_.systemUsesLightTheme, state_.highContrast);
     UINT cmd = TrackPopupMenuEx(
         hMenu,
         TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,

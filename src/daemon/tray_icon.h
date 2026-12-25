@@ -27,7 +27,26 @@ struct TrayMenuState {
     uint32_t activePresetIndex = 0;
     uint32_t layoutMode = 2; // LayoutMode::Islands
     std::wstring statusTooltip = L"Roundly";
+    bool systemUsesLightTheme = false;
+    bool highContrast = false;
+    bool motionActive = false;
+    bool tryMode = false;
 };
+
+// Windows 11 undocumented uxtheme preferred app mode (ordinal 135).
+enum class PreferredAppMode : int {
+    Default = 0,
+    AllowDark = 1,
+    ForceDark = 2,
+    ForceLight = 3,
+    Max = 4
+};
+
+// Honors Windows 11 Dark/Light automatically; High Contrast disables dark forcing.
+PreferredAppMode resolve_tray_menu_app_mode(bool systemUsesLightTheme, bool highContrast) noexcept;
+
+// Safe dynamic uxtheme.dll theme application (Win10 1903+ / Win11); returns false gracefully.
+bool apply_tray_menu_theme(HWND hostHwnd, bool systemUsesLightTheme, bool highContrast) noexcept;
 
 // Load a localized string from a Win32 STRINGTABLE resource for an explicit LANGID.
 std::wstring load_daemon_string_for_lang(
@@ -55,6 +74,7 @@ public:
         kCmdToggleEnable        = 1201,
         kCmdResetTaskbar        = 1202,
         kCmdExitSafeMode        = 1203,
+        kCmdMotionIndicator     = 1204,
         kCmdExit                = 1299
     };
 
@@ -93,6 +113,9 @@ private:
     bool ownsIcon_ = false;
     bool added_ = false;
     ULONGLONG lastOpenSettingsTickMs_ = 0;
+    bool themeFlagsInitialized_ = false;
+    bool lastSystemUsesLightTheme_ = false;
+    bool lastHighContrast_ = false;
     TrayCallbacks callbacks_{};
     TrayMenuState state_{};
 };

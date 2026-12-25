@@ -9,6 +9,8 @@ add_library(roundly_daemon_core STATIC
     config_store.cpp
     ipc_server.h
     ipc_server.cpp
+    popup_anchor.h
+    popup_anchor.cpp
     resource.h
     tray_icon.h
     tray_icon.cpp

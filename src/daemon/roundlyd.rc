@@ -16,12 +16,15 @@ BEGIN
     IDS_MENU_SHAPE             "Taskbar Shape"
     IDS_MENU_COMPACT_DOCK      "Compact Dock"
     IDS_MENU_ADAPTIVE_COLOR    "Adapt color to wallpaper"
+    IDS_MENU_MOTION_ACTIVE     "Motion: Active"
+    IDS_MENU_MOTION_STATIC     "Motion: Static"
 
     IDS_TIP_SAFE_MODE          "Roundly - Safe Mode"
     IDS_TIP_CONFLICT           "Roundly - Conflict Detected"
     IDS_TIP_PAUSED             "Roundly - Paused"
     IDS_TIP_ACTIVE             "Roundly - Active"
     IDS_TIP_WAITING            "Roundly - Waiting for Taskbar"
+    IDS_TIP_TRY_MODE           "Roundly - Try Mode (Preview)"
 
     IDS_MATERIAL_LIQUID_GLASS  "Liquid Glass"
     IDS_MATERIAL_MICA          "Mica"
@@ -53,12 +56,15 @@ BEGIN
     IDS_MENU_SHAPE             "Форма панели"
     IDS_MENU_COMPACT_DOCK      "Компактная панель"
     IDS_MENU_ADAPTIVE_COLOR    "Подстраивать цвет под обои"
+    IDS_MENU_MOTION_ACTIVE     "Движение: активно"
+    IDS_MENU_MOTION_STATIC     "Движение: статично"
 
     IDS_TIP_SAFE_MODE          "Roundly - безопасный режим"
     IDS_TIP_CONFLICT           "Roundly - обнаружен конфликт"
     IDS_TIP_PAUSED             "Roundly - пауза"
     IDS_TIP_ACTIVE             "Roundly - активен"
     IDS_TIP_WAITING            "Roundly - ожидание панели задач"
+    IDS_TIP_TRY_MODE           "Roundly - Пробный режим"
 
     IDS_MATERIAL_LIQUID_GLASS  "Liquid Glass"
     IDS_MATERIAL_MICA          "Mica"

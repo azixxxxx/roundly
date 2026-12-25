@@ -966,6 +966,12 @@ std::wstring Watchdog::safe_mode_flag_path() const {
 }
 
 bool Watchdog::initialize(int64_t nowSec) {
+    if (readOnly_) {
+        safeModeActive_ = false;
+        inMemoryMarkerActive_ = false;
+        crashTimestamps_.clear();
+        return true;
+    }
     // D03: if persisted recovery state cannot be prepared, report initialization failure
     // and conservatively keep Safe Mode active instead of pretending the state is healthy.
     if (!ensure_directory_exists(stateDir_)) {
@@ -984,6 +990,10 @@ bool Watchdog::initialize(int64_t nowSec) {
 }
 
 bool Watchdog::mark_injection_started(DWORD explorerPid, int64_t nowSec) {
+    if (readOnly_) {
+        inMemoryMarkerActive_ = true;
+        return true;
+    }
     ensure_directory_exists(stateDir_);
     std::ostringstream oss;
     oss << "pid=" << explorerPid << "\nts=" << nowSec << "\n";
@@ -991,11 +1001,18 @@ bool Watchdog::mark_injection_started(DWORD explorerPid, int64_t nowSec) {
 }
 
 bool Watchdog::clear_injection_marker() {
+    if (readOnly_) {
+        inMemoryMarkerActive_ = false;
+        return true;
+    }
     if (!has_injection_marker()) return true;
     return delete_file_verified(marker_path());
 }
 
 bool Watchdog::has_injection_marker() const {
+    if (readOnly_) {
+        return inMemoryMarkerActive_;
+    }
     return file_exists(marker_path());
 }
 
@@ -1028,6 +1045,12 @@ bool Watchdog::record_crash(int64_t nowSec) {
 }
 
 bool Watchdog::reset_safe_mode() {
+    if (readOnly_) {
+        safeModeActive_ = false;
+        inMemoryMarkerActive_ = false;
+        crashTimestamps_.clear();
+        return true;
+    }
     // D03: confirm on-disk deletion before leaving Safe Mode; uncertainty keeps Safe Mode active.
     if (!delete_file_verified(safe_mode_flag_path())) {
         return false;
@@ -1081,6 +1104,7 @@ void Watchdog::load_state() {
 }
 
 bool Watchdog::save_crash_history() const {
+    if (readOnly_) return true;
     std::ostringstream oss;
     for (int64_t ts : crashTimestamps_) {
         oss << ts << "\n";
@@ -1089,6 +1113,7 @@ bool Watchdog::save_crash_history() const {
 }
 
 bool Watchdog::write_safe_mode_flag() const {
+    if (readOnly_) return true;
     return write_small_file_atomic(safe_mode_flag_path(), "safe_mode=1\n");
 }
 

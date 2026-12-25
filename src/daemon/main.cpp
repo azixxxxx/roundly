@@ -1,5 +1,6 @@
 #include "config_store.h"
 #include "ipc_server.h"
+#include "popup_anchor.h"
 #include "profile_loader.h"
 #include "roundly_appearance.h"
 #include "roundly_ipc.h"
@@ -53,7 +54,81 @@ constexpr UINT kMsgSyncTray       = WM_APP + 203;
 constexpr UINT kMsgRequestAttach  = WM_APP + 204;
 constexpr UINT kMsgQuitDaemon     = WM_APP + 205;
 constexpr UINT kMsgEnsureRender   = WM_APP + 206;
+constexpr UINT kMsgEvaluateRenderLifecycle = WM_APP + 207;
 constexpr UINT_PTR kRenderRestartTimerId = 0x52454E44u; // "REND"
+constexpr UINT_PTR kRenderIdleStopTimerId = 0x5249444Cu; // "RIDL"
+
+std::atomic<HWND> g_consoleCtrlHwnd{ nullptr };
+
+BOOL WINAPI daemon_console_ctrl_handler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        HWND h = g_consoleCtrlHwnd.load(std::memory_order_acquire);
+        if (h) {
+            PostMessageW(h, kMsgQuitDaemon, 0, 0);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void wait_ms_or_abort(HANDLE abortEvent, DWORD ms) {
+    if (ms == 0) return;
+    if (abortEvent) {
+        WaitForSingleObject(abortEvent, ms);
+        return;
+    }
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (ev) {
+        WaitForSingleObject(ev, ms);
+        CloseHandle(ev);
+    }
+}
+
+bool query_monitor_rects_for_key(uint32_t monitorKey, RECT& outMonitor, RECT& outWork) {
+    outMonitor = RECT{};
+    outWork = RECT{};
+    if (monitorKey == 0) {
+        HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if (!hMon) return false;
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hMon, &mi)) return false;
+        outMonitor = mi.rcMonitor;
+        outWork = mi.rcWork;
+        return true;
+    }
+    struct QueryCtx {
+        uint32_t key = 0;
+        bool found = false;
+        RECT rcMonitor{};
+        RECT rcWork{};
+    };
+    QueryCtx ctx{};
+    ctx.key = monitorKey;
+    EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* q = reinterpret_cast<QueryCtx*>(lp);
+            if (!q || !hMon) return TRUE;
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hMon, &mi)) {
+                if (roundly::compute_monitor_rect_key(mi.rcMonitor) == q->key) {
+                    q->rcMonitor = mi.rcMonitor;
+                    q->rcWork = mi.rcWork;
+                    q->found = true;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.found) return false;
+    outMonitor = ctx.rcMonitor;
+    outWork = ctx.rcWork;
+    return true;
+}
 
 using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
     LPCWSTR endPointName,
@@ -267,14 +342,14 @@ int run_detach_tap() {
             gone = true;
             break;
         }
-        Sleep(50);
+        wait_ms_or_abort(nullptr, 50);
     }
     if (!gone) {
         std::printf("Detach acknowledged but RoundlyTAP pipe did not close in time\n");
         std::fflush(stdout);
         return 1;
     }
-    Sleep(250);
+    wait_ms_or_abort(nullptr, 250);
     std::printf("Detached live RoundlyTAP\n");
     std::fflush(stdout);
     return 0;
@@ -400,20 +475,26 @@ RoundlyConfigSnapshot build_preset_preserving_behavior(
 
 class RoundlyDaemonApp {
 public:
-    RoundlyDaemonApp()
+    explicit RoundlyDaemonApp(bool tryMode = false)
         : exeDir_(get_exe_dir()),
           configStore_(default_config_path()),
           watchdog_(default_roundly_data_dir()),
           osBuild_(query_os_build_string()),
           daemonEpoch_(query_process_creation_epoch()),
           coordinator_(daemonEpoch_),
-          qpcHz_(query_qpc_frequency_hz()) {}
+          qpcHz_(query_qpc_frequency_hz()),
+          tryMode_(tryMode) {}
 
     ~RoundlyDaemonApp() {
         shutdown();
     }
 
     int run(HINSTANCE hInst) {
+        if (tryMode_) {
+            attach_console_if_available();
+            SetConsoleCtrlHandler(&daemon_console_ctrl_handler, TRUE);
+        }
+
         // 1. Single-instance mutex with CurrentUser ACL
         if (!mutexSecAttrs_.init()) {
             return 2;
@@ -426,6 +507,7 @@ public:
             }
             return 0;
         }
+        shutdownEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
         // 1b. Install crash handlers & rotating logger (out-of-process only)
         const std::wstring dataDir = roundly::log::resolve_data_dir();
@@ -444,26 +526,33 @@ public:
         const OsBuildVersion buildVer = roundly::daemon::parse_os_build_string(osBuild_);
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            const ConfigLoadStatus loadStatus = configStore_.load_status(config_);
-            if (loadStatus == ConfigLoadStatus::Missing) {
-                config_ = make_default_config();
-                configStore_.save(config_);
-            } else if (loadStatus == ConfigLoadStatus::Error) {
-                config_ = make_default_config();
-                roundly::log::global_logger().log(
-                    roundly::log::LogLevel::Warn,
-                    "daemon",
-                    "config.json could not be loaded (corrupt, unreadable, incompatible protocol, or migration failed); preserving original file and using in-memory defaults");
-            } else if (loadStatus == ConfigLoadStatus::Migrated) {
-                roundly::log::global_logger().log(
-                    roundly::log::LogLevel::Info,
-                    "daemon",
-                    "config.json migrated and persisted with pre-migration backup");
-            } else if (loadStatus == ConfigLoadStatus::FutureSchema) {
-                roundly::log::global_logger().log(
-                    roundly::log::LogLevel::Warn,
-                    "daemon",
-                    "config.json uses a newer schema; loaded without rewriting");
+            if (tryMode_) {
+                // --try safe preview: strictly in-memory config & watchdog, never touch disk state.
+                configStore_.set_read_only(true);
+                watchdog_.set_read_only(true);
+                config_ = make_try_mode_config();
+            } else {
+                const ConfigLoadStatus loadStatus = configStore_.load_status(config_);
+                if (loadStatus == ConfigLoadStatus::Missing) {
+                    config_ = make_default_config();
+                    configStore_.save(config_);
+                } else if (loadStatus == ConfigLoadStatus::Error) {
+                    config_ = make_default_config();
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Warn,
+                        "daemon",
+                        "config.json could not be loaded (corrupt, unreadable, incompatible protocol, or migration failed); preserving original file and using in-memory defaults");
+                } else if (loadStatus == ConfigLoadStatus::Migrated) {
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Info,
+                        "daemon",
+                        "config.json migrated and persisted with pre-migration backup");
+                } else if (loadStatus == ConfigLoadStatus::FutureSchema) {
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Warn,
+                        "daemon",
+                        "config.json uses a newer schema; loaded without rewriting");
+                }
             }
             const bool loadedDb = !profilesPath.empty() && load_profiles_from_file(profilesPath, profileDb_);
             activeProfile_ = select_profile_for_build(profileDb_, buildVer.build, buildVer.ubr);
@@ -507,6 +596,9 @@ public:
         if (!create_hidden_window(hInst)) {
             shutdown();
             return 3;
+        }
+        if (tryMode_) {
+            g_consoleCtrlHwnd.store(hwnd_, std::memory_order_release);
         }
 
         // 4. Start asynchronous IPC dispatch workers (keep fast motion IPC off slow appearance/surface retries)
@@ -566,6 +658,9 @@ public:
                 DispatchItem item{};
                 item.kind = DispatchKind::NotifyWallpaperChanged;
                 enqueue_dispatch(item);
+            },
+            [this](DWORD event, HWND hwnd, LONG idObject, LONG idChild) {
+                popupAnchor_.handle_popup_win_event(event, hwnd, idObject, idChild);
             });
 
         // 8. Initial attachment to explorer.exe + start render helper if available
@@ -627,12 +722,19 @@ private:
             case kMsgEnsureRender:
                 ensure_render_ready_and_replay_layout();
                 return 0;
+            case kMsgEvaluateRenderLifecycle:
+                evaluate_render_lifecycle();
+                return 0;
             case kMsgQuitDaemon:
                 DestroyWindow(hwnd);
                 return 0;
             case WM_TIMER:
                 if (wParam == kRenderRestartTimerId) {
                     on_render_restart_timer();
+                    return 0;
+                }
+                if (wParam == kRenderIdleStopTimerId) {
+                    on_render_idle_timer();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -715,41 +817,9 @@ private:
             return true;
         };
         h.onGetStatus = [this]() {
-            RoundlyStatusSnapshot snapshot{};
-            bool canQueryRender = false;
-            bool renderReachable = false;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                snapshot = status_;
-                canQueryRender = (status_.safeModeActive == 0 && status_.conflictDetected == 0);
-            }
-            if (canQueryRender) {
-                RoundlyIpcHeader rHdr{};
-                std::vector<uint8_t> rPayload;
-                if (ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::GetStatus, nullptr, 0, rHdr, rPayload, 120, IpcExpectedServer::Render) &&
-                    rHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::GetStatus) &&
-                    rPayload.size() == sizeof(RoundlyStatusSnapshot)) {
-                    RoundlyStatusSnapshot renderSt{};
-                    std::memcpy(&renderSt, rPayload.data(), sizeof(renderSt));
-                    snapshot.lastRenderGpuMs = renderSt.lastRenderGpuMs;
-                    if (snapshot.activeRenderTier == static_cast<uint32_t>(RenderTier::Auto)) {
-                        snapshot.activeRenderTier = renderSt.activeRenderTier;
-                    }
-                    if (renderSt.liveWallpaperDetected != 0) {
-                        snapshot.liveWallpaperDetected = 1;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex_);
-                        status_.lastRenderGpuMs = snapshot.lastRenderGpuMs;
-                        motionRouter_.note_peer_ready(MotionPeer::Render);
-                    }
-                    renderReachable = true;
-                }
-            }
-            if (renderReachable) {
-                enqueue_motion_caps_if_needed();
-            }
-            return snapshot;
+            // Zero-stall: O(1) copy under stateMutex_, zero IPC calls, never wakes lazy render worker.
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            return status_;
         };
         h.onResetTaskbar = [this]() {
             return reset_taskbar();
@@ -767,6 +837,18 @@ private:
                 if (frame.monitorIndex >= 64u &&
                     std::find(activeKeys.begin(), activeKeys.end(), frame.monitorIndex) == activeKeys.end()) {
                     return false;
+                }
+            }
+            {
+                sync_popup_anchor_compact_active();
+                RECT rcMonitor{};
+                RECT rcWork{};
+                if (query_monitor_rects_for_key(frame.monitorIndex, rcMonitor, rcWork)) {
+                    popupAnchor_.update_layout_frame(
+                        frame,
+                        rcMonitor,
+                        rcWork,
+                        popupAnchor_.compact_dock_active());
                 }
             }
             DispatchItem item{};
@@ -842,6 +924,7 @@ private:
                 motionRouter_.note_peer_ready(MotionPeer::Tap);
             }
             if (attachTransition) {
+                sync_popup_anchor_compact_active();
                 enqueue_selector_profile_push();
                 enqueue_effective_config_push();
                 // D02: TAP readiness must not skip render worker readiness/recovery (early heartbeat path).
@@ -887,6 +970,10 @@ private:
                     (act.monitorKey == coordinator_.primary_monitor_key() ||
                      coordinator_.primary_monitor_key() == 0)) {
                     status_.activeRenderTier = appearance.effectiveTier;
+                    status_.lastRenderGpuMs = appearance.analysis.startupGpuMs;
+                    if ((appearance.analysis.flags & kAnalysisLive) != 0u) {
+                        status_.liveWallpaperDetected = 1u;
+                    }
                 }
             }
             if (act.rerouteMonitorToT2) {
@@ -913,6 +1000,9 @@ private:
                 retryItem.kind = DispatchKind::PushMonitorAppearance;
                 retryItem.monitorKey = act.monitorKey;
                 enqueue_dispatch(retryItem);
+            }
+            if (act.rerouteMonitorToT2 || act.retrySurfaceTransfer) {
+                schedule_render_lifecycle_eval();
             }
             return act.accepted;
         };
@@ -956,6 +1046,7 @@ private:
                 enqueue_effective_config_push();
             }
             enqueue_motion_caps_if_needed();
+            schedule_render_lifecycle_eval();
             return true;
         };
         h.onGetMonitorAppearance = [this](
@@ -1077,8 +1168,13 @@ private:
             std::vector<uint8_t> payload;
             const IpcExpectedServer expectedServer =
                 peer == MotionPeer::Render ? IpcExpectedServer::Render : IpcExpectedServer::Tap;
+            if (peer == MotionPeer::Render && !renderWorkerActive_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                motionRouter_.note_peer_not_ready(peer);
+                return;
+            }
             const bool transportOk =
-                ipc_client_request(pipeName, RoundlyIpcMsgType::MotionCaps, nullptr, 0, hdr, payload, 120, expectedServer);
+                outboundIpcPool_.request(pipeName, RoundlyIpcMsgType::MotionCaps, nullptr, 0, hdr, payload, 120, expectedServer);
             if (!transportOk) {
                 // Peer not listening yet (worker still starting): not incompatible, bounded retry later.
                 std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1190,7 +1286,11 @@ private:
                             resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) {
                             break;
                         }
-                        const bool sent = ipc_client_request(
+                        if (!renderWorkerActive_.load(std::memory_order_acquire)) {
+                            handle_motion_delivery_failure(MotionPeer::Render, "MotionPlan");
+                            break;
+                        }
+                        const bool sent = outboundIpcPool_.request(
                             kRenderPipeName,
                             RoundlyIpcMsgType::MotionPlan,
                             item.motionPlanBytes.data(),
@@ -1236,12 +1336,20 @@ private:
                         if (count == 0u) {
                             break;
                         }
+                        if (!renderWorkerActive_.load(std::memory_order_acquire)) {
+                            {
+                                std::lock_guard<std::mutex> lock(stateMutex_);
+                                pointerMailbox_.drop_monitor(item.monitorKey);
+                            }
+                            handle_motion_delivery_failure(MotionPeer::Render, "MotionPointer");
+                            break;
+                        }
                         bool transportFailed = false;
                         for (uint32_t i = 0; i < count; ++i) {
                             if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) {
                                 break;
                             }
-                            const bool sent = ipc_client_request(
+                            const bool sent = outboundIpcPool_.request(
                                 kRenderPipeName,
                                 RoundlyIpcMsgType::MotionPointer,
                                 &batch[i],
@@ -1278,7 +1386,11 @@ private:
                         const IpcExpectedServer targetServer = toRender
                             ? IpcExpectedServer::Render
                             : IpcExpectedServer::Tap;
-                        const bool sent = ipc_client_request(
+                        if (toRender && !renderWorkerActive_.load(std::memory_order_acquire)) {
+                            handle_motion_delivery_failure(MotionPeer::Render, "SurfaceState");
+                            break;
+                        }
+                        const bool sent = outboundIpcPool_.request(
                             targetPipe,
                             RoundlyIpcMsgType::SurfaceState,
                             &item.surfaceState,
@@ -1394,32 +1506,35 @@ private:
                 switch (item.kind) {
                     case DispatchKind::PushConfig: {
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        const bool renderSent = ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Render);
+                        const bool renderActive = renderWorkerActive_.load(std::memory_order_acquire);
+                        const bool renderSent = renderActive && outboundIpcPool_.request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Render);
                         const bool renderAck = renderSent && respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
                         if (!renderAck) {
-                            // Worker not ready or refused: re-push config when it becomes ready.
+                            // Worker not running/ready or refused: re-push config when it becomes ready.
                             std::lock_guard<std::mutex> lock(stateMutex_);
                             effectiveConfigGate_.invalidate();
                         }
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Tap);
+                        outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Tap);
                         break;
                     }
                     case DispatchKind::PushSelectorProfile:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::SetSelectorProfile, &item.selectorProfile, sizeof(item.selectorProfile), respHdr, respPayload, 500, IpcExpectedServer::Tap);
+                        outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::SetSelectorProfile, &item.selectorProfile, sizeof(item.selectorProfile), respHdr, respPayload, 500, IpcExpectedServer::Tap);
                         break;
                     case DispatchKind::ForwardLayout:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::LayoutUpdate, &item.layout, sizeof(item.layout), respHdr, respPayload, 500, IpcExpectedServer::Render);
+                        if (!renderWorkerActive_.load(std::memory_order_acquire)) break;
+                        outboundIpcPool_.request(kRenderPipeName, RoundlyIpcMsgType::LayoutUpdate, &item.layout, sizeof(item.layout), respHdr, respPayload, 500, IpcExpectedServer::Render);
                         break;
                     case DispatchKind::ForwardSurface:
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kTapPipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &item.surface, sizeof(item.surface), respHdr, respPayload, 500, IpcExpectedServer::Tap);
+                        outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::TransferSurfaceHandle, &item.surface, sizeof(item.surface), respHdr, respPayload, 500, IpcExpectedServer::Tap);
                         break;
                     case DispatchKind::NotifyWallpaperChanged: {
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500, IpcExpectedServer::Render);
+                        if (!renderWorkerActive_.load(std::memory_order_acquire)) break;
+                        outboundIpcPool_.request(kRenderPipeName, RoundlyIpcMsgType::WallpaperChanged, nullptr, 0, respHdr, respPayload, 500, IpcExpectedServer::Render);
                         break;
                     }
                     case DispatchKind::SyncMonitorAnalysis: {
@@ -1442,8 +1557,13 @@ private:
                         query.sizeBytes = sizeof(query);
                         query.monitorKey = item.monitorKey;
 
+                        const bool renderActive = renderWorkerActive_.load(std::memory_order_acquire);
+                        if (!renderActive) {
+                            schedule_render_lifecycle_eval();
+                        }
                         const bool ok =
-                            ipc_client_request(
+                            renderActive &&
+                            outboundIpcPool_.request(
                                 kRenderPipeName,
                                 RoundlyIpcMsgType::GetWallpaperAnalysis,
                                 &query,
@@ -1465,7 +1585,7 @@ private:
                                 std::lock_guard<std::mutex> lock(stateMutex_);
                                 needsSync = coordinator_.needs_analysis_sync(item.monitorKey);
                             }
-                            if (needsSync) {
+                            if (needsSync && render_needed_now()) {
                                 std::lock_guard<std::mutex> lock(dispatchMutex_);
                                 analysisRetryTracker_.schedule_retry(
                                     item.monitorKey,
@@ -1511,6 +1631,12 @@ private:
                                 osPrimary);
                             recorded = coordinator_.record_wallpaper_analysis(analysis, isPrimary);
                             stillDirty = coordinator_.needs_analysis_sync(analysis.monitorKey);
+                            if (recorded) {
+                                status_.lastRenderGpuMs = analysis.startupGpuMs;
+                                if ((analysis.flags & kAnalysisLive) != 0u) {
+                                    status_.liveWallpaperDetected = 1u;
+                                }
+                            }
                         }
                         {
                             std::lock_guard<std::mutex> lock(dispatchMutex_);
@@ -1529,6 +1655,9 @@ private:
                         }
                         if (recorded && !stillDirty && resetEpoch_.load(std::memory_order_acquire) == epochAtDequeue) {
                             execute_push_monitor_appearance(analysis.monitorKey, epochAtDequeue, 0u);
+                        }
+                        if (recorded) {
+                            schedule_render_lifecycle_eval();
                         }
                         break;
                     }
@@ -1567,13 +1696,14 @@ private:
                         const uint64_t resetEpochValue = resetCommandEpoch_.load(std::memory_order_acquire);
                         RoundlyIpcHeader hdr{};
                         std::vector<uint8_t> payload;
-                        const bool renderCfg = ipc_client_request(
+                        const bool renderActive = renderWorkerActive_.load(std::memory_order_acquire);
+                        const bool renderCfg = renderActive && outboundIpcPool_.request(
                             kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), hdr, payload, 500, IpcExpectedServer::Render);
-                        const bool tapCfg = ipc_client_request(
+                        const bool tapCfg = outboundIpcPool_.request(
                             kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), hdr, payload, 500, IpcExpectedServer::Tap);
-                        const bool renderReset = ipc_client_request(
+                        const bool renderReset = renderActive && outboundIpcPool_.request(
                             kRenderPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, hdr, payload, 500, IpcExpectedServer::Render);
-                        const bool tapReset = ipc_client_request(
+                        const bool tapReset = outboundIpcPool_.request(
                             kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, hdr, payload, 500, IpcExpectedServer::Tap);
                         resetCompletedEpoch_.store(resetEpochValue, std::memory_order_release);
                         roundly::log::global_logger().log(
@@ -1586,6 +1716,39 @@ private:
                                 ", tapCfg=" + std::to_string(tapCfg ? 1 : 0) +
                                 ", renderReset=" + std::to_string(renderReset ? 1 : 0) +
                                 ", tapReset=" + std::to_string(tapReset ? 1 : 0) + ")");
+                        break;
+                    }
+                    case DispatchKind::RefreshRenderStatus: {
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
+                        if (!renderWorkerActive_.load(std::memory_order_acquire)) break;
+                        RoundlyIpcHeader rHdr{};
+                        std::vector<uint8_t> rPayload;
+                        if (outboundIpcPool_.request(
+                                kRenderPipeName,
+                                RoundlyIpcMsgType::GetStatus,
+                                nullptr,
+                                0,
+                                rHdr,
+                                rPayload,
+                                120,
+                                IpcExpectedServer::Render) &&
+                            rHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::GetStatus) &&
+                            rPayload.size() == sizeof(RoundlyStatusSnapshot)) {
+                            RoundlyStatusSnapshot renderSt{};
+                            std::memcpy(&renderSt, rPayload.data(), sizeof(renderSt));
+                            {
+                                std::lock_guard<std::mutex> lock(stateMutex_);
+                                status_.lastRenderGpuMs = renderSt.lastRenderGpuMs;
+                                if (status_.activeRenderTier == static_cast<uint32_t>(RenderTier::Auto)) {
+                                    status_.activeRenderTier = renderSt.activeRenderTier;
+                                }
+                                if (renderSt.liveWallpaperDetected != 0) {
+                                    status_.liveWallpaperDetected = 1u;
+                                }
+                                motionRouter_.note_peer_ready(MotionPeer::Render);
+                            }
+                            enqueue_motion_caps_if_needed();
+                        }
                         break;
                     }
                     case DispatchKind::NegotiateMotionCaps:
@@ -1633,7 +1796,7 @@ private:
         bool tapReleased = false;
         bool tapDenied = false;
         for (int attempt = 0; attempt < 2 && !tapReleased && !tapDenied; ++attempt) {
-            if (ipc_client_request(
+            if (outboundIpcPool_.request(
                     kTapPipeName,
                     RoundlyIpcMsgType::TransferSurfaceCancel,
                     &transfer,
@@ -1708,7 +1871,8 @@ private:
              !dispatchStop_.load(std::memory_order_acquire) &&
              resetEpoch_.load(std::memory_order_acquire) == args.epoch;
              ++attempt) {
-            if (ipc_client_request(
+            if (renderWorkerActive_.load(std::memory_order_acquire) &&
+                outboundIpcPool_.request(
                     kRenderPipeName,
                     RoundlyIpcMsgType::TransferSurfaceHandle,
                     &req,
@@ -1721,7 +1885,9 @@ private:
                 break;
             }
             if (!WaitNamedPipeW(kRenderPipeName, 100)) {
-                Sleep(100);
+                if (shutdownEvent_ && WaitForSingleObject(shutdownEvent_, 100) == WAIT_OBJECT_0) {
+                    break;
+                }
             }
         }
         if (!gotSurface) {
@@ -1787,7 +1953,7 @@ private:
             }
             RoundlyIpcHeader tapHdr{};
             std::vector<uint8_t> tapPayload;
-            const bool tapSent = ipc_client_request(
+            const bool tapSent = outboundIpcPool_.request(
                 kTapPipeName,
                 RoundlyIpcMsgType::TransferSurfaceHandle,
                 &transfer,
@@ -1814,7 +1980,7 @@ private:
                     break;
                 }
             }
-            if (attempt < 2) Sleep(50);
+            if (attempt < 2) wait_ms_or_abort(shutdownEvent_, 50);
         }
         if (ack) {
             {
@@ -1893,7 +2059,11 @@ private:
 
         if (dec.needsRenderPrep) {
             dec.payload.phase = static_cast<uint32_t>(AppearancePhase::PrepareRender);
-            const bool prepSent = ipc_client_request(
+            const bool renderActive = renderWorkerActive_.load(std::memory_order_acquire);
+            if (!renderActive) {
+                schedule_render_lifecycle_eval();
+            }
+            const bool prepSent = renderActive && outboundIpcPool_.request(
                 kRenderPipeName,
                 RoundlyIpcMsgType::SetMonitorAppearance,
                 &dec.payload,
@@ -1939,6 +2109,7 @@ private:
                 motionRouter_.note_peer_ready(MotionPeer::Render);
             }
             enqueue_motion_caps_if_needed();
+            enqueue_refresh_render_status();
             if (dec.needSurfaceTransfer && targetPid != 0) {
                 SurfaceTransferArgs transferArgs{};
                 transferArgs.targetPid = targetPid;
@@ -1966,7 +2137,7 @@ private:
 
         if (tapAttached) {
             dec.payload.phase = static_cast<uint32_t>(AppearancePhase::ApplyTap);
-            ipc_client_request(
+            outboundIpcPool_.request(
                 kTapPipeName,
                 RoundlyIpcMsgType::SetMonitorAppearance,
                 &dec.payload,
@@ -2060,12 +2231,142 @@ private:
         enqueue_dispatch(item);
     }
 
+    bool compute_compact_dock_active_locked() const noexcept {
+        const EffectiveConfig eff = resolve_effective_config(config_, lastSignals_);
+        return roundly::resolve_compact_dock_enabled(
+                   config_.activePresetIndex,
+                   static_cast<LayoutMode>(eff.layout.mode)) &&
+               eff.enabled &&
+               status_.safeModeActive == 0 &&
+               status_.conflictDetected == 0;
+    }
+
+    void sync_popup_anchor_compact_active() {
+        bool active = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            active = compute_compact_dock_active_locked();
+        }
+        popupAnchor_.set_compact_dock_active(active);
+    }
+
+    bool compute_render_needed_locked() const noexcept {
+        if (status_.safeModeActive != 0 || status_.conflictDetected != 0) {
+            return false;
+        }
+        const bool adaptive = roundly::decode_material_code(config_.activePresetIndex).adaptiveWallpaperColor;
+        const bool analysisPending = adaptive && !coordinator_.has_analysis(0);
+        return config_needs_render_worker(
+            config_,
+            lastSignals_,
+            coordinator_.session_mica_brush_unavailable(),
+            analysisPending);
+    }
+
+    bool render_needed_now() {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return compute_render_needed_locked();
+    }
+
+    bool render_is_owned_running() const noexcept {
+        if (!renderOwned_ || !renderHandle_) return false;
+        return WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT;
+    }
+
+    void schedule_render_lifecycle_eval() {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (hwnd_) {
+            PostMessageW(hwnd_, kMsgEvaluateRenderLifecycle, 0, 0);
+        }
+    }
+
+    void enqueue_refresh_render_status() {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        DispatchItem item{};
+        item.kind = DispatchKind::RefreshRenderStatus;
+        enqueue_dispatch(item);
+    }
+
+    void stop_render_for_idle() {
+        if (!renderOwned_ || !renderHandle_) return;
+        if (hwnd_ && renderIdleTimerActive_) {
+            KillTimer(hwnd_, kRenderIdleStopTimerId);
+            renderIdleTimerActive_ = false;
+        }
+        renderLifecycle_.mark_intentional_stop_started();
+        outboundIpcPool_.invalidate(kRenderPipeName);
+        clear_render_watch(true);
+        // clear_render_watch synchronously unregisters renderWait_ and closes renderHandle_,
+        // so on_render_exited will not run for this intentional stop; consume the flag now
+        // so a future unexpected crash after restart is never misclassified.
+        (void)renderLifecycle_.classify_exit();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            motionRouter_.note_delivery_failure(MotionPeer::Render);
+        }
+        roundly::log::global_logger().log(
+            roundly::log::LogLevel::Info,
+            "daemon",
+            "Render worker stopped after 30s idle (analysis cache preserved, restart budget untouched)");
+    }
+
+    void on_render_idle_timer() {
+        renderIdleTimerActive_ = false;
+        if (hwnd_) {
+            KillTimer(hwnd_, kRenderIdleStopTimerId);
+        }
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        evaluate_render_lifecycle();
+    }
+
+    void evaluate_render_lifecycle() {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        const bool needed = render_needed_now();
+        const bool running = render_is_owned_running();
+        uint64_t remainingMs = 0;
+        const RenderLifecycleController::LifecycleAction action =
+            renderLifecycle_.evaluate(needed, running, GetTickCount64(), &remainingMs);
+        switch (action) {
+            case RenderLifecycleController::LifecycleAction::StartRender:
+                ensure_render_helper_running();
+                if (renderWorkerActive_.load(std::memory_order_acquire)) {
+                    enqueue_effective_config_push();
+                    replay_effective_layout_all_monitors();
+                }
+                break;
+            case RenderLifecycleController::LifecycleAction::ScheduleIdleStop:
+                if (hwnd_ && running) {
+                    UINT ms = (remainingMs > 0x7FFFFFFFull)
+                        ? 0x7FFFFFFFu
+                        : static_cast<UINT>(remainingMs);
+                    if (ms == 0u) ms = 1u;
+                    SetTimer(hwnd_, kRenderIdleStopTimerId, ms, nullptr);
+                    renderIdleTimerActive_ = true;
+                }
+                break;
+            case RenderLifecycleController::LifecycleAction::CancelIdleStop:
+                if (hwnd_ && renderIdleTimerActive_) {
+                    KillTimer(hwnd_, kRenderIdleStopTimerId);
+                }
+                renderIdleTimerActive_ = false;
+                break;
+            case RenderLifecycleController::LifecycleAction::StopRenderIdle:
+                stop_render_for_idle();
+                break;
+            case RenderLifecycleController::LifecycleAction::None:
+            default:
+                break;
+        }
+    }
+
     void enqueue_effective_config_push() {
+        sync_popup_anchor_compact_active();
         RoundlyConfigSnapshot effectiveSnap{};
         std::vector<uint32_t> monitorKeys;
         bool hasPrimary = false;
         bool safeOrConflict = false;
         bool pushConfig = false;
+        bool renderNeeded = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             EffectiveConfig eff = resolve_effective_config(config_, lastSignals_);
@@ -2081,6 +2382,7 @@ private:
             }
             monitorKeys = coordinator_.analyzed_monitor_keys();
             hasPrimary = coordinator_.has_analysis(0);
+            renderNeeded = compute_render_needed_locked();
         }
         if (pushConfig) {
             DispatchItem item{};
@@ -2089,7 +2391,7 @@ private:
             enqueue_dispatch(item);
         }
 
-        if (!hasPrimary && !safeOrConflict) {
+        if (!hasPrimary && !safeOrConflict && renderNeeded) {
             enqueue_sync_monitor_analysis_debounced(0);
         }
         for (uint32_t key : monitorKeys) {
@@ -2098,6 +2400,7 @@ private:
             pushMon.monitorKey = key;
             enqueue_dispatch(pushMon);
         }
+        schedule_render_lifecycle_eval();
     }
 
     TrayMenuState build_tray_state() {
@@ -2107,7 +2410,13 @@ private:
         s.safeMode = (status_.safeModeActive != 0);
         s.activePresetIndex = config_.activePresetIndex;
         s.layoutMode = config_.baseLayout.mode;
-        if (serviceDegraded_) {
+        s.systemUsesLightTheme = lastSignals_.systemUsesLightTheme;
+        s.highContrast = lastSignals_.highContrast;
+        s.motionActive = motionRouter_.can_forward_plan();
+        s.tryMode = tryMode_;
+        if (tryMode_) {
+            s.statusTooltip = load_daemon_string(IDS_TIP_TRY_MODE, L"Roundly - Try Mode (Preview)");
+        } else if (serviceDegraded_) {
             s.statusTooltip = L"Roundly - Degraded service; see roundlyd.log";
         } else if (s.safeMode) {
             s.statusTooltip = load_daemon_string(IDS_TIP_SAFE_MODE, L"Roundly - Safe Mode");
@@ -2364,6 +2673,9 @@ private:
             pointerMailbox_.reset();
             effectiveConfigGate_.invalidate();
         }
+        outboundIpcPool_.invalidate(kTapPipeName);
+        sync_popup_anchor_compact_active();
+        schedule_render_lifecycle_eval();
         cleanup_all_pending_surface_ownership();
         DispatchItem item{};
         item.kind = DispatchKind::ResetAll;
@@ -2416,11 +2728,14 @@ private:
                 roundly::log::LogLevel::Error,
                 "daemon",
                 "Exit Safe Mode failed: watchdog state could not be cleared on disk; Safe Mode remains active");
+            sync_popup_anchor_compact_active();
             if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
             return false;
         }
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
+        sync_popup_anchor_compact_active();
+        schedule_render_lifecycle_eval();
         enqueue_motion_caps_if_needed();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
@@ -2479,6 +2794,8 @@ private:
     }
 
     void clear_render_watch(bool terminateChild) {
+        outboundIpcPool_.invalidate(kRenderPipeName);
+        renderWorkerActive_.store(false, std::memory_order_release);
         if (renderWait_) {
             UnregisterWaitEx(renderWait_, INVALID_HANDLE_VALUE);
             renderWait_ = nullptr;
@@ -2538,6 +2855,9 @@ private:
         }
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
+        outboundIpcPool_.invalidate(kTapPipeName);
+        sync_popup_anchor_compact_active();
+        schedule_render_lifecycle_eval();
         roundly::log::global_logger().log(
             safe ? roundly::log::LogLevel::Error : roundly::log::LogLevel::Warn,
             "daemon",
@@ -2553,7 +2873,8 @@ private:
 
     void replay_effective_layout_all_monitors() {
         std::vector<uint32_t> syncKeys;
-        {
+        const bool renderNeeded = render_needed_now();
+        if (renderNeeded) {
             std::lock_guard<std::mutex> lock(stateMutex_);
             for (uint32_t key : coordinator_.tracked_monitor_keys()) {
                 if (coordinator_.needs_analysis_sync(key)) {
@@ -2576,7 +2897,7 @@ private:
         if (!allowed) {
             return;
         }
-        ensure_render_helper_running();
+        evaluate_render_lifecycle();
         replay_effective_layout_all_monitors();
     }
 
@@ -2617,18 +2938,44 @@ private:
         if (renderHandle_ && WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT) {
             return;
         }
+        if (!render_needed_now()) {
+            return;
+        }
         const uint64_t now = GetTickCount64();
         if (!renderRestartBudget_.record_restart(now)) {
             schedule_render_restart_retry(now);
             return;
         }
-        ensure_render_helper_running();
+        evaluate_render_lifecycle();
         replay_effective_layout_all_monitors();
     }
 
     void on_render_exited() {
+        if (!renderHandle_) {
+            // Already stopped and cleared by stop_render_for_idle() or shutdown(); ignore stale queued message.
+            return;
+        }
         clear_render_watch(false);
+        if (renderIdleTimerActive_ && hwnd_) {
+            KillTimer(hwnd_, kRenderIdleStopTimerId);
+            renderIdleTimerActive_ = false;
+        }
         if (shuttingDown_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const RenderLifecycleController::ExitClassification exitClass = renderLifecycle_.classify_exit();
+        if (exitClass == RenderLifecycleController::ExitClassification::IntentionalStop) {
+            // Intentional idle stop / clean shutdown: preserve analysis cache and restart budget.
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                motionRouter_.note_delivery_failure(MotionPeer::Render);
+            }
+            roundly::log::global_logger().log(
+                roundly::log::LogLevel::Info,
+                "daemon",
+                "Render worker exited after intentional stop; restart budget preserved");
+            schedule_render_lifecycle_eval();
             return;
         }
 
@@ -2646,6 +2993,7 @@ private:
         }
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
+        outboundIpcPool_.invalidate(kRenderPipeName);
         if (!canRestart) {
             return;
         }
@@ -2654,6 +3002,9 @@ private:
         if (!renderRestartBudget_.record_restart(now)) {
             // D02: budget exhausted; schedule one delayed recovery after the sliding window instead of giving up.
             schedule_render_restart_retry(now);
+            return;
+        }
+        if (!render_needed_now()) {
             return;
         }
 
@@ -2722,6 +3073,7 @@ private:
     void ensure_render_helper_running() {
         if (renderHandle_) {
             if (WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT) {
+                renderWorkerActive_.store(true, std::memory_order_release);
                 return; // Already running (owned or adopted monitor handle)
             }
             clear_render_watch(false);
@@ -2731,7 +3083,7 @@ private:
         RoundlyIpcHeader hdr{};
         std::vector<uint8_t> payload;
         const bool pingOk =
-            ipc_client_request(kRenderPipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 150, IpcExpectedServer::Render);
+            outboundIpcPool_.request(kRenderPipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 150, IpcExpectedServer::Render);
         if (pingOk) {
             const DWORD serverPid = query_render_pipe_server_pid();
             RenderPeerFacts facts{};
@@ -2753,13 +3105,17 @@ private:
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 motionRouter_.note_peer_ready(MotionPeer::Render);
             }
+            renderWorkerActive_.store(true, std::memory_order_release);
+            renderLifecycle_.note_process_started();
             enqueue_motion_caps_if_needed();
+            enqueue_refresh_render_status();
             return;
         }
 
         std::wstring renderExe = exeDir_ + L"\\roundly_render.exe";
         DWORD attrs = GetFileAttributesW(renderExe.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            renderWorkerActive_.store(false, std::memory_order_release);
             return;
         }
 
@@ -2795,12 +3151,18 @@ private:
                 renderHandle_ = pi.hProcess;
                 renderWait_ = waitHandle;
                 renderOwned_ = true;
+                renderWorkerActive_.store(true, std::memory_order_release);
+                renderLifecycle_.note_process_started();
+                enqueue_refresh_render_status();
             } else {
                 // Owned child without a monitor is useless; terminate it cleanly.
                 TerminateProcess(pi.hProcess, 0);
                 CloseHandle(pi.hProcess);
                 renderOwned_ = false;
+                renderWorkerActive_.store(false, std::memory_order_release);
             }
+        } else {
+            renderWorkerActive_.store(false, std::memory_order_release);
         }
     }
 
@@ -2858,6 +3220,8 @@ private:
             alreadyAttached = (status_.tapAttached != 0);
         }
 
+        sync_popup_anchor_compact_active();
+        schedule_render_lifecycle_eval();
         tray_.update_state(build_tray_state());
 
         if (safeMode || conflict.detected) {
@@ -2865,8 +3229,8 @@ private:
         }
 
         // D02: render worker readiness is independent from TAP attach state.
-        // Start out-of-process D3D11/DirectComposition render helper if present
-        ensure_render_helper_running();
+        // R13: lazy render spawn only when T2/T3 or wallpaper analysis is actually needed.
+        evaluate_render_lifecycle();
         enqueue_motion_caps_if_needed();
         {
             bool hasPrimary = false;
@@ -2874,7 +3238,7 @@ private:
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 hasPrimary = coordinator_.has_analysis(0);
             }
-            if (!hasPrimary) {
+            if (!hasPrimary && render_needed_now()) {
                 enqueue_sync_monitor_analysis_debounced(0);
             }
         }
@@ -2889,7 +3253,7 @@ private:
         {
             RoundlyIpcHeader helloHdr{};
             std::vector<uint8_t> helloPayload;
-            if (ipc_client_request(kTapPipeName, RoundlyIpcMsgType::Hello, nullptr, 0, helloHdr, helloPayload, 150, IpcExpectedServer::Tap) &&
+            if (outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::Hello, nullptr, 0, helloHdr, helloPayload, 150, IpcExpectedServer::Tap) &&
                 helloHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Hello) &&
                 helloPayload.size() == sizeof(RoundlyTapHelloPayload)) {
                 RoundlyTapHelloPayload hello{};
@@ -2919,14 +3283,15 @@ private:
                     "Detected mismatched/old RoundlyTAP; sending version-agnostic Detach");
                 RoundlyIpcHeader detachHdr{};
                 std::vector<uint8_t> detachPayload;
-                ipc_client_request(kTapPipeName, RoundlyIpcMsgType::Detach, nullptr, 0, detachHdr, detachPayload, 300, IpcExpectedServer::Tap);
+                outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::Detach, nullptr, 0, detachHdr, detachPayload, 300, IpcExpectedServer::Tap);
+                outboundIpcPool_.invalidate(kTapPipeName);
                 for (int w = 0; w < 10; ++w) {
                     if (!WaitNamedPipeW(kTapPipeName, 50) && GetLastError() == ERROR_FILE_NOT_FOUND) {
                         break;
                     }
-                    Sleep(50);
+                    wait_ms_or_abort(shutdownEvent_, 50);
                 }
-                Sleep(250);
+                wait_ms_or_abort(shutdownEvent_, 250);
             }
         }
 
@@ -3018,11 +3383,23 @@ private:
     }
 
     void shutdown() {
+        if (shuttingDown_.load(std::memory_order_acquire)) {
+            return;
+        }
         shuttingDown_.store(true, std::memory_order_release);
+        if (shutdownEvent_) {
+            SetEvent(shutdownEvent_);
+        }
         if (renderRetryTimerActive_ && hwnd_) {
             KillTimer(hwnd_, kRenderRestartTimerId);
             renderRetryTimerActive_ = false;
         }
+        if (renderIdleTimerActive_ && hwnd_) {
+            KillTimer(hwnd_, kRenderIdleStopTimerId);
+            renderIdleTimerActive_ = false;
+        }
+        // Stop input/IPC/dispatch workers BEFORE try-mode teardown so no concurrent worker
+        // push can race between ResetTaskbar and Detach.
         stateMonitor_.stop();
         tray_.destroy();
         ipcServer_.stop();
@@ -3032,15 +3409,44 @@ private:
             std::lock_guard<std::mutex> lock(stateMutex_);
             pointerMailbox_.stop();
         }
+        if (tryMode_ && hwnd_) {
+            bool tapAttached = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                tapAttached = (status_.tapAttached != 0);
+            }
+            const bool renderRunning =
+                (renderHandle_ != nullptr && WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT);
+            execute_try_mode_teardown_ipc(
+                outboundIpcPool_,
+                kTapPipeName,
+                kRenderPipeName,
+                tapAttached,
+                renderRunning);
+            outboundIpcPool_.invalidate(kTapPipeName);
+            outboundIpcPool_.invalidate(kRenderPipeName);
+        }
         cleanup_all_pending_surface_ownership();
         clear_explorer_watch();
+        renderLifecycle_.mark_intentional_stop_started();
         clear_render_watch(true);
+        (void)renderLifecycle_.classify_exit();
+        outboundIpcPool_.clear();
+        popupAnchor_.clear();
         roundly::log::global_logger().log(roundly::log::LogLevel::Info, "daemon", "roundlyd shutdown");
         roundly::log::global_logger().stop();
 
         if (hwnd_) {
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
+        }
+        if (shutdownEvent_) {
+            CloseHandle(shutdownEvent_);
+            shutdownEvent_ = nullptr;
+        }
+        if (tryMode_) {
+            g_consoleCtrlHwnd.store(nullptr, std::memory_order_release);
+            SetConsoleCtrlHandler(&daemon_console_ctrl_handler, FALSE);
         }
         if (singleInstanceMutex_) {
             ReleaseMutex(singleInstanceMutex_);
@@ -3059,14 +3465,18 @@ private:
     RoundlyRoleHealthPayload lastRoleHealth_{};
     bool hasRoleHealth_ = false;
     bool serviceDegraded_ = false;
+    bool tryMode_ = false;
 
     CurrentUserSecurityAttributes mutexSecAttrs_;
     HANDLE singleInstanceMutex_ = nullptr;
     HWND hwnd_ = nullptr;
+    HANDLE shutdownEvent_ = nullptr;
 
     EventDrivenStateMonitor stateMonitor_;
     DaemonIpcServer ipcServer_;
     TrayIcon tray_;
+    CompactPopupAnchor popupAnchor_;
+    IpcClientPool outboundIpcPool_;
 
     std::mutex stateMutex_;
     uint64_t daemonEpoch_ = 1;
@@ -3090,7 +3500,10 @@ private:
     HANDLE renderWait_ = nullptr;
     bool renderOwned_ = false;
     RenderRestartBudget renderRestartBudget_;
+    RenderLifecycleController renderLifecycle_;
+    std::atomic<bool> renderWorkerActive_{ false };
     bool renderRetryTimerActive_ = false;
+    bool renderIdleTimerActive_ = false;
     std::atomic<uint64_t> resetCommandEpoch_{ 0 };
     std::atomic<uint64_t> resetCompletedEpoch_{ 0 };
     std::atomic<bool> shuttingDown_{ false };
@@ -3128,33 +3541,38 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     int exitCode = 0;
     bool handledCli = false;
+    bool tryMode = false;
 
     if (argv) {
-        for (int i = 1; i < argc; ++i) {
-            std::wstring arg = argv[i];
-            if (arg == L"--self-check") {
-                exitCode = run_self_check();
-                handledCli = true;
-                break;
-            } else if (arg == L"--detach-tap") {
-                exitCode = run_detach_tap();
-                handledCli = true;
-                break;
-            } else if (arg == L"--install-autostart") {
-                exitCode = install_autostart() ? 0 : 1;
-                handledCli = true;
-                break;
-            } else if (arg == L"--uninstall-autostart") {
-                exitCode = uninstall_autostart() ? 0 : 1;
-                handledCli = true;
-                break;
+        std::vector<std::wstring> args;
+        if (argc > 1) {
+            args.reserve(static_cast<size_t>(argc - 1));
+            for (int i = 1; i < argc; ++i) {
+                args.emplace_back(argv[i]);
             }
+        }
+        const DaemonCliOptions cli = parse_daemon_cli_args(args);
+        if (cli.tryMode) {
+            // --try takes precedence and never mutates autostart registry or config.json.
+            tryMode = true;
+        } else if (cli.selfCheck) {
+            exitCode = run_self_check();
+            handledCli = true;
+        } else if (cli.detachTap) {
+            exitCode = run_detach_tap();
+            handledCli = true;
+        } else if (cli.installAutostart) {
+            exitCode = install_autostart() ? 0 : 1;
+            handledCli = true;
+        } else if (cli.uninstallAutostart) {
+            exitCode = uninstall_autostart() ? 0 : 1;
+            handledCli = true;
         }
         LocalFree(argv);
     }
 
     if (!handledCli) {
-        RoundlyDaemonApp app;
+        RoundlyDaemonApp app(tryMode);
         exitCode = app.run(hInstance);
     }
 

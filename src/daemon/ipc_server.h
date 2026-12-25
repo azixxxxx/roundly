@@ -7,8 +7,10 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace roundly::daemon {
@@ -75,5 +77,69 @@ bool ipc_client_request(
     IpcExpectedServer expectedServer = IpcExpectedServer::Any,
     DWORD expectedServerPid = 0,
     HANDLE stopEvent = nullptr);
+
+struct IpcClientPoolStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t reconnects = 0;
+    size_t activeConnections = 0;
+};
+
+// R13: bounded persistent client pipe pool (daemon -> render / tap outbound IPC).
+// Reuses healthy connections via PeekNamedPipe health check, transparently
+// reconnects once on a broken pipe, and preserves full SDDL + server identity
+// verification on every new connection.
+class IpcClientPool {
+public:
+    static constexpr size_t kMaxPooledPipes = 8;
+    static constexpr size_t kMaxHandlesPerPipe = 2;
+    static constexpr uint64_t kIdleTtlMs = 30000;
+
+    IpcClientPool() = default;
+    ~IpcClientPool();
+
+    IpcClientPool(const IpcClientPool&) = delete;
+    IpcClientPool& operator=(const IpcClientPool&) = delete;
+
+    bool request(
+        const std::wstring& pipeName,
+        RoundlyIpcMsgType type,
+        const void* payload,
+        uint32_t payloadSize,
+        RoundlyIpcHeader& outHdr,
+        std::vector<uint8_t>& outPayload,
+        DWORD waitTimeoutMs = 1500,
+        IpcExpectedServer expectedServer = IpcExpectedServer::Any,
+        DWORD expectedServerPid = 0,
+        HANDLE stopEvent = nullptr);
+
+    void invalidate(const std::wstring& pipeName);
+    void clear();
+    IpcClientPoolStats stats();
+
+private:
+    struct PooledPipe {
+        std::wstring pipeName;
+        IpcExpectedServer expectedServer = IpcExpectedServer::Any;
+        DWORD expectedServerPid = 0;
+        HANDLE pipe = nullptr;
+        HANDLE ioEvent = nullptr;
+        DWORD verifiedServerPid = 0;
+        ULONGLONG lastUsedTickMs = 0;
+        uint64_t clearEpoch = 0;
+        uint64_t pipeEpoch = 0;
+    };
+
+    void close_pipe(PooledPipe& slot) noexcept;
+    void prune_expired_locked(ULONGLONG now) noexcept;
+    uint64_t current_pipe_epoch_locked(const std::wstring& pipeName) const;
+    void return_to_pool(PooledPipe& slot) noexcept;
+
+    mutable std::mutex mutex_;
+    std::vector<PooledPipe> slots_;
+    std::unordered_map<std::wstring, uint64_t> invalidateEpochs_;
+    uint64_t clearEpoch_ = 0;
+    IpcClientPoolStats stats_{};
+};
 
 } // namespace roundly::daemon

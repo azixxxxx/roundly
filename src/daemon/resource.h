@@ -10,12 +10,15 @@
 #define IDS_MENU_SHAPE             108
 #define IDS_MENU_COMPACT_DOCK      109
 #define IDS_MENU_ADAPTIVE_COLOR    110
+#define IDS_MENU_MOTION_ACTIVE     111
+#define IDS_MENU_MOTION_STATIC     112
 
 #define IDS_TIP_SAFE_MODE          120
 #define IDS_TIP_CONFLICT           121
 #define IDS_TIP_PAUSED             122
 #define IDS_TIP_ACTIVE             123
 #define IDS_TIP_WAITING            124
+#define IDS_TIP_TRY_MODE           125
 
 #define IDS_MATERIAL_LIQUID_GLASS  130
 #define IDS_MATERIAL_MICA          131

@@ -170,6 +170,9 @@ public:
     // Number of recent crashes within the sliding 60-second window.
     size_t recent_crash_count(int64_t nowSec = current_unix_seconds()) const;
 
+    void set_read_only(bool readOnly) noexcept { readOnly_ = readOnly; }
+    bool is_read_only() const noexcept { return readOnly_; }
+
 private:
     void load_state();
     bool save_crash_history() const;
@@ -177,6 +180,8 @@ private:
     void prune_old_crashes(int64_t nowSec);
 
     std::wstring stateDir_;
+    bool readOnly_ = false;
+    bool inMemoryMarkerActive_ = false;
     bool safeModeActive_ = false;
     std::vector<int64_t> crashTimestamps_;
 };

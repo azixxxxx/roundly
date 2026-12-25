@@ -1,5 +1,6 @@
 #include "config_store.h"
 #include "ipc_server.h"
+#include "popup_anchor.h"
 #include "profile_loader.h"
 #include "resource.h"
 #include "roundly_appearance.h"
@@ -30,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <atomic>
 
 namespace {
 
@@ -1505,6 +1507,8 @@ void test_m5_daemon_resources() {
         IDS_MENU_SHAPE,
         IDS_MENU_COMPACT_DOCK,
         IDS_MENU_ADAPTIVE_COLOR,
+        IDS_MENU_MOTION_ACTIVE,
+        IDS_MENU_MOTION_STATIC,
         IDS_MENU_PAUSE,
         IDS_MENU_ENABLE,
         IDS_MENU_RESET_TASKBAR,
@@ -1526,7 +1530,8 @@ void test_m5_daemon_resources() {
         IDS_TIP_CONFLICT,
         IDS_TIP_PAUSED,
         IDS_TIP_ACTIVE,
-        IDS_TIP_WAITING
+        IDS_TIP_WAITING,
+        IDS_TIP_TRY_MODE
     };
 
     for (UINT id : kAllIds) {
@@ -1555,6 +1560,12 @@ void test_m5_daemon_resources() {
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_ADAPTIVE_COLOR, ruRu, L"") == L"\u041F\u043E\u0434\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0442\u044C \u0446\u0432\u0435\u0442 \u043F\u043E\u0434 \u043E\u0431\u043E\u0438");
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_ACTIVE, enUs, L"") == L"Roundly - Active");
     CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_CONFLICT, ruRu, L"") == L"Roundly - \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u043A\u043E\u043D\u0444\u043B\u0438\u043A\u0442");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_MOTION_ACTIVE, enUs, L"") == L"Motion: Active");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_MOTION_ACTIVE, ruRu, L"") == L"\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435: \u0430\u043A\u0442\u0438\u0432\u043D\u043E");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_MOTION_STATIC, enUs, L"") == L"Motion: Static");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_MENU_MOTION_STATIC, ruRu, L"") == L"\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435: \u0441\u0442\u0430\u0442\u0438\u0447\u043D\u043E");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_TRY_MODE, enUs, L"") == L"Roundly - Try Mode (Preview)");
+    CHECK(load_daemon_string_for_lang(hDaemonRes, IDS_TIP_TRY_MODE, ruRu, L"") == L"Roundly - \u041F\u0440\u043E\u0431\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C");
 
     FreeLibrary(hDaemonRes);
 }
@@ -2062,8 +2073,9 @@ void test_wave2_orthogonal_tray_menu() {
     HMENU hMenu = tray.build_context_menu(hDaemonRes);
     CHECK(hMenu != nullptr);
     if (hMenu) {
-        // Items: Open Settings (0), Material (1), Taskbar Shape (2), Compact Dock (3), Adaptive Color (4), Separator (5), Pause (6), Reset (7), Separator (8), Exit (9)
-        CHECK(GetMenuItemCount(hMenu) == 10);
+        // Items: Open Settings (0), Material (1), Taskbar Shape (2), Compact Dock (3), Adaptive Color (4),
+        // Motion indicator (5), Separator (6), Pause (7), Reset (8), Separator (9), Exit (10)
+        CHECK(GetMenuItemCount(hMenu) == 11);
 
         HMENU hMaterial = GetSubMenu(hMenu, 1);
         CHECK(hMaterial != nullptr && GetMenuItemCount(hMaterial) == 5);
@@ -2080,6 +2092,9 @@ void test_wave2_orthogonal_tray_menu() {
         CHECK((GetMenuState(hCompact, 0, MF_BYPOSITION) & MF_CHECKED) != 0u); // Auto checked
 
         CHECK((GetMenuState(hMenu, 4, MF_BYPOSITION) & MF_CHECKED) != 0u); // Adaptive checked
+        const UINT motionState = GetMenuState(hMenu, TrayIcon::kCmdMotionIndicator, MF_BYCOMMAND);
+        CHECK((motionState & MF_DISABLED) != 0u);
+        CHECK((motionState & MF_GRAYED) != 0u);
         DestroyMenu(hMenu);
     }
 
@@ -5648,6 +5663,1074 @@ void test_v13_r13_04_surface_release_isolation() {
     }
 }
 
+// ============================================================================
+// R13: popup anchor, persistent IPC pool, lazy render, --try mode, modern tray
+// ============================================================================
+
+bool rect_equals(const RECT& a, const RECT& b) noexcept {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+std::wstring make_test_pipe_name(const wchar_t* tag) {
+    static std::atomic<uint32_t> seq{ 0 };
+    const uint32_t n = seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    wchar_t buf[192]{};
+    swprintf_s(
+        buf,
+        L"\\\\.\\pipe\\RoundlyR13_%ls_%lu_%llu_%u",
+        tag,
+        GetCurrentProcessId(),
+        static_cast<unsigned long long>(GetTickCount64()),
+        static_cast<unsigned>(n));
+    return buf;
+}
+
+class MockPipeServer {
+public:
+    MockPipeServer(std::wstring pipeName, int closeAfterRequests = 0)
+        : pipeName_(std::move(pipeName)), closeAfterRequests_(closeAfterRequests) {}
+
+    ~MockPipeServer() {
+        stop();
+    }
+
+    MockPipeServer(const MockPipeServer&) = delete;
+    MockPipeServer& operator=(const MockPipeServer&) = delete;
+
+    bool start() {
+        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stopEvent_) return false;
+        thread_ = std::thread([this]() { accept_loop(); });
+        return true;
+    }
+
+    void stop() {
+        if (stopEvent_) {
+            SetEvent(stopEvent_);
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (stopEvent_) {
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+        }
+    }
+
+    int accepted_count() const noexcept { return acceptedCount_.load(std::memory_order_acquire); }
+    int request_count() const noexcept { return requestCount_.load(std::memory_order_acquire); }
+
+    std::vector<RoundlyIpcMsgType> received_types() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return received_;
+    }
+
+    void clear_received() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        received_.clear();
+    }
+
+private:
+    static bool read_exact(HANDLE pipe, void* dst, uint32_t bytes, HANDLE ioEvent, HANDLE stopEvent) {
+        auto* out = static_cast<uint8_t*>(dst);
+        uint32_t total = 0;
+        while (total < bytes) {
+            ResetEvent(ioEvent);
+            OVERLAPPED ov{};
+            ov.hEvent = ioEvent;
+            DWORD rd = 0;
+            const BOOL ok = ReadFile(pipe, out + total, bytes - total, &rd, &ov);
+            if (!ok) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) return false;
+                HANDLE waits[2] = { ioEvent, stopEvent };
+                const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(pipe, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    return false;
+                }
+                if (!GetOverlappedResult(pipe, &ov, &rd, FALSE)) return false;
+            }
+            if (rd == 0) return false;
+            total += rd;
+        }
+        return true;
+    }
+
+    static bool write_exact(HANDLE pipe, const void* src, uint32_t bytes, HANDLE ioEvent, HANDLE stopEvent) {
+        const auto* in = static_cast<const uint8_t*>(src);
+        uint32_t total = 0;
+        while (total < bytes) {
+            ResetEvent(ioEvent);
+            OVERLAPPED ov{};
+            ov.hEvent = ioEvent;
+            DWORD wr = 0;
+            const BOOL ok = WriteFile(pipe, in + total, bytes - total, &wr, &ov);
+            if (!ok) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) return false;
+                HANDLE waits[2] = { ioEvent, stopEvent };
+                const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(pipe, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    return false;
+                }
+                if (!GetOverlappedResult(pipe, &ov, &wr, FALSE)) return false;
+            }
+            if (wr == 0) return false;
+            total += wr;
+        }
+        return true;
+    }
+
+    bool stop_requested() const noexcept {
+        return stopEvent_ && WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0;
+    }
+
+    void handle_connection(HANDLE pipe) {
+        HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ioEvent) return;
+        int served = 0;
+        while (!stop_requested()) {
+            RoundlyIpcHeader hdr{};
+            if (!read_exact(pipe, &hdr, sizeof(hdr), ioEvent, stopEvent_)) break;
+            if (hdr.magic != kIpcMagic || hdr.payloadSize > kMaxIpcPayloadBytes) break;
+            std::vector<uint8_t> payload;
+            if (hdr.payloadSize > 0) {
+                payload.resize(hdr.payloadSize);
+                if (!read_exact(pipe, payload.data(), hdr.payloadSize, ioEvent, stopEvent_)) break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                received_.push_back(static_cast<RoundlyIpcMsgType>(hdr.type));
+            }
+            requestCount_.fetch_add(1, std::memory_order_acq_rel);
+            ++served;
+
+            bool writeOk = false;
+            if (static_cast<RoundlyIpcMsgType>(hdr.type) == RoundlyIpcMsgType::GetStatus) {
+                RoundlyStatusSnapshot st{};
+                st.protocolVersion = kProtocolVersion;
+                st.lastRenderGpuMs = 1.5f;
+                const RoundlyIpcHeader out{
+                    kIpcMagic,
+                    kProtocolVersion,
+                    static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                    static_cast<uint32_t>(sizeof(st))
+                };
+                writeOk = write_exact(pipe, &out, sizeof(out), ioEvent, stopEvent_) &&
+                          write_exact(pipe, &st, sizeof(st), ioEvent, stopEvent_);
+            } else {
+                const RoundlyIpcHeader out{
+                    kIpcMagic,
+                    kProtocolVersion,
+                    static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                    0u
+                };
+                writeOk = write_exact(pipe, &out, sizeof(out), ioEvent, stopEvent_);
+            }
+            if (!writeOk) break;
+            if (closeAfterRequests_ > 0 && served >= closeAfterRequests_) {
+                break;
+            }
+        }
+        CloseHandle(ioEvent);
+    }
+
+    void accept_loop() {
+        while (!stop_requested()) {
+            HANDLE pipe = CreateNamedPipeW(
+                pipeName_.c_str(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                nullptr);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                if (WaitForSingleObject(stopEvent_, 5) == WAIT_OBJECT_0) break;
+                continue;
+            }
+            HANDLE connectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            bool connected = false;
+            if (connectEvent) {
+                OVERLAPPED ov{};
+                ov.hEvent = connectEvent;
+                BOOL ok = ConnectNamedPipe(pipe, &ov);
+                if (!ok) {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_PIPE_CONNECTED) {
+                        ok = TRUE;
+                    } else if (err == ERROR_IO_PENDING) {
+                        HANDLE waits[2] = { stopEvent_, connectEvent };
+                        const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                        if (w == WAIT_OBJECT_0) {
+                            CancelIoEx(pipe, &ov);
+                            CloseHandle(connectEvent);
+                            CloseHandle(pipe);
+                            break;
+                        }
+                        DWORD transferred = 0;
+                        ok = GetOverlappedResult(pipe, &ov, &transferred, FALSE);
+                    }
+                }
+                connected = (ok != FALSE);
+                CloseHandle(connectEvent);
+            }
+            if (!connected) {
+                CloseHandle(pipe);
+                continue;
+            }
+            acceptedCount_.fetch_add(1, std::memory_order_acq_rel);
+            handle_connection(pipe);
+            ipc_flush_pipe_bounded(pipe, stopEvent_, kIpcFlushTimeoutMs);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+        }
+    }
+
+    std::wstring pipeName_;
+    int closeAfterRequests_ = 0;
+    HANDLE stopEvent_ = nullptr;
+    std::thread thread_;
+    std::atomic<int> acceptedCount_{ 0 };
+    std::atomic<int> requestCount_{ 0 };
+    std::mutex mtx_;
+    std::vector<RoundlyIpcMsgType> received_;
+};
+
+void test_r13_popup_anchor() {
+    std::printf("[TEST] R13 compact-dock popup anchor engine...\n");
+
+    // 1. Popup window classification
+    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"StartMenuExperienceHost.exe") == PopupKind::StartMenu);
+    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"startmenuexperiencehost.exe") == PopupKind::StartMenu);
+    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"STARTMENUEXPERIENCEHOST.EXE") == PopupKind::StartMenu);
+    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"ShellExperienceHost.exe") == PopupKind::TaskbarPopup);
+    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"shellexperiencehost.exe") == PopupKind::TaskbarPopup);
+    CHECK(classify_taskbar_popup_window(L"XamlExplorerHostIslandWindow", L"explorer.exe") == PopupKind::TaskbarPopup);
+    CHECK(classify_taskbar_popup_window(L"XamlExplorerHostIslandWindow", L"EXPLORER.EXE") == PopupKind::TaskbarPopup);
+    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"notepad.exe") == PopupKind::None);
+    CHECK(classify_taskbar_popup_window(L"Chrome_WidgetWin_1", L"explorer.exe") == PopupKind::None);
+    CHECK(classify_taskbar_popup_window(L"XamlExplorerHostIslandWindow", L"notepad.exe") == PopupKind::None);
+    CHECK(classify_taskbar_popup_window(L"", L"") == PopupKind::None);
+
+    const RECT monitor{ 0, 0, 1920, 1080 };
+    const RECT work{ 0, 0, 1920, 1040 };
+
+    auto make_bottom_frame = [](float startX, float startW, float appsX, float appsW, float trayX, float trayW) {
+        RoundlyLayoutFrame f{};
+        f.protocolVersion = kProtocolVersion;
+        f.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        f.dpi = 96;
+        f.widthPx = 1920;
+        f.heightPx = 40;
+        f.shapeCount = 3;
+        f.shapes[0] = RoundlyShapeRect{ startX, 4.0f, startW, 32.0f, 16.0f, 2.0f, 1u, 0u };
+        f.shapes[1] = RoundlyShapeRect{ appsX, 4.0f, appsW, 32.0f, 16.0f, 2.0f, 2u, 0u };
+        f.shapes[2] = RoundlyShapeRect{ trayX, 4.0f, trayW, 32.0f, 16.0f, 2.0f, 3u, 0u };
+        return f;
+    };
+
+    // 2. Bottom edge: centered dock vs left-aligned dock
+    {
+        const RoundlyLayoutFrame frame = make_bottom_frame(700.0f, 120.0f, 840.0f, 240.0f, 1600.0f, 240.0f);
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, work, true);
+        CHECK(snap.monitorKey == roundly::compute_monitor_rect_key(monitor));
+        CHECK(snap.edge == TaskbarEdge::Bottom);
+        CHECK(snap.dpi == 96u);
+        CHECK(snap.hasStartIsland && snap.hasAppsIsland && snap.hasTrayIsland && snap.hasDockUnion);
+        CHECK(rect_equals(snap.taskbarRect, RECT{ 0, 1040, 1920, 1080 }));
+        CHECK(rect_equals(snap.startIslandRect, RECT{ 700, 1044, 820, 1076 }));
+        CHECK(rect_equals(snap.appsIslandRect, RECT{ 840, 1044, 1080, 1076 }));
+        CHECK(rect_equals(snap.trayIslandRect, RECT{ 1600, 1044, 1840, 1076 }));
+        CHECK(rect_equals(snap.dockUnionRect, RECT{ 700, 1044, 1080, 1076 }));
+
+        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor, RECT{ 700, 1044, 1080, 1076 }));
+
+        const RECT target = compute_anchored_popup_rect(RECT{ 0, 0, 600, 400 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target, RECT{ 590, 628, 1190, 1028 }));
+
+        // Deviation threshold boundary: <= 24 px no-op, > 24 px reposition
+        const PopupAnchorDecision d0 = evaluate_popup_reposition(
+            RECT{ 590, 628, 1190, 1028 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, true);
+        CHECK(!d0.shouldReposition);
+        CHECK(d0.deltaX == 0 && d0.deltaY == 0);
+        CHECK(rect_equals(d0.targetRect, RECT{ 590, 628, 1190, 1028 }));
+
+        const PopupAnchorDecision d24 = evaluate_popup_reposition(
+            RECT{ 614, 628, 1214, 1028 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, true);
+        CHECK(!d24.shouldReposition);
+        CHECK(d24.deltaX == -24);
+
+        const PopupAnchorDecision d25 = evaluate_popup_reposition(
+            RECT{ 615, 628, 1215, 1028 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, true);
+        CHECK(d25.shouldReposition);
+        CHECK(d25.deltaX == -25);
+        CHECK(rect_equals(d25.targetRect, RECT{ 590, 628, 1190, 1028 }));
+
+        // Non-compact strictly no-op
+        const RECT offPopup{ 100, 200, 700, 600 };
+        const PopupAnchorDecision dOff = evaluate_popup_reposition(
+            offPopup, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, false);
+        CHECK(!dOff.shouldReposition);
+        CHECK(rect_equals(dOff.targetRect, offPopup));
+        CHECK(dOff.deltaX == 0 && dOff.deltaY == 0);
+
+        // Right-click JumpList: cursor-anchored along taskbar edge (nearest tray)
+        const RECT jlAnchor = select_popup_anchor_rect(snap, false, POINT{ 1600, 1060 });
+        CHECK(rect_equals(jlAnchor, snap.trayIslandRect));
+        const RECT jlTarget = compute_anchored_popup_rect(
+            RECT{ 0, 0, 300, 200 }, jlAnchor, work, TaskbarEdge::Bottom, false, POINT{ 1600, 1060 });
+        CHECK(rect_equals(jlTarget, RECT{ 1450, 834, 1750, 1034 }));
+
+        // Stale cursor to the right: clamped to island edge and workArea right
+        const RECT jlStaleRight = compute_anchored_popup_rect(
+            RECT{ 0, 0, 300, 200 }, jlAnchor, work, TaskbarEdge::Bottom, false, POINT{ 5000, 1060 });
+        CHECK(rect_equals(jlStaleRight, RECT{ 1620, 834, 1920, 1034 }));
+
+        // Oversized popup height clamps top inside workArea
+        const RECT clampedTop = compute_anchored_popup_rect(
+            RECT{ 0, 0, 600, 1040 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
+        CHECK(clampedTop.top == 0);
+        CHECK(clampedTop.bottom == 1040);
+        CHECK(clampedTop.left >= 0 && clampedTop.right <= 1920);
+    }
+
+    // 2b. Left-aligned dock (Start Menu aligns left edge), plus stale left cursor clamp
+    {
+        const RoundlyLayoutFrame frame = make_bottom_frame(20.0f, 120.0f, 160.0f, 600.0f, 1500.0f, 300.0f);
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, work, true);
+        CHECK(rect_equals(snap.dockUnionRect, RECT{ 20, 1044, 760, 1076 }));
+        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor, RECT{ 20, 1044, 140, 1076 }));
+        const RECT target = compute_anchored_popup_rect(
+            RECT{ 0, 0, 600, 400 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target, RECT{ 20, 628, 620, 1028 }));
+
+        const RECT jlAnchor = select_popup_anchor_rect(snap, false, POINT{ -100, 1060 });
+        CHECK(rect_equals(jlAnchor, snap.startIslandRect));
+        const RECT jlTarget = compute_anchored_popup_rect(
+            RECT{ 0, 0, 300, 200 }, jlAnchor, work, TaskbarEdge::Bottom, false, POINT{ -100, 1060 });
+        CHECK(rect_equals(jlTarget, RECT{ 0, 834, 300, 1034 }));
+    }
+
+    // 2c. Group 0 (Docked) union fallback + groupId 4 tray union + cursor from frame
+    {
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame.dpi = 96;
+        frame.widthPx = 1920;
+        frame.heightPx = 40;
+        frame.cursorX = 960.0f;
+        frame.cursorY = 20.0f;
+        frame.shapeCount = 1;
+        frame.shapes[0] = RoundlyShapeRect{ 0.0f, 0.0f, 1920.0f, 40.0f, 0.0f, 2.0f, 0u, 0u };
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, work, true);
+        CHECK(!snap.hasStartIsland && !snap.hasAppsIsland && !snap.hasTrayIsland);
+        CHECK(snap.hasDockUnion);
+        CHECK(rect_equals(snap.dockUnionRect, RECT{ 0, 1040, 1920, 1080 }));
+        CHECK(snap.hasCursorPt);
+        CHECK(snap.lastCursorScreenPt.x == 960 && snap.lastCursorScreenPt.y == 1060);
+        const RECT anchorStart = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchorStart, snap.dockUnionRect));
+        const RECT anchorCtx = select_popup_anchor_rect(snap, false, POINT{ 500, 1060 });
+        CHECK(rect_equals(anchorCtx, snap.dockUnionRect));
+
+        RoundlyLayoutFrame trayFrame{};
+        trayFrame.protocolVersion = kProtocolVersion;
+        trayFrame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        trayFrame.dpi = 96;
+        trayFrame.widthPx = 1920;
+        trayFrame.heightPx = 40;
+        trayFrame.shapeCount = 2;
+        trayFrame.shapes[0] = RoundlyShapeRect{ 1000.0f, 4.0f, 50.0f, 32.0f, 16.0f, 2.0f, 4u, 0u };
+        trayFrame.shapes[1] = RoundlyShapeRect{ 1100.0f, 4.0f, 80.0f, 32.0f, 16.0f, 2.0f, 3u, 0u };
+        const MonitorDockSnapshot traySnap = extract_monitor_dock_snapshot(trayFrame, monitor, work, true);
+        CHECK(traySnap.hasTrayIsland);
+        CHECK(rect_equals(traySnap.trayIslandRect, RECT{ 1000, 1044, 1180, 1076 }));
+        CHECK(traySnap.hasDockUnion);
+        CHECK(rect_equals(traySnap.dockUnionRect, RECT{ 1000, 1044, 1180, 1076 }));
+
+        // Negative / zero shape dimensions are ignored (never produce inverted island rects)
+        RoundlyLayoutFrame badFrame{};
+        badFrame.protocolVersion = kProtocolVersion;
+        badFrame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        badFrame.dpi = 96;
+        badFrame.widthPx = 1920;
+        badFrame.heightPx = 40;
+        badFrame.shapeCount = 3;
+        badFrame.shapes[0] = RoundlyShapeRect{ 500.0f, 4.0f, -100.0f, 32.0f, 8.0f, 2.0f, 1u, 0u };
+        badFrame.shapes[1] = RoundlyShapeRect{ 600.0f, 4.0f, 80.0f, 0.0f, 8.0f, 2.0f, 2u, 0u };
+        badFrame.shapes[2] = RoundlyShapeRect{ 700.0f, 4.0f, 120.0f, 32.0f, 8.0f, 2.0f, 2u, 0u };
+        const MonitorDockSnapshot badSnap = extract_monitor_dock_snapshot(badFrame, monitor, work, true);
+        CHECK(!badSnap.hasStartIsland);
+        CHECK(badSnap.hasAppsIsland);
+        CHECK(rect_equals(badSnap.appsIslandRect, RECT{ 700, 1044, 820, 1076 }));
+
+        // Inverted anchorRect passed directly to compute_anchored_popup_rect never triggers UB
+        const RECT invertedAnchor{ 900, 1076, 700, 1044 };
+        const RECT safeRect = compute_anchored_popup_rect(
+            RECT{ 0, 0, 200, 150 }, invertedAnchor, work, TaskbarEdge::Bottom, false, POINT{ 800, 1060 });
+        CHECK(safeRect.right - safeRect.left == 200);
+        CHECK(safeRect.bottom - safeRect.top == 150);
+        CHECK(safeRect.left >= work.left && safeRect.right <= work.right);
+        CHECK(safeRect.top >= work.top && safeRect.bottom <= work.bottom);
+    }
+
+    // 3. Top edge
+    {
+        const RECT topWork{ 0, 40, 1920, 1080 };
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Top);
+        frame.dpi = 96;
+        frame.widthPx = 1920;
+        frame.heightPx = 40;
+        frame.shapeCount = 2;
+        frame.shapes[0] = RoundlyShapeRect{ 800.0f, 4.0f, 120.0f, 32.0f, 16.0f, 2.0f, 1u, 0u };
+        frame.shapes[1] = RoundlyShapeRect{ 920.0f, 4.0f, 200.0f, 32.0f, 16.0f, 2.0f, 2u, 0u };
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, topWork, true);
+        CHECK(rect_equals(snap.taskbarRect, RECT{ 0, 0, 1920, 40 }));
+        CHECK(rect_equals(snap.startIslandRect, RECT{ 800, 4, 920, 36 }));
+        CHECK(rect_equals(snap.appsIslandRect, RECT{ 920, 4, 1120, 36 }));
+        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor, RECT{ 800, 4, 1120, 36 }));
+        const RECT target = compute_anchored_popup_rect(
+            RECT{ 0, 0, 600, 400 }, anchor, topWork, TaskbarEdge::Top, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target, RECT{ 660, 52, 1260, 452 }));
+        // Top edge oversized popup clamps bottom inside workArea
+        const RECT clampedBottom = compute_anchored_popup_rect(
+            RECT{ 0, 0, 600, 1040 }, anchor, topWork, TaskbarEdge::Top, true, POINT{ 0, 0 });
+        CHECK(clampedBottom.bottom == 1080);
+        CHECK(clampedBottom.top == 40);
+    }
+
+    // 4. Left edge
+    {
+        const RECT leftWork{ 60, 0, 1920, 1080 };
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Left);
+        frame.dpi = 96;
+        frame.widthPx = 60;
+        frame.heightPx = 1080;
+        frame.shapeCount = 1;
+        frame.shapes[0] = RoundlyShapeRect{ 10.0f, 400.0f, 40.0f, 120.0f, 20.0f, 2.0f, 1u, 0u };
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, leftWork, true);
+        CHECK(rect_equals(snap.taskbarRect, RECT{ 0, 0, 60, 1080 }));
+        CHECK(rect_equals(snap.startIslandRect, RECT{ 10, 400, 50, 520 }));
+        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor, RECT{ 10, 400, 50, 520 }));
+        const RECT target = compute_anchored_popup_rect(
+            RECT{ 0, 0, 400, 300 }, anchor, leftWork, TaskbarEdge::Left, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target, RECT{ 72, 310, 472, 610 }));
+
+        // JumpList vertical cursor anchoring
+        const RECT jlTarget = compute_anchored_popup_rect(
+            RECT{ 0, 0, 200, 300 }, anchor, leftWork, TaskbarEdge::Left, false, POINT{ 30, 460 });
+        CHECK(rect_equals(jlTarget, RECT{ 66, 310, 266, 610 }));
+
+        // Vertical clamp on oversized popup
+        const RECT clamped = compute_anchored_popup_rect(
+            RECT{ 0, 0, 400, 1040 }, anchor, leftWork, TaskbarEdge::Left, false, POINT{ 30, 5000 });
+        CHECK(clamped.top >= 0 && clamped.bottom <= 1080);
+        CHECK(clamped.left == 66);
+    }
+
+    // 5. Right edge
+    {
+        const RECT rightWork{ 0, 0, 1860, 1080 };
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Right);
+        frame.dpi = 96;
+        frame.widthPx = 60;
+        frame.heightPx = 1080;
+        frame.shapeCount = 1;
+        frame.shapes[0] = RoundlyShapeRect{ 10.0f, 400.0f, 40.0f, 120.0f, 20.0f, 2.0f, 1u, 0u };
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, rightWork, true);
+        CHECK(rect_equals(snap.taskbarRect, RECT{ 1860, 0, 1920, 1080 }));
+        CHECK(rect_equals(snap.startIslandRect, RECT{ 1870, 400, 1910, 520 }));
+        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        const RECT target = compute_anchored_popup_rect(
+            RECT{ 0, 0, 400, 300 }, anchor, rightWork, TaskbarEdge::Right, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target, RECT{ 1448, 310, 1848, 610 }));
+        CHECK(target.right <= rightWork.right);
+    }
+
+    // 6. Negative multi-monitor coordinates
+    {
+        const RECT negMon{ -1920, 0, 0, 1080 };
+        const RECT negWork{ -1920, 0, 0, 1040 };
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame.dpi = 96;
+        frame.widthPx = 1920;
+        frame.heightPx = 40;
+        frame.shapeCount = 2;
+        frame.shapes[0] = RoundlyShapeRect{ 20.0f, 4.0f, 120.0f, 32.0f, 16.0f, 2.0f, 1u, 0u };
+        frame.shapes[1] = RoundlyShapeRect{ 160.0f, 4.0f, 400.0f, 32.0f, 16.0f, 2.0f, 2u, 0u };
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, negMon, negWork, true);
+        CHECK(snap.monitorKey == roundly::compute_monitor_rect_key(negMon));
+        CHECK(rect_equals(snap.taskbarRect, RECT{ -1920, 1040, 0, 1080 }));
+        CHECK(rect_equals(snap.startIslandRect, RECT{ -1900, 1044, -1780, 1076 }));
+        CHECK(rect_equals(snap.appsIslandRect, RECT{ -1760, 1044, -1360, 1076 }));
+        CHECK(rect_equals(snap.dockUnionRect, RECT{ -1900, 1044, -1360, 1076 }));
+        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor, RECT{ -1900, 1044, -1780, 1076 }));
+        const RECT target = compute_anchored_popup_rect(
+            RECT{ 0, 0, 600, 400 }, anchor, negWork, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target, RECT{ -1900, 628, -1300, 1028 }));
+        CHECK(target.left >= negWork.left && target.right <= negWork.right);
+        CHECK(target.top >= negWork.top && target.bottom <= negWork.bottom);
+    }
+    {
+        const RECT negMon2{ -2560, -1440, 0, 0 };
+        const RECT negWork2{ -2560, -1440, 0, -40 };
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame.dpi = 96;
+        frame.widthPx = 2560;
+        frame.heightPx = 40;
+        frame.shapeCount = 1;
+        frame.shapes[0] = RoundlyShapeRect{ 100.0f, 4.0f, 200.0f, 32.0f, 16.0f, 2.0f, 2u, 0u };
+        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, negMon2, negWork2, true);
+        CHECK(rect_equals(snap.taskbarRect, RECT{ -2560, -40, 0, 0 }));
+        CHECK(rect_equals(snap.appsIslandRect, RECT{ -2460, -36, -2260, -4 }));
+        const RECT anchor = select_popup_anchor_rect(snap, false, POINT{ -2300, -20 });
+        CHECK(rect_equals(anchor, RECT{ -2460, -36, -2260, -4 }));
+        const RECT target = compute_anchored_popup_rect(
+            RECT{ 0, 0, 300, 200 }, anchor, negWork2, TaskbarEdge::Bottom, false, POINT{ -2300, -20 });
+        CHECK(rect_equals(target, RECT{ -2450, -246, -2150, -46 }));
+        CHECK(target.left >= negWork2.left && target.right <= negWork2.right);
+        CHECK(target.top >= negWork2.top && target.bottom <= negWork2.bottom);
+    }
+
+    // 7. 150% / 200% DPI frames
+    {
+        RoundlyLayoutFrame frame150{};
+        frame150.protocolVersion = kProtocolVersion;
+        frame150.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame150.dpi = 144;
+        frame150.widthPx = 2880;
+        frame150.heightPx = 60;
+        frame150.shapeCount = 2;
+        frame150.shapes[0] = RoundlyShapeRect{ 1050.0f, 6.0f, 180.0f, 48.0f, 24.0f, 2.0f, 1u, 0u };
+        frame150.shapes[1] = RoundlyShapeRect{ 1260.0f, 6.0f, 360.0f, 48.0f, 24.0f, 2.0f, 2u, 0u };
+        const RECT mon150{ 0, 0, 2880, 1620 };
+        const RECT work150{ 0, 0, 2880, 1560 };
+        const MonitorDockSnapshot snap150 = extract_monitor_dock_snapshot(frame150, mon150, work150, true);
+        CHECK(snap150.dpi == 144u);
+        CHECK(rect_equals(snap150.startIslandRect, RECT{ 1050, 1566, 1230, 1614 }));
+        const RECT anchor150 = select_popup_anchor_rect(snap150, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor150, RECT{ 1050, 1566, 1620, 1614 }));
+        const RECT target150 = compute_anchored_popup_rect(
+            RECT{ 0, 0, 900, 600 }, anchor150, work150, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target150, RECT{ 885, 948, 1785, 1548 }));
+
+        RoundlyLayoutFrame frame200{};
+        frame200.protocolVersion = kProtocolVersion;
+        frame200.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame200.dpi = 192;
+        frame200.widthPx = 3840;
+        frame200.heightPx = 80;
+        frame200.shapeCount = 2;
+        frame200.shapes[0] = RoundlyShapeRect{ 1400.0f, 8.0f, 240.0f, 64.0f, 32.0f, 2.0f, 1u, 0u };
+        frame200.shapes[1] = RoundlyShapeRect{ 1680.0f, 8.0f, 480.0f, 64.0f, 32.0f, 2.0f, 2u, 0u };
+        const RECT mon200{ 0, 0, 3840, 2160 };
+        const RECT work200{ 0, 0, 3840, 2080 };
+        const MonitorDockSnapshot snap200 = extract_monitor_dock_snapshot(frame200, mon200, work200, true);
+        CHECK(snap200.dpi == 192u);
+        CHECK(rect_equals(snap200.taskbarRect, RECT{ 0, 2080, 3840, 2160 }));
+        CHECK(rect_equals(snap200.dockUnionRect, RECT{ 1400, 2088, 2160, 2152 }));
+        const RECT anchor200 = select_popup_anchor_rect(snap200, true, POINT{ 0, 0 });
+        CHECK(rect_equals(anchor200, RECT{ 1400, 2088, 2160, 2152 }));
+        const RECT target200 = compute_anchored_popup_rect(
+            RECT{ 0, 0, 1200, 800 }, anchor200, work200, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
+        CHECK(rect_equals(target200, RECT{ 1180, 1268, 2380, 2068 }));
+    }
+
+    // 8. CompactPopupAnchor cache update/clear (no timers)
+    {
+        CompactPopupAnchor anchorCache;
+        anchorCache.set_compact_dock_active(true);
+        CHECK(anchorCache.compact_dock_active());
+        const RoundlyLayoutFrame frame = make_bottom_frame(700.0f, 120.0f, 840.0f, 240.0f, 1600.0f, 240.0f);
+        anchorCache.update_layout_frame(frame, monitor, work, true);
+        anchorCache.clear();
+        anchorCache.set_compact_dock_active(false);
+        CHECK(!anchorCache.compact_dock_active());
+        // Null hwnd fast path must be a safe no-op
+        anchorCache.handle_popup_win_event(EVENT_OBJECT_SHOW, nullptr, OBJID_WINDOW, CHILDID_SELF);
+        anchorCache.handle_popup_win_event(EVENT_SYSTEM_FOREGROUND, nullptr, 0, 0);
+    }
+}
+
+void test_r13_persistent_ipc_pool() {
+    std::printf("[TEST] R13 persistent IPC client pool & zero-stall GetStatus...\n");
+
+    // 1. Persistent server: single connection reused across requests
+    {
+        const std::wstring pipeName = make_test_pipe_name(L"pool_persist");
+        MockPipeServer server(pipeName, 0);
+        CHECK(server.start());
+        {
+            IpcClientPool pool;
+            for (int i = 0; i < 4; ++i) {
+                RoundlyIpcHeader hdr{};
+                std::vector<uint8_t> payload;
+                CHECK(pool.request(pipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 1500, IpcExpectedServer::Any));
+                CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            }
+            const IpcClientPoolStats st = pool.stats();
+            CHECK(st.hits >= 3);
+            CHECK(st.misses == 1);
+            CHECK(st.reconnects == 0);
+            CHECK(st.activeConnections == 1);
+            CHECK(server.accepted_count() == 1);
+
+            CHECK(IpcClientPool::kMaxPooledPipes == 8);
+            CHECK(IpcClientPool::kMaxHandlesPerPipe == 2);
+            CHECK(IpcClientPool::kIdleTtlMs == 30000);
+
+            // invalidate closes pooled handles; next request reconnects transparently
+            pool.invalidate(pipeName);
+            CHECK(pool.stats().activeConnections == 0);
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            CHECK(pool.request(pipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 1500, IpcExpectedServer::Any));
+            CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(server.accepted_count() == 2);
+            CHECK(pool.stats().misses == 2);
+            CHECK(pool.stats().hits >= 3);
+
+            pool.clear();
+            CHECK(pool.stats().activeConnections == 0);
+        }
+        server.stop();
+    }
+
+    // 2. Server closes each connection after one response: transparent reconnect, zero failed requests
+    {
+        const std::wstring pipeName = make_test_pipe_name(L"pool_broken");
+        MockPipeServer server(pipeName, 1);
+        CHECK(server.start());
+        {
+            IpcClientPool pool;
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            CHECK(pool.request(pipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 2000, IpcExpectedServer::Any));
+            CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            hdr = RoundlyIpcHeader{};
+            payload.clear();
+            CHECK(pool.request(pipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 2000, IpcExpectedServer::Any));
+            CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            const IpcClientPoolStats st = pool.stats();
+            CHECK(st.reconnects >= 1);
+            CHECK(server.request_count() >= 2);
+            CHECK(pool.stats().activeConnections == 1);
+            pool.clear();
+        }
+        server.stop();
+    }
+
+    // 3. DaemonIpcServer GetStatus responds immediately without blocking on render IPC
+    {
+        const std::wstring pipeName = make_test_pipe_name(L"status_fast");
+        DaemonIpcHandlers handlers{};
+        handlers.onGetStatus = []() {
+            RoundlyStatusSnapshot st{};
+            st.protocolVersion = kProtocolVersion;
+            st.daemonPid = GetCurrentProcessId();
+            st.tapAttached = 1;
+            return st;
+        };
+        DaemonIpcServer server;
+        CHECK(server.start(pipeName, std::move(handlers)));
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            CHECK(ipc_client_request(pipeName, RoundlyIpcMsgType::GetStatus, nullptr, 0, hdr, payload, 500));
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(payload.size() == sizeof(RoundlyStatusSnapshot));
+            CHECK(elapsedMs < 250);
+        }
+        server.stop();
+    }
+}
+
+void test_r13_lazy_render_and_try_mode() {
+    std::printf("[TEST] R13 lazy render lifecycle & --try safe preview mode...\n");
+
+    // 1. config_needs_render_worker matrix
+    {
+        StateSignals sig{};
+        sig.transparencyEnabled = true;
+        sig.highContrast = false;
+        sig.batterySaver = false;
+        sig.liveWallpaperDetected = false;
+
+        const RoundlyConfigSnapshot clearCfg = make_material_config(MaterialId::Clear, LayoutMode::Islands);
+        const RoundlyConfigSnapshot solidCfg = make_material_config(MaterialId::Solid, LayoutMode::Islands);
+        const RoundlyConfigSnapshot acrylicCfg = make_material_config(MaterialId::Acrylic, LayoutMode::Islands);
+        const RoundlyConfigSnapshot blurCfg = make_material_config(MaterialId::Blur, LayoutMode::Islands);
+        const RoundlyConfigSnapshot micaCfg = make_material_config(MaterialId::Mica, LayoutMode::Islands);
+        const RoundlyConfigSnapshot liquidCfg = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 35u);
+
+        CHECK(!config_needs_render_worker(clearCfg, sig, false, false));
+        CHECK(!config_needs_render_worker(solidCfg, sig, false, false));
+        CHECK(!config_needs_render_worker(acrylicCfg, sig, false, false));
+        CHECK(!config_needs_render_worker(blurCfg, sig, false, false));
+        CHECK(!config_needs_render_worker(micaCfg, sig, false, false));
+        CHECK(config_needs_render_worker(liquidCfg, sig, false, false));
+        CHECK(config_needs_render_worker(micaCfg, sig, true, false));
+
+        // BatterySaver / live wallpaper route Liquid Glass to T1 -> no render worker
+        StateSignals batterySig = sig;
+        batterySig.batterySaver = true;
+        CHECK(!config_needs_render_worker(liquidCfg, batterySig, false, false));
+        StateSignals liveSig = sig;
+        liveSig.liveWallpaperDetected = true;
+        CHECK(!config_needs_render_worker(liquidCfg, liveSig, false, false));
+
+        // High contrast / transparency off / disabled config always false
+        StateSignals hcSig = sig;
+        hcSig.highContrast = true;
+        CHECK(!config_needs_render_worker(liquidCfg, hcSig, false, false));
+        CHECK(!config_needs_render_worker(liquidCfg, hcSig, false, true));
+        StateSignals noTransp = sig;
+        noTransp.transparencyEnabled = false;
+        CHECK(!config_needs_render_worker(liquidCfg, noTransp, false, false));
+        RoundlyConfigSnapshot disabledCfg = liquidCfg;
+        disabledCfg.enabled = 0;
+        CHECK(!config_needs_render_worker(disabledCfg, sig, false, false));
+        CHECK(!config_needs_render_worker(disabledCfg, sig, false, true));
+
+        // analysisPending forces render worker for otherwise T0/T1 configs
+        CHECK(config_needs_render_worker(clearCfg, sig, false, true));
+        CHECK(config_needs_render_worker(acrylicCfg, sig, false, true));
+        CHECK(config_needs_render_worker(micaCfg, sig, false, true));
+        CHECK(config_needs_render_worker(liquidCfg, batterySig, false, true));
+        CHECK(config_needs_render_worker(liquidCfg, liveSig, false, true));
+    }
+
+    // 2. RenderLifecycleController state machine + budget classification
+    {
+        RenderLifecycleController lc;
+        uint64_t remaining = 0;
+        CHECK(lc.evaluate(false, false, 0, &remaining) == RenderLifecycleController::LifecycleAction::None);
+        CHECK(remaining == 0);
+        CHECK(lc.evaluate(true, false, 1000, &remaining) == RenderLifecycleController::LifecycleAction::StartRender);
+        CHECK(lc.evaluate(true, true, 1000, &remaining) == RenderLifecycleController::LifecycleAction::None);
+        CHECK(lc.evaluate(false, true, 1000, &remaining) == RenderLifecycleController::LifecycleAction::ScheduleIdleStop);
+        CHECK(remaining == 30000);
+        CHECK(lc.evaluate(false, true, 16000, &remaining) == RenderLifecycleController::LifecycleAction::ScheduleIdleStop);
+        CHECK(remaining == 15000);
+        CHECK(lc.evaluate(true, true, 20000, &remaining) == RenderLifecycleController::LifecycleAction::CancelIdleStop);
+        CHECK(lc.evaluate(true, true, 20001, &remaining) == RenderLifecycleController::LifecycleAction::None);
+        CHECK(lc.evaluate(false, true, 30000, &remaining) == RenderLifecycleController::LifecycleAction::ScheduleIdleStop);
+        CHECK(remaining == 30000);
+        CHECK(lc.evaluate(false, true, 59999, &remaining) == RenderLifecycleController::LifecycleAction::ScheduleIdleStop);
+        CHECK(remaining == 1);
+        CHECK(lc.evaluate(false, true, 60000, &remaining) == RenderLifecycleController::LifecycleAction::StopRenderIdle);
+
+        // Intentional stop does not charge RenderRestartBudget; unexpected crash does.
+        RenderRestartBudget budget;
+        lc.mark_intentional_stop_started();
+        CHECK(lc.intentional_stop_in_flight());
+        if (lc.classify_exit() == RenderLifecycleController::ExitClassification::UnexpectedCrash) {
+            budget.record_restart(1000);
+        }
+        CHECK(!lc.intentional_stop_in_flight());
+        CHECK(budget.recent_count(1000) == 0);
+        if (lc.classify_exit() == RenderLifecycleController::ExitClassification::UnexpectedCrash) {
+            CHECK(budget.record_restart(2000));
+        }
+        CHECK(budget.recent_count(2000) == 1);
+        CHECK(budget.record_restart(3000));
+        CHECK(budget.record_restart(4000));
+        CHECK(!budget.record_restart(5000));
+        CHECK(budget.recent_count(5000) == 3);
+    }
+
+    // 3. ConfigStore read-only / --try mode
+    {
+        ScopedTempDir dir(L"r13_try");
+        const fs::path cfgPath = dir.path / L"config.json";
+        const std::string sentinel = "SENTINEL_CONFIG_BYTES_DO_NOT_TOUCH_0123456789";
+        {
+            std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+            out.write(sentinel.data(), static_cast<std::streamsize>(sentinel.size()));
+        }
+        CHECK(fs::exists(cfgPath));
+        ConfigStore store(cfgPath.wstring());
+        store.set_read_only(true);
+        CHECK(store.is_read_only());
+        CHECK(store.save(make_try_mode_config()));
+        std::ifstream in(cfgPath, std::ios::binary);
+        std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(after == sentinel);
+        size_t fileCount = 0;
+        for (const auto& entry : fs::directory_iterator(dir.path)) {
+            (void)entry;
+            ++fileCount;
+        }
+        CHECK(fileCount == 1);
+
+        const fs::path missingPath = dir.path / L"never_created" / L"config.json";
+        ConfigStore missingStore(missingPath.wstring());
+        missingStore.set_read_only(true);
+        CHECK(missingStore.save(make_try_mode_config()));
+        CHECK(!fs::exists(missingPath));
+        CHECK(!fs::exists(missingPath.parent_path()));
+    }
+
+    // 4. make_try_mode_config + parse_daemon_cli_args
+    {
+        const RoundlyConfigSnapshot cfg = make_try_mode_config();
+        const DecodedMaterialCode dm = decode_material_code(cfg.activePresetIndex);
+        CHECK(cfg.protocolVersion == kProtocolVersion);
+        CHECK(cfg.revision == 1u);
+        CHECK(cfg.enabled == 1u);
+        CHECK(dm.materialId == MaterialId::LiquidGlass);
+        CHECK(static_cast<LayoutMode>(cfg.baseLayout.mode) == LayoutMode::Islands);
+        CHECK(dm.compactPref == CompactDockPref::ThemeDefault);
+        CHECK(!dm.adaptiveWallpaperColor);
+
+        const DaemonCliOptions none = parse_daemon_cli_args({});
+        CHECK(!none.selfCheck && !none.detachTap && !none.installAutostart && !none.uninstallAutostart && !none.tryMode);
+        const DaemonCliOptions tryOpt = parse_daemon_cli_args({ L"--try" });
+        CHECK(tryOpt.tryMode && !tryOpt.selfCheck && !tryOpt.detachTap);
+        const DaemonCliOptions combo = parse_daemon_cli_args({ L"--self-check", L"--try", L"--detach-tap", L"--unknown" });
+        CHECK(combo.selfCheck && combo.tryMode && combo.detachTap);
+        CHECK(!combo.installAutostart && !combo.uninstallAutostart);
+
+        // --try combined with autostart flags must neutralize autostart mutation
+        const DaemonCliOptions tryAuto = parse_daemon_cli_args({ L"--try", L"--install-autostart", L"--uninstall-autostart" });
+        CHECK(tryAuto.tryMode);
+        CHECK(!tryAuto.installAutostart);
+        CHECK(!tryAuto.uninstallAutostart);
+
+        // Watchdog read-only mode (used under --try) never creates or modifies files on disk
+        {
+            ScopedTempDir wdDir(L"try_watchdog_ro");
+            const fs::path nestedState = wdDir.path / L"never_created_subdir";
+            Watchdog wdMissing(nestedState.wstring());
+            wdMissing.set_read_only(true);
+            CHECK(wdMissing.is_read_only());
+            CHECK(wdMissing.initialize(1000));
+            CHECK(wdMissing.mark_injection_started(1234, 1001));
+            CHECK(wdMissing.has_injection_marker());
+            CHECK(wdMissing.clear_injection_marker());
+            CHECK(!wdMissing.has_injection_marker());
+            wdMissing.on_explorer_exited(1002, CrashAttribution::ConfirmedRoundlyTap);
+            wdMissing.on_explorer_exited(1003, CrashAttribution::ConfirmedRoundlyTap);
+            CHECK(wdMissing.is_safe_mode());
+            CHECK(wdMissing.reset_safe_mode());
+            CHECK(!wdMissing.is_safe_mode());
+            CHECK(!fs::exists(nestedState));
+
+            // Pre-existing sentinel marker on disk must stay untouched under read-only Watchdog
+            const fs::path existingMarker = wdDir.path / L"injecting.marker";
+            {
+                std::ofstream out(existingMarker, std::ios::binary | std::ios::trunc);
+                out << "pid=999\nts=500\n";
+            }
+            Watchdog wdExisting(wdDir.path.wstring());
+            wdExisting.set_read_only(true);
+            CHECK(wdExisting.initialize(2000));
+            CHECK(!wdExisting.is_safe_mode());
+            CHECK(fs::exists(existingMarker));
+            CHECK(!fs::exists(wdDir.path / L"crash_history.txt"));
+            CHECK(!fs::exists(wdDir.path / L"safe_mode.flag"));
+        }
+
+        // Idle-stop -> restart -> subsequent unexpected crash must NOT be misclassified as intentional
+        {
+            RenderLifecycleController lc;
+            RenderRestartBudget budget;
+            uint64_t rem = 0;
+            CHECK(lc.evaluate(false, true, 1000ull, &rem) == RenderLifecycleController::LifecycleAction::ScheduleIdleStop);
+            CHECK(lc.evaluate(false, true, 31000ull, &rem) == RenderLifecycleController::LifecycleAction::StopRenderIdle);
+            // Mirrors stop_render_for_idle(): intentional stop consumed immediately when watch is unregistered
+            lc.mark_intentional_stop_started();
+            CHECK(lc.classify_exit() == RenderLifecycleController::ExitClassification::IntentionalStop);
+            CHECK(budget.recent_count(31000ull) == 0u);
+            // Restarted render process later crashes unexpectedly
+            CHECK(lc.evaluate(true, false, 40000ull, &rem) == RenderLifecycleController::LifecycleAction::StartRender);
+            lc.note_process_started();
+            CHECK(!lc.intentional_stop_in_flight());
+            CHECK(lc.classify_exit() == RenderLifecycleController::ExitClassification::UnexpectedCrash);
+            CHECK(budget.record_restart(45000ull));
+            CHECK(budget.recent_count(45000ull) == 1u);
+        }
+    }
+
+    // 5. execute_try_mode_teardown_ipc ordering against mock TAP / render pipe servers
+    {
+        const std::wstring tapPipe = make_test_pipe_name(L"try_tap");
+        const std::wstring renderPipe = make_test_pipe_name(L"try_render");
+        MockPipeServer tapServer(tapPipe, 0);
+        MockPipeServer renderServer(renderPipe, 0);
+        CHECK(tapServer.start());
+        CHECK(renderServer.start());
+        {
+            IpcClientPool pool;
+            CHECK(execute_try_mode_teardown_ipc(
+                pool,
+                tapPipe,
+                renderPipe,
+                true,
+                true,
+                IpcExpectedServer::Any,
+                IpcExpectedServer::Any));
+            const auto tapTypes = tapServer.received_types();
+            const auto renderTypes = renderServer.received_types();
+            CHECK(tapTypes.size() == 2);
+            if (tapTypes.size() == 2) {
+                CHECK(tapTypes[0] == RoundlyIpcMsgType::ResetTaskbar);
+                CHECK(tapTypes[1] == RoundlyIpcMsgType::Detach);
+            }
+            CHECK(renderTypes.size() == 1);
+            if (!renderTypes.empty()) {
+                CHECK(renderTypes[0] == RoundlyIpcMsgType::ResetTaskbar);
+            }
+
+            // Tap-only teardown (render not running)
+            tapServer.clear_received();
+            CHECK(execute_try_mode_teardown_ipc(
+                pool,
+                tapPipe,
+                renderPipe,
+                true,
+                false,
+                IpcExpectedServer::Any,
+                IpcExpectedServer::Any));
+            const auto tapOnly = tapServer.received_types();
+            CHECK(tapOnly.size() == 2);
+            if (tapOnly.size() == 2) {
+                CHECK(tapOnly[0] == RoundlyIpcMsgType::ResetTaskbar);
+                CHECK(tapOnly[1] == RoundlyIpcMsgType::Detach);
+            }
+            CHECK(renderServer.received_types().size() == 1);
+
+            // Nothing attached: no IPC traffic, still success
+            tapServer.clear_received();
+            CHECK(execute_try_mode_teardown_ipc(
+                pool,
+                tapPipe,
+                renderPipe,
+                false,
+                false,
+                IpcExpectedServer::Any,
+                IpcExpectedServer::Any));
+            CHECK(tapServer.received_types().empty());
+            CHECK(renderServer.received_types().size() == 1);
+            pool.clear();
+        }
+        tapServer.stop();
+        renderServer.stop();
+    }
+}
+
+void test_r13_modern_tray_menu() {
+    std::printf("[TEST] R13 modern Windows 11 tray menu theme & Motion indicator...\n");
+
+    // 1. PreferredAppMode resolution
+    CHECK(resolve_tray_menu_app_mode(false, false) == PreferredAppMode::AllowDark);
+    CHECK(resolve_tray_menu_app_mode(true, false) == PreferredAppMode::AllowDark);
+    CHECK(resolve_tray_menu_app_mode(false, true) == PreferredAppMode::Default);
+    CHECK(resolve_tray_menu_app_mode(true, true) == PreferredAppMode::Default);
+
+    // 2. apply_tray_menu_theme on hidden top-level test HWND (safe, no crash)
+    {
+        const std::wstring clsName = L"RoundlyTestTrayThemeWnd_" + std::to_wstring(GetCurrentProcessId());
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = clsName.c_str();
+        ATOM atom = RegisterClassExW(&wc);
+        CHECK(atom != 0);
+        HWND hwnd = CreateWindowExW(
+            0, clsName.c_str(), L"", WS_OVERLAPPED, 0, 0, 10, 10,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        CHECK(hwnd != nullptr);
+        if (hwnd) {
+            CHECK(apply_tray_menu_theme(hwnd, false, false));
+            CHECK(apply_tray_menu_theme(hwnd, true, false));
+            CHECK(apply_tray_menu_theme(hwnd, false, true));
+            CHECK(apply_tray_menu_theme(hwnd, true, true));
+            DestroyWindow(hwnd);
+        }
+        if (atom != 0) {
+            UnregisterClassW(clsName.c_str(), wc.hInstance);
+        }
+    }
+
+    // 3. Motion indicator present & disabled in both en-US and ru-RU
+    {
+        HMODULE hDaemonRes = LoadLibraryExW(ROUNDLYD_EXE_PATH, nullptr, LOAD_LIBRARY_AS_DATAFILE);
+        CHECK(hDaemonRes != nullptr);
+        const LANGID enUs = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+        const LANGID ruRu = MAKELANGID(LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA);
+        const LANGID prevLang = GetThreadUILanguage();
+
+        TrayMenuState st{};
+        st.enabled = true;
+        st.layoutMode = static_cast<uint32_t>(LayoutMode::Islands);
+        st.activePresetIndex = encode_preset_schema4(
+            MaterialId::LiquidGlass, 35u, CompactDockPref::ThemeDefault, false);
+        st.motionActive = true;
+
+        TrayIcon tray;
+        tray.configure_menu(TrayCallbacks{}, st);
+
+        auto check_motion_item = [&](LANGID lang, bool motionActive, const wchar_t* expectedText) {
+            SetThreadUILanguage(lang);
+            st.motionActive = motionActive;
+            tray.configure_menu(TrayCallbacks{}, st);
+            HMENU hMenu = tray.build_context_menu(hDaemonRes);
+            CHECK(hMenu != nullptr);
+            if (hMenu) {
+                const UINT state = GetMenuState(hMenu, TrayIcon::kCmdMotionIndicator, MF_BYCOMMAND);
+                CHECK((state & MF_DISABLED) != 0u);
+                CHECK((state & MF_GRAYED) != 0u);
+                wchar_t buf[128]{};
+                const int len = GetMenuStringW(
+                    hMenu, TrayIcon::kCmdMotionIndicator, buf, static_cast<int>(std::size(buf)), MF_BYCOMMAND);
+                CHECK(len > 0);
+                CHECK(std::wstring(buf) == expectedText);
+                DestroyMenu(hMenu);
+            }
+        };
+
+        check_motion_item(enUs, true, L"Motion: Active");
+        check_motion_item(enUs, false, L"Motion: Static");
+        check_motion_item(ruRu, true, L"\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435: \u0430\u043A\u0442\u0438\u0432\u043D\u043E");
+        check_motion_item(ruRu, false, L"\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435: \u0441\u0442\u0430\u0442\u0438\u0447\u043D\u043E");
+        SetThreadUILanguage(prevLang);
+
+        if (hDaemonRes) {
+            FreeLibrary(hDaemonRes);
+        }
+    }
+}
+
 } // namespace
 
 void test_ipc_peer_role_offline() {
@@ -5760,6 +6843,10 @@ int main() {
     test_v13_d2_review_counterexample();
     test_v13_r13_04_surface_release_isolation();
     test_ipc_peer_role_offline();
+    test_r13_popup_anchor();
+    test_r13_persistent_ipc_pool();
+    test_r13_lazy_render_and_try_mode();
+    test_r13_modern_tray_menu();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
