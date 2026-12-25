@@ -41,8 +41,12 @@
   `cornerZone = smoothstep(0, r, min(|x|-max(a-r,0)))`,
   `smallRadius = 1 - smoothstep(0, w, r)`; на ровных сторонах `cornerZone = 0`,
   поэтому множитель равен 1.
-- `body = 0.78 v (1 - 0.28 |v|^2)`, `bevel = 1.20 u^2 / max(0.45, 1 - 0.55 u^2)`.
-- `slope = body (1 + 0.05H - 0.38P) + grad * bevel (1 - 0.16P) * gradWeight * cornerGuard`, `N = normalize(slope, 1)`.
+- `body = 0.78 v (1 - 0.28 |v|^2)`, `wDeep = min(24, 0.92 R)`, `uDeep = saturate(1 - z / max(wDeep, 0.001))`,
+  `meniscus = uDeep^3 (3 - 2 uDeep)` (C2: value, first and second derivatives vanish at `uDeep = 0`),
+  `bevel = 1.20 meniscus / max(0.45, 1 - 0.55 meniscus)`.
+- `slope = body (1 + 0.05H - 0.38P) + grad * bevel * blendDamp * (1 - 0.16P) * gradWeight * cornerGuard`,
+  `N = normalize(slope, 1)`. `u = saturate(1 - z / max(w, 0.001))` и `w` по-прежнему задают
+  полосы освещения, дисперсии и размытия.
 - `ray = refract((0,0,-1), N, 1/1.48)`, `g = saturate(refraction)`,
   `delta = capLength(p g (1 - 0.48 ice)(1 - 0.24P) T * cornerGuard * ray.xy / max(-ray.z, 0.15), 0.42R)`.
 - `fog = smoothstep(0.25, 1, f)`, `ring = smoothstep(0.20, 0.78, u)`,
@@ -87,8 +91,11 @@
   `lumaVectors`, `resolverVectors`, `normalizationVectors` изолированным harness D1
   (1434 проверки, 0 ошибок). Постоянный C#-тест в `tests/settings_tests/SettingsProductTests.cs`
   добавляет владелец S4.
-- Ожидаемые максимумы 480 сечений: `0.88955` при `T=0.82w` (R=22, e=1, dpi=1, H=P=0, q=1.0)
-  и `0.97571` при `T=0.90w` (R=19, e=0, dpi=1, H=P=0, q=1.0).
+- Ожидаемые максимумы 480 сечений: `0.659239` при `T=0.82w` (R=8, e=1, dpi=1.25, H=P=0, q=0.597, канал B)
+  и `0.687455` при `T=0.90w` (R=8, e=0, dpi=1.5, H=P=0, q=0.632, канал B).
+- Light `minBackgroundY = 0.238` (поднят с 0.195): контраст к тёмным чернилам `#1A1A1A` >= 4.5:1, к `#000000` = 5.76:1.
+- Флаг формы `kShapeFlagTextCorridor = 1 << 6` включает минимальный внутренний blur `4.5 * dpi` позади
+  Clock/InputIndicator только при активном blur-пути (`hasBlur` и `blurPx > 0`).
 
 ## Границы
 

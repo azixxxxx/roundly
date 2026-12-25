@@ -996,6 +996,10 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     const bool savedHasDaemonAppearance = m_hasDaemonAppearance;
     const auto savedDaemonAppearance = m_daemonAppearance;
     const bool savedCustomOverride = m_customOverride;
+    const auto savedResolvedAppearance = m_resolvedAppearance;
+    const auto savedDisplayAppearance = m_displayAppearance;
+    const bool savedHasDisplayAppearance = m_hasDisplayAppearance;
+    const auto savedAppearanceTransition = m_appearanceTransition;
     const float w = static_cast<float>(std::max(64u, m_width));
     const float h = static_cast<float>(std::max(16u, m_height));
 
@@ -1065,6 +1069,10 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     m_daemonAppearance = savedDaemonAppearance;
     m_customOverride = savedCustomOverride;
     RecomputeLocalAppearance();
+    m_resolvedAppearance = savedResolvedAppearance;
+    m_displayAppearance = savedDisplayAppearance;
+    m_hasDisplayAppearance = savedHasDisplayAppearance;
+    m_appearanceTransition = savedAppearanceTransition;
 
     if (FAILED(hr)) {
         RecordIfDeviceLost(hr);
@@ -1256,6 +1264,11 @@ void GlassRenderer::Shutdown() {
     m_hasDaemonAppearance = false;
     m_daemonAppearance = {};
     m_resolvedAppearance = {};
+    m_displayAppearance = {};
+    m_hasDisplayAppearance = false;
+    m_animateAppearance = false;
+    m_appearanceTransitionDurationMs = 180u;
+    m_appearanceTransition = {};
     m_sampler = nullptr;
     m_shapeSrv = nullptr;
     m_shapeBuffer = nullptr;
@@ -1401,18 +1414,58 @@ HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
     return S_OK;
 }
 
-void GlassRenderer::RecomputeLocalAppearance() noexcept {
-    if (m_hasDaemonAppearance) {
-        m_resolvedAppearance = roundly::appearance_from_payload(m_daemonAppearance);
+uint64_t GlassRenderer::NowQpc() noexcept {
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    return static_cast<uint64_t>(counter.QuadPart);
+}
+
+void GlassRenderer::CommitResolvedAppearance(const roundly::ResolvedMaterialAppearance& next, bool allowAnimate) noexcept {
+    const auto criticalBits = [](const roundly::ResolvedMaterialAppearance& a) noexcept {
+        return a.flags & (roundly::kAppearanceHighContrast | roundly::kAppearanceDisabled |
+                          roundly::kAppearanceTransparencyOff | roundly::kAppearanceLight);
+    };
+    const bool snap = !m_hasDisplayAppearance || !allowAnimate || !m_animateAppearance ||
+        m_appearanceTransitionDurationMs == 0u ||
+        criticalBits(m_displayAppearance) != criticalBits(next) ||
+        criticalBits(m_resolvedAppearance) != criticalBits(next);
+    const bool targetUnchanged = m_hasDisplayAppearance && roundly::same_resolved_appearance(m_resolvedAppearance, next);
+    m_resolvedAppearance = next;
+    if (snap) {
+        m_displayAppearance = next;
+        m_hasDisplayAppearance = true;
+        m_appearanceTransition = {};
         return;
     }
-    roundly::AppearanceContext ctx{};
-    ctx.systemLight = m_systemLight;
-    ctx.adaptiveWallpaperColor = m_adaptiveColor;
-    ctx.customOverride = m_customOverride;
-    ctx.transparencyEnabled = true;
-    ctx.surfaceReady = (m_activeBackdropSrv != nullptr);
-    m_resolvedAppearance = roundly::resolve_material_appearance(m_material, m_wallpaper.analysis, ctx);
+    if (m_appearanceTransition.active) {
+        if (roundly::same_resolved_appearance(m_appearanceTransition.target, next)) {
+            return;
+        }
+        // Continue from the currently visible blend instead of jumping back to the old start.
+    } else if (targetUnchanged) {
+        return;
+    }
+    m_appearanceTransition.from = m_displayAppearance;
+    m_appearanceTransition.target = next;
+    m_appearanceTransition.startQpc = NowQpc();
+    m_appearanceTransition.durationMs = m_appearanceTransitionDurationMs;
+    m_appearanceTransition.active = true;
+}
+
+void GlassRenderer::RecomputeLocalAppearance() noexcept {
+    roundly::ResolvedMaterialAppearance next{};
+    if (m_hasDaemonAppearance) {
+        next = roundly::appearance_from_payload(m_daemonAppearance);
+    } else {
+        roundly::AppearanceContext ctx{};
+        ctx.systemLight = m_systemLight;
+        ctx.adaptiveWallpaperColor = m_adaptiveColor;
+        ctx.customOverride = m_customOverride;
+        ctx.transparencyEnabled = true;
+        ctx.surfaceReady = (m_activeBackdropSrv != nullptr);
+        next = roundly::resolve_material_appearance(m_material, m_wallpaper.analysis, ctx);
+    }
+    CommitResolvedAppearance(next, true);
 }
 
 void GlassRenderer::SetMaterial(const GlassMaterialParams& material) {
@@ -1663,13 +1716,78 @@ void GlassRenderer::SetAppearance(const RoundlyMonitorAppearancePayload& appeara
     m_systemLight = ((appearance.flags & roundly::kAppearanceLight) != 0u);
     m_adaptiveColor = ((appearance.flags & roundly::kAppearanceAdaptive) != 0u);
     m_customOverride = ((appearance.flags & roundly::kAppearanceCustom) != 0u);
-    m_resolvedAppearance = roundly::appearance_from_payload(appearance);
+    CommitResolvedAppearance(roundly::appearance_from_payload(appearance), true);
 }
 
 void GlassRenderer::ClearAppearance() noexcept {
     m_hasDaemonAppearance = false;
     m_daemonAppearance = {};
     RecomputeLocalAppearance();
+}
+
+void GlassRenderer::SetAppearanceAnimationEnabled(bool enabled) noexcept {
+    m_animateAppearance = enabled;
+    if (!enabled && m_appearanceTransition.active) {
+        m_displayAppearance = m_resolvedAppearance;
+        m_hasDisplayAppearance = true;
+        m_appearanceTransition = {};
+    }
+}
+
+void GlassRenderer::SetAppearanceTransitionDurationMs(uint32_t durationMs) noexcept {
+    m_appearanceTransitionDurationMs = durationMs;
+}
+
+void GlassRenderer::BeginAppearanceTransition(const roundly::ResolvedMaterialAppearance& target, uint64_t nowQpc) noexcept {
+    if (!m_hasDisplayAppearance || m_appearanceTransitionDurationMs == 0u) {
+        m_resolvedAppearance = target;
+        m_displayAppearance = target;
+        m_hasDisplayAppearance = true;
+        m_appearanceTransition = {};
+        return;
+    }
+    m_resolvedAppearance = target;
+    m_appearanceTransition.from = m_displayAppearance;
+    m_appearanceTransition.target = target;
+    m_appearanceTransition.startQpc = nowQpc;
+    m_appearanceTransition.durationMs = m_appearanceTransitionDurationMs;
+    m_appearanceTransition.active = true;
+}
+
+bool GlassRenderer::TickAppearanceTransition(uint64_t nowQpc) noexcept {
+    if (!m_appearanceTransition.active) {
+        return false;
+    }
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const double freqD = (freq.QuadPart > 0) ? static_cast<double>(freq.QuadPart) : 1.0;
+    const double elapsedMs = (nowQpc > m_appearanceTransition.startQpc)
+        ? (static_cast<double>(nowQpc - m_appearanceTransition.startQpc) * 1000.0 / freqD)
+        : 0.0;
+    const double durationMs = static_cast<double>(m_appearanceTransition.durationMs);
+    if (durationMs <= 0.0 || elapsedMs >= durationMs) {
+        m_displayAppearance = m_appearanceTransition.target;
+        m_appearanceTransition = {};
+        return false;
+    }
+    const float t = static_cast<float>(elapsedMs / durationMs);
+    const float eased = t * t * (3.0f - 2.0f * t);
+    m_displayAppearance = roundly::lerp_resolved_appearance_linear(
+        m_appearanceTransition.from, m_appearanceTransition.target, eased);
+    return true;
+}
+
+void GlassRenderer::AdvanceAppearanceTransitionForTests(float t) noexcept {
+    if (!m_appearanceTransition.active) {
+        return;
+    }
+    const float k = std::isfinite(t) ? std::clamp(t, 0.0f, 1.0f) : 1.0f;
+    m_displayAppearance = roundly::lerp_resolved_appearance_linear(
+        m_appearanceTransition.from, m_appearanceTransition.target, k);
+    if (k >= 1.0f) {
+        m_displayAppearance = m_appearanceTransition.target;
+        m_appearanceTransition = {};
+    }
 }
 
 void GlassRenderer::SetMotionOptics(float hover, float press, float parallaxDip, bool shaderGlintEnabled) noexcept {
@@ -2401,6 +2519,9 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     if (!m_device || !m_context || !m_rtv) {
         return E_UNEXPECTED;
     }
+    if (m_appearanceTransition.active) {
+        TickAppearanceTransition(NowQpc());
+    }
 
     const uint32_t slotIdx = static_cast<uint32_t>(m_frameCounter % kQuerySlots);
     QuerySlot& slot = m_queries[slotIdx];
@@ -2485,25 +2606,27 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->shadowParams[2] = m_hasPreviewConfig ? 0.34f : 0.28f;
         p->shadowParams[3] = m_activeBlurredSrv ? 1.0f : 0.0f;
 
-        p->resolvedTint[0] = m_resolvedAppearance.tint.r;
-        p->resolvedTint[1] = m_resolvedAppearance.tint.g;
-        p->resolvedTint[2] = m_resolvedAppearance.tint.b;
-        p->resolvedTint[3] = m_resolvedAppearance.tintOpacity;
+        const roundly::ResolvedMaterialAppearance& shownAppearance =
+            m_hasDisplayAppearance ? m_displayAppearance : m_resolvedAppearance;
+        p->resolvedTint[0] = shownAppearance.tint.r;
+        p->resolvedTint[1] = shownAppearance.tint.g;
+        p->resolvedTint[2] = shownAppearance.tint.b;
+        p->resolvedTint[3] = shownAppearance.tintOpacity;
 
-        p->resolvedStroke[0] = m_resolvedAppearance.stroke.r;
-        p->resolvedStroke[1] = m_resolvedAppearance.stroke.g;
-        p->resolvedStroke[2] = m_resolvedAppearance.stroke.b;
-        p->resolvedStroke[3] = m_resolvedAppearance.strokeOpacity;
+        p->resolvedStroke[0] = shownAppearance.stroke.r;
+        p->resolvedStroke[1] = shownAppearance.stroke.g;
+        p->resolvedStroke[2] = shownAppearance.stroke.b;
+        p->resolvedStroke[3] = shownAppearance.strokeOpacity;
 
-        p->materialOptics[0] = m_resolvedAppearance.luminosityOpacity;
-        p->materialOptics[1] = m_resolvedAppearance.noiseOpacity;
-        p->materialOptics[2] = m_resolvedAppearance.minBackgroundY;
-        p->materialOptics[3] = m_resolvedAppearance.maxBackgroundY;
+        p->materialOptics[0] = shownAppearance.luminosityOpacity;
+        p->materialOptics[1] = shownAppearance.noiseOpacity;
+        p->materialOptics[2] = shownAppearance.minBackgroundY;
+        p->materialOptics[3] = shownAppearance.maxBackgroundY;
 
         const uint32_t prevFlagBits =
             (m_prevMicaSrv ? 1u : 0u) |
             (m_prevBlurredSrv ? 2u : 0u);
-        p->appearanceFlags[0] = static_cast<float>(m_resolvedAppearance.flags);
+        p->appearanceFlags[0] = static_cast<float>(shownAppearance.flags);
         p->appearanceFlags[1] = m_systemLight ? 1.0f : 0.0f;
         p->appearanceFlags[2] = m_activeMicaSrv ? 1.0f : 0.0f;
         p->appearanceFlags[3] = static_cast<float>(prevFlagBits);
@@ -2658,6 +2781,9 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     winrt::com_ptr<ID3D11RenderTargetView> savedRtv = m_rtv;
     const GlassMaterialParams savedMaterial = m_material;
     const roundly::ResolvedMaterialAppearance savedAppearance = m_resolvedAppearance;
+    const roundly::ResolvedMaterialAppearance savedDisplayAppearance = m_displayAppearance;
+    const bool savedHasDisplayAppearance = m_hasDisplayAppearance;
+    const AppearanceTransition savedAppearanceTransition = m_appearanceTransition;
     const bool savedPreviewConfig = m_hasPreviewConfig;
     const bool savedSuppressGpuTiming = m_suppressGpuTiming;
     const uint64_t savedFrameCounter = m_frameCounter;
@@ -2668,6 +2794,9 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     m_resolvedAppearance.tintOpacity = 0.0f;
     m_resolvedAppearance.flags &= ~(roundly::kAppearanceDisabled | roundly::kAppearanceHighContrast |
         roundly::kAppearanceTransparencyOff);
+    m_displayAppearance = m_resolvedAppearance;
+    m_hasDisplayAppearance = true;
+    m_appearanceTransition = {};
     m_hasPreviewConfig = true;
     m_suppressGpuTiming = true;
     m_context->Flush();
@@ -2676,6 +2805,9 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     m_rtv = savedRtv;
     m_material = savedMaterial;
     m_resolvedAppearance = savedAppearance;
+    m_displayAppearance = savedDisplayAppearance;
+    m_hasDisplayAppearance = savedHasDisplayAppearance;
+    m_appearanceTransition = savedAppearanceTransition;
     m_hasPreviewConfig = savedPreviewConfig;
     m_suppressGpuTiming = savedSuppressGpuTiming;
     m_frameCounter = savedFrameCounter;

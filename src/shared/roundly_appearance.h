@@ -676,6 +676,53 @@ inline ResolvedMaterialAppearance appearance_from_payload(const RoundlyMonitorAp
     return r;
 }
 
+// Smooth appearance transition helper: sRGB tint/stroke interpolate in linear RGB, scalar optics
+// interpolate linearly. Flags switch to the target only at t >= 1 so shader paths never flip mid-blend.
+inline SrgbColor lerp_srgb_linear(SrgbColor from, SrgbColor to, float t) noexcept {
+    const float k = std::isfinite(t) ? std::clamp(t, 0.0f, 1.0f) : 1.0f;
+    if (k <= 0.0f) return from;
+    if (k >= 1.0f) return to;
+    return {
+        linear_to_srgb(srgb_to_linear(from.r) + (srgb_to_linear(to.r) - srgb_to_linear(from.r)) * k),
+        linear_to_srgb(srgb_to_linear(from.g) + (srgb_to_linear(to.g) - srgb_to_linear(from.g)) * k),
+        linear_to_srgb(srgb_to_linear(from.b) + (srgb_to_linear(to.b) - srgb_to_linear(from.b)) * k)
+    };
+}
+
+inline bool same_resolved_appearance(
+    const ResolvedMaterialAppearance& a,
+    const ResolvedMaterialAppearance& b) noexcept {
+    return a.tint.r == b.tint.r && a.tint.g == b.tint.g && a.tint.b == b.tint.b &&
+           a.tintOpacity == b.tintOpacity &&
+           a.luminosityOpacity == b.luminosityOpacity &&
+           a.noiseOpacity == b.noiseOpacity &&
+           a.stroke.r == b.stroke.r && a.stroke.g == b.stroke.g && a.stroke.b == b.stroke.b &&
+           a.strokeOpacity == b.strokeOpacity &&
+           a.minBackgroundY == b.minBackgroundY &&
+           a.maxBackgroundY == b.maxBackgroundY &&
+           a.flags == b.flags;
+}
+
+inline ResolvedMaterialAppearance lerp_resolved_appearance_linear(
+    const ResolvedMaterialAppearance& from,
+    const ResolvedMaterialAppearance& to,
+    float t) noexcept {
+    const float k = std::isfinite(t) ? std::clamp(t, 0.0f, 1.0f) : 1.0f;
+    if (k <= 0.0f) return from;
+    if (k >= 1.0f) return to;
+    ResolvedMaterialAppearance out{};
+    out.tint = lerp_srgb_linear(from.tint, to.tint, k);
+    out.stroke = lerp_srgb_linear(from.stroke, to.stroke, k);
+    out.tintOpacity = from.tintOpacity + (to.tintOpacity - from.tintOpacity) * k;
+    out.luminosityOpacity = from.luminosityOpacity + (to.luminosityOpacity - from.luminosityOpacity) * k;
+    out.noiseOpacity = from.noiseOpacity + (to.noiseOpacity - from.noiseOpacity) * k;
+    out.strokeOpacity = from.strokeOpacity + (to.strokeOpacity - from.strokeOpacity) * k;
+    out.minBackgroundY = from.minBackgroundY + (to.minBackgroundY - from.minBackgroundY) * k;
+    out.maxBackgroundY = from.maxBackgroundY + (to.maxBackgroundY - from.maxBackgroundY) * k;
+    out.flags = (k >= 1.0f) ? to.flags : from.flags;
+    return out;
+}
+
 inline LiquidLumaAdaptation compute_liquid_luma_adaptation(const WallpaperAnalysis& analysis) noexcept {
     LiquidLumaAdaptation out{};
     if ((analysis.flags & kAnalysisHasLuma) == 0u) {
@@ -707,7 +754,8 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
     const WallpaperAnalysis& analysis,
     const AppearanceContext& context) noexcept {
     ResolvedMaterialAppearance res{};
-    res.minBackgroundY = context.systemLight ? 0.195f : 0.0f;
+    // Light floor 0.238 guarantees >= 4.5:1 against dark ink (#1A1A1A) and 5.76:1 against #000000.
+    res.minBackgroundY = context.systemLight ? 0.238f : 0.0f;
     res.maxBackgroundY = !context.systemLight ? 0.165f : 1.0f;
 
     uint32_t flags = 0u;
@@ -1101,6 +1149,7 @@ enum class ShapeKind : uint32_t {
 inline constexpr uint32_t kShapeFlagIsland = 1u << 0;
 inline constexpr uint32_t kShapeFlagElement = 1u << 1; // no smooth-min
 inline constexpr uint32_t kShapeFlagNoBleed = 1u << 5;
+inline constexpr uint32_t kShapeFlagTextCorridor = 1u << 6; // Clock/InputIndicator: >= 4.5 DIP blur
 
 struct LensInput {
     float dPx = 0.0f;              // signed SDF distance, physical px, negative inside
@@ -1358,7 +1407,12 @@ inline LensSample evaluate_lens_with_path_factor(const LensInput& in, float path
 
     const float vv = v.x * v.x + v.y * v.y;
     const float bodyScale = 1.0f + kHoverSlopeGain * hover - kPressSlopeGain * press;
-    const float bevel = kBevelGain * u * u / std::max(kBevelDenomMin, 1.0f - kBevelDenomSlope * u * u);
+    // Continuous C2 meniscus dome: s(u) = u^3 * (3 - 2u) vanishes with zero first and second
+    // derivatives at uDeep = 0 (z = wDeep), eliminating the flat interior shelf and z == w seam.
+    const float wDeep = std::min(24.0f, 0.92f * R);
+    const float uDeep = std::clamp(1.0f - z / std::max(wDeep, 0.001f), 0.0f, 1.0f);
+    const float meniscus = uDeep * uDeep * uDeep * (3.0f - 2.0f * uDeep);
+    const float bevel = kBevelGain * meniscus / std::max(kBevelDenomMin, 1.0f - kBevelDenomSlope * meniscus);
     const float bevelScale = (1.0f - kPressBevelGain * press) * gradWeight * cornerGuard;
     const Vec2 slope{
         kBodyGain * v.x * (1.0f - kBodyCubic * vv) * bodyScale + grad.x * bevel * bevelScale,

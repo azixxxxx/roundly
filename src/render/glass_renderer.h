@@ -188,6 +188,15 @@ public:
     void SetPreviewSystemLight(bool light) noexcept;
     void SetAppearance(const RoundlyMonitorAppearancePayload& appearance) noexcept;
     void ClearAppearance() noexcept;
+    // Smooth appearance transitions: linear-RGB tint/stroke interpolation over durationMs.
+    // Disabled by default so synchronous single-frame callers keep deterministic snapping.
+    void SetAppearanceAnimationEnabled(bool enabled) noexcept;
+    void SetAppearanceTransitionDurationMs(uint32_t durationMs) noexcept;
+    void BeginAppearanceTransition(const roundly::ResolvedMaterialAppearance& target, uint64_t nowQpc) noexcept;
+    bool TickAppearanceTransition(uint64_t nowQpc) noexcept;
+    void AdvanceAppearanceTransitionForTests(float t) noexcept;
+    bool HasActiveAppearanceTransition() const noexcept { return m_appearanceTransition.active; }
+    const roundly::ResolvedMaterialAppearance& DisplayAppearance() const noexcept { return m_displayAppearance; }
     // v1.2 C4 motion optics (288 B cbuffer): hover/press/parallax/shader glint source.
     void SetMotionOptics(float hover, float press, float parallaxDip, bool shaderGlintEnabled) noexcept;
     void SetMotionPointer(bool hovered, bool pressed) noexcept;
@@ -332,6 +341,8 @@ private:
         bool& outTimedOut);
     void RecordIfDeviceLost(HRESULT hr) noexcept;
     void RecomputeLocalAppearance() noexcept;
+    void CommitResolvedAppearance(const roundly::ResolvedMaterialAppearance& next, bool allowAnimate) noexcept;
+    static uint64_t NowQpc() noexcept;
     void RefreshPreviewUvRect() noexcept;
     static uint32_t PackShapeFlags(uint32_t wireFlags, const ShapeVisualState& state) noexcept;
     void ApplyShapeVisualStates() noexcept;
@@ -399,6 +410,18 @@ private:
     bool m_hasDaemonAppearance = false;
     RoundlyMonitorAppearancePayload m_daemonAppearance{};
     roundly::ResolvedMaterialAppearance m_resolvedAppearance{};
+    roundly::ResolvedMaterialAppearance m_displayAppearance{};
+    bool m_hasDisplayAppearance = false;
+    bool m_animateAppearance = false;
+    uint32_t m_appearanceTransitionDurationMs = 180u;
+    struct AppearanceTransition {
+        roundly::ResolvedMaterialAppearance from{};
+        roundly::ResolvedMaterialAppearance target{};
+        uint64_t startQpc = 0u;
+        uint32_t durationMs = 0u;
+        bool active = false;
+    };
+    AppearanceTransition m_appearanceTransition{};
 
     float m_cursorX = 0.0f;
     float m_cursorY = 0.0f;

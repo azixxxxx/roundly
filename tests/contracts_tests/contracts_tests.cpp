@@ -539,6 +539,65 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
         }
     }
 
+    // MotionProfile (Calm Mode) bits 19..20: all 3 valid values, reserved 3 -> Fluid,
+    // future schema preservation, and round-trip across every material/variant/compactPref/adaptive.
+    {
+        const std::array<MotionProfile, 3> motionProfiles = {
+            MotionProfile::Fluid, MotionProfile::Calm, MotionProfile::Instant
+        };
+        const uint32_t expectedBits[3] = { 0x00000000u, 0x00080000u, 0x00100000u };
+        for (size_t pi = 0; pi < motionProfiles.size(); ++pi) {
+            const MotionProfile prof = motionProfiles[pi];
+            CHECK((static_cast<uint32_t>(prof) << kPresetMotionProfileShift) == expectedBits[pi]);
+            for (MaterialId mat : mats) {
+                for (uint32_t var : variants) {
+                    for (CompactDockPref pref : prefs) {
+                        for (bool adapt : { false, true }) {
+                            const uint32_t code = encode_preset_schema4(mat, var, pref, adapt, prof);
+                            CHECK((code & kPresetReservedMask) == 0u);
+                            CHECK((code & kPresetMotionProfileMask) == expectedBits[pi]);
+                            CHECK(preset_schema(code) == kPresetSchemaV4);
+                            const DecodedMaterialCode d = decode_material_code(code);
+                            CHECK(d.valid && !d.isFutureSchema);
+                            CHECK(d.materialId == mat);
+                            CHECK(d.variant == var);
+                            CHECK(d.adaptiveWallpaperColor == adapt);
+                            const CompactDockPref expectedPref = (pref == CompactDockPref::Reserved)
+                                ? CompactDockPref::ThemeDefault
+                                : pref;
+                            CHECK(d.compactPref == expectedPref);
+                            CHECK(d.motionProfile == prof);
+                            CHECK(preset_motion_profile(code) == prof);
+                            CHECK(decode_material_code(with_adaptive_wallpaper_color(code, !adapt)).motionProfile == prof);
+                            CHECK(decode_material_code(with_compact_pref(code, CompactDockPref::ExplicitOff)).motionProfile == prof);
+                            CHECK(decode_material_code(with_material(code, MaterialId::Mica, 0u)).motionProfile == prof);
+                            const MotionProfile nextProf = motionProfiles[(pi + 1u) % motionProfiles.size()];
+                            CHECK(decode_material_code(with_motion_profile(code, nextProf)).motionProfile == nextProf);
+                        }
+                    }
+                }
+            }
+        }
+        // Reserved raw value 3 sanitizes to Fluid.
+        const uint32_t reservedMotion = 0x04000000u | (3u << kPresetMotionProfileShift);
+        CHECK(decode_material_code(reservedMotion).motionProfile == MotionProfile::Fluid);
+        CHECK(sanitize_motion_profile(3u) == MotionProfile::Fluid);
+        CHECK(with_motion_profile(0x04000000u, static_cast<MotionProfile>(3u)) == 0x04000000u);
+        // Legacy / v1..v3 always decode to Fluid even when bits 19..20 are set.
+        for (uint32_t schema : { kPresetSchemaV1, kPresetSchemaV2, kPresetSchemaV3 }) {
+            const uint32_t legacy = (schema << kPresetSchemaShift) | (1u << kPresetMotionProfileShift);
+            CHECK(decode_material_code(legacy).motionProfile == MotionProfile::Fluid);
+        }
+        // Future schema preserves bits and with_motion_profile is a no-op.
+        const uint32_t futureMotion = 0x05000000u | (2u << kPresetMotionProfileShift);
+        CHECK(decode_material_code(futureMotion).isFutureSchema);
+        CHECK(decode_material_code(futureMotion).motionProfile == MotionProfile::Instant);
+        CHECK(with_motion_profile(futureMotion, MotionProfile::Calm) == futureMotion);
+        CHECK(with_adaptive_wallpaper_color(futureMotion, true) == futureMotion);
+        CHECK(with_material(futureMotion, MaterialId::Mica, 0u) == futureMotion);
+        CHECK(with_compact_pref_v4(futureMotion, CompactDockPref::ExplicitOn) == futureMotion);
+    }
+
     // Clamp >100 (except 0xFF) for LiquidGlass
     CHECK(decode_material_code(encode_preset_schema4(MaterialId::LiquidGlass, 150u)).variant == 100u);
     // Future schema untouched
@@ -1154,7 +1213,7 @@ void test_appearance_contracts(const std::string& appearanceJson) {
         CHECK(near_eq(out.tintOpacity, static_cast<float>(op), 1e-3f));
         CHECK(near_eq(out.luminosityOpacity, static_cast<float>(lum), 1e-3f));
         CHECK(near_eq(out.noiseOpacity, static_cast<float>(noise), 1e-3f));
-        CHECK(near_eq(out.minBackgroundY, light ? 0.195f : 0.0f));
+        CHECK(near_eq(out.minBackgroundY, light ? 0.238f : 0.0f));
         CHECK(near_eq(out.maxBackgroundY, !light ? 0.165f : 1.0f));
 
         // Adaptive + neutral must keep chroma <= 0.008 OKLCH
@@ -1422,7 +1481,7 @@ void test_glass_optics_contracts() {
     CHECK((rLight.flags & kAppearanceLumaAdapted) != 0u && (rLight.flags & kAppearanceLumaLightBg) != 0u);
     CHECK((rDark.flags & kAppearanceLumaAdapted) != 0u && (rDark.flags & kAppearanceLumaDarkBg) != 0u);
     CHECK(rLight.strokeOpacity < rDark.strokeOpacity);
-    CHECK(near_eq(rNoLuma.minBackgroundY, 0.195f, 1e-5f));
+    CHECK(near_eq(rNoLuma.minBackgroundY, 0.238f, 1e-5f));
     CHECK(near_eq(rNoLuma.maxBackgroundY, 1.0f, 1e-5f));
     const ResolvedMaterialAppearance rGrad = resolve_material_appearance(f35, gradientLuma, ctxLight);
     CHECK(rGrad.noiseOpacity > 0.0f && rGrad.noiseOpacity <= (1.0f / 255.0f) + 1e-6f);
@@ -1571,12 +1630,12 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
     const double tableW[4] = { 11.49, 10.63, 10.26, 9.03 };
     const double tableT[4] = { 9.31, 8.72, 8.41, 7.40 };
     const double tableDelta[4][4] = {
-        { 0.58, 1.19, 2.76, 4.44 },
-        { 0.44, 0.86, 1.99, 3.32 },
-        { 0.37, 0.71, 1.64, 2.78 },
-        { 0.08, 0.14, 0.30, 0.54 }
+        { 0.636075, 1.827199, 3.883837, 5.244983 },
+        { 0.486283, 1.396904, 2.969215, 4.009818 },
+        { 0.413000, 1.186390, 2.521754, 3.405538 },
+        { 0.084170, 0.241787, 0.513935, 0.694051 }
     };
-    const double tableSplit[4] = { 0.85, 0.58, 0.46, 0.00 };
+    const double tableSplit[4] = { 0.85, 0.576084, 0.463010, 0.00 };
     const double tableBlurC[4] = { 0.74, 2.03, 2.92, 10.00 };
     const double tableBlurE[4] = { 0.25, 0.69, 1.12, 7.40 };
     for (size_t i = 0; i < frosts.size() && i < 4u; ++i) {
@@ -1651,11 +1710,12 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
     const StraightSideMonotonicityResult monoLegacy = evaluate_straight_side_monotonicity(kPathBevelFactorLegacy);
     CHECK(monoCurrent.sectionsEvaluated == 480u && monoCurrent.samplesPerSection == 1001u);
     CHECK(monoLegacy.sectionsEvaluated == 480u && monoLegacy.samplesPerSection == 1001u);
-    CHECK(near_eq(monoCurrent.maxDerivative, 0.88955f, 2e-4f));
-    CHECK(near_eq(monoLegacy.maxDerivative, 0.97571f, 2e-4f));
+    CHECK(near_eq(monoCurrent.maxDerivative, 0.659239f, 2e-4f));
+    CHECK(near_eq(monoLegacy.maxDerivative, 0.687455f, 2e-4f));
     CHECK(monoCurrent.maxDerivative < monoLegacy.maxDerivative);
-    CHECK(near_eq(monoCurrent.argRadiusDip, 22.0f) && near_eq(monoCurrent.argEdgeScale, 1.0f));
-    CHECK(near_eq(monoCurrent.argDpi, 1.0f) && near_eq(monoCurrent.argQ, 1.0f));
+    CHECK(near_eq(monoCurrent.argRadiusDip, 8.0f) && near_eq(monoCurrent.argEdgeScale, 1.0f));
+    CHECK(near_eq(monoCurrent.argDpi, 1.25f) && near_eq(monoCurrent.argQ, 0.597f));
+    CHECK(monoCurrent.argChannel == 2u);
     const size_t monoPos = profilesJson.find("\"monotonicity480\"");
     CHECK(monoPos != std::string::npos);
     double fixSections = 0.0, fixCurrent = 0.0, fixLegacy = 0.0;
@@ -2224,6 +2284,150 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
     }
 }
 
+void test_liquid_v2_contracts() {
+    using namespace liquid_optics;
+
+    // 1. Text corridor flag bit 6 is reserved and disjoint from existing bits 0..5.
+    CHECK(kShapeFlagTextCorridor == 64u);
+    CHECK((kShapeFlagTextCorridor & (kShapeFlagIsland | kShapeFlagElement | kShapeFlagNoBleed)) == 0u);
+
+    // 2. Linear-RGB appearance interpolation helper.
+    {
+        ResolvedMaterialAppearance from{};
+        from.tint = { 0.0f, 0.0f, 0.0f };
+        from.stroke = { 0.0f, 0.0f, 0.0f };
+        from.tintOpacity = 0.0f;
+        from.luminosityOpacity = 0.0f;
+        from.noiseOpacity = 0.0f;
+        from.strokeOpacity = 0.0f;
+        from.minBackgroundY = 0.0f;
+        from.maxBackgroundY = 0.0f;
+        from.flags = 0u;
+        ResolvedMaterialAppearance to{};
+        to.tint = { 1.0f, 1.0f, 1.0f };
+        to.stroke = { 1.0f, 0.0f, 0.5f };
+        to.tintOpacity = 0.8f;
+        to.luminosityOpacity = 0.4f;
+        to.noiseOpacity = 0.2f;
+        to.strokeOpacity = 0.6f;
+        to.minBackgroundY = 0.238f;
+        to.maxBackgroundY = 1.0f;
+        to.flags = kAppearanceLight;
+
+        const ResolvedMaterialAppearance start = lerp_resolved_appearance_linear(from, to, 0.0f);
+        const ResolvedMaterialAppearance end = lerp_resolved_appearance_linear(from, to, 1.0f);
+        CHECK(same_resolved_appearance(start, from));
+        CHECK(same_resolved_appearance(end, to));
+        CHECK(end.flags == to.flags);
+
+        const ResolvedMaterialAppearance mid = lerp_resolved_appearance_linear(from, to, 0.5f);
+        // Midpoint of black->white in linear RGB is 0.5 linear => sRGB ~0.735357, not 0.5 sRGB.
+        CHECK(near_eq(mid.tint.r, 0.735357f, 2e-4f));
+        CHECK(near_eq(mid.tint.g, 0.735357f, 2e-4f));
+        CHECK(near_eq(mid.tint.b, 0.735357f, 2e-4f));
+        CHECK(near_eq(mid.stroke.r, 0.735357f, 2e-4f));
+        CHECK(near_eq(mid.stroke.b, linear_to_srgb(0.5f * srgb_to_linear(0.5f)), 2e-4f));
+        CHECK(near_eq(mid.tintOpacity, 0.4f, 1e-5f));
+        CHECK(near_eq(mid.luminosityOpacity, 0.2f, 1e-5f));
+        CHECK(near_eq(mid.noiseOpacity, 0.1f, 1e-5f));
+        CHECK(near_eq(mid.strokeOpacity, 0.3f, 1e-5f));
+        CHECK(near_eq(mid.minBackgroundY, 0.119f, 1e-5f));
+        CHECK(near_eq(mid.maxBackgroundY, 0.5f, 1e-5f));
+        CHECK(mid.flags == from.flags); // flags switch only at t >= 1
+        CHECK(near_eq(mid.tint.r, linear_to_srgb(0.5f), 2e-4f));
+
+        const ResolvedMaterialAppearance q1 = lerp_resolved_appearance_linear(from, to, 0.25f);
+        CHECK(near_eq(q1.tintOpacity, 0.2f, 1e-5f));
+        CHECK(q1.flags == from.flags);
+        const ResolvedMaterialAppearance clamped = lerp_resolved_appearance_linear(from, to, 2.0f);
+        CHECK(same_resolved_appearance(clamped, to));
+        const ResolvedMaterialAppearance nanT = lerp_resolved_appearance_linear(
+            from, to, std::numeric_limits<float>::quiet_NaN());
+        CHECK(same_resolved_appearance(nanT, to));
+        // Verify channelwise linear interpolation (no gamma-space mixing) for mid-gray.
+        const float srgbMid = linear_to_srgb(0.5f * (srgb_to_linear(0.2f) + srgb_to_linear(0.8f)));
+        SrgbColor cFrom{ 0.2f, 0.2f, 0.2f };
+        SrgbColor cTo{ 0.8f, 0.8f, 0.8f };
+        const SrgbColor cMid = lerp_srgb_linear(cFrom, cTo, 0.5f);
+        CHECK(near_eq(cMid.r, srgbMid, 1e-4f));
+    }
+
+    // 3. C2 meniscus-dome continuity across z = w and z = wDeep, center at rest, monotonicity.
+    {
+        const float R = 19.0f;
+        StraightSideInput base{};
+        base.radiusDip = R;
+        base.dpi = 1.0f;
+        base.edgeWidth = 12.0f;
+        base.refraction = 1.0f;
+        base.dispersion = 0.55f;
+        base.blur = 1.2f;
+        auto deltaAtZ = [&](float z) {
+            StraightSideInput s = base;
+            s.q = 1.0f - z / R;
+            return evaluate_straight_side(s).deltaLengthDip;
+        };
+        const float w = kBevelWidthFactor * R * (1.0f + kBevelWidthEdgeGain); // old z == w seam
+        const float wDeep = std::min(24.0f, 0.92f * R);
+        const float eps = 0.002f;
+        for (float seam : { w, wDeep }) {
+            const float d0 = deltaAtZ(seam - eps);
+            const float d1 = deltaAtZ(seam);
+            const float d2 = deltaAtZ(seam + eps);
+            const float slopeL = (d1 - d0) / eps;
+            const float slopeR = (d2 - d1) / eps;
+            CHECK(std::fabs(d2 - d0) < 0.01f);          // no displacement jump
+            CHECK(std::fabs(slopeR - slopeL) < 1e-3f);  // no derivative jump
+            CHECK(std::isfinite(d1) && d1 >= 0.0f);
+        }
+        // Flat-free interior: displacement strictly positive between center and rim for a large side.
+        const float dMid = deltaAtZ(0.5f * R);
+        CHECK(dMid > 0.2f);
+        // Center at rest: straight-side center and circle center have <= 0.05 DIP displacement.
+        StraightSideInput centerSide = base;
+        centerSide.q = 0.0f;
+        CHECK(evaluate_straight_side(centerSide).deltaLengthDip <= 0.05f);
+        Shape circle{};
+        circle.kind = ShapeKind::Circle;
+        circle.centerX = 48.0f; circle.centerY = 48.0f;
+        circle.widthPx = 38.0f; circle.heightPx = 38.0f;
+        circle.cornerRadiusPx = 19.0f; circle.squircleExp = 2.0f;
+        circle.presence = 1.0f;
+        const SceneHit ch = evaluate_scene(&circle, 1u, 48.0f, 48.0f, 0.0f);
+        CHECK(ch.valid);
+        const LensSample cs = evaluate_lens(lens_input_from_scene(ch, 12.0f, 1.0f, 0.55f, 1.2f, 1.0f));
+        CHECK(cs.deltaLengthDip <= 0.05f);
+        // Straight-side delta is non-decreasing from center to edge.
+        float prev = -1.0f;
+        for (int i = 0; i <= 200; ++i) {
+            StraightSideInput s = base;
+            s.q = static_cast<float>(i) * 0.005f;
+            const float cur = evaluate_straight_side(s).deltaLengthDip;
+            CHECK(cur >= prev - 1e-5f);
+            prev = cur;
+        }
+    }
+
+    // 4. Contrast floor/ceiling sanity for the raised Light minBackgroundY.
+    {
+        auto contrast = [](float y1, float y2) noexcept {
+            const float hi = (std::max)(y1, y2);
+            const float lo = (std::min)(y1, y2);
+            return (hi + 0.05f) / (lo + 0.05f);
+        };
+        const float inkDark = relative_luminance({ 0x1A / 255.0f, 0x1A / 255.0f, 0x1A / 255.0f });
+        const float inkBlack = 0.0f;
+        const float inkWhite = 1.0f;
+        const float lightFloor = 0.238f;
+        const float darkCeiling = 0.165f;
+        CHECK(contrast(lightFloor, inkDark) >= 4.5f);
+        CHECK(contrast(lightFloor, inkBlack) >= 5.7f);
+        CHECK(contrast(darkCeiling, inkWhite) >= 4.5f);
+        std::printf("[INFO] LiquidV2 contrast: lightFloor/darkInk=%.3f lightFloor/black=%.3f darkCeiling/white=%.3f\n",
+            contrast(lightFloor, inkDark), contrast(lightFloor, inkBlack), contrast(darkCeiling, inkWhite));
+    }
+}
+
 void test_render_api_types() {
     // Compile-time check that all 4 preview C-API extensions match exact pointer types without linking RoundlyRender.dll.
     using SetMonitorFn = HRESULT(__stdcall*)(RoundlyPreviewHandle, uint32_t);
@@ -2260,6 +2464,7 @@ int main() {
     test_appearance_contracts(appearanceJson);
     test_glass_optics_contracts();
     test_liquid_optics_and_parity(liquidProfilesJson);
+    test_liquid_v2_contracts();
     test_render_api_types();
 
     std::printf("roundly_contracts_tests: checks=%d failures=%d\n", g_checks, g_failures);
