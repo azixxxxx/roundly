@@ -5515,7 +5515,8 @@ bool test_v13_wallpaper_strip_budget_and_uv() {
     using namespace roundly::render;
     const char* kName = "V13WallpaperStripBudgetAndUV";
     constexpr uint64_t kBudget = 4ull * 1024ull * 1024ull;
-    CHECK(kName, WallpaperBaker::kStripBudgetBytes == kBudget, "Strip budget constant must be 4,194,304 B");
+    uint64_t budgetValue = kBudget;
+    CHECK(kName, WallpaperBaker::kStripBudgetBytes == budgetValue, "Strip budget constant must be 4,194,304 B");
     CHECK(kName, SUCCEEDED(WallpaperBaker::ValidateStripBudget(kBudget)), "Strip budget equal limit must pass");
     CHECK(kName, WallpaperBaker::ValidateStripBudget(kBudget + 1ull) == E_OUTOFMEMORY,
         "Strip budget above limit must fail with E_OUTOFMEMORY");
@@ -5938,6 +5939,325 @@ bool test_v13_optics_scenes() {
     return true;
 }
 
+// ============================================================================
+// v1.3 Deliverable B: waitable swapchain pacing, stable shape sort, bench cache
+// ============================================================================
+bool test_waitable_swapchain_pacing() {
+    using namespace roundly::render;
+    const char* kName = "WaitableSwapChainPacing";
+
+    // Offscreen target must never expose a waitable handle or flags.
+    {
+        GlassRenderer offscreen;
+        CHECK(kName, SUCCEEDED(offscreen.InitializeOffscreen(640, 48, false)), "offscreen init failed");
+        CHECK(kName, offscreen.SwapChain() == nullptr, "offscreen must not create swapchain");
+        CHECK(kName, offscreen.FrameLatencyWaitableObject() == nullptr, "offscreen waitable handle must be null");
+        CHECK(kName, offscreen.SwapChainFlags() == 0u, "offscreen flags must be 0");
+        CHECK(kName, !offscreen.UsesWaitableSwapChain(), "offscreen must not report waitable swapchain");
+        offscreen.Shutdown();
+        CHECK(kName, offscreen.FrameLatencyWaitableObject() == nullptr && offscreen.SwapChainFlags() == 0u,
+            "offscreen Shutdown must clear pacing state");
+    }
+
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeComposition(640, 48, false)), "InitializeComposition failed");
+    bool waitableActive = false;
+    if (r.SwapChain() != nullptr) {
+        const UINT flags = r.SwapChainFlags();
+        if (flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+            waitableActive = true;
+            CHECK(kName, r.UsesWaitableSwapChain(), "waitable flag set without handle");
+            CHECK(kName, r.FrameLatencyWaitableObject() != nullptr, "FrameLatencyWaitableObject must be non-null");
+            CHECK(kName, r.FrameLatencyWaitableObject() != INVALID_HANDLE_VALUE, "FrameLatencyWaitableObject invalid");
+            const DWORD waitState = WaitForSingleObject(r.FrameLatencyWaitableObject(), 0u);
+            CHECK(kName, waitState == WAIT_OBJECT_0 || waitState == WAIT_TIMEOUT, "waitable object query failed");
+        } else {
+            CHECK(kName, flags == 0u, "unexpected swapchain flags");
+            CHECK(kName, !r.UsesWaitableSwapChain(), "fallback must not report waitable swapchain");
+            CHECK(kName, r.FrameLatencyWaitableObject() == nullptr, "fallback waitable handle must be null");
+        }
+
+        // Resize must preserve m_swapChainFlags (waitable flag) or DXGI rejects with DXGI_ERROR_INVALID_CALL.
+        const UINT flagsBeforeResize = r.SwapChainFlags();
+        CHECK(kName, SUCCEEDED(r.Resize(800, 64)), "Resize with active swapchain flags failed");
+        CHECK(kName, r.Width() == 800 && r.Height() == 64, "Resize dimensions mismatch");
+        CHECK(kName, r.SwapChainFlags() == flagsBeforeResize, "Resize must preserve swapchain flags");
+        CHECK(kName, r.UsesWaitableSwapChain() == waitableActive, "Resize must preserve waitable state");
+
+        // Synchronous frames must stay fast and never deadlock on the waitable handle.
+        const ULONGLONG t0 = GetTickCount64();
+        for (int i = 0; i < 6; ++i) {
+            CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, true)), "RenderFrame on waitable swapchain failed");
+        }
+        CHECK(kName, GetTickCount64() - t0 < 3000, "RenderFrame stalled on waitable swapchain");
+
+        r.Shutdown();
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr, "Shutdown must close waitable handle");
+        CHECK(kName, r.SwapChainFlags() == 0u, "Shutdown must clear swapchain flags");
+        CHECK(kName, !r.UsesWaitableSwapChain(), "Shutdown must clear waitable state");
+        CHECK(kName, SUCCEEDED(r.InitializeComposition(640, 48, false)), "re-init composition failed");
+        CHECK(kName, (r.SwapChainFlags() == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == waitableActive,
+            "re-init waitable state changed");
+        r.Shutdown();
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr && r.SwapChainFlags() == 0u,
+            "final Shutdown must clear pacing state");
+    } else {
+        // Headless fallback (no composition swapchain in this session): offscreen target has no waitable state.
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr && r.SwapChainFlags() == 0u,
+            "headless fallback must not expose waitable state");
+        CHECK(kName, SUCCEEDED(r.Resize(800, 64)), "headless Resize failed");
+        r.Shutdown();
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr && r.SwapChainFlags() == 0u,
+            "headless Shutdown must clear pacing state");
+    }
+    std::printf("[PASS] %s (waitable=%s, Resize preserves flags, RenderFrame non-blocking, Shutdown clean)\n",
+        kName, waitableActive ? "active" : "fallback");
+    return true;
+}
+
+bool test_set_shapes_stable_group_sort() {
+    using namespace roundly::render;
+    const char* kName = "SetShapesStableGroupSort";
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeOffscreen(512, 96, false)), "offscreen init failed");
+    constexpr uint32_t kN = roundly::kMaxShapes;
+    static_assert(kN == 64, "kMaxShapes expected 64");
+    std::array<roundly::RoundlyShapeRect, kN> shapes{};
+    std::array<ShapeVisualState, kN> states{};
+    const uint32_t groups[8] = { 5u, 1u, 4u, 2u, 5u, 1u, 3u, 2u };
+    for (uint32_t i = 0; i < kN; ++i) {
+        shapes[i].x = 8.0f + static_cast<float>(i) * 7.0f;
+        shapes[i].y = 4.0f;
+        shapes[i].w = 10.0f + static_cast<float>(i % 5u);
+        shapes[i].h = 20.0f;
+        shapes[i].cornerRadius = 4.0f;
+        shapes[i].squircleExp = 2.0f;
+        shapes[i].groupId = groups[i % 8u];
+        shapes[i].flags = (i % 3u);
+        states[i].presence = 1.0f - 0.25f * static_cast<float>(i % 3u);
+        states[i].hover = static_cast<float>(i % 7u) / 8.0f;
+        states[i].press = static_cast<float>(i % 4u) / 4.0f;
+    }
+    std::array<uint32_t, kN> expectedOrder{};
+    for (uint32_t i = 0; i < kN; ++i) expectedOrder[i] = i;
+    std::stable_sort(expectedOrder.begin(), expectedOrder.end(), [&](uint32_t a, uint32_t b) {
+        return shapes[a].groupId < shapes[b].groupId;
+    });
+
+    const auto packFlags = [](uint32_t wireFlags, const ShapeVisualState& st) -> uint32_t {
+        const auto unitByte = [](float value) -> uint32_t {
+            const float finite = std::isfinite(value) ? value : 0.0f;
+            return static_cast<uint32_t>(std::lround(std::clamp(finite, 0.0f, 1.0f) * 255.0f));
+        };
+        const float presence = std::isfinite(st.presence) ? std::clamp(st.presence, 0.0f, 1.0f) : 1.0f;
+        const uint32_t wireLow = wireFlags & 0xFFu;
+        const uint32_t presenceByte = static_cast<uint32_t>(std::lround((1.0f - presence) * 255.0f));
+        return wireLow | (presenceByte << 8u) | (unitByte(st.hover) << 16u) | (unitByte(st.press) << 24u);
+    };
+
+    r.SetShapes(shapes.data(), kN, states.data());
+    const auto& gpu = r.ShapesGpu();
+    CHECK(kName, gpu.size() == kN, "ShapesGpu count mismatch");
+    for (uint32_t i = 1; i < kN; ++i) {
+        CHECK(kName, gpu[i - 1u].groupId <= gpu[i].groupId, "ShapesGpu must be sorted by groupId");
+        if (gpu[i - 1u].groupId == gpu[i].groupId) {
+            CHECK(kName, gpu[i - 1u].rect[0] < gpu[i].rect[0], "duplicate group must preserve source order");
+        }
+    }
+    for (uint32_t pos = 0; pos < kN; ++pos) {
+        const uint32_t src = expectedOrder[pos];
+        const auto& s = shapes[src];
+        const auto& st = states[src];
+        const auto& g = gpu[pos];
+        CHECK(kName, g.rect[0] == s.x && g.rect[1] == s.y && g.rect[2] == s.w && g.rect[3] == s.h,
+            "stable sort mapping mismatch");
+        CHECK(kName, g.groupId == static_cast<float>(s.groupId), "groupId mismatch");
+        CHECK(kName, g.cornerRadius == s.cornerRadius && g.squircleExp == s.squircleExp, "geometry mismatch");
+        CHECK(kName, g.packedFlags == packFlags(s.flags, st),
+            "visualStates not aligned to original source index");
+    }
+    // Already-ordered input must stay in source order.
+    std::array<roundly::RoundlyShapeRect, kN> orderedShapes{};
+    for (uint32_t i = 0; i < kN; ++i) orderedShapes[i] = shapes[expectedOrder[i]];
+    r.SetShapes(orderedShapes.data(), kN, nullptr);
+    CHECK(kName, r.ShapesGpu().size() == kN, "ordered ShapesGpu count mismatch");
+    for (uint32_t i = 0; i < kN; ++i) {
+        CHECK(kName, r.ShapesGpu()[i].rect[0] == orderedShapes[i].x &&
+                     r.ShapesGpu()[i].groupId == static_cast<float>(orderedShapes[i].groupId),
+            "already-ordered shapes must stay in source order");
+    }
+    r.Shutdown();
+    std::printf("[PASS] %s (64 shapes, duplicate groups stable, visualStates aligned)\n", kName);
+    return true;
+}
+
+bool test_startup_bench_cache() {
+    using namespace roundly::render;
+    const char* kName = "StartupBenchCache";
+
+    wchar_t tempBase[MAX_PATH]{};
+    const DWORD len = GetTempPathW(MAX_PATH, tempBase);
+    CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+    const std::wstring root = std::wstring(tempBase) + L"roundly_bench_cache_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    CHECK(kName, !ec, "create temp dir failed");
+    struct DirCleanup {
+        std::wstring dir;
+        ~DirCleanup() { std::error_code e; std::filesystem::remove_all(dir, e); }
+    } cleanup{ root };
+
+    const auto writeBytes = [](const std::wstring& p, const std::string& bytes) -> bool {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const BOOL ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+        CloseHandle(h);
+        return ok && written == static_cast<DWORD>(bytes.size());
+    };
+    const std::wstring path = root + L"\\cache.txt";
+
+    const BenchCacheIdentity idA{ 0x12345678u, 0x09ABCDEF, 0x000000001A2B3C4DLL };
+    const BenchCacheIdentity idLuid{ 0x12345679u, 0x09ABCDEF, 0x000000001A2B3C4DLL };
+    const BenchCacheIdentity idDrv{ 0x12345678u, 0x09ABCDEF, 0x000000001A2B3C4ELL };
+    const std::wstring keyA = GlassRenderer::FormatBenchCacheKey(idA);
+    const std::wstring keyLuid = GlassRenderer::FormatBenchCacheKey(idLuid);
+    const std::wstring keyDrv = GlassRenderer::FormatBenchCacheKey(idDrv);
+    CHECK(kName, !keyA.empty() && keyA != keyLuid && keyA != keyDrv && keyLuid != keyDrv, "cache keys must differ");
+    CHECK(kName, GlassRenderer::FormatBenchCacheKey(idA) == keyA, "FormatBenchCacheKey not deterministic");
+
+    double ms = 0.0;
+    CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyA, ms), "missing cache must miss");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, 0.0), "0 ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, -1.0), "negative ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, 0.0009), "below-min ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, 50.001), "above-max ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, std::numeric_limits<double>::quiet_NaN()), "NaN must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, std::numeric_limits<double>::infinity()), "inf must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, L"", 0.5), "empty key must be rejected");
+
+    CHECK(kName, GlassRenderer::SaveBenchCache(path, keyA, 0.375), "SaveBenchCache failed");
+    CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, ms) && std::fabs(ms - 0.375) < 1e-6, "cache hit mismatch");
+    CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyLuid, ms), "changed LUID must miss");
+    CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyDrv, ms), "changed DriverVersion must miss");
+
+    CHECK(kName, GlassRenderer::SaveBenchCache(path, keyA, 0.001), "min boundary save failed");
+    CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, ms) && std::fabs(ms - 0.001) < 1e-9, "min boundary load failed");
+    CHECK(kName, GlassRenderer::SaveBenchCache(path, keyA, 50.0), "max boundary save failed");
+    CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, ms) && std::fabs(ms - 50.0) < 1e-9, "max boundary load failed");
+
+    std::string keyAscii;
+    keyAscii.reserve(keyA.size());
+    for (wchar_t ch : keyA) {
+        keyAscii.push_back(static_cast<char>(ch));
+    }
+    const std::string validPrefix = "roundly-bench-cache-v1\nkey=" + keyAscii + "\nms=";
+    std::vector<std::string> badContents = {
+        "",
+        "garbage",
+        "roundly-bench-cache-v1\n",
+        validPrefix + "0.0001\n",
+        validPrefix + "50.0001\n",
+        validPrefix + "nan\n",
+        validPrefix + "inf\n",
+        validPrefix + "-1.0\n",
+        validPrefix + "1e999\n",
+        validPrefix + "0.5x\n",
+        validPrefix + "\n",
+        "roundly-bench-cache-v2\nkey=" + keyAscii + "\nms=0.5\n",
+        "roundly-bench-cache-v1\nkey=luid=00000000:00000000;drv=0000000000000000\nms=0.5\n",
+        "roundly-bench-cache-v1\nms=0.5\nkey=" + keyAscii + "\n",
+        validPrefix + "0.5\nextra=1\n"
+    };
+    std::string nulContent = validPrefix + "0.5";
+    nulContent.push_back('\0');
+    nulContent += "\n";
+    badContents.push_back(nulContent);
+    for (const auto& bytes : badContents) {
+        CHECK(kName, writeBytes(path, bytes), "write corrupt fixture failed");
+        double rejected = 0.0;
+        CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyA, rejected),
+            "corrupt/out-of-range cache content must be rejected");
+    }
+
+    // SaveBenchCache must fail gracefully when the target directory is blocked by a file.
+    const std::wstring blocker = root + L"\\blocked";
+    CHECK(kName, writeBytes(blocker, "x"), "write blocker file failed");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(blocker + L"\\bench_cache.txt", keyA, 0.5),
+        "SaveBenchCache must fail gracefully when parent is a file");
+    CHECK(kName, !GlassRenderer::LoadBenchCache(blocker + L"\\bench_cache.txt", keyA, ms),
+        "LoadBenchCache must miss when path is invalid");
+
+    struct EnvGuard {
+        std::wstring name;
+        bool had = false;
+        std::wstring oldValue;
+        ~EnvGuard() { SetEnvironmentVariableW(name.c_str(), had ? oldValue.c_str() : nullptr); }
+    };
+
+    const std::wstring appDataRoot = root + L"\\appdata";
+    std::filesystem::create_directories(appDataRoot, ec);
+    CHECK(kName, !ec, "create appdata root failed");
+    {
+        EnvGuard env;
+        env.name = L"LOCALAPPDATA";
+        wchar_t oldBuf[1024]{};
+        const DWORD oldLen = GetEnvironmentVariableW(L"LOCALAPPDATA", oldBuf, static_cast<DWORD>(std::size(oldBuf)));
+        if (oldLen > 0 && oldLen < std::size(oldBuf)) {
+            env.had = true;
+            env.oldValue.assign(oldBuf, oldLen);
+        }
+        CHECK(kName, SetEnvironmentVariableW(L"LOCALAPPDATA", appDataRoot.c_str()) != FALSE, "set LOCALAPPDATA failed");
+        CHECK(kName, GlassRenderer::DefaultBenchCachePath() == appDataRoot + L"\\Roundly\\bench_cache.txt",
+            "DefaultBenchCachePath must honor LOCALAPPDATA");
+
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(640, 48, false)), "offscreen init failed");
+        double bench1 = 0.0;
+        bool hit1 = true;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmarkCached(1, bench1, hit1)), "cached bench first call failed");
+        CHECK(kName, !hit1, "first cached bench call must measure (miss)");
+        CHECK(kName, std::isfinite(bench1) && bench1 > 0.0 && bench1 <= 50.0, "measured bench out of range");
+        double bench2 = 0.0;
+        bool hit2 = false;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmarkCached(1, bench2, hit2)), "cached bench second call failed");
+        CHECK(kName, hit2, "second cached bench call must hit");
+        CHECK(kName, std::fabs(bench2 - bench1) <= 1e-6, "cached bench value mismatch");
+
+        GlassRenderer r2;
+        CHECK(kName, SUCCEEDED(r2.InitializeOffscreen(640, 48, false)), "second offscreen init failed");
+        double bench3 = 0.0;
+        bool hit3 = false;
+        CHECK(kName, SUCCEEDED(r2.RunStartupMiniBenchmarkCached(1, bench3, hit3)), "second renderer cached bench failed");
+        CHECK(kName, hit3 && std::fabs(bench3 - bench1) <= 1e-6, "second renderer must hit the same cache entry");
+        r.Shutdown();
+        r2.Shutdown();
+    }
+    {
+        EnvGuard env;
+        env.name = L"LOCALAPPDATA";
+        wchar_t oldBuf[1024]{};
+        const DWORD oldLen = GetEnvironmentVariableW(L"LOCALAPPDATA", oldBuf, static_cast<DWORD>(std::size(oldBuf)));
+        if (oldLen > 0 && oldLen < std::size(oldBuf)) {
+            env.had = true;
+            env.oldValue.assign(oldBuf, oldLen);
+        }
+        SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
+        CHECK(kName, GlassRenderer::DefaultBenchCachePath().empty(), "missing LOCALAPPDATA must yield empty cache path");
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(640, 48, false)), "offscreen init failed (no LOCALAPPDATA)");
+        double bench = 0.0;
+        bool hit = true;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmarkCached(1, bench, hit)), "cached bench must work without LOCALAPPDATA");
+        CHECK(kName, !hit && std::isfinite(bench) && bench > 0.0, "no-LOCALAPPDATA bench must measure");
+        r.Shutdown();
+    }
+
+    std::printf("[PASS] %s (LUID+DriverVersion hit/miss, corrupt/out-of-range rejection, LOCALAPPDATA isolation)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5974,6 +6294,9 @@ int main(int argc, char** argv) {
     test_v13_appearance_transition_smoothness();
     test_v13_wallpaper_strip_budget_and_uv();
     test_v13_optics_scenes();
+    test_waitable_swapchain_pacing();
+    test_set_shapes_stable_group_sort();
+    test_startup_bench_cache();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

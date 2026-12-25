@@ -104,6 +104,12 @@ struct AutoTierInput {
     double maxBudgetPerMonitorMs = 2.0;
 };
 
+struct BenchCacheIdentity {
+    uint32_t luidLow = 0u;
+    int32_t luidHigh = 0;
+    int64_t driverVersion = 0;
+};
+
 class GlassRenderer {
 public:
     GlassRenderer() = default;
@@ -268,7 +274,9 @@ public:
     void FlushGpuQueries(std::vector<double>& outDurationsMs);
 
     // Enables synchronous GPU timestamp waiting inside RenderFrame (for benchmarks/tests only).
-    void SetSyncGpuQueries(bool enabled) { m_syncGpuQueries = enabled; }
+    // In benchmark mode a waitable composition swapchain is swapped for a non-waitable one so
+    // back-to-back submissions are not throttled to display vsync (which drops iGPU clocks).
+    void SetSyncGpuQueries(bool enabled);
 
     // Reads back the current render target into a CPU BGRA8 buffer (for testing/verification).
     HRESULT ReadbackPixels(std::vector<uint32_t>& outBgra, uint32_t& outW, uint32_t& outH);
@@ -277,6 +285,9 @@ public:
     ID3D11Device* Device() const { return m_device.get(); }
     ID3D11DeviceContext* Context() const { return m_context.get(); }
     IDXGISwapChain1* SwapChain() const { return m_swapChain.get(); }
+    HANDLE FrameLatencyWaitableObject() const noexcept { return m_frameLatencyWaitableObject; }
+    UINT SwapChainFlags() const noexcept { return m_swapChainFlags; }
+    bool UsesWaitableSwapChain() const noexcept { return m_frameLatencyWaitableObject != nullptr; }
     uint32_t Width() const { return m_width; }
     uint32_t Height() const { return m_height; }
     float LastGpuMs() const { return m_lastGpuMs; }
@@ -302,6 +313,14 @@ public:
 
     // Runs 1 warmup + `frameCount` (default 3) synchronous 24-SDF frames at startup to gauge GPU cost.
     HRESULT RunStartupMiniBenchmark(uint32_t frameCount, double& outAvgGpuMs);
+
+    // Cached variant keyed by (AdapterLUID, DriverVersion) persisted under %LOCALAPPDATA%\Roundly.
+    // Falls back to measuring when the cache is missing, corrupt, mismatched, or unwritable.
+    HRESULT RunStartupMiniBenchmarkCached(uint32_t frameCount, double& outAvgGpuMs, bool& outCacheHit);
+    static std::wstring DefaultBenchCachePath();
+    static std::wstring FormatBenchCacheKey(const BenchCacheIdentity& identity);
+    static bool LoadBenchCache(const std::wstring& path, const std::wstring& expectedKey, double& outAvgGpuMs);
+    static bool SaveBenchCache(const std::wstring& path, const std::wstring& key, double avgGpuMs);
 
     // Evaluates active RenderTier policy (WARP / >2.0 ms / live wallpaper / Battery Saver -> T1_CompositionLive).
     static RenderTier EvaluateAutoTierPolicy(const AutoTierInput& in) noexcept;
@@ -348,6 +367,7 @@ private:
     void ApplyShapeVisualStates() noexcept;
     int HitTestShape(float xPx, float yPx) const noexcept;
     void BeginPreviewValueTransition(size_t index, bool hover, float target, uint64_t nowQpc, uint32_t durationMs) noexcept;
+    bool QueryBenchCacheIdentity(BenchCacheIdentity& outIdentity) const;
     void mark_surface_counted() noexcept;
     void mark_backdrop_counted(bool active) noexcept;
     void release_tracked_stats() noexcept;
@@ -364,6 +384,8 @@ private:
     winrt::com_ptr<ID3D11Device> m_device;
     winrt::com_ptr<ID3D11DeviceContext> m_context;
     winrt::com_ptr<IDXGISwapChain1> m_swapChain;
+    HANDLE m_frameLatencyWaitableObject = nullptr;
+    UINT m_swapChainFlags = 0u;
     winrt::com_ptr<ID3D11Texture2D> m_offscreenTex;
     winrt::com_ptr<ID3D11RenderTargetView> m_rtv;
 

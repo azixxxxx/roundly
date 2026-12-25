@@ -7,9 +7,14 @@
 #include <d3dcompiler.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
 #include <memory>
 #include <mutex>
@@ -341,6 +346,132 @@ UvRect compute_aspect_fitted_uv(
         }
     }
     return out;
+}
+
+template <typename CreateFn>
+HRESULT create_swapchain_with_frame_latency(
+    DXGI_SWAP_CHAIN_DESC1 desc,
+    CreateFn&& createFn,
+    winrt::com_ptr<IDXGISwapChain1>& outSwapChain,
+    HANDLE& outWaitable,
+    UINT& outFlags) {
+    outSwapChain = nullptr;
+    outWaitable = nullptr;
+    outFlags = 0u;
+
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    winrt::com_ptr<IDXGISwapChain1> swapChain;
+    HRESULT hr = createFn(desc, swapChain);
+    if (SUCCEEDED(hr) && swapChain) {
+        winrt::com_ptr<IDXGISwapChain2> swapChain2 = swapChain.try_as<IDXGISwapChain2>();
+        if (swapChain2 && SUCCEEDED(swapChain2->SetMaximumFrameLatency(1))) {
+            HANDLE waitable = swapChain2->GetFrameLatencyWaitableObject();
+            if (waitable && waitable != INVALID_HANDLE_VALUE) {
+                outSwapChain = std::move(swapChain);
+                outWaitable = waitable;
+                outFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                return S_OK;
+            }
+        }
+        swapChain = nullptr;
+    }
+
+    // Graceful fallback: non-waitable swapchain when the driver/session rejects the flag.
+    desc.Flags = 0u;
+    winrt::com_ptr<IDXGISwapChain1> fallback;
+    hr = createFn(desc, fallback);
+    outSwapChain = std::move(fallback);
+    outWaitable = nullptr;
+    outFlags = 0u;
+    return hr;
+}
+
+bool query_adapter_bench_identity(IDXGIAdapter1* adapter, BenchCacheIdentity& out) {
+    out = {};
+    if (!adapter) return false;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) return false;
+    out.luidLow = desc.AdapterLuid.LowPart;
+    out.luidHigh = desc.AdapterLuid.HighPart;
+    LARGE_INTEGER umd{};
+    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
+        out.driverVersion = static_cast<int64_t>(umd.QuadPart);
+    } else {
+        out.driverVersion = 0;
+    }
+    return true;
+}
+
+bool parse_bench_ms_token(const std::string& token, double& outMs) {
+    outMs = 0.0;
+    if (token.empty() || token.size() > 64) return false;
+    for (char c : token) {
+        if (!((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')) {
+            return false;
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    const double value = std::strtod(token.c_str(), &end);
+    if (errno != 0 || end != token.c_str() + token.size()) return false;
+    if (!std::isfinite(value)) return false;
+    if (value < 0.001 || value > 50.0) return false;
+    outMs = value;
+    return true;
+}
+
+bool read_small_text_file(const std::wstring& path, std::string& out) {
+    out.clear();
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = false;
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart <= 512) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) != FALSE &&
+             read == static_cast<DWORD>(out.size());
+        if (ok) out.resize(read);
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+bool ensure_parent_directories(const std::wstring& filePath) {
+    const size_t pos = filePath.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return true;
+    std::wstring dir = filePath.substr(0, pos);
+    if (dir.empty()) return false;
+    for (wchar_t& ch : dir) {
+        if (ch == L'/') ch = L'\\';
+    }
+    size_t start = 0;
+    if (dir.size() >= 2 && dir[1] == L':') start = 2;
+    for (size_t i = start; i <= dir.size(); ++i) {
+        if (i == dir.size() || dir[i] == L'\\') {
+            const std::wstring sub = dir.substr(0, i);
+            if (!sub.empty() && sub.back() != L':') {
+                if (!CreateDirectoryW(sub.c_str(), nullptr)) {
+                    const DWORD err = GetLastError();
+                    if (err != ERROR_ALREADY_EXISTS) {
+                        const DWORD attr = GetFileAttributesW(sub.c_str());
+                        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 } // namespace
@@ -721,7 +852,14 @@ HRESULT GlassRenderer::InitializeComposition(uint32_t widthPx, uint32_t heightPx
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    hr = factory2->CreateSwapChainForComposition(m_device.get(), &scd, nullptr, m_swapChain.put());
+    hr = create_swapchain_with_frame_latency(
+        scd,
+        [&](const DXGI_SWAP_CHAIN_DESC1& desc, winrt::com_ptr<IDXGISwapChain1>& out) {
+            return factory2->CreateSwapChainForComposition(m_device.get(), &desc, nullptr, out.put());
+        },
+        m_swapChain,
+        m_frameLatencyWaitableObject,
+        m_swapChainFlags);
     if (SUCCEEDED(hr)) {
         m_mode = RenderTargetMode::CompositionSwapChain;
         m_width = widthPx;
@@ -729,6 +867,8 @@ HRESULT GlassRenderer::InitializeComposition(uint32_t widthPx, uint32_t heightPx
         hr = CreateRenderTargetViewFromSwapChain();
     } else {
         // Headless fallback if composition swapchain cannot be created in current session
+        m_frameLatencyWaitableObject = nullptr;
+        m_swapChainFlags = 0u;
         m_mode = RenderTargetMode::OffscreenTexture;
         m_width = widthPx;
         m_height = heightPx;
@@ -781,8 +921,15 @@ HRESULT GlassRenderer::InitializeForSurfaceHandle(
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    hr = factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
-        m_device.get(), dcompSurfaceHandle, &scd, nullptr, m_swapChain.put());
+    hr = create_swapchain_with_frame_latency(
+        scd,
+        [&](const DXGI_SWAP_CHAIN_DESC1& desc, winrt::com_ptr<IDXGISwapChain1>& out) {
+            return factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
+                m_device.get(), dcompSurfaceHandle, &desc, nullptr, out.put());
+        },
+        m_swapChain,
+        m_frameLatencyWaitableObject,
+        m_swapChainFlags);
     if (FAILED(hr)) return hr;
 
     m_mode = RenderTargetMode::SurfaceHandleSwapChain;
@@ -865,8 +1012,15 @@ HRESULT GlassRenderer::InitializeWithSharedDevice(
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    hr = factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
-        m_device.get(), dcompSurfaceHandle, &scd, nullptr, m_swapChain.put());
+    hr = create_swapchain_with_frame_latency(
+        scd,
+        [&](const DXGI_SWAP_CHAIN_DESC1& desc, winrt::com_ptr<IDXGISwapChain1>& out) {
+            return factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
+                m_device.get(), dcompSurfaceHandle, &desc, nullptr, out.put());
+        },
+        m_swapChain,
+        m_frameLatencyWaitableObject,
+        m_swapChainFlags);
     if (FAILED(hr)) return hr;
 
     m_mode = RenderTargetMode::SurfaceHandleSwapChain;
@@ -985,6 +1139,54 @@ RenderTier GlassRenderer::EvaluateAutoTierPolicy(const AutoTierInput& in) noexce
     return RenderTier::T2_BakedExact;
 }
 
+void GlassRenderer::SetSyncGpuQueries(bool enabled) {
+    m_syncGpuQueries = enabled;
+    if (!enabled || m_mode != RenderTargetMode::CompositionSwapChain || !m_swapChain ||
+        !m_frameLatencyWaitableObject || !m_device) {
+        return;
+    }
+    // Synchronous GPU-query benchmarks submit back-to-back frames. A waitable composition
+    // swapchain throttles Present to display vsync (and idles the GPU between frames), which
+    // lets iGPU DVFS drop clocks mid-measurement. Swap in an equivalent non-waitable
+    // composition swapchain for benchmark mode only; live surfaces keep waitable pacing.
+    winrt::com_ptr<IDXGIDevice> dxgiDev = m_device.try_as<IDXGIDevice>();
+    if (!dxgiDev) return;
+    winrt::com_ptr<IDXGIAdapter> dxgiAdapter;
+    if (FAILED(dxgiDev->GetAdapter(dxgiAdapter.put())) || !dxgiAdapter) return;
+    winrt::com_ptr<IDXGIFactory2> factory2;
+    if (FAILED(dxgiAdapter->GetParent(IID_PPV_ARGS(factory2.put()))) || !factory2) return;
+
+    DXGI_SWAP_CHAIN_DESC1 scd{};
+    scd.Width = std::max(1u, m_width);
+    scd.Height = std::max(1u, m_height);
+    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.SampleDesc.Count = 1;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 2;
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    scd.Flags = 0u;
+
+    winrt::com_ptr<IDXGISwapChain1> benchmarkSwapChain;
+    if (FAILED(factory2->CreateSwapChainForComposition(
+            m_device.get(), &scd, nullptr, benchmarkSwapChain.put())) || !benchmarkSwapChain) {
+        return;
+    }
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    if (m_context) {
+        m_context->OMSetRenderTargets(1, &nullRtv, nullptr);
+    }
+    m_rtv = nullptr;
+    if (m_frameLatencyWaitableObject) {
+        CloseHandle(m_frameLatencyWaitableObject);
+        m_frameLatencyWaitableObject = nullptr;
+    }
+    m_swapChain = benchmarkSwapChain;
+    m_swapChainFlags = 0u;
+    CreateRenderTargetViewFromSwapChain();
+}
+
 HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outAvgGpuMs) {
     outAvgGpuMs = 0.0;
     if (!m_device || !m_context || !m_rtv) return E_UNEXPECTED;
@@ -1084,6 +1286,193 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
         outAvgGpuMs = positive[positive.size() / 2];
     }
     return S_OK;
+}
+
+bool GlassRenderer::QueryBenchCacheIdentity(BenchCacheIdentity& outIdentity) const {
+    if (query_adapter_bench_identity(m_adapter.get(), outIdentity)) {
+        return true;
+    }
+    if (!m_device) {
+        return false;
+    }
+    winrt::com_ptr<IDXGIDevice> dxgiDev = m_device.try_as<IDXGIDevice>();
+    if (!dxgiDev) {
+        return false;
+    }
+    winrt::com_ptr<IDXGIAdapter> baseAdapter;
+    if (FAILED(dxgiDev->GetAdapter(baseAdapter.put())) || !baseAdapter) {
+        return false;
+    }
+    winrt::com_ptr<IDXGIAdapter1> adapter1;
+    if (FAILED(baseAdapter->QueryInterface(IID_PPV_ARGS(adapter1.put()))) || !adapter1) {
+        return false;
+    }
+    return query_adapter_bench_identity(adapter1.get(), outIdentity);
+}
+
+std::wstring GlassRenderer::DefaultBenchCachePath() {
+    wchar_t buf[1024]{};
+    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) {
+        return {};
+    }
+    std::wstring base(buf, len);
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    if (base.empty()) {
+        return {};
+    }
+    return base + L"\\Roundly\\bench_cache.txt";
+}
+
+std::wstring GlassRenderer::FormatBenchCacheKey(const BenchCacheIdentity& identity) {
+    wchar_t buf[128]{};
+    std::swprintf(
+        buf,
+        std::size(buf),
+        L"luid=%08X:%08X;drv=%016llX",
+        static_cast<unsigned>(identity.luidLow),
+        static_cast<unsigned>(static_cast<uint32_t>(identity.luidHigh)),
+        static_cast<unsigned long long>(identity.driverVersion));
+    return std::wstring(buf);
+}
+
+bool GlassRenderer::LoadBenchCache(const std::wstring& path, const std::wstring& expectedKey, double& outAvgGpuMs) {
+    outAvgGpuMs = 0.0;
+    if (path.empty() || expectedKey.empty()) {
+        return false;
+    }
+    std::string content;
+    if (!read_small_text_file(path, content)) {
+        return false;
+    }
+    if (content.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        const size_t nl = content.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            lines.push_back(std::move(line));
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if (lines.size() != 3u) {
+        return false;
+    }
+    if (lines[0] != "roundly-bench-cache-v1") {
+        return false;
+    }
+    if (lines[1].compare(0, 4, "key=") != 0 || lines[2].compare(0, 3, "ms=") != 0) {
+        return false;
+    }
+    std::string expectedAscii;
+    expectedAscii.reserve(expectedKey.size());
+    for (wchar_t ch : expectedKey) {
+        if (ch < 0x20 || ch > 0x7E) {
+            return false;
+        }
+        expectedAscii.push_back(static_cast<char>(ch));
+    }
+    if (lines[1].substr(4) != expectedAscii) {
+        return false;
+    }
+    double parsed = 0.0;
+    if (!parse_bench_ms_token(lines[2].substr(3), parsed)) {
+        return false;
+    }
+    outAvgGpuMs = parsed;
+    return true;
+}
+
+bool GlassRenderer::SaveBenchCache(const std::wstring& path, const std::wstring& key, double avgGpuMs) {
+    if (path.empty() || key.empty()) {
+        return false;
+    }
+    if (!std::isfinite(avgGpuMs) || avgGpuMs < 0.001 || avgGpuMs > 50.0) {
+        return false;
+    }
+    std::string keyAscii;
+    keyAscii.reserve(key.size());
+    for (wchar_t ch : key) {
+        if (ch < 0x20 || ch > 0x7E) {
+            return false;
+        }
+        keyAscii.push_back(static_cast<char>(ch));
+    }
+    if (!ensure_parent_directories(path)) {
+        return false;
+    }
+    char valueBuf[48]{};
+    std::snprintf(valueBuf, sizeof(valueBuf), "%.6f", avgGpuMs);
+    std::string content;
+    content.reserve(128u);
+    content += "roundly-bench-cache-v1\nkey=";
+    content += keyAscii;
+    content += "\nms=";
+    content += valueBuf;
+    content += "\n";
+
+    const std::wstring tmpPath = path + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    HANDLE h = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    if (ok && written == static_cast<DWORD>(content.size())) {
+        FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+    if (!ok || written != static_cast<DWORD>(content.size())) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+HRESULT GlassRenderer::RunStartupMiniBenchmarkCached(uint32_t frameCount, double& outAvgGpuMs, bool& outCacheHit) {
+    outAvgGpuMs = 0.0;
+    outCacheHit = false;
+    const std::wstring path = DefaultBenchCachePath();
+    std::wstring key;
+    BenchCacheIdentity identity{};
+    const bool haveKey = !path.empty() && QueryBenchCacheIdentity(identity);
+    if (haveKey) {
+        key = FormatBenchCacheKey(identity);
+        double cached = 0.0;
+        if (LoadBenchCache(path, key, cached)) {
+            outAvgGpuMs = cached;
+            outCacheHit = true;
+            return S_OK;
+        }
+    }
+    const HRESULT hr = RunStartupMiniBenchmark(frameCount, outAvgGpuMs);
+    if (SUCCEEDED(hr) && haveKey && std::isfinite(outAvgGpuMs) &&
+        outAvgGpuMs >= 0.001 && outAvgGpuMs <= 50.0) {
+        SaveBenchCache(path, key, outAvgGpuMs);
+    }
+    return hr;
 }
 
 void GlassRenderer::mark_surface_counted() noexcept {
@@ -1277,6 +1666,11 @@ void GlassRenderer::Shutdown() {
     m_vs = nullptr;
     m_rtv = nullptr;
     m_offscreenTex = nullptr;
+    if (m_frameLatencyWaitableObject) {
+        CloseHandle(m_frameLatencyWaitableObject);
+        m_frameLatencyWaitableObject = nullptr;
+    }
+    m_swapChainFlags = 0u;
     m_swapChain = nullptr;
     m_context = nullptr;
     m_device = nullptr;
@@ -1359,7 +1753,7 @@ HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
         const HRESULT forcedResize = take_test_fault(g_testResizeBuffersHr, g_testResizeBuffersFailCount);
         HRESULT hr = forcedResize;
         if (SUCCEEDED(hr)) {
-            hr = m_swapChain->ResizeBuffers(2, widthPx, heightPx, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            hr = m_swapChain->ResizeBuffers(2, widthPx, heightPx, DXGI_FORMAT_B8G8R8A8_UNORM, m_swapChainFlags);
         }
         if (FAILED(hr)) {
             RecordIfDeviceLost(hr);
@@ -1588,18 +1982,32 @@ void GlassRenderer::SetShapes(
 
     if (!m_shapesSource.empty()) {
         // Stable group ordering preserves source order inside each island and keeps visual-state indices aligned.
+        // Stack-only insertion sort (<= kMaxShapes) replaces std::stable_sort here so the hot shape
+        // path performs zero heap allocations while preserving tie order.
         m_shapeSourceIndices.resize(m_shapesSource.size());
+        const uint32_t shapeCount = static_cast<uint32_t>(m_shapesSource.size());
+        std::array<uint32_t, kMaxShapes> order{};
         bool alreadyOrdered = true;
-        for (uint32_t i = 0; i < m_shapesSource.size(); ++i) {
-            m_shapeSourceIndices[i] = i;
+        for (uint32_t i = 0; i < shapeCount; ++i) {
+            order[i] = i;
             if (i > 0 && m_shapesSource[i].groupId < m_shapesSource[i - 1u].groupId) {
                 alreadyOrdered = false;
             }
         }
         if (!alreadyOrdered) {
-            std::stable_sort(m_shapeSourceIndices.begin(), m_shapeSourceIndices.end(), [&](uint32_t a, uint32_t b) {
-                return m_shapesSource[a].groupId < m_shapesSource[b].groupId;
-            });
+            for (uint32_t i = 1; i < shapeCount; ++i) {
+                const uint32_t idx = order[i];
+                const uint32_t keyGroup = m_shapesSource[idx].groupId;
+                uint32_t j = i;
+                while (j > 0 && m_shapesSource[order[j - 1u]].groupId > keyGroup) {
+                    order[j] = order[j - 1u];
+                    --j;
+                }
+                order[j] = idx;
+            }
+        }
+        for (uint32_t i = 0; i < shapeCount; ++i) {
+            m_shapeSourceIndices[i] = order[i];
         }
 
         for (const uint32_t idx : m_shapeSourceIndices) {

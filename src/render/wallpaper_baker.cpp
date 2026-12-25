@@ -308,6 +308,8 @@ void apply_mica_gaussian_blur(
             pixels[static_cast<size_t>(y) * w + x] = linear_rgb_to_bgra(r, g, b);
         }
     }
+    std::vector<float>().swap(linA);
+    std::vector<float>().swap(linB);
 }
 
 roundly::WallpaperAnalysis build_solid_analysis(
@@ -424,6 +426,7 @@ void build_blurred_mip_pyramid_data(
 
     downsample_2x_box(mip2.data(), bw2, bh2, mip3, bw3, bh3);
     blur_7tap_gaussian_passes(mip3, tmp, bw3, bh3, 3);
+    std::vector<uint32_t>().swap(tmp);
 }
 
 void create_blurred_mip_pyramid(
@@ -858,6 +861,7 @@ HRESULT copy_bgra_blocks(
         }
         std::memcpy(outPixels.data() + static_cast<size_t>(y) * stride, band.data(), static_cast<size_t>(bandBytes64));
     }
+    std::vector<uint8_t>().swap(band);
     return S_OK;
 }
 
@@ -2101,6 +2105,12 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         }
     }
     resizeMsAccum += qpc_now_ms() - tResizeStart;
+    if (!lightweight) {
+        // Overview is no longer needed once Mica/adaptive sampling is done; release its heap
+        // capacity before the ROI/full strip decode so 8K decodes do not stack large buffers.
+        remove_scratch(static_cast<uint64_t>(overviewBytes.size()));
+        std::vector<uint8_t>().swap(overviewBytes);
+    }
 
     // 3. Decode/sample sharp strip (skipped on lightweight T0/T1 path).
     std::vector<uint32_t> stripPixels;
@@ -2163,6 +2173,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             }
             resizeMsAccum += qpc_now_ms() - tResizeStart;
             remove_scratch(static_cast<uint64_t>(roiBytes.size()));
+            std::vector<uint8_t>().swap(roiBytes);
         } else {
             std::vector<uint8_t> srcPixels;
             uint32_t origW2 = 0, origH2 = 0, srcTexW = 0, srcTexH = 0;
@@ -2205,6 +2216,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             }
             resizeMsAccum += qpc_now_ms() - tResizeStart;
             remove_scratch(static_cast<uint64_t>(srcPixels.size()));
+            std::vector<uint8_t>().swap(srcPixels);
         }
     }
 
@@ -2252,6 +2264,11 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     }
 
     outCpu.analysis = roundly::analyze_wallpaper(monitorView, stripNoMarginView);
+    if (lightweight) {
+        // Lightweight strip luma sampled the overview; release it before Mica blur and return.
+        remove_scratch(static_cast<uint64_t>(overviewBytes.size()));
+        std::vector<uint8_t>().swap(overviewBytes);
+    }
     outCpu.monitorKey = ComputeMonitorKey(monRect);
     outCpu.analysis.monitorKey = outCpu.monitorKey;
     outCpu.analysis.edge = edge;
@@ -2531,6 +2548,8 @@ HRESULT WallpaperBaker::DecodePreviewFromImageFileCpu(
             dstRow[tx] = linear_rgb_to_bgra(accR * (1.0f / 16.0f), accG * (1.0f / 16.0f), accB * (1.0f / 16.0f));
         }
     }
+    // Release the full decoded source before analysis, Mica blur and mip pyramid generation.
+    std::vector<uint8_t>().swap(srcPixels);
 
     const roundly::BgraImageView monitorView{
         reinterpret_cast<const uint8_t*>(micaPixels.data()),

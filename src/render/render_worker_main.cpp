@@ -32,9 +32,11 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -475,6 +477,26 @@ struct ScopedHandle {
         h = next;
     }
     bool valid() const { return h != nullptr && h != INVALID_HANDLE_VALUE; }
+};
+
+struct PaceWaitableTimer {
+    HANDLE h = nullptr;
+
+    PaceWaitableTimer() {
+        h = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!h) {
+            h = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+    }
+    ~PaceWaitableTimer() {
+        if (h) {
+            CloseHandle(h);
+            h = nullptr;
+        }
+    }
+    PaceWaitableTimer(const PaceWaitableTimer&) = delete;
+    PaceWaitableTimer& operator=(const PaceWaitableTimer&) = delete;
 };
 
 struct PipeListenSlot {
@@ -1428,7 +1450,10 @@ public:
     static constexpr size_t kMaxPipelines = 8u;
 
     explicit RenderWorker(const RenderWorkerOptions& opt)
-        : m_opt(opt), m_config(roundly::make_default_config()), m_workerEpoch(current_filetime_u64()) {}
+        : m_opt(opt), m_config(roundly::make_default_config()), m_workerEpoch(current_filetime_u64()) {
+        m_waitHandles.reserve(MAXIMUM_WAIT_OBJECTS);
+        m_wgcHandles.reserve(MAXIMUM_WAIT_OBJECTS);
+    }
 
     ~RenderWorker() {
         m_prep.Stop();
@@ -1512,11 +1537,21 @@ public:
             return false;
         }
         m_liveWallpaperDetected = roundly::render::WallpaperBaker::DetectLiveWallpaper();
-        HRESULT hrBench = primary->renderer.RunStartupMiniBenchmark(3, m_startupBenchAvgMs);
+        bool benchCacheHit = false;
+        HRESULT hrBench = primary->renderer.RunStartupMiniBenchmarkCached(3, m_startupBenchAvgMs, benchCacheHit);
         if (FAILED(hrBench)) {
             fwprintf(stderr, L"[roundly_render] Startup mini-benchmark failed: 0x%08X\n",
                 static_cast<unsigned>(hrBench));
             m_startupBenchAvgMs = 0.0;
+        } else {
+            char benchMsg[160]{};
+            std::snprintf(
+                benchMsg,
+                sizeof(benchMsg),
+                "StartupMiniBenchmark %s: %.3f ms",
+                benchCacheHit ? "cache-hit" : "measured",
+                m_startupBenchAvgMs);
+            roundly::log::global_logger().log(roundly::log::LogLevel::Info, "render", benchMsg);
         }
         BuildPipelineAnalysis(*primary);
         primary->effectiveTier = ResolveMonitorTier(*primary);
@@ -1613,33 +1648,64 @@ public:
 
         while (!g_stopRequested.load(std::memory_order_acquire)) {
             if (!curSlot.immediate) {
-                std::vector<HANDLE> waitHandles;
-                waitHandles.push_back(stopEvent.h);
-                waitHandles.push_back(curSlot.connectEvent.h);
-                m_wpWatcher.AppendWaitHandles(waitHandles);
+                m_waitHandles.clear();
+                m_wgcHandles.clear();
+                m_waitHandles.push_back(stopEvent.h);
+                m_waitHandles.push_back(curSlot.connectEvent.h);
+                m_wpWatcher.AppendWaitHandles(m_waitHandles);
 
-                std::vector<std::pair<HANDLE, MonitorPipeline*>> wgcHandles;
                 for (auto& [key, pipePtr] : m_pipelines) {
                     (void)key;
-                    if (waitHandles.size() >= MAXIMUM_WAIT_OBJECTS) break;
+                    if (m_waitHandles.size() >= MAXIMUM_WAIT_OBJECTS) break;
                     HANDLE wEv = pipePtr ? pipePtr->wgc.FrameEvent() : nullptr;
                     if (wEv) {
-                        waitHandles.push_back(wEv);
-                        wgcHandles.emplace_back(wEv, pipePtr.get());
+                        m_waitHandles.push_back(wEv);
+                        m_wgcHandles.emplace_back(wEv, pipePtr.get());
                     }
                 }
                 HANDLE prepEvt = m_prep.CompletionEvent();
-                const size_t prepIdx = waitHandles.size();
-                if (prepEvt && waitHandles.size() < MAXIMUM_WAIT_OBJECTS) {
-                    waitHandles.push_back(prepEvt);
+                const size_t prepIdx = m_waitHandles.size();
+                if (prepEvt && m_waitHandles.size() < MAXIMUM_WAIT_OBJECTS) {
+                    m_waitHandles.push_back(prepEvt);
                 }
 
-                const DWORD waitTimeoutMs = ComputeWaitTimeoutMs();
+                // High-resolution waitable timer pacing: while any finite deadline is active, arm a
+                // relative 100-ns timer so Windows wakes with sub-ms precision instead of coarse 15.6 ms
+                // timer quantization. Once settled, no timer is armed and the wait is pure INFINITE.
+                if (m_paceTimerPending) {
+                    if (m_paceTimer.h) CancelWaitableTimer(m_paceTimer.h);
+                    m_paceTimerPending = false;
+                }
+                int64_t due100Ns = 0;
+                const bool hasDeadline = ComputeNextWaitDue100Ns(due100Ns);
+                bool paceTimerArmed = false;
+                const size_t paceTimerIdx = m_waitHandles.size();
+                if (hasDeadline && due100Ns > 0 && m_paceTimer.h &&
+                    m_waitHandles.size() < MAXIMUM_WAIT_OBJECTS) {
+                    const int64_t due = std::max<int64_t>(1, due100Ns);
+                    LARGE_INTEGER li{};
+                    li.QuadPart = -due;
+                    if (SetWaitableTimer(m_paceTimer.h, &li, 0, nullptr, nullptr, FALSE)) {
+                        m_waitHandles.push_back(m_paceTimer.h);
+                        m_paceTimerPending = true;
+                        paceTimerArmed = true;
+                    }
+                }
+                DWORD waitTimeoutMs = INFINITE;
+                if (hasDeadline) {
+                    waitTimeoutMs = (due100Ns <= 0)
+                        ? 0u
+                        : (paceTimerArmed ? INFINITE : ComputeWaitTimeoutMs());
+                }
                 DWORD w = WaitForMultipleObjects(
-                    static_cast<DWORD>(waitHandles.size()),
-                    waitHandles.data(),
+                    static_cast<DWORD>(m_waitHandles.size()),
+                    m_waitHandles.data(),
                     FALSE,
                     waitTimeoutMs);
+                if (paceTimerArmed) {
+                    CancelWaitableTimer(m_paceTimer.h);
+                    m_paceTimerPending = false;
+                }
 
                 if (w == WAIT_TIMEOUT) {
                     ProcessPendingTimersAndCrossfades();
@@ -1649,18 +1715,22 @@ public:
                     curSlot.closeSafe();
                     break;
                 }
-                if (w >= WAIT_OBJECT_0 + 2 && w < WAIT_OBJECT_0 + waitHandles.size()) {
+                if (w >= WAIT_OBJECT_0 + 2 && w < WAIT_OBJECT_0 + m_waitHandles.size()) {
                     const size_t signaledIdx = static_cast<size_t>(w - WAIT_OBJECT_0);
                     if (prepEvt && signaledIdx == prepIdx) {
                         ProcessCompletedPreps();
                         ProcessPendingTimersAndCrossfades();
                         continue;
                     }
-                    HANDLE signaled = waitHandles[signaledIdx];
+                    if (paceTimerArmed && signaledIdx == paceTimerIdx) {
+                        ProcessPendingTimersAndCrossfades();
+                        continue;
+                    }
+                    HANDLE signaled = m_waitHandles[signaledIdx];
                     if (m_wpWatcher.HandleSignaled(signaled)) {
                         ScheduleWallpaperDebounce();
                     } else {
-                        for (auto& [wEv, pipePtr] : wgcHandles) {
+                        for (auto& [wEv, pipePtr] : m_wgcHandles) {
                             if (signaled == wEv && pipePtr) {
                                 ResetEvent(wEv);
                                 if (pipePtr->effectiveTier == roundly::RenderTier::T3_LiveExact &&
@@ -1729,6 +1799,14 @@ public:
         }
         MonitorPipeline* primary = GetPrimaryPipeline();
         if (!primary) return 10;
+        if (!std::isfinite(m_startupBenchAvgMs) || m_startupBenchAvgMs <= 0.0 || m_startupBenchAvgMs >= 2.0) {
+            // A stale or out-of-range cached value must never mask the real startup cost in --self-test.
+            double remeasured = 0.0;
+            if (SUCCEEDED(primary->renderer.RunStartupMiniBenchmark(3, remeasured)) &&
+                std::isfinite(remeasured) && remeasured > 0.0) {
+                m_startupBenchAvgMs = remeasured;
+            }
+        }
 
         uint64_t dupVal = 0;
         HRESULT hrDup = DuplicateSurfaceForProcess(*primary, GetCurrentProcessId(), dupVal);
@@ -2269,22 +2347,29 @@ private:
         return false;
     }
 
-    DWORD ComputeWaitTimeoutMs() const {
-        DWORD timeout = INFINITE;
+    // Computes the nearest finite active deadline as a relative wait due time in 100-ns units.
+    // Returns false when fully idle (no finite deadline): callers must wait INFINITE without a timer.
+    bool ComputeNextWaitDue100Ns(int64_t& outDue100Ns) const {
+        bool any = false;
+        int64_t best = 0;
+        const auto take = [&](int64_t due) {
+            if (!any || due < best) {
+                best = due;
+                any = true;
+            }
+        };
         const ULONGLONG now = GetTickCount64();
         if (m_wallpaperDebouncePending) {
-            timeout = std::min(
-                timeout,
-                (m_wallpaperDebounceDeadline > now)
-                    ? static_cast<DWORD>(m_wallpaperDebounceDeadline - now)
-                    : 0u);
+            const int64_t remMs = (m_wallpaperDebounceDeadline > now)
+                ? static_cast<int64_t>(m_wallpaperDebounceDeadline - now)
+                : 0;
+            take(remMs * 10000);
         }
         if (m_topologyCheckScheduled && m_topologyCheckDeadline != 0) {
-            timeout = std::min(
-                timeout,
-                (m_topologyCheckDeadline > now)
-                    ? static_cast<DWORD>(m_topologyCheckDeadline - now)
-                    : 0u);
+            const int64_t remMs = (m_topologyCheckDeadline > now)
+                ? static_cast<int64_t>(m_topologyCheckDeadline - now)
+                : 0;
+            take(remMs * 10000);
         }
         const bool lightAll = (m_config.enabled == 0) || AllPipelinesLightTier();
         if (lightAll && !HasAnyCrossfade() && !m_prep.HasPending() && !m_prep.HasActive()) {
@@ -2299,9 +2384,8 @@ private:
             if (anyNotReleased) {
                 const ULONGLONG threshold = std::max<uint64_t>(100ULL, static_cast<uint64_t>(m_opt.idleReleaseMs));
                 const ULONGLONG deadline = m_lastActivityTick + threshold;
-                timeout = std::min(
-                    timeout,
-                    (deadline > now) ? static_cast<DWORD>(deadline - now) : 0u);
+                const int64_t remMs = (deadline > now) ? static_cast<int64_t>(deadline - now) : 0;
+                take(remMs * 10000);
             }
         }
         if (m_qpcHz != 0u) {
@@ -2312,14 +2396,37 @@ private:
                 uint64_t deadline = pipe->deadlines.nearest();
                 if (deadline == 0u && pipe->dirtyFlags != 0u) deadline = nowQpc;
                 if (deadline == 0u) continue;
-                const uint32_t waitMs = roundly::motion_scheduler_timeout_ms(
-                    nowQpc, deadline, true, m_qpcHz);
-                if (waitMs != roundly::kMotionSchedulerInfiniteTimeoutMs) {
-                    timeout = std::min<DWORD>(timeout, waitMs);
+                if (deadline <= nowQpc) {
+                    take(0);
+                    continue;
                 }
+                const uint64_t delta = deadline - nowQpc;
+                const long double ticks =
+                    static_cast<long double>(delta) * 10000000.0L / static_cast<long double>(m_qpcHz);
+                int64_t due = (ticks >= static_cast<long double>(std::numeric_limits<int64_t>::max()))
+                    ? std::numeric_limits<int64_t>::max()
+                    : static_cast<int64_t>(std::ceil(ticks));
+                take(due);
             }
         }
-        return timeout;
+        outDue100Ns = any ? best : 0;
+        return any;
+    }
+
+    DWORD ComputeWaitTimeoutMs() const {
+        int64_t due100Ns = 0;
+        if (!ComputeNextWaitDue100Ns(due100Ns)) {
+            return INFINITE;
+        }
+        if (due100Ns <= 0) {
+            return 0u;
+        }
+        const int64_t infinite = static_cast<int64_t>(roundly::kMotionSchedulerInfiniteTimeoutMs);
+        if (due100Ns >= infinite * 10000LL) {
+            return roundly::kMotionSchedulerInfiniteTimeoutMs - 1u;
+        }
+        const int64_t ms = (due100Ns + 9999) / 10000;
+        return static_cast<DWORD>(std::min<int64_t>(ms, infinite - 1));
     }
 
     bool AllPipelinesLightTier() const {
@@ -4335,6 +4442,10 @@ private:
     uint64_t m_workerEpoch = 0;
     std::unordered_map<uint32_t, std::unique_ptr<MonitorPipeline>> m_pipelines;
     WallpaperChangeWatcher m_wpWatcher;
+    PaceWaitableTimer m_paceTimer;
+    bool m_paceTimerPending = false;
+    std::vector<HANDLE> m_waitHandles;
+    std::vector<std::pair<HANDLE, MonitorPipeline*>> m_wgcHandles;
     DaemonNotifier m_daemonNotifier;
     WallpaperPrepScheduler m_prep;
     bool m_wallpaperDebouncePending = false;
