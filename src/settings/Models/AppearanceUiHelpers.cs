@@ -15,11 +15,33 @@ public static class LightDirectionPadMath
     public const float MinCoord = -1.0f;
     public const float MaxCoord = 1.0f;
     public const float DefaultStep = 0.05f;
+    public const float DefaultDirX = -0.52f;
+    public const float DefaultDirY = -0.85f;
 
     public static float ClampCoord(float value)
         => float.IsNaN(value) || float.IsInfinity(value)
             ? 0.0f
             : Math.Clamp(value, MinCoord, MaxCoord);
+
+    public static (double AzimuthDeg, double ElevationDeg) ToAzimuthElevation(float dirX, float dirY)
+    {
+        double x = ClampCoord(dirX);
+        double y = ClampCoord(dirY);
+        double magnitude = Math.Sqrt(x * x + y * y);
+        double elevation = Math.Acos(Math.Clamp(magnitude, 0.0, 1.0)) * (180.0 / Math.PI);
+        double azimuth = magnitude < 1e-5
+            ? 0.0
+            : Math.Atan2(x, -y) * (180.0 / Math.PI);
+        if (azimuth < 0.0)
+        {
+            azimuth += 360.0;
+        }
+        if (azimuth >= 360.0)
+        {
+            azimuth -= 360.0;
+        }
+        return (azimuth, elevation);
+    }
 
     public static float QuantizeStep(float value, float step = DefaultStep)
     {
@@ -52,6 +74,17 @@ public static class LightDirectionPadMath
         }
         return (QuantizeStep(rawX), QuantizeStep(rawY));
     }
+}
+
+public static class PreviewAppCountMath
+{
+    public const int MinCount = 2;
+    public const int MaxCount = 8;
+    public const int DefaultCount = 5;
+
+    public static int Clamp(int count) => Math.Clamp(count, MinCount, MaxCount);
+
+    public static int Step(int count, int delta) => Clamp(count + delta);
 }
 
 public static class MaterialDensityMath
@@ -1074,19 +1107,21 @@ public static class PreviewShapeLayoutHelper
         TaskbarEdge edge,
         double widthPx,
         double heightPx,
-        uint dpi = 96u)
+        uint dpi = 96u,
+        int? requestedAppCount = null)
     {
         float dpiScale = Math.Max(0.5f, dpi / 96.0f);
         float wDip = (float)(widthPx / dpiScale);
         float hDip = (float)(heightPx / dpiScale);
-        return ComputeFromDip(in cfg, edge, wDip, hDip);
+        return ComputeFromDip(in cfg, edge, wDip, hDip, requestedAppCount);
     }
 
     public static PreviewShapeLayoutResult ComputeFromDip(
         in RoundlyConfigSnapshot cfg,
         TaskbarEdge edge,
         float wDip,
-        float hDip)
+        float hDip,
+        int? requestedAppCount = null)
     {
         LayoutGeometryParams l = cfg.BaseLayout;
         var mode = (LayoutMode)l.Mode;
@@ -1301,7 +1336,11 @@ public static class PreviewShapeLayoutHelper
 
             float maxAppsSpan = Math.Max(btnSize, availMain - btnSize - outTrayLen - 2.0f * grpGap);
             int desiredMax = isVertical ? 3 : (isCompact ? 5 : 6);
-            int nApps = Math.Clamp((int)((maxAppsSpan + btnGap) / (btnSize + btnGap)), 1, desiredMax);
+            int maxFit = Math.Max(1, (int)((maxAppsSpan + btnGap) / (btnSize + btnGap)));
+            int cap = requestedAppCount.HasValue
+                ? Math.Min(maxFit, PreviewAppCountMath.Clamp(requestedAppCount.Value))
+                : Math.Min(maxFit, desiredMax);
+            int nApps = Math.Clamp(cap, 1, maxFit);
             float appsSpan = nApps * btnSize + (nApps - 1) * btnGap;
 
             float startPos = endMargin;

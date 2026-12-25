@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
 using Roundly.Settings.Interop;
@@ -124,6 +125,9 @@ public sealed partial class AppearancePage : Page, IDisposable
     private bool _isNarrowLayout;
     private int _cardColumnsApplied;
     private bool _isDraggingLightPad;
+    private bool _previewSplitComparisonOn;
+    private int _previewAppCount = PreviewAppCountMath.DefaultCount;
+    private Storyboard? _previewPulseStoryboard;
     private bool _eventsAttached;
     private bool _suppressUiEvents = true;
     private bool _disposed;
@@ -211,6 +215,10 @@ public sealed partial class AppearancePage : Page, IDisposable
         ToolTipService.SetToolTip(EdgeBottomBtn, StringsService.Get("PreviewEdgeBottom.Content"));
         ToolTipService.SetToolTip(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
         ToolTipService.SetToolTip(PreviewInfoBtn, StringsService.Get("AppearancePreviewInfoTooltip"));
+        ToolTipService.SetToolTip(PreviewSplitBtn, StringsService.Get("PreviewSplitToggle"));
+        ToolTipService.SetToolTip(PreviewAppsMinusBtn, StringsService.Get("PreviewAppsFewer"));
+        ToolTipService.SetToolTip(PreviewAppsPlusBtn, StringsService.Get("PreviewAppsMore"));
+        ToolTipService.SetToolTip(LightDirResetBtn, StringsService.Get("AppearanceLightReset.Content"));
     }
 
     private void InitializeAccessibility()
@@ -220,7 +228,11 @@ public sealed partial class AppearancePage : Page, IDisposable
         AutomationProperties.SetName(EdgeRightBtn, StringsService.Get("PreviewEdgeRight.Content"));
         AutomationProperties.SetName(EdgeBottomBtn, StringsService.Get("PreviewEdgeBottom.Content"));
         AutomationProperties.SetName(PreviewInfoBtn, StringsService.Get("AppearancePreviewInfoTooltip"));
+        AutomationProperties.SetName(PreviewSplitBtn, StringsService.Get("PreviewSplitToggle"));
+        AutomationProperties.SetName(PreviewAppsMinusBtn, StringsService.Get("PreviewAppsFewer"));
+        AutomationProperties.SetName(PreviewAppsPlusBtn, StringsService.Get("PreviewAppsMore"));
         AutomationProperties.SetName(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
+        AutomationProperties.SetName(LightDirResetBtn, StringsService.Get("AppearanceLightReset.Content"));
         AutomationProperties.SetName(AdaptiveColorSwitch, StringsService.Get("AppearanceAdaptiveTitle.Text"));
 
         LinkAccessibleLabel(CustomThicknessSlider, CustomThicknessLabel, "LayoutCustomThicknessLabel.Text");
@@ -356,6 +368,12 @@ public sealed partial class AppearancePage : Page, IDisposable
         RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
         UpdateMaterialCardsUi(decoded.MaterialId);
         UpdateShapeButtons((LayoutMode)cfg.BaseLayout.Mode);
+        SetSegmentButtonState(CompactAutoBtn, decoded.CompactPref == CompactDockPref.ThemeDefault);
+        SetSegmentButtonState(CompactOnBtn, decoded.CompactPref == CompactDockPref.ExplicitOn);
+        SetSegmentButtonState(CompactOffBtn, decoded.CompactPref == CompactDockPref.ExplicitOff);
+        SetSegmentButtonState(MotionFluidBtn, decoded.MotionProfile == MotionProfile.Fluid);
+        SetSegmentButtonState(MotionCalmBtn, decoded.MotionProfile == MotionProfile.Calm);
+        SetSegmentButtonState(MotionInstantBtn, decoded.MotionProfile == MotionProfile.Instant);
         UpdatePreviewEdgeButtons();
         UpdateSwatchSelection(cfg.BaseMaterial.TintR, cfg.BaseMaterial.TintG, cfg.BaseMaterial.TintB);
         EnsureMaterialThumbnailsUpdated(in cfg, in ap);
@@ -921,6 +939,17 @@ public sealed partial class AppearancePage : Page, IDisposable
             string defLabel = StringsService.Get(defaultCompact ? "Compact_StateOn" : "Compact_StateOff");
             CompactDockStatusText.Text = StringsService.Format("Appearance_CompactStatusFormat", stateLabel, defLabel);
 
+            // Motion & Feel segmented selector (Schema v4 bits 19..20)
+            SetSegmentButtonState(MotionFluidBtn, decoded.MotionProfile == MotionProfile.Fluid);
+            SetSegmentButtonState(MotionCalmBtn, decoded.MotionProfile == MotionProfile.Calm);
+            SetSegmentButtonState(MotionInstantBtn, decoded.MotionProfile == MotionProfile.Instant);
+            MotionProfileStatusText.Text = StringsService.Get(decoded.MotionProfile switch
+            {
+                MotionProfile.Calm => "AppearanceMotionStatusCalm",
+                MotionProfile.Instant => "AppearanceMotionStatusInstant",
+                _ => "AppearanceMotionStatusFluid"
+            });
+
             // Right-pane Contextual Control (Frost / Density / Description)
             bool isLiquid = matId == MaterialId.LiquidGlass;
             bool isDensityMat = matId is MaterialId.Acrylic or MaterialId.Blur;
@@ -1030,7 +1059,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             SpecularSharpnessSlider.Value = Math.Clamp(m.SpecularSharpness, 14f, 24f);
             FresnelSlider.Value = Math.Clamp(m.Fresnel, 0f, 1f);
 
-            RefractionValueText.Text = $"{m.Refraction:F1}";
+            RefractionValueText.Text = $"{m.Refraction:F2}";
             EdgeWidthValueText.Text = $"{m.EdgeWidth:F1} px";
             DispersionValueText.Text = $"{m.Dispersion:F2}";
             SmoothKValueText.Text = $"{m.SmoothK:F1}";
@@ -1041,9 +1070,8 @@ public sealed partial class AppearancePage : Page, IDisposable
 
             float lx = LightDirectionPadMath.ClampCoord(m.LightDirX);
             float ly = LightDirectionPadMath.ClampCoord(m.LightDirY);
-            LightDirXBox.Value = lx;
-            LightDirYBox.Value = ly;
             PositionLightPadHandle(lx, ly);
+            UpdateLightDirReadout(lx, ly);
 
             // Render Engine
             uint uiTier = m.PreferredTier >= (uint)RenderTier.T3_LiveExact ? (uint)RenderTier.Auto : m.PreferredTier;
@@ -1197,6 +1225,14 @@ public sealed partial class AppearancePage : Page, IDisposable
         Canvas.SetTop(LightDirectionHandle, v * usableH);
     }
 
+    private void UpdateLightDirReadout(float dirX, float dirY)
+    {
+        var (azimuthDeg, elevationDeg) = LightDirectionPadMath.ToAzimuthElevation(dirX, dirY);
+        int az = ((int)Math.Round(azimuthDeg)) % 360;
+        LightDirAzimuthText.Text = $"{az}°";
+        LightDirElevationText.Text = $"{Math.Round(elevationDeg):F0}°";
+    }
+
     private void UpdateLiveStatusIndicators(
         in RoundlyConfigSnapshot cfg,
         in DecodedMaterialCode decoded,
@@ -1279,6 +1315,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         SetEdgeOverlayButton(EdgeTopBtn, _previewEdge == TaskbarEdge.Top);
         SetEdgeOverlayButton(EdgeRightBtn, _previewEdge == TaskbarEdge.Right);
         SetEdgeOverlayButton(EdgeBottomBtn, _previewEdge == TaskbarEdge.Bottom);
+        SetEdgeOverlayButton(PreviewSplitBtn, _previewSplitComparisonOn);
     }
 
     private void SetEdgeOverlayButton(Button btn, bool active)
@@ -1332,6 +1369,10 @@ public sealed partial class AppearancePage : Page, IDisposable
             ? new Thickness(62, 10, 0, 0)
             : new Thickness(10, 10, 0, 0);
 
+        PreviewToolsPill.Margin = _previewEdge == TaskbarEdge.Right
+            ? new Thickness(10, 46, 62, 0)
+            : new Thickness(10, 46, 10, 0);
+
         if (!_cursorHintDismissed)
         {
             (PreviewCursorHintPill.HorizontalAlignment, PreviewCursorHintPill.VerticalAlignment, PreviewCursorHintPill.Margin) = _previewEdge switch
@@ -1339,15 +1380,26 @@ public sealed partial class AppearancePage : Page, IDisposable
                 TaskbarEdge.Left => (HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 12, 12)),
                 TaskbarEdge.Right => (HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(12, 0, 0, 12)),
                 TaskbarEdge.Top => (HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 12)),
-                _ => (HorizontalAlignment.Center, VerticalAlignment.Top, new Thickness(0, 44, 0, 0))
+                _ => (HorizontalAlignment.Center, VerticalAlignment.Top, new Thickness(0, 86, 0, 0))
             };
         }
 
-        PreviewShapeLayoutResult layout = PreviewShapeLayoutHelper.Compute(in cfg, _previewEdge, wPx, hPx, dpi);
+        bool useFallback = FallbackPreviewLayer.Visibility == Visibility.Visible;
+        bool nativeCirclesFixedCount = !useFallback && mode == LayoutMode.IndividualElements;
+        int? requestedApps = nativeCirclesFixedCount ? null : PreviewAppCountMath.Clamp(_previewAppCount);
+
+        PreviewShapeLayoutResult layout = PreviewShapeLayoutHelper.Compute(
+            in cfg, _previewEdge, wPx, hPx, dpi, requestedApps);
         _fallbackBarBounds = layout.BarBounds;
 
+        PreviewAppsMinusBtn.IsEnabled = !nativeCirclesFixedCount;
+        PreviewAppsPlusBtn.IsEnabled = !nativeCirclesFixedCount;
+        int displayedCount = nativeCirclesFixedCount && layout.AppOrbRects.Count > 0
+            ? layout.AppOrbRects.Count
+            : PreviewAppCountMath.Clamp(_previewAppCount);
+        PreviewAppCountText.Text = displayedCount.ToString(CultureInfo.InvariantCulture);
+
         bool lightSurfaceInk = (ap.Flags & AppearanceFlags.Light) != 0u && m.Material != (uint)MaterialKind.Clear;
-        bool useFallback = FallbackPreviewLayer.Visibility == Visibility.Visible;
         if (useFallback)
         {
             RenderFallbackShapesAndIcons(
@@ -1532,15 +1584,19 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
         else
         {
-            int count = isVertical ? 3 : 5;
+            int count = PreviewAppCountMath.Clamp(_previewAppCount);
             double appsMain = isVertical ? appsArea.H : appsArea.W;
             double iconSz = PreviewShapeLayoutHelper.ComputeBarAppIconDimDip(isVertical, thick);
-            if (count * iconSz + (count - 1) * 3.0 > appsMain - 6.0)
+            const double minIconSz = 10.0;
+            const double minGap = 3.0;
+            int maxFit = Math.Max(1, (int)Math.Floor((Math.Max(minIconSz, appsMain - 6.0) + minGap) / (minIconSz + minGap)));
+            count = Math.Min(count, maxFit);
+            if (count * iconSz + (count - 1) * minGap > appsMain - 6.0)
             {
-                iconSz = Math.Max(10.0, (appsMain - 6.0 - (count - 1) * 3.0) / count);
+                iconSz = Math.Max(minIconSz, (appsMain - 6.0 - (count - 1) * minGap) / count);
             }
-            double maxGap = Math.Max(3.0, (appsMain - count * iconSz) / (count + 1));
-            double iconGap = Math.Clamp(maxGap, 3.0, isVertical ? 7.0 : 12.0);
+            double maxGap = Math.Max(minGap, (appsMain - count * iconSz) / (count + 1));
+            double iconGap = Math.Clamp(maxGap, minGap, isVertical ? 7.0 : 12.0);
             double groupSpan = count * iconSz + (count - 1) * iconGap;
             double startMain = (isVertical ? appsArea.Y : appsArea.X) + (appsMain - groupSpan) * 0.5;
             double crossPos = (isVertical ? appsArea.X : appsArea.Y) + (thick - iconSz) * 0.5;
@@ -1956,7 +2012,8 @@ public sealed partial class AppearancePage : Page, IDisposable
                 d.MaterialId,
                 PresetCodec.VariantCustom,
                 d.CompactPref,
-                d.AdaptiveWallpaperColor);
+                d.AdaptiveWallpaperColor,
+                d.MotionProfile);
         }
     }
 
@@ -2062,6 +2119,95 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
     }
 
+    private void PreviewSplitBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        _previewSplitComparisonOn = !_previewSplitComparisonOn;
+        PreviewSplitOverlay.Visibility = _previewSplitComparisonOn ? Visibility.Visible : Visibility.Collapsed;
+        SetEdgeOverlayButton(PreviewSplitBtn, _previewSplitComparisonOn);
+        TriggerPreviewMotionDemo();
+    }
+
+    private void PreviewAppsMinusBtn_Click(object sender, RoutedEventArgs e) => AdjustPreviewAppCount(-1);
+
+    private void PreviewAppsPlusBtn_Click(object sender, RoutedEventArgs e) => AdjustPreviewAppCount(1);
+
+    private void AdjustPreviewAppCount(int delta)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        bool useFallback = FallbackPreviewLayer.Visibility == Visibility.Visible;
+        if (!useFallback && (LayoutMode)cfg.BaseLayout.Mode == LayoutMode.IndividualElements)
+        {
+            return;
+        }
+        int next = PreviewAppCountMath.Step(_previewAppCount, delta);
+        if (next == _previewAppCount) return;
+        _previewAppCount = next;
+        PreviewAppCountText.Text = next.ToString(CultureInfo.InvariantCulture);
+        RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
+        UpdatePreviewOverlaysAndFallback(in cfg, in ap);
+        TriggerPreviewMotionDemo();
+    }
+
+    private void StopPreviewPulseStoryboard()
+    {
+        if (_previewPulseStoryboard != null)
+        {
+            _previewPulseStoryboard.Stop();
+            _previewPulseStoryboard = null;
+        }
+        NativePreviewIconCanvas.Opacity = 1.0;
+        FallbackPreviewLayer.Opacity = 1.0;
+    }
+
+    private void TriggerPreviewMotionDemo()
+    {
+        StopPreviewPulseStoryboard();
+
+        bool animationsEnabled = true;
+        try
+        {
+            animationsEnabled = s_uiSettings.AnimationsEnabled;
+        }
+        catch
+        {
+        }
+        if (!animationsEnabled) return;
+
+        if (_previewBridge is { IsBound: true } bridge)
+        {
+            if (bridge.TickMotion(out bool needsNextFrame) && needsNextFrame)
+            {
+                bridge.RenderFrame(out float gpuMs);
+                UpdatePreviewModeBadge(gpuMs);
+            }
+        }
+
+        MotionProfile profile = PresetCodec.GetMotionProfile(AppStateService.Current.GetConfig().ActivePresetIndex);
+        if (profile == MotionProfile.Instant)
+        {
+            return;
+        }
+
+        double fromOpacity = profile == MotionProfile.Calm ? 0.82 : 0.62;
+        int durationMs = profile == MotionProfile.Calm ? 110 : 180;
+        FrameworkElement pulseTarget = _previewBridge is { IsBound: true } ? NativePreviewIconCanvas : FallbackPreviewLayer;
+        var fade = new DoubleAnimation
+        {
+            From = fromOpacity,
+            To = 1.0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(durationMs)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        Storyboard.SetTarget(fade, pulseTarget);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(fade);
+        _previewPulseStoryboard = storyboard;
+        storyboard.Begin();
+    }
+
     private void LiquidFrostSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_suppressUiEvents || !IsLoaded) return;
@@ -2130,6 +2276,23 @@ public sealed partial class AppearancePage : Page, IDisposable
             cfg.ActivePresetIndex = PresetCodec.WithCompactPref(cfg.ActivePresetIndex, pref);
             return cfg;
         }, debouncePush: false);
+    }
+
+    private void MotionProfileBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is null) return;
+        if (!uint.TryParse(fe.Tag.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint rawProfile)) return;
+        MotionProfile profile = PresetCodec.SanitizeMotionProfile(rawProfile);
+
+        AppStateService.Current.UpdateConfig(cfg =>
+        {
+            cfg.ActivePresetIndex = PresetCodec.WithMotionProfile(cfg.ActivePresetIndex, profile);
+            return cfg;
+        }, debouncePush: false);
+
+        RoundlyConfigSnapshot updated = AppStateService.Current.GetConfig();
+        _previewBridge?.UpdateConfig(in updated);
+        TriggerPreviewMotionDemo();
     }
 
     private void SizeModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -2266,7 +2429,7 @@ public sealed partial class AppearancePage : Page, IDisposable
     {
         if (_suppressUiEvents || !IsLoaded) return;
         float v = (float)e.NewValue;
-        RefractionValueText.Text = $"{v:F1}";
+        RefractionValueText.Text = $"{v:F2}";
         UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Refraction = v, markCustomVariant: true, debouncePush: true);
     }
 
@@ -2341,9 +2504,8 @@ public sealed partial class AppearancePage : Page, IDisposable
         _suppressUiEvents = true;
         try
         {
-            LightDirXBox.Value = dx;
-            LightDirYBox.Value = dy;
             PositionLightPadHandle(dx, dy);
+            UpdateLightDirReadout(dx, dy);
         }
         finally
         {
@@ -2382,17 +2544,18 @@ public sealed partial class AppearancePage : Page, IDisposable
         _isDraggingLightPad = false;
     }
 
-    private void LightDirBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    private void LightDirResetBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || !IsLoaded || double.IsNaN(args.NewValue)) return;
-        float dx = LightDirectionPadMath.ClampCoord((float)LightDirXBox.Value);
-        float dy = LightDirectionPadMath.ClampCoord((float)LightDirYBox.Value);
+        if (_suppressUiEvents || !IsLoaded) return;
+        float dx = LightDirectionPadMath.DefaultDirX;
+        float dy = LightDirectionPadMath.DefaultDirY;
         PositionLightPadHandle(dx, dy);
+        UpdateLightDirReadout(dx, dy);
         UpdateBaseMaterialField((ref GlassMaterialParams m) =>
         {
             m.LightDirX = dx;
             m.LightDirY = dy;
-        }, markCustomVariant: true, debouncePush: true);
+        }, markCustomVariant: true, debouncePush: false);
     }
 
     private void OuterMarginEdgeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)

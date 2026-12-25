@@ -85,19 +85,19 @@
     <value>Acrylic (Акрил)</value>
   </data>
   <data name="MaterialTierLabel.Text" xml:space="preserve">
-    <value>Предпочтительный уровень рендера (Tier)</value>
+    <value>Режим качества</value>
   </data>
   <data name="MaterialTierAuto.Content" xml:space="preserve">
-    <value>Авто (Auto)</value>
+    <value>Авто</value>
   </data>
   <data name="MaterialTierT0.Content" xml:space="preserve">
-    <value>T0 - Статический</value>
+    <value>Экономия батареи</value>
   </data>
   <data name="MaterialTierT1.Content" xml:space="preserve">
-    <value>T1 - Composition Live</value>
+    <value>Сбалансированный</value>
   </data>
   <data name="MaterialTierT2.Content" xml:space="preserve">
-    <value>T2 - Baked Exact</value>
+    <value>Оптическая отрисовка</value>
   </data>
   <data name="MaterialResetDefaultsBtn.Content" xml:space="preserve">
     <value>Параметры по умолчанию</value>
@@ -121,7 +121,7 @@
     <value>Насыщенность цвета (Saturation)</value>
   </data>
   <data name="MaterialSmoothKLabel.Text" xml:space="preserve">
-    <value>Сглаживание метаболов (SmoothK)</value>
+    <value>Слияние жидкости</value>
   </data>
   <data name="MaterialTintSection.Text" xml:space="preserve">
     <value>Тинт и кромка</value>
@@ -423,19 +423,19 @@
     <value>Acrylic (Акрил)</value>
   </data>
   <data name="RulesTierCombo.Header" xml:space="preserve">
-    <value>Уровень рендера (Tier)</value>
+    <value>Режим качества</value>
   </data>
   <data name="RulesTierAuto.Content" xml:space="preserve">
-    <value>Авто (Auto)</value>
+    <value>Авто</value>
   </data>
   <data name="RulesTierT0.Content" xml:space="preserve">
-    <value>T0 - Статический</value>
+    <value>Экономия батареи</value>
   </data>
   <data name="RulesTierT1.Content" xml:space="preserve">
-    <value>T1 - Composition Live</value>
+    <value>Сбалансированный</value>
   </data>
   <data name="RulesTierT2.Content" xml:space="preserve">
-    <value>T2 - Baked Exact</value>
+    <value>Оптическая отрисовка</value>
   </data>
   <data name="RulesRefractionLabel.Text" xml:space="preserve">
     <value>Рефракция</value>
@@ -556,7 +556,7 @@
     <value>- мс</value>
   </data>
   <data name="SystemTierInitial.Text" xml:space="preserve">
-    <value>Активный Tier: -</value>
+    <value>Режим качества: -</value>
   </data>
   <data name="SystemStateCardLabel.Text" xml:space="preserve">
     <value>Активное состояние</value>
@@ -704,7 +704,7 @@
     <value>{0:F2} мс</value>
   </data>
   <data name="System_ActiveTierPrefix" xml:space="preserve">
-    <value>Активный Tier: {0}</value>
+    <value>Режим качества: {0}</value>
   </data>
   <data name="System_TaskbarEdgePrefix" xml:space="preserve">
     <value>Край панели: {0}</value>
@@ -980,16 +980,16 @@
     <value>Капсула (Capsule)</value>
   </data>
   <data name="Enum_Tier_Auto" xml:space="preserve">
-    <value>Авто (Auto)</value>
+    <value>Авто</value>
   </data>
   <data name="Enum_Tier_T0" xml:space="preserve">
-    <value>T0 - Статический</value>
+    <value>Экономия батареи</value>
   </data>
   <data name="Enum_Tier_T1" xml:space="preserve">
-    <value>T1 - Composition Live</value>
+    <value>Сбалансированный</value>
   </data>
   <data name="Enum_Tier_T2" xml:space="preserve">
-    <value>T2 - Baked Exact</value>
+    <value>Оптическая отрисовка</value>
   </data>
   <data name="Enum_State_0" xml:space="preserve">
     <value>Рабочий стол</value>
@@ -1283,7 +1283,7 @@
     <value>Вкл</value>
   </data>
   <data name="RulesTierLabel.Text" xml:space="preserve">
-    <value>Режим отрисовки</value>
+    <value>Режим качества</value>
   </data>
   <data name="ShapeCapsule.Content" xml:space="preserve">
     <value>Капсула</value>
@@ -1352,16 +1352,16 @@
     <value>Авто (рекомендуется)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>T0 - Минимальный (для батареи)</value>
+    <value>Экономия батареи</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>T1 - Стандартная композиция</value>
+    <value>Сбалансированный</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>T2 - Шейдер максимального качества</value>
+    <value>Оптическая отрисовка</value>
   </data>
   <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
-    <value>Демо шейдерного материала (на живых обоях используется HostBackdrop T1)</value>
+    <value>Демо шейдерного материала (на живых обоях используется стандартная композиция)</value>
   </data>
   <data name="PreviewEdgeLeft.Content" xml:space="preserve">
     <value>Слева</value>
@@ -1376,10 +1376,10 @@
     <value>Снизу</value>
   </data>
   <data name="Preview_BadgeHardware" xml:space="preserve">
-    <value>Аппаратный GPU</value>
+    <value>Аппаратный предпросмотр</value>
   </data>
   <data name="Preview_BadgeFallback" xml:space="preserve">
-    <value>XAML-предпросмотр</value>
+    <value>Программный предпросмотр</value>
   </data>
   <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
     <value>Матовость стекла</value>
@@ -1502,28 +1502,28 @@
     <value>Жидкое стекло</value>
   </data>
   <data name="AppearanceT2OnlyHint.Text" xml:space="preserve">
-    <value>Активный уровень рендера сейчас не T2. Рефракция, ширина кромки, дисперсия и сглаживание действуют при активном шейдерном уровне T2.</value>
+    <value>Рефракция, ширина кромки, дисперсия и слияние жидкости действуют в режиме качества «Оптическая отрисовка».</value>
   </data>
   <data name="AppearanceT2Badge.Text" xml:space="preserve">
-    <value>T2</value>
+    <value>Оптическая отрисовка</value>
   </data>
   <data name="AppearanceRenderEngineHeader.Text" xml:space="preserve">
     <value>Движок рендеринга</value>
   </data>
   <data name="AppearanceActiveEngineLabel.Text" xml:space="preserve">
-    <value>Активный уровень рендера</value>
+    <value>Активный режим качества</value>
   </data>
   <data name="Appearance_EngineOfflineHint" xml:space="preserve">
-    <value>Запустите roundlyd для просмотра телеметрии активного уровня.</value>
+    <value>Запустите фоновую службу Roundly, чтобы увидеть активный режим качества.</value>
   </data>
   <data name="Appearance_EngineLiveWallpaperHint" xml:space="preserve">
-    <value>Обнаружены живые обои: на рабочем столе используется HostBackdrop T1.</value>
+    <value>Обнаружены живые обои: на рабочем столе используется сбалансированная композиция.</value>
   </data>
   <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
     <value>Время кадра GPU: {0:F2} мс</value>
   </data>
   <data name="Appearance_MetaTierT0" xml:space="preserve">
-    <value>T0 Статический</value>
+    <value>Экономия батареи</value>
   </data>
   <data name="Material_Desc_Acrylic" xml:space="preserve">
     <value>Матовый акрил Windows 11 с лёгкой текстурой поверхности.</value>
@@ -1595,7 +1595,7 @@
     <value>WinUI&#160;3 Размытие</value>
   </data>
   <data name="Appearance_MetaTierT2" xml:space="preserve">
-    <value>T2 Оптика</value>
+    <value>Оптическая отрисовка</value>
   </data>
   <data name="AppearanceMaterialDensityTitle.Text" xml:space="preserve">
     <value>Плотность материала</value>
@@ -1607,7 +1607,7 @@
     <value>Сплошной фон</value>
   </data>
   <data name="Appearance_MetaTierT1" xml:space="preserve">
-    <value>T1 Композиция</value>
+    <value>Сбалансированный</value>
   </data>
   <data name="MatCardLiquidLabel.Text" xml:space="preserve">
     <value>Жидкое стекло</value>
@@ -1653,5 +1653,44 @@
   </data>
   <data name="Appearance_AdaptiveSourceAccent" xml:space="preserve">
     <value>Акцентный цвет системы</value>
+  </data>
+  <data name="AppearanceMotionTitle.Text" xml:space="preserve">
+    <value>Движение и плавность</value>
+  </data>
+  <data name="AppearanceMotionFluid.Content" xml:space="preserve">
+    <value>Плавный</value>
+  </data>
+  <data name="AppearanceMotionCalm.Content" xml:space="preserve">
+    <value>Спокойный</value>
+  </data>
+  <data name="AppearanceMotionInstant.Content" xml:space="preserve">
+    <value>Мгновенный</value>
+  </data>
+  <data name="AppearanceMotionStatusFluid" xml:space="preserve">
+    <value>Плавные переходы с мягкими анимациями.</value>
+  </data>
+  <data name="AppearanceMotionStatusCalm" xml:space="preserve">
+    <value>Спокойные сдержанные переходы с уменьшенной анимацией.</value>
+  </data>
+  <data name="AppearanceMotionStatusInstant" xml:space="preserve">
+    <value>Мгновенный отклик без анимации переходов.</value>
+  </data>
+  <data name="AppearanceLightAzimuthLabel.Text" xml:space="preserve">
+    <value>Азимут</value>
+  </data>
+  <data name="AppearanceLightElevationLabel.Text" xml:space="preserve">
+    <value>Высота</value>
+  </data>
+  <data name="AppearanceLightReset.Content" xml:space="preserve">
+    <value>Сбросить</value>
+  </data>
+  <data name="PreviewSplitToggle" xml:space="preserve">
+    <value>Сравнить светлую и тёмную тему</value>
+  </data>
+  <data name="PreviewAppsFewer" xml:space="preserve">
+    <value>Меньше приложений в предпросмотре</value>
+  </data>
+  <data name="PreviewAppsMore" xml:space="preserve">
+    <value>Больше приложений в предпросмотре</value>
   </data>
 </root>

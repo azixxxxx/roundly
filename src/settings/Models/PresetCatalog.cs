@@ -348,14 +348,15 @@ public static class PresetCatalog
         LayoutMode mode,
         uint variant = PresetCodec.VariantDefault,
         CompactDockPref compact = CompactDockPref.ThemeDefault,
-        bool adaptive = false)
+        bool adaptive = false,
+        MotionProfile motionProfile = MotionProfile.Fluid)
     {
         var cfg = new RoundlyConfigSnapshot
         {
             ProtocolVersion = RoundlyProtocol.ProtocolVersion,
             Revision = 1u,
             Enabled = 1u,
-            ActivePresetIndex = PresetCodec.EncodeSchema4(id, variant, compact, adaptive),
+            ActivePresetIndex = PresetCodec.EncodeSchema4(id, variant, compact, adaptive, motionProfile),
             BaseMaterial = MakeMaterial(id, variant),
             BaseLayout = MakeDefaultLayout(mode)
         };
@@ -902,7 +903,7 @@ public static class PresetCatalog
         {
             DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
             cfg.ActivePresetIndex = PresetCodec.EncodeSchema4(
-                d.MaterialId, d.Variant, d.CompactPref, d.AdaptiveWallpaperColor);
+                d.MaterialId, d.Variant, d.CompactPref, d.AdaptiveWallpaperColor, d.MotionProfile);
         }
         else
         {
@@ -1230,7 +1231,8 @@ public static class PresetCatalog
                 targetMaterial,
                 targetVariant,
                 newCompactPref,
-                adaptiveWallpaperColor: false);
+                adaptiveWallpaperColor: false,
+                motionProfile: MotionProfile.Fluid);
         }
 
         // Preserve saved BaseLayout and all 7 StateRuleOverrides; enforce global safety invariants.
