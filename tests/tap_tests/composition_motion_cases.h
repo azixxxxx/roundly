@@ -348,14 +348,14 @@ inline void run_composition_motion_cases() {
         CHECK(d3_near(t1_presence_scale(true, 0.0f, kT1PresenceScaleFrom), kT1PresenceScaleFrom, 1e-5f));
         CHECK(d3_near(t1_presence_scale(true, 1.0f, kT1PresenceScaleFrom), 1.0f, 1e-5f));
         const float removingMid = t1_presence_scale(false, 0.5f, 1.0f);
-        CHECK(d3_near(removingMid, 0.98f, 1e-4f));
+        CHECK(d3_near(removingMid, 0.97f, 1e-4f));
         const float relaunchAtMid = t1_presence_scale(true, 0.0f, removingMid);
         CHECK(d3_near(relaunchAtMid, removingMid, 1e-5f)); // no jump back to 0.94
         CHECK(relaunchAtMid > kT1PresenceScaleFrom);
         CHECK(d3_near(t1_presence_scale(true, 1.0f, removingMid), 1.0f, 1e-5f));
         CHECK(d3_near(t1_presence_scale(false, 1.0f, 1.0f), kT1RemoveScaleTo, 1e-5f));
         CHECK(d3_near(t1_local_scale_from_presence(0.0f), kT1RemoveScaleTo, 1e-5f));
-        CHECK(d3_near(t1_local_scale_from_presence(0.5f), 0.98f, 1e-4f));
+        CHECK(d3_near(t1_local_scale_from_presence(0.5f), 0.97f, 1e-4f));
 
         const SquircleRect baseRect{ 10.0f, 5.0f, 38.0f, 38.0f, 19.0f, 2.0f };
         const SquircleRect scaled = t1_local_shape_rect(baseRect, 0.94f);
@@ -924,7 +924,7 @@ inline void run_composition_motion_cases() {
         CHECK(tree.highlight_visual().Opacity() > 0.0f);
         CHECK(d3_near(tree.highlight_scale(), kMotionHoverScaleTarget, 1e-4f));
         CHECK(tree.last_highlight_spring());
-        CHECK(tree.last_highlight_duration_ms() == 200u);
+        CHECK(tree.last_highlight_duration_ms() == kCalmHoverDurationMs);
         CHECK(d3_near(tree.hover_weight(), 1.0f, 1e-4f));
         CHECK(d3_near(tree.press_weight(), 0.0f, 1e-4f));
         CHECK(d3_near(tree.body_slope_gain(), 1.05f, 1e-4f));
@@ -936,7 +936,7 @@ inline void run_composition_motion_cases() {
         CHECK(d3_near(tree.reflection_gain(), kMotionPressReflectionGain, 1e-4f));
         CHECK(d3_near(tree.highlight_scale(), kMotionPressScale, 1e-4f));
         CHECK(!tree.last_highlight_spring());
-        CHECK(tree.last_highlight_duration_ms() == kMotionPressDurationMs);
+        CHECK(tree.last_highlight_duration_ms() == kCalmPressDownDurationMs);
         CHECK(d3_near(tree.highlight_glow_radius_dips(), kT1PressGlowRadiusDips, 1e-4f));
         CHECK(d3_near(tree.press_weight(), 1.0f, 1e-4f));
         CHECK(d3_near(tree.body_slope_gain(), 1.04f, 1e-4f));
@@ -950,8 +950,8 @@ inline void run_composition_motion_cases() {
         CHECK(!tree.is_pressed());
         CHECK(d3_near(tree.reflection_gain(), 1.0f, 1e-4f));
         CHECK(d3_near(tree.highlight_scale(), kMotionHoverScaleTarget, 1e-4f));
-        CHECK(!tree.last_highlight_spring());
-        CHECK(tree.last_highlight_duration_ms() == kT1PressReleaseDurationMs);
+        CHECK(tree.last_highlight_spring());
+        CHECK(tree.last_highlight_duration_ms() == kCalmPressUpDurationMs);
         CHECK(d3_near(tree.highlight_glow_radius_dips(), 0.0f, 1e-4f));
         CHECK(d3_near(tree.press_weight(), 0.0f, 1e-4f));
 
@@ -1542,6 +1542,54 @@ inline void run_composition_motion_cases() {
         tree.reset();
         CHECK(tree.pending_release_transition_id() == 0u);
         CHECK(tree.active_external_transition_id() == 0u);
+    }
+
+    // R13 Calm: in-place geometry updates during active animation ticks (zero
+    // Shapes().Clear() rebuilds) and smooth hover-enter opacity fade.
+    {
+        CHECK(tree.ensure_initialized(compositor));
+        VisualUpdateParams vp = d3_make_base_params();
+        tree.update(vp);
+        const uint32_t fullBefore = tree.geometry_full_rebuild_count();
+        const uint32_t inplaceBefore = tree.geometry_inplace_update_count();
+        CHECK(tree.body_shape_count() == 5u && tree.rim_shape_count() == 8u);
+        for (int frame = 1; frame <= 4; ++frame) {
+            VisualUpdateParams anim = vp;
+            anim.useLocalShapeStates = true;
+            anim.localShapeStates.resize(2u);
+            const float scale = 1.0f - 0.015f * static_cast<float>(frame);
+            anim.localShapeStates[0].presence = 1.0f - 0.1f * static_cast<float>(frame);
+            anim.localShapeStates[0].scale = scale;
+            anim.localShapeStates[0].hasGlyph = true;
+            anim.localShapeStates[1].presence = 1.0f;
+            anim.localShapeStates[1].scale = 1.0f;
+            anim.localShapeStates[1].hasGlyph = true;
+            anim.clipRects[0].w = 38.0f * scale;
+            anim.clipRects[0].h = 38.0f * scale;
+            anim.clipRects[0].cornerRadius = 19.0f * scale;
+            anim.clipRects[0].x = 29.0f - anim.clipRects[0].w * 0.5f;
+            anim.clipRects[0].y = 24.0f - anim.clipRects[0].h * 0.5f;
+            tree.update(anim, 1'000'000ull + static_cast<uint64_t>(frame) * 8'333ull);
+            CHECK(tree.body_shape_count() == 5u);
+            CHECK(tree.rim_shape_count() == 8u);
+            CHECK(tree.inner_shadow_shape_count() == 2u);
+        }
+        CHECK(tree.geometry_full_rebuild_count() == fullBefore);
+        CHECK(tree.geometry_inplace_update_count() == inplaceBefore + 4u);
+
+        // Hover enter animates opacity 0 -> target over kCalmHoverDurationMs while
+        // the synchronous base Opacity stays at the target (> 0).
+        auto ptr = compositor.CreatePropertySet();
+        ptr.InsertVector3(L"Position", wfn::float3{ 29.0f, 24.0f, 0.0f });
+        tree.set_hover_active(true, ptr, 0.5f, true);
+        CHECK(tree.is_hovered());
+        CHECK(tree.highlight_visual().IsVisible());
+        CHECK(tree.highlight_visual().Opacity() > 0.0f);
+        CHECK(d3_near(tree.highlight_opacity_target(),
+            t1_interaction_highlight_opacity(0.5f, 1.0f, 0.0f), 1e-4f));
+        tree.set_hover_active(false, ptr, 0.0f, true);
+        CHECK(!tree.is_hovered());
+        tree.reset();
     }
 }
 

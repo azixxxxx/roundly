@@ -19,6 +19,9 @@
 
 namespace roundly::tap {
 
+// Compositor visual Translation property (WUC SpringVector3Animation target).
+inline constexpr const wchar_t* kPropVisualTranslation = L"CompositionVisual.Translation";
+
 struct PropertyValue {
     bool isUnset = true;
     std::any payload;

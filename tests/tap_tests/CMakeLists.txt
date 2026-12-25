@@ -15,6 +15,12 @@ target_link_libraries(roundly_tap_tests PRIVATE
     coremessaging.lib
 )
 
+target_include_directories(roundly_tap_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/tap
+    ${CMAKE_SOURCE_DIR}/src/shared
+    ${CMAKE_SOURCE_DIR}/src/render
+)
+
 add_test(NAME roundly_tap_tests COMMAND roundly_tap_tests)
 
 add_executable(roundly_dock_polish_tests

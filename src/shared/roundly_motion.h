@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -30,7 +31,73 @@ inline constexpr uint32_t kMotionMaxPlanRecords = 64u;
 inline constexpr uint32_t kMotionPlanDurationMinMs = 1u;
 inline constexpr uint32_t kMotionPlanDurationMaxMs = 2000u;
 inline constexpr uint32_t kMotionPlanKnownFlags = (1u << 0) | (1u << 1) | (1u << 2);
+// Calm Physics plan flags (TAP -> daemon/worker MotionSampler).
+inline constexpr uint32_t kMotionPlanFlagCalmSpring = 1u << 0;
+inline constexpr uint32_t kMotionPlanFlagProfileCalm = 1u << 1;
+inline constexpr uint32_t kMotionPlanFlagProfileInstant = 1u << 2;
+// Text corridor shapes (Clock/InputIndicator/SystemTray) keep legible optical separation.
+inline constexpr uint32_t kShapeFlagTextCorridor = 1u << 6;
 inline constexpr uint64_t kMotionQpcHzDefault = 10000000ull; // Windows QPC 10 MHz default
+
+// Motion profile bits live in the local activePresetIndex bitfield (zero ABI change).
+inline constexpr uint32_t kPresetMotionProfileMask = 0x00180000u;
+inline constexpr uint32_t kPresetMotionProfileShift = 19u;
+
+enum class MotionProfile : uint32_t {
+    Fluid = 0u,
+    Calm = 1u,
+    Instant = 2u
+};
+
+inline MotionProfile decode_motion_profile(uint32_t activePresetIndex) noexcept {
+    const uint32_t bits = (activePresetIndex & kPresetMotionProfileMask) >> kPresetMotionProfileShift;
+    if (bits == static_cast<uint32_t>(MotionProfile::Calm)) return MotionProfile::Calm;
+    if (bits == static_cast<uint32_t>(MotionProfile::Instant)) return MotionProfile::Instant;
+    return MotionProfile::Fluid;
+}
+
+inline MotionProfile resolve_effective_motion_profile(
+    uint32_t activePresetIndex,
+    bool systemAnimationsEnabled,
+    bool batterySaver,
+    bool highContrast) noexcept {
+    if (!systemAnimationsEnabled || batterySaver || highContrast) {
+        return MotionProfile::Instant;
+    }
+    return decode_motion_profile(activePresetIndex);
+}
+
+inline uint32_t motion_profile_plan_flags(MotionProfile profile) noexcept {
+    uint32_t flags = kMotionPlanFlagCalmSpring;
+    if (profile == MotionProfile::Calm) flags |= kMotionPlanFlagProfileCalm;
+    else if (profile == MotionProfile::Instant) flags |= kMotionPlanFlagProfileInstant;
+    return flags;
+}
+
+// Calm Physics constants (zeta = 1.0 default, light underdamping for hover/press release).
+inline constexpr float kCalmSpringDampingCritical = 1.0f;
+inline constexpr float kCalmHoverDamping = 0.94f;
+inline constexpr float kCalmPressUpDamping = 0.90f;
+inline constexpr float kCalmAppearPeriodMs = 175.0f;
+inline constexpr float kCalmRemovePeriodMs = 145.0f;
+inline constexpr float kCalmMorphPeriodMs = 210.0f;
+inline constexpr float kCalmHoverPeriodMs = 165.0f;
+inline constexpr float kCalmPressDownPeriodMs = 68.0f;
+inline constexpr float kCalmPressUpPeriodMs = 135.0f;
+inline constexpr float kCalmMaximizedPeriodMs = 195.0f;
+inline constexpr float kCalmPointerResponseMs = 88.0f;
+inline constexpr uint32_t kCalmAppearDurationMs = 175u;
+inline constexpr uint32_t kCalmRemoveDurationMs = 145u;
+inline constexpr uint32_t kCalmMorphDurationMs = 210u;
+inline constexpr uint32_t kCalmHoverDurationMs = 165u;
+inline constexpr uint32_t kCalmPressDownDurationMs = 68u;
+inline constexpr uint32_t kCalmPressUpDurationMs = 135u;
+inline constexpr uint32_t kCalmMaximizedDurationMs = 195u;
+inline constexpr uint32_t kCalmFadeOnlyDurationMs = 110u;
+inline constexpr float kCalmShapeSettlePosPx = 0.05f;
+inline constexpr float kCalmShapeSettleVelPxPerSec = 0.5f;
+inline constexpr float kCalmPresenceSettlePos = 0.001f;
+inline constexpr float kCalmPresenceSettleVel = 0.01f;
 
 enum class MotionAction : uint32_t {
     None = 0,
@@ -421,6 +488,46 @@ inline MotionStateTransitionPolicy motion_state_transition_policy(
     return out;
 }
 
+inline MotionStateTransitionPolicy calm_motion_state_transition_policy(
+    DynamicStateId previousState,
+    DynamicStateId activeState,
+    bool styleChanged,
+    bool systemAnimationsEnabled,
+    bool batterySaver,
+    bool highContrast,
+    bool fullscreenApp,
+    bool transparencyEnabled,
+    MotionProfile profile = MotionProfile::Fluid) noexcept {
+    MotionStateTransitionPolicy out{};
+    out.styleChanged = styleChanged;
+    out.fromState = previousState;
+    out.toState = activeState;
+    const bool motionOk = systemAnimationsEnabled && !batterySaver && !highContrast &&
+                          !fullscreenApp && transparencyEnabled && profile != MotionProfile::Instant;
+    out.motionAllowed = motionOk;
+    out.stopDecorations = fullscreenApp || batterySaver || highContrast ||
+                          !systemAnimationsEnabled || !transparencyEnabled;
+    out.useSpring = false;
+    out.useSmoothstep = true;
+    if (!styleChanged || !motionOk || out.stopDecorations) {
+        out.durationMs = 0u;
+        return out;
+    }
+    if (profile == MotionProfile::Calm) {
+        out.durationMs = kCalmFadeOnlyDurationMs;
+        return out;
+    }
+    if (activeState == DynamicStateId::StartOpen || activeState == DynamicStateId::SearchOpen) {
+        out.durationMs = kCalmAppearDurationMs;
+    } else if (activeState == DynamicStateId::MaximizedWindow ||
+               previousState == DynamicStateId::MaximizedWindow) {
+        out.durationMs = kCalmMaximizedDurationMs;
+    } else {
+        out.durationMs = kCalmMorphDurationMs;
+    }
+    return out;
+}
+
 inline RoundlyShapeRect motion_interpolate_shape(
     const RoundlyShapeRect& from,
     const RoundlyShapeRect& to,
@@ -445,6 +552,411 @@ inline RoundlyShapeRect motion_interpolate_shape(
     out.flags = to.flags;
     return out;
 }
+
+inline RoundlyShapeRect motion_shape_scaled_about_center(
+    const RoundlyShapeRect& s,
+    float scale) noexcept {
+    const float k = std::clamp(scale, 0.5f, 1.5f);
+    const float cx = s.x + s.w * 0.5f;
+    const float cy = s.y + s.h * 0.5f;
+    const float hw = s.w * 0.5f * k;
+    const float hh = s.h * 0.5f * k;
+    RoundlyShapeRect out = s;
+    out.x = cx - hw;
+    out.y = cy - hh;
+    out.w = hw * 2.0f;
+    out.h = hh * 2.0f;
+    out.cornerRadius = std::min(s.cornerRadius * k, std::min(out.w, out.h) * 0.5f);
+    return out;
+}
+
+inline uint32_t motion_calm_record_duration_ms(uint32_t action) noexcept {
+    switch (static_cast<MotionAction>(action)) {
+        case MotionAction::Appear: return kCalmAppearDurationMs;
+        case MotionAction::Remove: return kCalmRemoveDurationMs;
+        case MotionAction::Morph: return kCalmMorphDurationMs;
+        case MotionAction::Move: return kCalmAppearDurationMs;
+        case MotionAction::Dissolve: return kCalmAppearDurationMs;
+        default: return kCalmAppearDurationMs;
+    }
+}
+
+// ============================================================================
+// Calm Physics: analytical velocity-preserving damped springs
+// ============================================================================
+
+inline float spring_omega_from_response_ms(float responseMs) noexcept {
+    const float safe = (std::isfinite(responseMs) && responseMs > 0.01f) ? responseMs : 100.0f;
+    return 6.28318530717958647692f * 1000.0f / safe;
+}
+
+struct SpringDamperSample {
+    float value = 0.0f;
+    float velocity = 0.0f;
+};
+
+// Closed-form damped harmonic oscillator (unclamped zeta). Exact for critically damped,
+// lightly underdamped and overdamped regimes, with velocity-preserving retargets.
+struct SpringDamper {
+    float value = 0.0f;
+    float velocity = 0.0f;
+    float target = 0.0f;
+    float omega = 35.0f;
+    float zeta = 1.0f;
+    float settlePos = kCalmShapeSettlePosPx;
+    float settleVel = kCalmShapeSettleVelPxPerSec;
+    float anchorValue = 0.0f;
+    float anchorVelocity = 0.0f;
+    float elapsed = 0.0f;
+    bool active = false;
+
+    void configure(
+        float responseMs,
+        float dampingRatio,
+        float posEps = kCalmShapeSettlePosPx,
+        float velEps = kCalmShapeSettleVelPxPerSec) noexcept {
+        omega = spring_omega_from_response_ms(responseMs);
+        zeta = std::clamp(dampingRatio, 0.02f, 4.0f);
+        settlePos = std::max(0.0f, posEps);
+        settleVel = std::max(0.0f, velEps);
+    }
+
+    void snap(float v) noexcept {
+        const float safeV = std::isfinite(v) ? v : 0.0f;
+        value = safeV;
+        velocity = 0.0f;
+        target = safeV;
+        anchorValue = safeV;
+        anchorVelocity = 0.0f;
+        elapsed = 0.0f;
+        active = false;
+    }
+
+    void reset(float initialValue, float targetValue, float initialVelocity = 0.0f) noexcept {
+        const float safeInit = std::isfinite(initialValue) ? initialValue : 0.0f;
+        const float safeTarget = std::isfinite(targetValue) ? targetValue : safeInit;
+        const float safeVel = std::isfinite(initialVelocity) ? initialVelocity : 0.0f;
+        target = safeTarget;
+        anchorValue = safeInit;
+        anchorVelocity = safeVel;
+        elapsed = 0.0f;
+        value = safeInit;
+        velocity = safeVel;
+        settle_if_rest();
+    }
+
+    // Preserves the current value AND velocity across mid-flight target changes.
+    void retarget(float newTarget) noexcept {
+        const float safeTarget = std::isfinite(newTarget) ? newTarget : value;
+        anchorValue = value;
+        anchorVelocity = velocity;
+        target = safeTarget;
+        elapsed = 0.0f;
+        settle_if_rest();
+    }
+
+    // Convenience overload: evaluates the current state at nowSec first.
+    void retarget(float newTarget, float nowSec) noexcept {
+        const SpringDamperSample cur = sample_at(elapsed + (std::isfinite(nowSec) && nowSec > 0.0f ? nowSec : 0.0f));
+        const float safeTarget = std::isfinite(newTarget) ? newTarget : cur.value;
+        value = cur.value;
+        velocity = cur.velocity;
+        anchorValue = value;
+        anchorVelocity = velocity;
+        elapsed = 0.0f;
+        target = safeTarget;
+        settle_if_rest();
+    }
+
+    SpringDamperSample sample_at(float tSec) const noexcept {
+        SpringDamperSample out{};
+        const float t = (std::isfinite(tSec) && tSec > 0.0f) ? tSec : 0.0f;
+        if (t <= 0.0f) {
+            out.value = anchorValue;
+            out.velocity = anchorVelocity;
+            return out;
+        }
+        if (omega <= 1e-4f) {
+            out.value = target;
+            out.velocity = 0.0f;
+            return out;
+        }
+        const float x0 = anchorValue - target;
+        const float v0 = anchorVelocity;
+        float x = 0.0f;
+        float v = 0.0f;
+        if (std::fabs(zeta - 1.0f) <= 1e-3f) {
+            const float e = std::exp(-omega * t);
+            const float b = v0 + omega * x0;
+            x = (x0 + b * t) * e;
+            v = (v0 - omega * b * t) * e;
+        } else if (zeta < 1.0f) {
+            const float wd = omega * std::sqrt(std::max(1e-6f, 1.0f - zeta * zeta));
+            const float e = std::exp(-zeta * omega * t);
+            const float c = std::cos(wd * t);
+            const float s = std::sin(wd * t);
+            const float b = (v0 + zeta * omega * x0) / wd;
+            x = e * (x0 * c + b * s);
+            v = e * (v0 * c - ((zeta * omega * v0 + omega * omega * x0) / wd) * s);
+        } else {
+            const float root = std::sqrt(std::max(0.0f, zeta * zeta - 1.0f));
+            const float r1 = -omega * (zeta - root);
+            const float r2 = -omega * (zeta + root);
+            const float denom = r1 - r2;
+            const float c1 = (std::fabs(denom) > 1e-6f) ? ((v0 - r2 * x0) / denom) : x0;
+            const float c2 = x0 - c1;
+            const float e1 = std::exp(r1 * t);
+            const float e2 = std::exp(r2 * t);
+            x = c1 * e1 + c2 * e2;
+            v = c1 * r1 * e1 + c2 * r2 * e2;
+        }
+        out.value = target + x;
+        out.velocity = v;
+        return out;
+    }
+
+    SpringDamperSample sample_after(float dtSec) const noexcept {
+        return sample_at(elapsed + std::max(0.0f, dtSec));
+    }
+
+    bool settled_at(float tSec) const noexcept {
+        const SpringDamperSample s = sample_at(tSec);
+        return std::fabs(s.value - target) <= settlePos && std::fabs(s.velocity) <= settleVel;
+    }
+
+    // Moves the anchor to elapsed + dt and returns whether the spring is still active.
+    bool advance(float dtSec) noexcept {
+        if (!active) return false;
+        elapsed = std::max(0.0f, elapsed + (std::isfinite(dtSec) ? dtSec : 0.0f));
+        const SpringDamperSample s = sample_at(elapsed);
+        value = s.value;
+        velocity = s.velocity;
+        if (std::fabs(value - target) <= settlePos && std::fabs(velocity) <= settleVel) {
+            value = target;
+            velocity = 0.0f;
+            anchorValue = value;
+            anchorVelocity = 0.0f;
+            elapsed = 0.0f;
+            active = false;
+        }
+        return active;
+    }
+
+    float settle_time_sec(float maxSec = 2.0f) const noexcept {
+        if (!active) return 0.0f;
+        if (!std::isfinite(maxSec) || maxSec <= 0.0f) return 0.0f;
+        const float coarseStep = 0.025f;
+        float lo = 0.0f;
+        float hi = maxSec;
+        bool found = false;
+        for (float t = coarseStep; t < maxSec; t += coarseStep) {
+            if (settled_at(t)) {
+                hi = t;
+                lo = std::max(0.0f, t - coarseStep);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (!settled_at(maxSec)) return maxSec;
+            lo = std::max(0.0f, maxSec - coarseStep);
+            hi = maxSec;
+        }
+        for (int i = 0; i < 14; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (settled_at(mid)) hi = mid;
+            else lo = mid;
+        }
+        return hi;
+    }
+
+private:
+    void settle_if_rest() noexcept {
+        active = !(std::fabs(value - target) <= settlePos && std::fabs(velocity) <= settleVel);
+        if (!active) {
+            value = target;
+            velocity = 0.0f;
+            anchorValue = value;
+            anchorVelocity = 0.0f;
+            elapsed = 0.0f;
+        }
+    }
+};
+
+struct SpringDamper2DSample {
+    float x = 0.0f;
+    float y = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+};
+
+struct SpringDamper2D {
+    SpringDamper x{};
+    SpringDamper y{};
+
+    void configure(
+        float responseMs,
+        float dampingRatio,
+        float posEps = kCalmShapeSettlePosPx,
+        float velEps = kCalmShapeSettleVelPxPerSec) noexcept {
+        x.configure(responseMs, dampingRatio, posEps, velEps);
+        y.configure(responseMs, dampingRatio, posEps, velEps);
+    }
+
+    void snap(float px, float py) noexcept {
+        x.snap(px);
+        y.snap(py);
+    }
+
+    void reset(float px, float py, float tx, float ty) noexcept {
+        x.reset(px, tx);
+        y.reset(py, ty);
+    }
+
+    void retarget(float tx, float ty) noexcept {
+        x.retarget(tx);
+        y.retarget(ty);
+    }
+
+    void retarget(float tx, float ty, float nowSec) noexcept {
+        x.retarget(tx, nowSec);
+        y.retarget(ty, nowSec);
+    }
+
+    SpringDamper2DSample sample_at(float tSec) const noexcept {
+        const SpringDamperSample sx = x.sample_at(tSec);
+        const SpringDamperSample sy = y.sample_at(tSec);
+        return SpringDamper2DSample{ sx.value, sy.value, sx.velocity, sy.velocity };
+    }
+
+    bool active() const noexcept { return x.active || y.active; }
+
+    bool advance(float dtSec) noexcept {
+        const bool ax = x.advance(dtSec);
+        const bool ay = y.advance(dtSec);
+        return ax || ay;
+    }
+
+    float settle_time_sec(float maxSec = 2.0f) const noexcept {
+        return std::max(x.settle_time_sec(maxSec), y.settle_time_sec(maxSec));
+    }
+};
+
+struct CalmShapeSpringSample {
+    RoundlyShapeRect shape{};
+    float presence = 0.0f;
+    bool active = false;
+    float cxVel = 0.0f;
+    float cyVel = 0.0f;
+    float widthVel = 0.0f;
+    float heightVel = 0.0f;
+    float radiusVel = 0.0f;
+    float presenceVel = 0.0f;
+};
+
+// Shape rect (center/size/radius) + normalized presence driven by analytical springs.
+struct CalmShapeSpring {
+    SpringDamper cx{};
+    SpringDamper cy{};
+    SpringDamper width{};
+    SpringDamper height{};
+    SpringDamper cornerRadius{};
+    SpringDamper presence{};
+    float squircleExp = 2.0f;
+    RoundlyShapeRect from{};
+    RoundlyShapeRect to{};
+
+    void configure_timing(
+        float responseMs,
+        float dampingRatio,
+        float presenceResponseMs = 0.0f,
+        float presenceDamping = 1.0f) noexcept {
+        cx.configure(responseMs, dampingRatio, kCalmShapeSettlePosPx, kCalmShapeSettleVelPxPerSec);
+        cy.configure(responseMs, dampingRatio, kCalmShapeSettlePosPx, kCalmShapeSettleVelPxPerSec);
+        width.configure(responseMs, dampingRatio, kCalmShapeSettlePosPx, kCalmShapeSettleVelPxPerSec);
+        height.configure(responseMs, dampingRatio, kCalmShapeSettlePosPx, kCalmShapeSettleVelPxPerSec);
+        cornerRadius.configure(responseMs, dampingRatio, kCalmShapeSettlePosPx, kCalmShapeSettleVelPxPerSec);
+        const float pr = (presenceResponseMs > 0.0f) ? presenceResponseMs : responseMs;
+        presence.configure(pr, presenceDamping, kCalmPresenceSettlePos, kCalmPresenceSettleVel);
+    }
+
+    void set_state(
+        const RoundlyShapeRect& shape,
+        float presenceValue,
+        const RoundlyShapeRect& targetShape,
+        float targetPresence,
+        float cxVel,
+        float cyVel,
+        float widthVel,
+        float heightVel,
+        float radiusVel,
+        float presenceVel) noexcept {
+        from = shape;
+        to = targetShape;
+        squircleExp = targetShape.squircleExp;
+        cx.reset(shape.x + shape.w * 0.5f, targetShape.x + targetShape.w * 0.5f, cxVel);
+        cy.reset(shape.y + shape.h * 0.5f, targetShape.y + targetShape.h * 0.5f, cyVel);
+        width.reset(shape.w, targetShape.w, widthVel);
+        height.reset(shape.h, targetShape.h, heightVel);
+        cornerRadius.reset(shape.cornerRadius, targetShape.cornerRadius, radiusVel);
+        presence.reset(presenceValue, targetPresence, presenceVel);
+    }
+
+    void retarget(const RoundlyShapeRect& targetShape, float targetPresence) noexcept {
+        to = targetShape;
+        squircleExp = targetShape.squircleExp;
+        cx.retarget(targetShape.x + targetShape.w * 0.5f);
+        cy.retarget(targetShape.y + targetShape.h * 0.5f);
+        width.retarget(targetShape.w);
+        height.retarget(targetShape.h);
+        cornerRadius.retarget(targetShape.cornerRadius);
+        presence.retarget(targetPresence);
+    }
+
+    CalmShapeSpringSample sample_at(float tSec) const noexcept {
+        CalmShapeSpringSample out{};
+        const SpringDamperSample scx = cx.sample_at(tSec);
+        const SpringDamperSample scy = cy.sample_at(tSec);
+        const SpringDamperSample sw = width.sample_at(tSec);
+        const SpringDamperSample sh = height.sample_at(tSec);
+        const SpringDamperSample sr = cornerRadius.sample_at(tSec);
+        const SpringDamperSample sp = presence.sample_at(tSec);
+        const float ccx = scx.value;
+        const float ccy = scy.value;
+        const float ww = std::max(0.0f, sw.value);
+        const float hh = std::max(0.0f, sh.value);
+        const float rr = std::max(0.0f, sr.value);
+        out.shape.x = ccx - ww * 0.5f;
+        out.shape.y = ccy - hh * 0.5f;
+        out.shape.w = ww;
+        out.shape.h = hh;
+        out.shape.cornerRadius = std::min(rr, std::min(ww, hh) * 0.5f);
+        out.shape.squircleExp = squircleExp;
+        out.shape.groupId = to.groupId;
+        out.shape.flags = to.flags;
+        out.presence = motion_clamp01(sp.value);
+        out.cxVel = scx.velocity;
+        out.cyVel = scy.velocity;
+        out.widthVel = sw.velocity;
+        out.heightVel = sh.velocity;
+        out.radiusVel = sr.velocity;
+        out.presenceVel = sp.velocity;
+        out.active = !(cx.settled_at(tSec) && cy.settled_at(tSec) && width.settled_at(tSec) &&
+                       height.settled_at(tSec) && cornerRadius.settled_at(tSec) && presence.settled_at(tSec));
+        return out;
+    }
+
+    float settle_time_sec(float maxSec = 2.0f) const noexcept {
+        return std::max({
+            cx.settle_time_sec(maxSec),
+            cy.settle_time_sec(maxSec),
+            width.settle_time_sec(maxSec),
+            height.settle_time_sec(maxSec),
+            cornerRadius.settle_time_sec(maxSec),
+            presence.settle_time_sec(maxSec)
+        });
+    }
+};
 
 // Appear/backdrop parameters (proposal P1: 0.94 -> 1 scale, opacity 0 -> 1 over 140-180 ms).
 inline constexpr float kMotionBackdropScaleFrom = 0.94f;
@@ -736,6 +1248,19 @@ inline float motion_rect_intersection_area(const RoundlyShapeRect& a, const Roun
     return (x1 - x0) * (y1 - y0);
 }
 
+inline bool motion_shape_overlaps_start_button(
+    const RoundlyShapeRect& departing,
+    const RoundlyShapeRect* presentStartShapes,
+    size_t count) noexcept {
+    if (presentStartShapes == nullptr) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (motion_rect_intersection_area(departing, presentStartShapes[i]) > 0.01f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline float motion_rect_overlap_ratio(const RoundlyShapeRect& a, const RoundlyShapeRect& b) noexcept {
     const float inter = motion_rect_intersection_area(a, b);
     if (inter <= 0.0f) {
@@ -937,43 +1462,64 @@ public:
             }
         }
 
+        const bool wantCalmMode = (header.flags & kMotionPlanFlagCalmSpring) != 0u;
+
         // Repeated event for the same target: keep the running clock (do not restart it).
         // A static-geometry barrier is different: it must snap an in-flight prior plan
         // to the committed target even when that target is unchanged.
-        if (!hasStaticGeometryBarrier && hasPlan_ && plan_.monitorKey == header.monitorKey &&
+        if (!hasStaticGeometryBarrier && hasPlan_ && calmMode_ == wantCalmMode &&
+            plan_.monitorKey == header.monitorKey &&
             plan_.epoch == header.epoch && plan_same_target(records, header.count)) {
             plan_ = header;
             return true;
         }
 
+        if (wantCalmMode) {
+            return submit_calm(header, records, nowQpc, qpcHz, preferCommittedFrom, retainActiveRemovals, previousQpcHz);
+        }
+
+        try {
         const uint64_t previousStartQpc = startQpc_;
-        const MotionSample current = hasPlan_ ? sample_at(nowQpc) : MotionSample{};
-        RetainedRemoval nextRetained[kMotionMaxPlanRecords]{};
-        uint32_t nextRetainedCount = 0u;
-        if (retainActiveRemovals && hasPlan_) {
-            for (uint32_t i = 0; i < count_ && nextRetainedCount < kMotionMaxPlanRecords; ++i) {
+        const bool wasCalm = calmMode_;
+        std::unique_ptr<MotionSample> currentPtr;
+        if (hasPlan_) {
+            currentPtr = std::make_unique<MotionSample>(sample_at(nowQpc));
+        }
+        static const MotionSample kEmptySample{};
+        const MotionSample& current = currentPtr ? *currentPtr : kEmptySample;
+        std::vector<RetainedRemoval> nextRetained;
+        if (retainActiveRemovals && hasPlan_ && !wasCalm) {
+            nextRetained.reserve(kMotionMaxPlanRecords);
+            for (uint32_t i = 0; i < count_ && nextRetained.size() < kMotionMaxPlanRecords; ++i) {
                 const MotionSampledShape sampled = sample_shape_at(
                     shapes_[i], previousStartQpc, previousQpcHz, nowQpc);
                 if (is_retained_removal(sampled)) {
-                    nextRetained[nextRetainedCount++] = RetainedRemoval{
-                        shapes_[i], previousStartQpc, previousQpcHz };
+                    nextRetained.push_back(RetainedRemoval{
+                        shapes_[i], previousStartQpc, previousQpcHz });
                 }
             }
-            for (uint32_t i = 0; i < retainedRemovalCount_ && nextRetainedCount < kMotionMaxPlanRecords; ++i) {
+            for (uint32_t i = 0; i < retainedRemovalCount_ && nextRetained.size() < kMotionMaxPlanRecords; ++i) {
                 const RetainedRemoval& retained = retainedRemovals_[i];
                 const MotionSampledShape sampled = sample_shape_at(
                     retained.shape, retained.startQpc, retained.qpcHz, nowQpc);
                 if (!is_retained_removal(sampled)) continue;
                 bool duplicate = false;
-                for (uint32_t j = 0; j < nextRetainedCount; ++j) {
-                    if (nextRetained[j].shape.token == retained.shape.token) {
+                for (const auto& existing : nextRetained) {
+                    if (existing.shape.token == retained.shape.token) {
                         duplicate = true;
                         break;
                     }
                 }
-                if (!duplicate) nextRetained[nextRetainedCount++] = retained;
+                if (!duplicate) nextRetained.push_back(retained);
             }
         }
+        calmMode_ = false;
+        calmProfile_ = false;
+        instantMode_ = false;
+        calmCount_ = 0u;
+        calmRetainedCount_ = 0u;
+        calmShapes_.clear();
+        calmRetained_.clear();
         hasPlan_ = true;
         plan_ = header;
         startQpc_ = header.startQpc;
@@ -1157,7 +1703,7 @@ public:
         }
 
         retainedRemovalCount_ = 0u;
-        for (uint32_t retainedIndex = 0; retainedIndex < nextRetainedCount; ++retainedIndex) {
+        for (size_t retainedIndex = 0; retainedIndex < nextRetained.size(); ++retainedIndex) {
             if (retainedRemovalCount_ >= kMotionMaxPlanRecords) break;
             const RetainedRemoval& candidate = nextRetained[retainedIndex];
             bool donorClaimed = false;
@@ -1186,6 +1732,10 @@ public:
             }
         }
         return true;
+        } catch (...) {
+            clear();
+            return false;
+        }
     }
 
     MotionSample sample(uint64_t nowQpc) const noexcept {
@@ -1196,12 +1746,19 @@ public:
     }
 
     bool active(uint64_t nowQpc) const noexcept {
-        return hasPlan_ && (nowQpc < endQpc_ || has_active_retained_removal(nowQpc));
+        if (!hasPlan_) return false;
+        if (calmMode_) {
+            return nowQpc < endQpc_ || has_active_calm_retained(nowQpc) || has_active_retained_removal(nowQpc);
+        }
+        return nowQpc < endQpc_ || has_active_retained_removal(nowQpc);
     }
 
     uint64_t next_deadline_qpc() const noexcept {
         if (!hasPlan_) return 0u;
         uint64_t deadline = endQpc_;
+        if (calmMode_) {
+            return deadline;
+        }
         for (uint32_t i = 0; i < retainedRemovalCount_; ++i) {
             const RetainedRemoval& retained = retainedRemovals_[i];
             const uint64_t delayQpc = motion_ms_to_qpc(retained.shape.delayMs, retained.qpcHz);
@@ -1222,6 +1779,13 @@ public:
         endQpc_ = 0u;
         count_ = 0u;
         retainedRemovalCount_ = 0u;
+        calmMode_ = false;
+        calmProfile_ = false;
+        instantMode_ = false;
+        calmCount_ = 0u;
+        calmRetainedCount_ = 0u;
+        calmShapes_.clear();
+        calmRetained_.clear();
     }
 
 private:
@@ -1230,6 +1794,423 @@ private:
         uint64_t startQpc = 0u;
         uint64_t qpcHz = kMotionQpcHzDefault;
     };
+
+    struct CalmShapeState {
+        MotionSampledShape sampled{};
+        CalmShapeSpring spring{};
+        uint64_t startQpc = 0u;
+        bool valid = false;
+    };
+
+    struct CalmRetainedRemoval {
+        CalmShapeState state{};
+        uint64_t qpcHz = kMotionQpcHzDefault;
+    };
+
+    static uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+        return a > std::numeric_limits<uint64_t>::max() - b
+            ? std::numeric_limits<uint64_t>::max() : a + b;
+    }
+
+    static float calm_elapsed_sec(
+        uint64_t nowQpc, uint64_t startQpc, uint32_t delayMs, uint64_t qpcHz) noexcept {
+        if (qpcHz == 0u) qpcHz = kMotionQpcHzDefault;
+        if (nowQpc <= startQpc) return 0.0f;
+        const uint64_t delayQpc = motion_ms_to_qpc(delayMs, qpcHz);
+        const uint64_t elapsed = nowQpc - startQpc;
+        if (elapsed <= delayQpc) return 0.0f;
+        return static_cast<float>(static_cast<long double>(elapsed - delayQpc) /
+                                  static_cast<long double>(qpcHz));
+    }
+
+    static float calm_response_ms_for_action(MotionAction action) noexcept {
+        switch (action) {
+            case MotionAction::Appear: return kCalmAppearPeriodMs;
+            case MotionAction::Remove: return kCalmRemovePeriodMs;
+            case MotionAction::Morph: return kCalmMorphPeriodMs;
+            case MotionAction::Move: return kCalmAppearPeriodMs;
+            case MotionAction::Dissolve: return kCalmAppearPeriodMs;
+            default: return kCalmAppearPeriodMs;
+        }
+    }
+
+    static bool calm_overlaps_present_start_button(
+        const MotionSample& out,
+        const RoundlyShapeRect& departing) noexcept {
+        RoundlyShapeRect starts[kMotionMaxPlanRecords]{};
+        size_t startCount = 0u;
+        for (uint32_t j = 0; j < out.count && j < kMotionMaxPlanRecords; ++j) {
+            const MotionSampledShape& p = out.shapes[j];
+            if (p.action == static_cast<uint32_t>(MotionAction::Remove)) continue;
+            if (p.role == static_cast<uint32_t>(MotionRole::StartButton) || p.to.groupId == 1u) {
+                starts[startCount++] = p.to;
+            }
+        }
+        return motion_shape_overlaps_start_button(departing, starts, startCount);
+    }
+
+    bool submit_calm(
+        const RoundlyMotionPlanHeader& header,
+        const RoundlyMotionPlanRecord* records,
+        uint64_t nowQpc,
+        uint64_t qpcHz,
+        bool preferCommittedFrom,
+        bool retainActiveRemovals,
+        uint64_t previousQpcHz) noexcept {
+        try {
+        const bool profileCalm = (header.flags & kMotionPlanFlagProfileCalm) != 0u;
+        const bool profileInstant = (header.flags & kMotionPlanFlagProfileInstant) != 0u;
+        const bool priorCalm = hasPlan_ && calmMode_;
+        const uint64_t prevStart = startQpc_;
+        const uint64_t prevHz = (previousQpcHz != 0u) ? previousQpcHz : qpcHz_;
+        std::vector<CalmShapeState> priorShapes;
+        if (priorCalm && calmCount_ > 0u) {
+            priorShapes = std::move(calmShapes_);
+            if (priorShapes.size() > calmCount_) priorShapes.resize(calmCount_);
+        }
+        const uint32_t priorCount = static_cast<uint32_t>(priorShapes.size());
+        std::vector<CalmRetainedRemoval> priorRetained;
+        if (priorCalm && retainActiveRemovals && !profileInstant && calmRetainedCount_ > 0u) {
+            priorRetained = std::move(calmRetained_);
+            if (priorRetained.size() > calmRetainedCount_) priorRetained.resize(calmRetainedCount_);
+        }
+        const uint32_t priorRetainedCount = static_cast<uint32_t>(priorRetained.size());
+
+        std::vector<CalmRetainedRemoval> nextRetained;
+        if (priorCalm && retainActiveRemovals && !profileInstant) {
+            nextRetained.reserve(kMotionMaxPlanRecords);
+            for (uint32_t i = 0; i < priorCount && nextRetained.size() < kMotionMaxPlanRecords; ++i) {
+                const CalmShapeState& st = priorShapes[i];
+                if (!st.valid || st.sampled.action != static_cast<uint32_t>(MotionAction::Remove)) continue;
+                const float t = calm_elapsed_sec(nowQpc, st.startQpc, st.sampled.delayMs, prevHz);
+                const CalmShapeSpringSample s = st.spring.sample_at(t);
+                if (!(s.presence > 0.0001f) || !s.active) continue;
+                CalmRetainedRemoval rr{};
+                rr.state = st;
+                rr.state.sampled.shape = s.shape;
+                rr.state.sampled.presence = s.presence;
+                rr.qpcHz = prevHz;
+                nextRetained.push_back(rr);
+            }
+            for (uint32_t i = 0; i < priorRetainedCount && nextRetained.size() < kMotionMaxPlanRecords; ++i) {
+                const CalmRetainedRemoval& rr = priorRetained[i];
+                const float t = calm_elapsed_sec(nowQpc, rr.state.startQpc, rr.state.sampled.delayMs, rr.qpcHz);
+                const CalmShapeSpringSample s = rr.state.spring.sample_at(t);
+                if (!(s.presence > 0.0001f) || !s.active) continue;
+                bool duplicate = false;
+                for (const auto& existing : nextRetained) {
+                    if (existing.state.sampled.token == rr.state.sampled.token) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) nextRetained.push_back(rr);
+            }
+        }
+
+        hasPlan_ = true;
+        plan_ = header;
+        startQpc_ = header.startQpc;
+        calmMode_ = true;
+        calmProfile_ = profileCalm;
+        instantMode_ = profileInstant;
+        count_ = header.count;
+        calmShapes_.clear();
+        calmShapes_.reserve((std::min)(header.count, kMotionMaxPlanRecords));
+        calmRetained_.clear();
+        calmCount_ = 0u;
+        calmRetainedCount_ = 0u;
+        retainedRemovalCount_ = 0u;
+        uint64_t maxEnd = header.startQpc;
+        uint32_t appearIndex = 0u;
+
+        for (uint32_t i = 0; i < header.count && i < kMotionMaxPlanRecords; ++i) {
+            const RoundlyMotionPlanRecord& r = records[i];
+            const MotionAction action = static_cast<MotionAction>(r.action);
+            const uint32_t delayMs = motion_record_delay_ms(r.action, appearIndex, r.from, r.to);
+            if (action == MotionAction::Appear) ++appearIndex;
+            const uint32_t durMs = motion_calm_record_duration_ms(r.action);
+
+            const CalmShapeState* prior = nullptr;
+            if (priorCalm && !profileInstant) {
+                for (uint32_t j = 0; j < priorCount; ++j) {
+                    if (priorShapes[j].valid && priorShapes[j].sampled.token == r.token) {
+                        prior = &priorShapes[j];
+                        break;
+                    }
+                }
+            }
+
+            CalmShapeState st{};
+            st.valid = true;
+            st.startQpc = header.startQpc;
+            st.sampled.token = r.token;
+            st.sampled.role = r.role;
+            st.sampled.action = r.action;
+            st.sampled.from = r.from;
+            st.sampled.to = r.to;
+            st.sampled.delayMs = delayMs;
+            st.sampled.durationMs = durMs;
+            st.sampled.curve = static_cast<uint32_t>(MotionCurve::Smoothstep);
+
+            const float targetPresence = (action == MotionAction::Remove) ? 0.0f : 1.0f;
+            float initialPresence = (action == MotionAction::Remove) ? 1.0f
+                : ((action == MotionAction::Appear) ? 0.0f : 1.0f);
+            RoundlyShapeRect startShape = r.from;
+            float vcx = 0.0f, vcy = 0.0f, vw = 0.0f, vh = 0.0f, vr = 0.0f, vp = 0.0f;
+            bool carried = false;
+            if (prior != nullptr) {
+                const float pt = calm_elapsed_sec(nowQpc, prior->startQpc, prior->sampled.delayMs, prevHz);
+                const CalmShapeSpringSample ps = prior->spring.sample_at(pt);
+                initialPresence = ps.presence;
+                if (!preferCommittedFrom) {
+                    startShape = ps.shape;
+                    vcx = ps.cxVel;
+                    vcy = ps.cyVel;
+                    vw = ps.widthVel;
+                    vh = ps.heightVel;
+                    vr = ps.radiusVel;
+                    vp = ps.presenceVel;
+                }
+                carried = true;
+            } else if (action == MotionAction::Appear && retainActiveRemovals && priorCalm && !profileInstant) {
+                const CalmShapeState* donor = nullptr;
+                CalmShapeSpringSample donorSample{};
+                float bestOverlap = 0.0f;
+                for (uint32_t j = 0; j < priorCount; ++j) {
+                    const CalmShapeState& cand = priorShapes[j];
+                    if (!cand.valid || cand.sampled.action != static_cast<uint32_t>(MotionAction::Remove) ||
+                        cand.sampled.role != r.role) {
+                        continue;
+                    }
+                    const float pt = calm_elapsed_sec(nowQpc, cand.startQpc, cand.sampled.delayMs, prevHz);
+                    const CalmShapeSpringSample ps = cand.spring.sample_at(pt);
+                    if (!(ps.presence > 0.0001f)) continue;
+                    const float ov = motion_rect_overlap_ratio(ps.shape, r.to);
+                    if (ov >= 0.20f && ov > bestOverlap) {
+                        bestOverlap = ov;
+                        donor = &cand;
+                        donorSample = ps;
+                    }
+                }
+                if (donor != nullptr) {
+                    initialPresence = donorSample.presence;
+                    if (!preferCommittedFrom) {
+                        startShape = donorSample.shape;
+                        vcx = donorSample.cxVel;
+                        vcy = donorSample.cyVel;
+                        vw = donorSample.widthVel;
+                        vh = donorSample.heightVel;
+                        vr = donorSample.radiusVel;
+                        vp = donorSample.presenceVel;
+                    }
+                    carried = true;
+                }
+            }
+            st.sampled.carriedPresence = carried;
+            st.sampled.fromPresence = initialPresence;
+            st.sampled.presence = initialPresence;
+            st.sampled.shape = startShape;
+            st.sampled.progress = (action == MotionAction::Remove)
+                ? (1.0f - motion_clamp01(initialPresence))
+                : motion_clamp01(initialPresence);
+
+            if (profileInstant) {
+                st.spring.configure_timing(1.0f, 1.0f, 1.0f, 1.0f);
+                st.spring.to = r.to;
+                st.spring.from = r.to;
+                st.spring.squircleExp = r.to.squircleExp;
+                st.spring.cx.snap(r.to.x + r.to.w * 0.5f);
+                st.spring.cy.snap(r.to.y + r.to.h * 0.5f);
+                st.spring.width.snap(r.to.w);
+                st.spring.height.snap(r.to.h);
+                st.spring.cornerRadius.snap(r.to.cornerRadius);
+                st.spring.presence.snap(targetPresence);
+                st.sampled.from = r.to;
+                st.sampled.shape = r.to;
+                st.sampled.presence = targetPresence;
+                st.sampled.fromPresence = targetPresence;
+                st.sampled.progress = 1.0f;
+                st.sampled.carriedPresence = false;
+            } else if (profileCalm) {
+                // Calm: no spatial shift/scale, only a subtle 110 ms presence fade.
+                st.spring.configure_timing(
+                    static_cast<float>(kCalmFadeOnlyDurationMs), 1.0f,
+                    static_cast<float>(kCalmFadeOnlyDurationMs), 1.0f);
+                st.spring.set_state(r.to, initialPresence, r.to, targetPresence,
+                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, vp);
+                st.sampled.from = r.to;
+                st.sampled.shape = r.to;
+            } else {
+                const float responseMs = calm_response_ms_for_action(action);
+                st.spring.configure_timing(responseMs, kCalmSpringDampingCritical, responseMs, kCalmSpringDampingCritical);
+                st.spring.set_state(startShape, initialPresence, r.to, targetPresence,
+                    vcx, vcy, vw, vh, vr, vp);
+            }
+
+            calmShapes_.push_back(st);
+            calmCount_ = static_cast<uint32_t>(calmShapes_.size());
+            if (!profileInstant) {
+                const float settleSec = st.spring.settle_time_sec(2.0f);
+                const uint64_t delayQpc = motion_ms_to_qpc(delayMs, qpcHz);
+                const uint64_t settleQpc = motion_ms_to_qpc(
+                    static_cast<uint32_t>(std::ceil(settleSec * 1000.0f)) + 1u, qpcHz);
+                const uint64_t shapeEnd = sat_add_u64(header.startQpc, sat_add_u64(delayQpc, settleQpc));
+                maxEnd = (std::max)(maxEnd, shapeEnd);
+            }
+        }
+
+        for (size_t ri = 0; ri < nextRetained.size(); ++ri) {
+            CalmRetainedRemoval& rr = nextRetained[ri];
+            const float t = calm_elapsed_sec(nowQpc, rr.state.startQpc, rr.state.sampled.delayMs, rr.qpcHz);
+            const CalmShapeSpringSample s = rr.state.spring.sample_at(t);
+            if (!(s.presence > 0.0001f) || !s.active) continue;
+            bool claimed = false;
+            for (uint32_t i = 0; i < calmCount_; ++i) {
+                const MotionSampledShape& ns = calmShapes_[i].sampled;
+                if (ns.token == rr.state.sampled.token) {
+                    claimed = true;
+                    break;
+                }
+                if (ns.action == static_cast<uint32_t>(MotionAction::Appear) &&
+                    ns.role == rr.state.sampled.role &&
+                    motion_rect_overlap_ratio(ns.to, s.shape) >= 0.20f) {
+                    claimed = true;
+                    break;
+                }
+                if (ns.role == rr.state.sampled.role &&
+                    motion_rect_overlap_ratio(ns.to, s.shape) >= 0.999f) {
+                    claimed = true;
+                    break;
+                }
+            }
+            if (claimed) continue;
+            rr.state.sampled.shape = s.shape;
+            rr.state.sampled.presence = s.presence;
+            rr.state.sampled.progress = 1.0f - motion_clamp01(s.presence);
+            if (calmRetained_.size() < kMotionMaxPlanRecords) {
+                calmRetained_.push_back(rr);
+                calmRetainedCount_ = static_cast<uint32_t>(calmRetained_.size());
+                const float settleSec = rr.state.spring.settle_time_sec(2.0f);
+                const uint64_t delayQpc = motion_ms_to_qpc(rr.state.sampled.delayMs, rr.qpcHz);
+                const uint64_t settleQpc = motion_ms_to_qpc(
+                    static_cast<uint32_t>(std::ceil(settleSec * 1000.0f)) + 1u, rr.qpcHz);
+                const uint64_t shapeEnd = sat_add_u64(rr.state.startQpc, sat_add_u64(delayQpc, settleQpc));
+                maxEnd = (std::max)(maxEnd, shapeEnd);
+            }
+        }
+
+        endQpc_ = maxEnd;
+        (void)prevStart;
+        return true;
+        } catch (...) {
+            clear();
+            return false;
+        }
+    }
+
+    bool has_active_calm_retained(uint64_t nowQpc) const noexcept {
+        for (uint32_t i = 0; i < calmRetainedCount_; ++i) {
+            const CalmRetainedRemoval& rr = calmRetained_[i];
+            const float t = calm_elapsed_sec(nowQpc, rr.state.startQpc, rr.state.sampled.delayMs, rr.qpcHz);
+            const CalmShapeSpringSample s = rr.state.spring.sample_at(t);
+            if (s.active && s.presence > 0.0001f) return true;
+        }
+        return false;
+    }
+
+    MotionSample sample_calm_at(uint64_t nowQpc) const noexcept {
+        MotionSample out{};
+        out.monitorKey = plan_.monitorKey;
+        out.epoch = plan_.epoch;
+        out.generation = plan_.generation;
+        out.transitionId = plan_.transitionId;
+        out.count = 0u;
+        float maxRaw = 0.0f;
+        for (uint32_t i = 0; i < calmCount_ && out.count < kMotionMaxPlanRecords; ++i) {
+            const CalmShapeState& st = calmShapes_[i];
+            if (!st.valid) continue;
+            const float t = calm_elapsed_sec(nowQpc, st.startQpc, st.sampled.delayMs, qpcHz_);
+            const CalmShapeSpringSample s = st.spring.sample_at(t);
+            MotionSampledShape sampled = st.sampled;
+            const MotionAction action = static_cast<MotionAction>(sampled.action);
+            if (!s.active || instantMode_ || calmProfile_) {
+                const bool settled = !s.active;
+                sampled.shape = settled ? st.spring.to : s.shape;
+                sampled.presence = settled ? ((action == MotionAction::Remove) ? 0.0f : 1.0f) : s.presence;
+                if (action == MotionAction::Appear) {
+                    sampled.progress = settled ? 1.0f : motion_clamp01(sampled.presence);
+                } else if (action == MotionAction::Remove) {
+                    sampled.progress = settled ? 1.0f : (1.0f - motion_clamp01(sampled.presence));
+                } else {
+                    const float nominal = static_cast<float>((std::max)(1u, sampled.durationMs));
+                    sampled.progress = settled ? 1.0f : motion_clamp01(t * 1000.0f / nominal);
+                }
+                if (instantMode_) {
+                    sampled.presence = (action == MotionAction::Remove) ? 0.0f : 1.0f;
+                    sampled.progress = 1.0f;
+                }
+            } else {
+                sampled.shape = s.shape;
+                sampled.presence = s.presence;
+                if (action == MotionAction::Appear) {
+                    sampled.progress = motion_clamp01(s.presence);
+                } else if (action == MotionAction::Remove) {
+                    sampled.progress = 1.0f - motion_clamp01(s.presence);
+                } else {
+                    const float nominal = static_cast<float>((std::max)(1u, sampled.durationMs));
+                    sampled.progress = motion_clamp01(t * 1000.0f / nominal);
+                }
+            }
+            maxRaw = (std::max)(maxRaw, sampled.progress);
+            out.shapes[out.count++] = sampled;
+        }
+        if (calmCount_ == 0u) {
+            const uint64_t durQpc = motion_ms_to_qpc(plan_.durationMs, qpcHz_);
+            maxRaw = motion_qpc_progress(nowQpc, startQpc_, 0u, durQpc);
+        }
+        for (uint32_t i = 0; i < calmRetainedCount_ && out.count < kMotionMaxPlanRecords; ++i) {
+            const CalmRetainedRemoval& rr = calmRetained_[i];
+            const float t = calm_elapsed_sec(nowQpc, rr.state.startQpc, rr.state.sampled.delayMs, rr.qpcHz);
+            const CalmShapeSpringSample s = rr.state.spring.sample_at(t);
+            if (!s.active || !(s.presence > 0.0001f)) continue;
+            if (calm_overlaps_present_start_button(out, s.shape)) continue;
+            MotionSampledShape sampled = rr.state.sampled;
+            sampled.shape = s.shape;
+            sampled.presence = s.presence;
+            sampled.progress = 1.0f - motion_clamp01(s.presence);
+            bool duplicate = false;
+            for (uint32_t j = 0; j < out.count; ++j) {
+                if (out.shapes[j].token == sampled.token) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            out.shapes[out.count++] = sampled;
+            maxRaw = (std::max)(maxRaw, sampled.progress);
+        }
+        for (uint32_t i = 0; i < retainedRemovalCount_ && out.count < kMotionMaxPlanRecords; ++i) {
+            const RetainedRemoval& retained = retainedRemovals_[i];
+            const MotionSampledShape sampled = sample_shape_at(
+                retained.shape, retained.startQpc, retained.qpcHz, nowQpc);
+            if (!is_retained_removal(sampled)) continue;
+            if (calm_overlaps_present_start_button(out, sampled.shape)) continue;
+            bool duplicate = false;
+            for (uint32_t j = 0; j < out.count; ++j) {
+                if (out.shapes[j].token == sampled.token) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            out.shapes[out.count++] = sampled;
+            maxRaw = (std::max)(maxRaw, sampled.progress);
+        }
+        out.active = nowQpc < endQpc_ || has_active_calm_retained(nowQpc) || has_active_retained_removal(nowQpc);
+        out.progress = motion_clamp01(maxRaw);
+        return out;
+    }
 
     static uint64_t motion_shape_deadline_qpc(
         uint64_t startQpc, uint64_t delayQpc, uint64_t durationQpc) noexcept {
@@ -1283,6 +2264,17 @@ private:
         }
         for (uint32_t i = 0; i < count; ++i) {
             const RoundlyMotionPlanRecord& r = records[i];
+            if (calmMode_) {
+                if (i >= calmCount_ || !calmShapes_[i].valid) return false;
+                const MotionSampledShape& s = calmShapes_[i].sampled;
+                if (r.token != s.token || r.role != s.role || r.action != s.action) {
+                    return false;
+                }
+                if (!motion_shape_rect_equal(r.to, s.to)) {
+                    return false;
+                }
+                continue;
+            }
             const MotionSampledShape& s = shapes_[i];
             if (r.token != s.token || r.role != s.role || r.action != s.action) {
                 return false;
@@ -1295,6 +2287,9 @@ private:
     }
 
     MotionSample sample_at(uint64_t nowQpc) const noexcept {
+        if (calmMode_) {
+            return sample_calm_at(nowQpc);
+        }
         MotionSample out{};
         out.monitorKey = plan_.monitorKey;
         out.epoch = plan_.epoch;
@@ -1316,6 +2311,7 @@ private:
             const MotionSampledShape sampled = sample_shape_at(
                 retained.shape, retained.startQpc, retained.qpcHz, nowQpc);
             if (!is_retained_removal(sampled)) continue;
+            if (calm_overlaps_present_start_button(out, sampled.shape)) continue;
             bool duplicate = false;
             for (uint32_t j = 0; j < out.count; ++j) {
                 const MotionSampledShape& present = out.shapes[j];
@@ -1339,11 +2335,18 @@ private:
     RoundlyMotionPlanHeader plan_{};
     MotionSampledShape shapes_[kMotionMaxPlanRecords]{};
     RetainedRemoval retainedRemovals_[kMotionMaxPlanRecords]{};
+    std::vector<CalmShapeState> calmShapes_;
+    std::vector<CalmRetainedRemoval> calmRetained_;
     uint64_t startQpc_ = 0u;
     uint64_t endQpc_ = 0u;
     uint64_t qpcHz_ = kMotionQpcHzDefault;
     uint32_t count_ = 0u;
     uint32_t retainedRemovalCount_ = 0u;
+    uint32_t calmCount_ = 0u;
+    uint32_t calmRetainedCount_ = 0u;
+    bool calmMode_ = false;
+    bool calmProfile_ = false;
+    bool instantMode_ = false;
 };
 
 // Per-monitor pointer FIFO (v1.3): up to 32 phases per monitor, only adjacent Move for the

@@ -324,16 +324,22 @@ Box TapRootApplyContext::find_descendant_chrome(const wux::DependencyObject& roo
     return Box{};
 }
 
-Box TapRootApplyContext::find_descendant_content(const wux::DependencyObject& rootObj, bool preferText) {
+Box TapRootApplyContext::find_descendant_content_with_element(
+    const wux::DependencyObject& rootObj,
+    bool preferText,
+    wux::FrameworkElement& outElement) {
     Box best{};
     bool hasBest = false;
     Box fallbackIcon{};
     bool hasFallbackIcon = false;
-    auto union_box = [&](const Box& b) {
+    wux::FrameworkElement bestElement{ nullptr };
+    wux::FrameworkElement fallbackElement{ nullptr };
+    auto union_box = [&](const Box& b, const wux::FrameworkElement& fe) {
         if (!b.valid()) return;
         if (!hasBest) {
             best = b;
             hasBest = true;
+            bestElement = fe;
         } else {
             const float x0 = (std::min)(best.x, b.x);
             const float y0 = (std::min)(best.y, b.y);
@@ -360,12 +366,15 @@ Box TapRootApplyContext::find_descendant_content(const wux::DependencyObject& ro
                     }
                     if (preferText) {
                         if (cur.try_as<wux::Controls::TextBlock>()) {
-                            union_box(measure_box_in_ref(fe));
+                            union_box(measure_box_in_ref(fe), fe);
                         }
                     } else {
                         if (nm == L"Icon" || nm == L"AnimatedIcon") {
                             Box ib = measure_box_in_ref(fe);
-                            if (ib.valid()) return ib;
+                            if (ib.valid()) {
+                                outElement = fe;
+                                return ib;
+                            }
                         }
                         if (!hasFallbackIcon &&
                             (cur.try_as<wux::Controls::FontIcon>() ||
@@ -373,6 +382,7 @@ Box TapRootApplyContext::find_descendant_content(const wux::DependencyObject& ro
                             Box ib = measure_box_in_ref(fe);
                             if (ib.valid()) {
                                 fallbackIcon = ib;
+                                fallbackElement = fe;
                                 hasFallbackIcon = true;
                             }
                         }
@@ -386,7 +396,17 @@ Box TapRootApplyContext::find_descendant_content(const wux::DependencyObject& ro
         }
     } catch (...) {
     }
-    return (!preferText && !hasBest && hasFallbackIcon) ? fallbackIcon : best;
+    if (!preferText && !hasBest && hasFallbackIcon) {
+        outElement = fallbackElement;
+        return fallbackIcon;
+    }
+    outElement = hasBest ? bestElement : wux::FrameworkElement{ nullptr };
+    return best;
+}
+
+Box TapRootApplyContext::find_descendant_content(const wux::DependencyObject& rootObj, bool preferText) {
+    wux::FrameworkElement ignored{ nullptr };
+    return find_descendant_content_with_element(rootObj, preferText, ignored);
 }
 
 uint64_t RoundlyTapSite::resolve_or_register_live_handle(
@@ -845,7 +865,7 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                     roundly::TransitionStage::LocalXamlMutation,
                     0u, static_cast<uint32_t>(genAfter), 0ull, tap_qpc_now(),
                     1.0f, roundly::kTraceFlagLocal);
-                schedule_layout_refresh(35);
+                schedule_layout_refresh(4);
             }
         } else if (mutationType == Remove) {
             const uint64_t h = static_cast<uint64_t>(element.Handle);
@@ -913,7 +933,7 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
             }
 
             if (wasTracked) {
-                schedule_layout_refresh(35);
+                schedule_layout_refresh(4);
             }
         }
 
@@ -1034,6 +1054,7 @@ void RoundlyTapSite::cleanup_timer() noexcept {
         {
             std::lock_guard<std::mutex> lock(m_timerMutex);
             m_stopping.store(true, std::memory_order_release);
+            m_timerDueTick = 0ull;
             t = m_timer;
             m_timer = nullptr;
         }
@@ -1052,14 +1073,22 @@ void RoundlyTapSite::schedule_layout_refresh(DWORD delayMs) noexcept {
     try {
         std::lock_guard<std::mutex> lock(m_timerMutex);
         if (m_stopping.load(std::memory_order_acquire)) return;
+        const ULONGLONG nowTick = GetTickCount64();
+        const ULONGLONG requestedDue = nowTick + static_cast<ULONGLONG>(delayMs);
+        if (m_timer && m_timerDueTick != 0ull && m_timerDueTick > nowTick && m_timerDueTick <= requestedDue) {
+            // Preserve an earlier armed refresh so slow motion-plan deadlines
+            // cannot postpone an urgent 8 ms NeutralCommon or 4 ms structural tick.
+            return;
+        }
         if (!m_timer) {
             m_timer = CreateThreadpoolTimer(debounce_timer_cb, this, nullptr);
         }
         if (m_timer) {
+            m_timerDueTick = requestedDue;
             ULARGE_INTEGER ul{};
             ul.QuadPart = static_cast<ULONGLONG>(-static_cast<LONGLONG>(delayMs) * 10000LL);
             FILETIME ft{ ul.LowPart, ul.HighPart };
-            SetThreadpoolTimer(m_timer, &ft, 0, 20);
+            SetThreadpoolTimer(m_timer, &ft, 0, 0);
         }
     } catch (...) {
     }
@@ -1069,6 +1098,10 @@ void CALLBACK RoundlyTapSite::debounce_timer_cb(PTP_CALLBACK_INSTANCE, PVOID ctx
     auto* self = static_cast<RoundlyTapSite*>(ctx);
     if (!self) return;
     self->m_timerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(self->m_timerMutex);
+        self->m_timerDueTick = 0ull;
+    }
     if (!self->m_stopping.load(std::memory_order_acquire)) {
         self->dispatch_to_ui([self]() {
             self->apply_current_config_on_ui_thread();

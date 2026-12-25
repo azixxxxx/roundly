@@ -7,6 +7,7 @@ namespace roundly::tap {
 namespace wux = winrt::Windows::UI::Xaml;
 namespace wuc = winrt::Windows::UI::Composition;
 namespace wf = winrt::Windows::Foundation;
+namespace wfn = winrt::Windows::Foundation::Numerics;
 
 PropertyRollbackJournal::PropertyRollbackJournal(IPropertyRollbackBackend* backend) noexcept
     : m_backend(backend) {
@@ -210,6 +211,11 @@ RollbackStats PropertyRollbackJournal::rollback_element(uint64_t elementHandle) 
 
         for (auto it = compactToRestore.rbegin(); it != compactToRestore.rend(); ++it) {
             if (!it->ownsValue) continue;
+            if (it->propKey == kPropVisualTranslation) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) ++stats.clearedValues;
+                else ++stats.failedOps;
+                continue;
+            }
             PropertyValue current{};
             if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
                 ++stats.failedOps;
@@ -295,6 +301,11 @@ RollbackStats PropertyRollbackJournal::rollback_all() noexcept {
         // Restore Compact Dock transforms first (LIFO)
         for (auto it = compactProps.rbegin(); it != compactProps.rend(); ++it) {
             if (!it->ownsValue) continue;
+            if (it->propKey == kPropVisualTranslation) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) ++stats.clearedValues;
+                else ++stats.failedOps;
+                continue;
+            }
             PropertyValue current{};
             if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
                 ++stats.failedOps;
@@ -443,6 +454,11 @@ RollbackStats PropertyRollbackJournal::rollback_compact_element(uint64_t element
         if (!backend) return stats;
         for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
             if (!it->ownsValue) continue;
+            if (it->propKey == kPropVisualTranslation) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) ++stats.clearedValues;
+                else ++stats.failedOps;
+                continue;
+            }
             PropertyValue current{};
             if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
                 ++stats.failedOps;
@@ -484,8 +500,10 @@ RollbackStats PropertyRollbackJournal::rollback_compact_root(
             m_compactPropIndex.clear();
             for (auto& entry : m_compactPropLog) {
                 if (entry.rootHandle == rootHandle) {
-                    if (skipHandles && skipHandles->count(entry.elementHandle) > 0) {
-                        // Drop journal ownership for confirmed foreign-clobbered handles without overwriting them
+                    if (skipHandles && skipHandles->count(entry.elementHandle) > 0 &&
+                        entry.propKey != kPropVisualTranslation) {
+                        // Drop journal ownership for confirmed foreign-clobbered RenderTransform handles
+                        // without overwriting them, while still clearing our own Translation animation.
                         continue;
                     }
                     toRestore.push_back(std::move(entry));
@@ -500,6 +518,11 @@ RollbackStats PropertyRollbackJournal::rollback_compact_root(
         if (!backend) return stats;
         for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
             if (!it->ownsValue) continue;
+            if (it->propKey == kPropVisualTranslation) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) ++stats.clearedValues;
+                else ++stats.failedOps;
+                continue;
+            }
             PropertyValue current{};
             if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
                 ++stats.failedOps;
@@ -541,6 +564,11 @@ RollbackStats PropertyRollbackJournal::rollback_compact_all() noexcept {
         if (!backend) return stats;
         for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
             if (!it->ownsValue) continue;
+            if (it->propKey == kPropVisualTranslation) {
+                if (backend->clear_value(it->elementHandle, it->propKey)) ++stats.clearedValues;
+                else ++stats.failedOps;
+                continue;
+            }
             PropertyValue current{};
             if (!backend->read_local_value(it->elementHandle, it->propKey, current)) {
                 ++stats.failedOps;
@@ -706,6 +734,22 @@ bool XamlPropertyRollbackBackend::read_local_value(
     const std::wstring& propKey,
     PropertyValue& outValue) noexcept {
     try {
+        if (propKey == kPropVisualTranslation) {
+            auto obj = find_element(elementHandle);
+            if (!obj) return false;
+            auto uie = obj.try_as<wux::UIElement>();
+            if (!uie) return false;
+            auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
+            if (!vis) return false;
+            wfn::float3 translation{ 0.0f, 0.0f, 0.0f };
+            const auto status = vis.Properties().TryGetVector3(L"Translation", translation);
+            if (status == wuc::CompositionGetValueStatus::Succeeded) {
+                outValue = PropertyValue::from(winrt::box_value(translation).as<wf::IInspectable>());
+            } else {
+                outValue = PropertyValue::unset();
+            }
+            return true;
+        }
         auto obj = find_element(elementHandle);
         auto dp = find_property(propKey);
         if (!obj || !dp) return false;
@@ -728,6 +772,25 @@ bool XamlPropertyRollbackBackend::set_value(
     const std::wstring& propKey,
     const PropertyValue& value) noexcept {
     try {
+        if (propKey == kPropVisualTranslation) {
+            auto obj = find_element(elementHandle);
+            if (!obj) return false;
+            auto uie = obj.try_as<wux::UIElement>();
+            if (!uie) return false;
+            auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
+            if (!vis) return false;
+            wfn::float3 translation{ 0.0f, 0.0f, 0.0f };
+            if (!value.isUnset) {
+                if (const auto* insp = std::any_cast<wf::IInspectable>(&value.payload)) {
+                    if (*insp) {
+                        translation = winrt::unbox_value<wfn::float3>(*insp);
+                    }
+                }
+            }
+            vis.StopAnimation(L"Translation");
+            vis.Properties().InsertVector3(L"Translation", translation);
+            return true;
+        }
         auto obj = find_element(elementHandle);
         auto dp = find_property(propKey);
         if (!obj || !dp) return false;
@@ -749,6 +812,18 @@ bool XamlPropertyRollbackBackend::clear_value(
     uint64_t elementHandle,
     const std::wstring& propKey) noexcept {
     try {
+        if (propKey == kPropVisualTranslation) {
+            auto obj = find_element(elementHandle);
+            if (!obj) return false;
+            auto uie = obj.try_as<wux::UIElement>();
+            if (!uie) return false;
+            auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
+            if (!vis) return false;
+            // Unconditional reset so no stuck Translation survives rollback/detach/reset.
+            vis.StopAnimation(L"Translation");
+            vis.Properties().InsertVector3(L"Translation", wfn::float3{ 0.0f, 0.0f, 0.0f });
+            return true;
+        }
         auto obj = find_element(elementHandle);
         auto dp = find_property(propKey);
         if (!obj || !dp) return false;

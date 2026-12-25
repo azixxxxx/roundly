@@ -22,7 +22,9 @@ namespace roundly::tap::anim_sync {
 // Proposal v1.2 §2 timing envelope (milliseconds).
 inline constexpr uint64_t kRevealDurationMs       = 160ull; // 140..180
 inline constexpr uint64_t kNeutralBackingMaxMs    = 120ull; // 100..150
-inline constexpr uint64_t kRemovalOutlineMs       = 90ull;  // 80..110
+inline constexpr uint64_t kRemovalOutlineMs       = 145ull; // calm exit 1.00 -> 0.94, presence 1 -> 0
+inline constexpr float    kT1RemoveScaleTo        = 0.94f;
+inline constexpr float    kT1RemoveScaleDelta     = 1.0f - kT1RemoveScaleTo;
 inline constexpr uint64_t kCompensationDurationMs = 190ull; // 160..220
 inline constexpr uint64_t kStaggerStepMs          = 20ull;  // 18..24
 inline constexpr uint64_t kStaggerMaxMs           = 72ull;
@@ -91,6 +93,49 @@ enum class GlyphVisibility : uint8_t {
     Hidden = 2   // glyph known absent/off-screen
 };
 
+// Pure snapshot of the WinRT compositor visual state for a content element.
+// Headless mocks have no visual -> Unknown (safe fallback, never an active empty circle).
+struct CompositorGlyphProbe {
+    bool hasVisual = false;
+    bool visualIsVisible = true;
+    float visualOpacity = 1.0f;
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
+    float offsetXPx = 0.0f; // local visual offset relative to the arranged slot, in px
+    float offsetYPx = 0.0f;
+};
+
+inline GlyphVisibility evaluate_compositor_glyph_visibility(
+    const CompositorGlyphProbe& probe,
+    const RectF& slotRect) noexcept {
+    if (!probe.hasVisual) {
+        return GlyphVisibility::Unknown;
+    }
+    if (!std::isfinite(probe.visualOpacity) || !std::isfinite(probe.scaleX) ||
+        !std::isfinite(probe.scaleY) || !std::isfinite(probe.offsetXPx) ||
+        !std::isfinite(probe.offsetYPx)) {
+        return GlyphVisibility::Hidden;
+    }
+    if (!probe.visualIsVisible) {
+        return GlyphVisibility::Hidden;
+    }
+    if (!(probe.visualOpacity > 0.05f)) {
+        return GlyphVisibility::Hidden;
+    }
+    if (!(probe.scaleX > 0.05f && probe.scaleY > 0.05f)) {
+        return GlyphVisibility::Hidden;
+    }
+    if (!slotRect.valid()) {
+        return GlyphVisibility::Hidden;
+    }
+    const float tol = std::max(4.0f, std::min(slotRect.w, slotRect.h) * 0.5f);
+    if (probe.offsetXPx < -tol || probe.offsetXPx > slotRect.w + tol ||
+        probe.offsetYPx < -tol || probe.offsetYPx > slotRect.h + tol) {
+        return GlyphVisibility::Hidden;
+    }
+    return GlyphVisibility::Visible;
+}
+
 enum class BackingMode : uint8_t {
     Hidden = 0,         // space reserved, no active circle/backing
     NeutralCommon = 1,  // neutral shared backing while glyph signal unknown
@@ -127,6 +172,10 @@ public:
         if (!m_seen) {
             m_seen = true;
             m_firstSeenMs = in.nowMs;
+            m_startedAsNew = in.isNew && !in.glyphAlreadyVisible;
+            m_staggerMs = m_startedAsNew
+                ? std::min<uint64_t>(kStaggerMaxMs, static_cast<uint64_t>(in.staggerIndex) * kStaggerStepMs)
+                : 0ull;
         }
 
         if (in.removing) {
@@ -139,10 +188,11 @@ public:
             out.hitTestActive = false;
             const uint64_t elapsed = (in.nowMs >= m_removeStartMs) ? (in.nowMs - m_removeStartMs) : 0ull;
             if (elapsed <= kRemovalOutlineMs) {
+                const float p = clamp01(static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
                 out.mode = BackingMode::RemovalOutline;
-                out.opacity = clamp01(1.0f - static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
+                out.opacity = clamp01(1.0f - p);
                 out.coverage = out.opacity;
-                out.scale = 1.0f;
+                out.scale = 1.0f - kT1RemoveScaleDelta * ease_out_cubic(p);
             } else {
                 out.mode = BackingMode::Hidden;
                 out.opacity = 0.0f;
@@ -178,14 +228,14 @@ public:
             return out;
         }
 
-        const uint64_t stagger = (in.isNew && !in.glyphAlreadyVisible)
-            ? std::min<uint64_t>(kStaggerMaxMs, static_cast<uint64_t>(in.staggerIndex) * kStaggerStepMs)
-            : 0ull;
+        const uint64_t stagger = m_startedAsNew ? m_staggerMs : 0ull;
         const uint64_t elapsedSinceFirst = (in.nowMs >= m_firstSeenMs) ? (in.nowMs - m_firstSeenMs) : 0ull;
         const bool delayPassed = elapsedSinceFirst >= stagger;
+        const bool newElementHiddenGrace = m_startedAsNew && !m_revealStarted && in.validContentBox;
 
-        if (in.glyph == GlyphVisibility::Hidden) {
+        if (in.glyph == GlyphVisibility::Hidden && !newElementHiddenGrace) {
             m_revealStarted = false;
+            m_hiddenTerminal = true;
             out.mode = BackingMode::Hidden;
             out.opacity = 0.0f;
             out.hitTestActive = false;
@@ -193,6 +243,7 @@ public:
         }
 
         if (in.validContentBox && in.glyph == GlyphVisibility::Visible && delayPassed) {
+            m_hiddenTerminal = false;
             if (!m_revealStarted) {
                 m_revealStarted = true;
                 m_revealStartMs = in.nowMs;
@@ -218,11 +269,12 @@ public:
             return out;
         }
 
-        // Glyph signal unknown (or no valid content box yet): hold a neutral
-        // common backing for at most kNeutralBackingMaxMs, then fall back to a
-        // safe static view with no empty active circle.
+        // Glyph signal unknown (or native entrance still compositing the glyph):
+        // hold a neutral common backing for at most kNeutralBackingMaxMs, then fall
+        // back to a safe static view with no empty active circle.
         m_revealStarted = false;
         if (in.validContentBox && delayPassed) {
+            m_hiddenTerminal = false;
             if (!m_neutralStarted) {
                 m_neutralStarted = true;
                 m_neutralStartMs = in.nowMs;
@@ -234,19 +286,34 @@ public:
                 out.coverage = 1.0f;
                 out.scale = 1.0f;
                 out.hitTestActive = false;
+                out.glyphReady = false;
                 return out;
             }
             out.mode = BackingMode::Hidden;
             out.opacity = 0.0f;
             out.hitTestActive = false;
             out.timedOut = true;
+            m_hiddenTerminal = true;
             return out;
         }
 
         out.mode = BackingMode::Hidden;
         out.opacity = 0.0f;
         out.hitTestActive = false;
+        if (m_seen && (in.nowMs >= m_firstSeenMs) &&
+            (in.nowMs - m_firstSeenMs) > (kNeutralBackingMaxMs + kStaggerMaxMs)) {
+            out.timedOut = true;
+            m_hiddenTerminal = true;
+        }
         return out;
+    }
+
+    // True while the element still needs fast (8 ms) TAP refresh ticks to observe
+    // the first visible compositor glyph frame. Bounded by the neutral backing window.
+    bool pending(uint64_t nowMs) const noexcept {
+        if (!m_seen || m_removing || m_revealStarted || m_hiddenTerminal) return false;
+        const uint64_t elapsed = (nowMs >= m_firstSeenMs) ? (nowMs - m_firstSeenMs) : 0ull;
+        return elapsed <= (kNeutralBackingMaxMs + kStaggerMaxMs);
     }
 
     void reset() noexcept { *this = RevealTracker{}; }
@@ -254,12 +321,15 @@ public:
 private:
     bool m_seen = false;
     uint64_t m_firstSeenMs = 0;
+    bool m_startedAsNew = false;
+    uint64_t m_staggerMs = 0;
     bool m_neutralStarted = false;
     uint64_t m_neutralStartMs = 0;
     bool m_revealStarted = false;
     uint64_t m_revealStartMs = 0;
     bool m_removing = false;
     bool m_resumeFromRemoval = false;
+    bool m_hiddenTerminal = false;
     uint64_t m_removeStartMs = 0;
     float m_lastOpacity = 0.0f;
     float m_lastScale = 1.0f;

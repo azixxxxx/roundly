@@ -9,12 +9,14 @@
 #include <winrt/Windows.UI.Xaml.Controls.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
 namespace roundly::tap {
 
 namespace wf = winrt::Windows::Foundation;
+namespace wfn = winrt::Windows::Foundation::Numerics;
 namespace wux = winrt::Windows::UI::Xaml;
 
 namespace {
@@ -215,7 +217,12 @@ bool apply_translate_transform(
     double dxDips,
     double dyDips,
     PropertyRollbackJournal& rollback,
-    const CompactDockRootRequest::TransformCommitHook& hook) noexcept {
+    const CompactDockRootRequest::TransformCommitHook& hook,
+    MotionProfile motionProfile = MotionProfile::Fluid,
+    bool animationsEnabled = true,
+    bool vertical = false,
+    float dpiScale = 1.0f,
+    std::unordered_set<uint64_t>* springAnimatedHandles = nullptr) noexcept {
     if (handle == 0) return false;
     if (hook) {
         try {
@@ -226,11 +233,66 @@ bool apply_translate_transform(
     }
     if (!el) return false;
     try {
+        const double oldMainDip = txSlot ? (vertical ? txSlot.Y() : txSlot.X()) : 0.0;
         if (!txSlot) {
             txSlot = wux::Media::TranslateTransform();
         }
         txSlot.X(dxDips);
         txSlot.Y(dyDips);
+
+        const double newMainDip = vertical ? dyDips : dxDips;
+        const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? dpiScale : 1.0f;
+        const double oldPx = oldMainDip * dpi;
+        const double newPx = newMainDip * dpi;
+        const bool changedOffset = std::fabs(oldPx - newPx) >= 0.5;
+        const bool fluid = (motionProfile == MotionProfile::Fluid) && animationsEnabled;
+        bool springAnimatedNow = false;
+        if (fluid && changedOffset) {
+            // Journal kPropVisualTranslation BEFORE starting the animation so LIFO
+            // rollback/reset/detach always resets Translation -> (0, 0, 0).
+            const bool journaled = rollback.set_compact_property(
+                rootH, handle, kPropVisualTranslation,
+                PropertyValue::from(winrt::box_value(wfn::float3{ 0.0f, 0.0f, 0.0f }).as<wf::IInspectable>()));
+            if (journaled) {
+                try {
+                    auto uie = el.try_as<wux::UIElement>();
+                    if (uie) {
+                        wux::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(uie, true);
+                        auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
+                        if (vis) {
+                            const float startDip = static_cast<float>((oldPx - newPx) / dpi);
+                            const wfn::float3 from = vertical
+                                ? wfn::float3{ 0.0f, startDip, 0.0f }
+                                : wfn::float3{ startDip, 0.0f, 0.0f };
+                            vis.Properties().InsertVector3(L"Translation", from);
+                            auto anim = vis.Compositor().CreateSpringVector3Animation();
+                            anim.DampingRatio(1.0f);
+                            anim.Period(std::chrono::milliseconds(175));
+                            anim.FinalValue(winrt::box_value(wfn::float3{ 0.0f, 0.0f, 0.0f })
+                                                .as<wf::IReference<wfn::float3>>());
+                            vis.StartAnimation(L"Translation", anim);
+                            springAnimatedNow = true;
+                            if (springAnimatedHandles) springAnimatedHandles->insert(handle);
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        if (!springAnimatedNow && !fluid && springAnimatedHandles && springAnimatedHandles->count(handle) > 0) {
+            // Never start a spring outside Fluid: reset any previously animated handle.
+            try {
+                if (auto uie = el.try_as<wux::UIElement>()) {
+                    auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
+                    if (vis) {
+                        vis.StopAnimation(L"Translation");
+                        vis.Properties().InsertVector3(L"Translation", wfn::float3{ 0.0f, 0.0f, 0.0f });
+                    }
+                }
+            } catch (...) {
+            }
+            springAnimatedHandles->erase(handle);
+        }
 
         const wux::Media::Transform cur = el.RenderTransform();
         if (cur && com_identity(cur) == com_identity(txSlot)) {
@@ -516,7 +578,7 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
                 ctx.repeaterSizeToken = req.repeaterEl.SizeChanged(wux::SizeChangedEventHandler(
                     [this, rh, sched](wf::IInspectable const&, wux::SizeChangedEventArgs const&) {
                         notify_structural_change(rh);
-                        if (sched) sched(20);
+                        if (sched) sched(4);
                     }));
             }
         }
@@ -533,7 +595,7 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
                 ctx.traySizeToken = req.trayFrameEl.SizeChanged(wux::SizeChangedEventHandler(
                     [this, rh, sched](wf::IInspectable const&, wux::SizeChangedEventArgs const&) {
                         notify_structural_change(rh);
-                        if (sched) sched(20);
+                        if (sched) sched(4);
                     }));
             }
         }
@@ -574,7 +636,7 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
                         auto it = m_contexts.find(rh);
                         if (it != m_contexts.end() && it->second.pointerDragActive) {
                             it->second.pointerDragActive = false;
-                            if (sched) sched(35);
+                            if (sched) sched(4);
                         }
                     }));
                 ctx.captureLostHandler = winrt::box_value(wux::Input::PointerEventHandler(
@@ -582,7 +644,7 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
                         auto it = m_contexts.find(rh);
                         if (it != m_contexts.end() && it->second.pointerDragActive) {
                             it->second.pointerDragActive = false;
-                            if (sched) sched(35);
+                            if (sched) sched(4);
                         }
                     }));
                 hostUi.AddHandler(wux::UIElement::PointerPressedEvent(), ctx.pressedHandler, true);
@@ -653,7 +715,7 @@ bool CompactDockController::restore_committed_transform_batch(
         if (total == 0) continue;
         const double dx = vertical ? 0.0 : (static_cast<double>(total) / dpiScale);
         const double dy = vertical ? (static_cast<double>(total) / dpiScale) : 0.0;
-        ok = apply_translate_transform(req.rootH, sh, element->second, req.transformCommitHook ? hookTx : ctx.startTxs[sh], dx, dy, rollback, req.transformCommitHook) && ok;
+        ok = apply_translate_transform(req.rootH, sh, element->second, req.transformCommitHook ? hookTx : ctx.startTxs[sh], dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles) && ok;
     }
     for (uint64_t ah : batch.appHandles) {
         if (ah == 0u || skipHandles.count(ah) > 0) continue;
@@ -662,28 +724,28 @@ bool CompactDockController::restore_committed_transform_batch(
         if (batch.appsPx == 0) continue;
         const double dx = vertical ? 0.0 : (static_cast<double>(batch.appsPx) / dpiScale);
         const double dy = vertical ? (static_cast<double>(batch.appsPx) / dpiScale) : 0.0;
-        ok = apply_translate_transform(req.rootH, ah, element->second, req.transformCommitHook ? hookTx : ctx.appTxs[ah], dx, dy, rollback, req.transformCommitHook) && ok;
+        ok = apply_translate_transform(req.rootH, ah, element->second, req.transformCommitHook ? hookTx : ctx.appTxs[ah], dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles) && ok;
     }
     if ((batch.trayMoveEl || req.transformCommitHook) && batch.trayMoveHandle != 0u &&
         skipHandles.count(batch.trayMoveHandle) == 0 && batch.trayPx != 0) {
         const double dx = vertical ? 0.0 : (static_cast<double>(batch.trayPx) / dpiScale);
         const double dy = vertical ? (static_cast<double>(batch.trayPx) / dpiScale) : 0.0;
         ok = apply_translate_transform(
-            req.rootH, batch.trayMoveHandle, batch.trayMoveEl, req.transformCommitHook ? hookTx : ctx.trayTx, dx, dy, rollback, req.transformCommitHook) && ok;
+            req.rootH, batch.trayMoveHandle, batch.trayMoveEl, req.transformCommitHook ? hookTx : ctx.trayTx, dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles) && ok;
     }
     if ((batch.showDesktopEl || req.transformCommitHook) && batch.showDesktopHandle != 0u &&
         skipHandles.count(batch.showDesktopHandle) == 0 && batch.showDesktopRelPx != 0) {
         const double dx = vertical ? 0.0 : (static_cast<double>(batch.showDesktopRelPx) / dpiScale);
         const double dy = vertical ? (static_cast<double>(batch.showDesktopRelPx) / dpiScale) : 0.0;
         ok = apply_translate_transform(
-            req.rootH, batch.showDesktopHandle, batch.showDesktopEl, req.transformCommitHook ? hookTx : ctx.showDesktopTx, dx, dy, rollback, req.transformCommitHook) && ok;
+            req.rootH, batch.showDesktopHandle, batch.showDesktopEl, req.transformCommitHook ? hookTx : ctx.showDesktopTx, dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles) && ok;
     }
     if ((batch.clockEl || req.transformCommitHook) && batch.clockHandle != 0u &&
         skipHandles.count(batch.clockHandle) == 0 && batch.clockRelPx != 0) {
         const double dx = vertical ? 0.0 : (static_cast<double>(batch.clockRelPx) / dpiScale);
         const double dy = vertical ? (static_cast<double>(batch.clockRelPx) / dpiScale) : 0.0;
         ok = apply_translate_transform(
-            req.rootH, batch.clockHandle, batch.clockEl, req.transformCommitHook ? hookTx : ctx.clockTx, dx, dy, rollback, req.transformCommitHook) && ok;
+            req.rootH, batch.clockHandle, batch.clockEl, req.transformCommitHook ? hookTx : ctx.clockTx, dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles) && ok;
     }
 
     ctx.repeaterHandle = req.repeaterHandle;
@@ -767,7 +829,7 @@ bool CompactDockController::apply_transform_batch(
                 const double dx = vertical ? 0.0 : (static_cast<double>(batch.appsPx + batch.startRelPx) / dpiScale);
                 const double dy = vertical ? (static_cast<double>(batch.appsPx + batch.startRelPx) / dpiScale) : 0.0;
                 batchOk = batchOk && apply_translate_transform(
-                    req.rootH, sh, it->second, req.transformCommitHook ? hookTx : ctx.startTxs[sh], dx, dy, rollback, req.transformCommitHook);
+                    req.rootH, sh, it->second, req.transformCommitHook ? hookTx : ctx.startTxs[sh], dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles);
                 if (!batchOk) break;
             }
         }
@@ -785,7 +847,7 @@ bool CompactDockController::apply_transform_batch(
                     const double dx = vertical ? 0.0 : (static_cast<double>(batch.appsPx) / dpiScale);
                     const double dy = vertical ? (static_cast<double>(batch.appsPx) / dpiScale) : 0.0;
                     batchOk = batchOk && apply_translate_transform(
-                        req.rootH, ah, it->second, req.transformCommitHook ? hookTx : ctx.appTxs[ah], dx, dy, rollback, req.transformCommitHook);
+                        req.rootH, ah, it->second, req.transformCommitHook ? hookTx : ctx.appTxs[ah], dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles);
                     if (!batchOk) break;
                 }
             }
@@ -797,7 +859,7 @@ bool CompactDockController::apply_transform_batch(
                 const double dx = vertical ? 0.0 : (static_cast<double>(batch.trayPx) / dpiScale);
                 const double dy = vertical ? (static_cast<double>(batch.trayPx) / dpiScale) : 0.0;
                 batchOk = batchOk && apply_translate_transform(
-                    req.rootH, batch.trayMoveHandle, batch.trayMoveEl, req.transformCommitHook ? hookTx : ctx.trayTx, dx, dy, rollback, req.transformCommitHook);
+                    req.rootH, batch.trayMoveHandle, batch.trayMoveEl, req.transformCommitHook ? hookTx : ctx.trayTx, dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles);
             }
         }
         if (batchOk && (req.showDesktopEl || req.transformCommitHook) && req.showDesktopHandle != 0u) {
@@ -807,7 +869,7 @@ bool CompactDockController::apply_transform_batch(
                 const double dx = vertical ? 0.0 : (static_cast<double>(batch.showDesktopRelPx) / dpiScale);
                 const double dy = vertical ? (static_cast<double>(batch.showDesktopRelPx) / dpiScale) : 0.0;
                 batchOk = batchOk && apply_translate_transform(
-                    req.rootH, req.showDesktopHandle, req.showDesktopEl, req.transformCommitHook ? hookTx : ctx.showDesktopTx, dx, dy, rollback, req.transformCommitHook);
+                    req.rootH, req.showDesktopHandle, req.showDesktopEl, req.transformCommitHook ? hookTx : ctx.showDesktopTx, dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles);
             }
         }
         if (batchOk && (req.clockEl || req.transformCommitHook) && req.clockHandle != 0u) {
@@ -817,7 +879,7 @@ bool CompactDockController::apply_transform_batch(
                 const double dx = vertical ? 0.0 : (static_cast<double>(batch.clockRelPx) / dpiScale);
                 const double dy = vertical ? (static_cast<double>(batch.clockRelPx) / dpiScale) : 0.0;
                 batchOk = batchOk && apply_translate_transform(
-                    req.rootH, req.clockHandle, req.clockEl, req.transformCommitHook ? hookTx : ctx.clockTx, dx, dy, rollback, req.transformCommitHook);
+                    req.rootH, req.clockHandle, req.clockEl, req.transformCommitHook ? hookTx : ctx.clockTx, dx, dy, rollback, req.transformCommitHook, req.motionProfile, req.animationsEnabled, vertical, dpiScale, &ctx.springAnimatedHandles);
             }
         }
     }
@@ -932,7 +994,7 @@ void CompactDockController::evaluate_and_apply(
         constexpr uint32_t kMaxStabilizationRefreshes = 8u;
         if (ctx.stabilizationRefreshRetries >= kMaxStabilizationRefreshes) return;
         ++ctx.stabilizationRefreshRetries;
-        if (req.scheduleRefresh) req.scheduleRefresh(24);
+        if (req.scheduleRefresh) req.scheduleRefresh(8);
     };
 
     // 1. Inspect currently attached transforms before touching anything.

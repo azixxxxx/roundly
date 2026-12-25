@@ -18,6 +18,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -246,6 +247,7 @@ struct TapLayoutCommitInput {
     bool animFirstFrameOk = true;
     bool needStabilizationCheck = false;
     bool allVisibleBoxesValid = true;
+    bool resizeJitter = false;
 };
 
 struct TapLayoutCommitDecision {
@@ -260,14 +262,14 @@ struct TapLayoutCommitDecision {
     uint32_t consecutiveRejects = 0u;
 };
 
-// A layout becomes visible only after two identical valid refreshes. Any invalid
-// intermediate Arrange clears the agreement, so a burst cannot become a new target.
-// Invalid refreshes and a continuously changing candidate have separate bounded
-// budgets. Forming the first valid candidate is free, and the candidate survives a
-// stopped window so the next external event can complete agreement.
+// A clean arranged frame commits immediately (zero dead latency). Any invalid,
+// unarranged, solver-stabilization or resize-jitter frame arms a two-frame
+// agreement window (fast 8 ms refresh) so a burst cannot become a new target.
+// Invalid refreshes and a continuously changing candidate keep separate bounded budgets.
 class TapLayoutCommitGate {
 public:
     static constexpr uint32_t kMaxConsecutiveRejects = 8u;
+    static constexpr uint32_t kAgreementRefreshDelayMs = 8u;
 
     struct Checkpoint {
         bool hasCommitted = false;
@@ -278,6 +280,7 @@ public:
         uint32_t consecutiveRejects = 0u;
         uint32_t candidateChanges = 0u;
         bool refreshStopped = false;
+        bool requireTwoFrameAgreement = false;
     };
 
     Checkpoint checkpoint() const noexcept {
@@ -290,6 +293,7 @@ public:
         out.consecutiveRejects = consecutiveRejects_;
         out.candidateChanges = candidateChanges_;
         out.refreshStopped = refreshStopped_;
+        out.requireTwoFrameAgreement = requireTwoFrameAgreement_;
         return out;
     }
 
@@ -302,7 +306,10 @@ public:
         consecutiveRejects_ = state.consecutiveRejects;
         candidateChanges_ = state.candidateChanges;
         refreshStopped_ = state.refreshStopped;
+        requireTwoFrameAgreement_ = state.requireTwoFrameAgreement;
     }
+
+    bool requires_two_frame_agreement() const noexcept { return requireTwoFrameAgreement_; }
 
     TapLayoutCommitDecision observe(
         const RoundlyLayoutFrame& candidate,
@@ -313,18 +320,22 @@ public:
         out.committedFrame = committedFrame_;
         out.consecutiveRejects = consecutiveRejects_ + candidateChanges_;
         if (input.hasUnarrangedElement) {
+            requireTwoFrameAgreement_ = true;
             reset_candidate();
             return reject("unarranged", fallbackFrame);
         }
         if (!input.animFirstFrameOk) {
+            requireTwoFrameAgreement_ = true;
             reset_candidate();
             return reject("first_frame", fallbackFrame);
         }
         if (input.needStabilizationCheck) {
+            requireTwoFrameAgreement_ = true;
             reset_candidate();
             return reject("solver", fallbackFrame);
         }
         if (!input.allVisibleBoxesValid) {
+            requireTwoFrameAgreement_ = true;
             reset_candidate();
             return reject("boxes", fallbackFrame);
         }
@@ -345,8 +356,37 @@ public:
             consecutiveRejects_ = 0u;
             candidateChanges_ = 0u;
             refreshStopped_ = false;
+            requireTwoFrameAgreement_ = false;
             out.accepted = true;
             out.changed = false;
+            out.hasCommitted = true;
+            out.committedFrame = committedFrame_;
+            out.refreshDelayMs = 0u;
+            out.rejectReason = nullptr;
+            out.consecutiveRejects = 0u;
+            return out;
+        }
+
+        const bool dimsOrDpiChanged = hasCommitted_ &&
+            (candidate.widthPx != committedFrame_.widthPx ||
+             candidate.heightPx != committedFrame_.heightPx ||
+             candidate.dpi != committedFrame_.dpi);
+        if (input.resizeJitter || dimsOrDpiChanged) {
+            requireTwoFrameAgreement_ = true;
+        }
+
+        if (!requireTwoFrameAgreement_) {
+            // Clean arranged frame: commit on the very first valid observation.
+            consecutiveRejects_ = 0u;
+            candidateChanges_ = 0u;
+            refreshStopped_ = false;
+            out.changed = !hasCommitted_ || !tap_layout_frames_equal(candidate, committedFrame_);
+            committedFrame_ = candidate;
+            hasCommitted_ = true;
+            hasCandidate_ = true;
+            candidateFrame_ = committedFrame_;
+            agreeingFrames_ = 2u;
+            out.accepted = true;
             out.hasCommitted = true;
             out.committedFrame = committedFrame_;
             out.refreshDelayMs = 0u;
@@ -367,11 +407,12 @@ public:
             }
         }
         if (agreeingFrames_ < 2u) {
-            return reject("unstable", fallbackFrame, false);
+            return reject("unstable", fallbackFrame, false, kAgreementRefreshDelayMs);
         }
         consecutiveRejects_ = 0u;
         candidateChanges_ = 0u;
         refreshStopped_ = false;
+        requireTwoFrameAgreement_ = false;
         out.changed = !hasCommitted_ || !tap_layout_frames_equal(candidate, committedFrame_);
         committedFrame_ = candidate;
         hasCommitted_ = true;
@@ -392,6 +433,7 @@ public:
         consecutiveRejects_ = 0u;
         candidateChanges_ = 0u;
         refreshStopped_ = false;
+        requireTwoFrameAgreement_ = false;
         reset_candidate();
     }
 
@@ -399,12 +441,13 @@ private:
     TapLayoutCommitDecision reject(
         const char* reason,
         const RoundlyLayoutFrame* fallbackFrame,
-        bool consumesInvalidBudget = true) noexcept {
+        bool consumesInvalidBudget = true,
+        uint32_t refreshDelayMs = 24u) noexcept {
         TapLayoutCommitDecision out{};
         out.hasCommitted = hasCommitted_;
         out.committedFrame = committedFrame_;
         out.rejectReason = reason;
-        out.refreshDelayMs = 24u;
+        out.refreshDelayMs = refreshDelayMs;
         if (consumesInvalidBudget && !refreshStopped_) {
             consecutiveRejects_ = (std::min)(kMaxConsecutiveRejects, consecutiveRejects_ + 1u);
         }
@@ -444,6 +487,7 @@ private:
     uint32_t consecutiveRejects_ = 0u;
     uint32_t candidateChanges_ = 0u;
     bool refreshStopped_ = false;
+    bool requireTwoFrameAgreement_ = false;
 };
 
 inline uint32_t tap_motion_role_for_group(uint32_t groupId) noexcept {
@@ -1009,6 +1053,47 @@ private:
     std::unordered_map<uint32_t, Window> windows_;
 };
 
+inline bool tap_shape_is_start_button(const TapLayoutShape& shape) noexcept {
+    return shape.role == static_cast<uint32_t>(MotionRole::StartButton) || shape.shape.groupId == 1u;
+}
+
+inline bool tap_rect_overlaps_start_button(
+    const RoundlyShapeRect& departing,
+    const std::vector<RoundlyShapeRect>& presentStartButtons) noexcept {
+    for (const auto& start : presentStartButtons) {
+        if (motion_rect_intersection_area(departing, start) > 0.01f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline RoundlyShapeRect tap_island_droplet_segment(
+    const RoundlyShapeRect& island,
+    size_t index,
+    size_t count,
+    uint32_t flags) noexcept {
+    RoundlyShapeRect out = island;
+    out.flags = flags;
+    if (count <= 1u) {
+        return out;
+    }
+    const bool horizontal = island.w >= island.h;
+    const float start = horizontal ? island.x : island.y;
+    const float span = horizontal ? island.w : island.h;
+    const float seg = std::max(1.0f, span / static_cast<float>(count));
+    const float s = start + seg * static_cast<float>(index);
+    if (horizontal) {
+        out.x = s;
+        out.w = seg;
+    } else {
+        out.y = s;
+        out.h = seg;
+    }
+    out.cornerRadius = std::min(island.cornerRadius, std::min(out.w, out.h) * 0.5f);
+    return out;
+}
+
 inline std::vector<RoundlyMotionPlanRecord> build_tap_layout_motion_records(
     const TapLayoutSnapshot* previous,
     const TapLayoutSnapshot& current,
@@ -1017,11 +1102,127 @@ inline std::vector<RoundlyMotionPlanRecord> build_tap_layout_motion_records(
     std::vector<TapMotionElement> candidates;
     candidates.reserve(current.shapes.size() + (previous ? previous->shapes.size() : 0u));
     std::vector<bool> previousUsed(previous ? previous->shapes.size() : 0u, false);
+    std::vector<RoundlyShapeRect> presentStartButtons;
+    for (const auto& shape : current.shapes) {
+        if (tap_shape_is_start_button(shape) &&
+            motion_shape_is_valid(shape.shape) && shape.shape.w > 0.5f && shape.shape.h > 0.5f) {
+            presentStartButtons.push_back(shape.shape);
+        }
+    }
 
-    for (const auto& cur : current.shapes) {
+    // Circles <-> Islands droplet coalescing/splitting (groupId = 2). All N app
+    // contours survive the transition so the GPU sminBlend can coalesce droplets
+    // instead of destroying N-1 shapes.
+    auto is_group2_circle = [](const TapLayoutShape& s) noexcept {
+        return s.shape.groupId == 2u && (s.shape.flags & kShapeFlagElement) != 0u &&
+            (s.shape.flags & kShapeFlagIsland) == 0u;
+    };
+    auto is_group2_island = [](const TapLayoutShape& s) noexcept {
+        return s.shape.groupId == 2u && (s.shape.flags & kShapeFlagIsland) != 0u &&
+            (s.shape.flags & kShapeFlagElement) == 0u;
+    };
+    std::vector<size_t> prevGroup2Circles;
+    std::vector<size_t> prevGroup2Islands;
+    std::vector<size_t> curGroup2Circles;
+    std::vector<size_t> curGroup2Islands;
+    if (previous != nullptr) {
+        for (size_t i = 0; i < previous->shapes.size(); ++i) {
+            const auto& s = previous->shapes[i];
+            if (!motion_shape_is_valid(s.shape) || s.shape.w <= 0.5f || s.shape.h <= 0.5f) continue;
+            if (is_group2_circle(s)) prevGroup2Circles.push_back(i);
+            else if (is_group2_island(s)) prevGroup2Islands.push_back(i);
+        }
+    }
+    for (size_t i = 0; i < current.shapes.size(); ++i) {
+        const auto& s = current.shapes[i];
+        if (!motion_shape_is_valid(s.shape) || s.shape.w <= 0.5f || s.shape.h <= 0.5f) continue;
+        if (is_group2_circle(s)) curGroup2Circles.push_back(i);
+        else if (is_group2_island(s)) curGroup2Islands.push_back(i);
+    }
+    const bool coalesceCirclesToIsland = previous != nullptr &&
+        prevGroup2Circles.size() >= 2u && curGroup2Islands.size() == 1u;
+    const bool splitIslandToCircles = previous != nullptr &&
+        prevGroup2Islands.size() == 1u && curGroup2Circles.size() >= 2u;
+
+    int skipCurrentIslandIndex = -1;
+    std::vector<int> splitOrderForCurrent(current.shapes.size(), -1);
+    if (coalesceCirclesToIsland) {
+        const size_t islandIdx = curGroup2Islands[0];
+        skipCurrentIslandIndex = static_cast<int>(islandIdx);
+        const RoundlyShapeRect& island = current.shapes[islandIdx].shape;
+        const bool horizontal = island.w >= island.h;
+        std::vector<size_t> ordered = prevGroup2Circles;
+        std::sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+            const auto& sa = previous->shapes[a].shape;
+            const auto& sb = previous->shapes[b].shape;
+            const float ca = horizontal ? (sa.x + sa.w * 0.5f) : (sa.y + sa.h * 0.5f);
+            const float cb = horizontal ? (sb.x + sb.w * 0.5f) : (sb.y + sb.h * 0.5f);
+            return ca < cb;
+        });
+        const uint32_t toFlags = island.flags & ~kShapeFlagElement;
+        for (size_t k = 0; k < ordered.size(); ++k) {
+            const size_t pi = ordered[k];
+            previousUsed[pi] = true;
+            const TapLayoutShape& prevShape = previous->shapes[pi];
+            TapMotionElement element{};
+            element.token = prevShape.token;
+            element.role = prevShape.role != 0u ? prevShape.role
+                : static_cast<uint32_t>(MotionRole::AppButton);
+            element.fromShape = prevShape.shape;
+            element.hasFromShape = true;
+            const RoundlyShapeRect target = tap_island_droplet_segment(
+                island, k, ordered.size(), toFlags);
+            element.toShape = target;
+            element.hasToShape = true;
+            element.to = anim_sync::RectF{ target.x, target.y, target.w, target.h };
+            element.cornerRadius = target.cornerRadius;
+            element.squircleExp = target.squircleExp;
+            element.action = MotionAction::Morph;
+            candidates.push_back(element);
+        }
+    } else if (splitIslandToCircles) {
+        const size_t islandIdx = prevGroup2Islands[0];
+        previousUsed[islandIdx] = true;
+        const RoundlyShapeRect& island = previous->shapes[islandIdx].shape;
+        const bool horizontal = island.w >= island.h;
+        std::vector<size_t> ordered = curGroup2Circles;
+        std::sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+            const auto& sa = current.shapes[a].shape;
+            const auto& sb = current.shapes[b].shape;
+            const float ca = horizontal ? (sa.x + sa.w * 0.5f) : (sa.y + sa.h * 0.5f);
+            const float cb = horizontal ? (sb.x + sb.w * 0.5f) : (sb.y + sb.h * 0.5f);
+            return ca < cb;
+        });
+        for (size_t k = 0; k < ordered.size(); ++k) {
+            splitOrderForCurrent[ordered[k]] = static_cast<int>(k);
+        }
+    }
+
+    for (size_t curIndex = 0; curIndex < current.shapes.size(); ++curIndex) {
+        if (static_cast<int>(curIndex) == skipCurrentIslandIndex) continue;
+        const auto& cur = current.shapes[curIndex];
         if (cur.token == 0u || cur.role == 0u ||
             cur.role >= static_cast<uint32_t>(MotionRole::Count) ||
             !motion_shape_is_valid(cur.shape) || cur.shape.w <= 0.5f || cur.shape.h <= 0.5f) {
+            continue;
+        }
+        const int splitOrder = splitOrderForCurrent[curIndex];
+        if (splitOrder >= 0 && splitIslandToCircles) {
+            const size_t islandIdx = prevGroup2Islands[0];
+            const RoundlyShapeRect& island = previous->shapes[islandIdx].shape;
+            TapMotionElement element{};
+            element.token = cur.token;
+            element.role = cur.role;
+            element.to = anim_sync::RectF{ cur.shape.x, cur.shape.y, cur.shape.w, cur.shape.h };
+            element.toShape = cur.shape;
+            element.hasToShape = true;
+            element.fromShape = tap_island_droplet_segment(
+                island, static_cast<size_t>(splitOrder), curGroup2Circles.size(), island.flags);
+            element.hasFromShape = true;
+            element.cornerRadius = cur.shape.cornerRadius;
+            element.squircleExp = cur.shape.squircleExp;
+            element.action = MotionAction::Morph;
+            candidates.push_back(element);
             continue;
         }
         int exact = -1;
@@ -1089,15 +1290,24 @@ inline std::vector<RoundlyMotionPlanRecord> build_tap_layout_motion_records(
                 !motion_shape_is_valid(prev.shape) || prev.shape.w <= 0.5f || prev.shape.h <= 0.5f) {
                 continue;
             }
+            // A departing contour must never overlap or slice StartButton.
+            if (tap_rect_overlaps_start_button(prev.shape, presentStartButtons)) {
+                continue;
+            }
+            // Clean exit: stay anchored at the last valid slot center, scale 1.00 -> 0.94,
+            // presence 1 -> 0 over 145 ms (calm) with immediate hit-test/HRGN exclusion.
+            const RoundlyShapeRect scaledTo = motion_shape_scaled_about_center(
+                prev.shape, anim_sync::kT1RemoveScaleTo);
             TapMotionElement element{};
             element.token = prev.token;
             element.role = prev.role;
-            element.to = anim_sync::RectF{ prev.shape.x, prev.shape.y, prev.shape.w, prev.shape.h };
-            element.from = element.to;
+            element.to = anim_sync::RectF{ scaledTo.x, scaledTo.y, scaledTo.w, scaledTo.h };
             element.fromShape = prev.shape;
-            element.toShape = prev.shape;
+            element.toShape = scaledTo;
             element.hasFromShape = true;
             element.hasToShape = true;
+            element.cornerRadius = scaledTo.cornerRadius;
+            element.squircleExp = scaledTo.squircleExp;
             element.action = MotionAction::Remove;
             candidates.push_back(element);
         }
@@ -1259,7 +1469,8 @@ inline bool tap_motion_plan_covers_protected_boxes(
     uint32_t durationMs,
     const RoundlyLayoutFrame& clipFrame,
     const std::vector<anim_sync::RectF>& protectedBoxes,
-    float tolerancePx = 1.5f) {
+    float tolerancePx = 1.5f,
+    bool finalOnly = false) {
     if (protectedBoxes.empty()) return true;
     if (records.empty() || records.size() > kMotionMaxPlanRecords) return false;
     RoundlyMotionPlanHeader header{};
@@ -1270,16 +1481,23 @@ inline bool tap_motion_plan_covers_protected_boxes(
     header.count = static_cast<uint32_t>(records.size());
     header.transitionId = 1u;
     header.startQpc = 0u;
-    MotionSampler sampler;
+    auto sampler = std::make_unique<MotionSampler>();
     const uint64_t qpcHz = 1000u;
-    if (!sampler.submit(header, records.data(), 0u, qpcHz, true)) return false;
+    if (!sampler->submit(header, records.data(), 0u, qpcHz, true)) return false;
     const uint32_t totalMs = motion_plan_total_duration_ms(header, records.data(), header.count);
+    auto sampleBuf = std::make_unique<MotionSample>();
+    if (finalOnly) {
+        const uint64_t nowQpc = motion_ms_to_qpc(totalMs, qpcHz);
+        *sampleBuf = sampler->sample(nowQpc);
+        return tap_motion_sample_covers_protected_boxes(
+            *sampleBuf, clipFrame, protectedBoxes, tolerancePx);
+    }
     for (uint32_t percent : { 0u, 25u, 50u, 75u, 100u }) {
         const uint64_t nowQpc = motion_ms_to_qpc(
             (totalMs * percent) / 100u, qpcHz);
-        const MotionSample sample = sampler.sample(nowQpc);
+        *sampleBuf = sampler->sample(nowQpc);
         if (!tap_motion_sample_covers_protected_boxes(
-                sample, clipFrame, protectedBoxes, tolerancePx)) {
+                *sampleBuf, clipFrame, protectedBoxes, tolerancePx)) {
             return false;
         }
     }
@@ -1341,7 +1559,8 @@ public:
         uint64_t startQpc,
         const std::vector<RoundlyMotionPlanRecord>& records,
         RoundlyMotionPlanHeader& outHeader,
-        std::vector<RoundlyMotionPlanRecord>& outRecords) noexcept {
+        std::vector<RoundlyMotionPlanRecord>& outRecords,
+        uint32_t planFlags = 0u) noexcept {
         outRecords.clear();
         if (!plan_needed(monitorKey, transitionId, records)) return false;
         MonitorPlanState& st = monitors_[monitorKey];
@@ -1354,7 +1573,7 @@ public:
         if (h.generation == 0u) h.generation = 1u;
         h.durationMs = std::clamp(durationMs, kMotionPlanDurationMinMs, kMotionPlanDurationMaxMs);
         h.count = static_cast<uint32_t>(std::min<size_t>(records.size(), kMotionMaxPlanRecords));
-        h.flags = 0u;
+        h.flags = planFlags & kMotionPlanKnownFlags;
         h.transitionId = transitionId;
         h.startQpc = startQpc;
         outRecords.assign(records.begin(), records.begin() + h.count);
@@ -1906,12 +2125,23 @@ inline std::vector<TapLayoutShape> tap_t1_visual_shapes_with_removals(
     const TapLayoutSnapshot& current,
     const MotionSample& sample) {
     std::vector<TapLayoutShape> out = current.shapes;
+    std::vector<RoundlyShapeRect> presentStartButtons;
+    for (const auto& shape : out) {
+        if (tap_shape_is_start_button(shape) &&
+            motion_shape_is_valid(shape.shape) && shape.shape.w > 0.5f && shape.shape.h > 0.5f) {
+            presentStartButtons.push_back(shape.shape);
+        }
+    }
     for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
         const MotionSampledShape& sampled = sample.shapes[i];
         if (sampled.action != static_cast<uint32_t>(MotionAction::Remove) ||
             sampled.progress >= 1.0f || !(sampled.presence > 0.0001f) ||
             sampled.token == 0u || !motion_shape_is_valid(sampled.shape) ||
             sampled.shape.w <= 0.5f || sampled.shape.h <= 0.5f) {
+            continue;
+        }
+        // Departing contours never overlap or slice StartButton.
+        if (tap_rect_overlaps_start_button(sampled.shape, presentStartButtons)) {
             continue;
         }
         bool alreadyRepresented = false;
@@ -1989,12 +2219,21 @@ inline std::vector<T1LocalShapeState> motion_sample_to_t1_local_states(
                     : geometryScale;
                 state.scale = t1_presence_scale(true, sampled->progress, currentScale);
             } else if (sampled->action == static_cast<uint32_t>(MotionAction::Remove)) {
-                const float currentScale = sampled->fromPresence < 0.999f
-                    ? (geometryScale < 0.999f
-                        ? geometryScale
-                        : t1_local_scale_from_presence(sampled->fromPresence))
-                    : geometryScale;
-                state.scale = t1_presence_scale(false, sampled->progress, currentScale);
+                // Clean exit records already carry the 1.00 -> 0.94 scale in their
+                // from/to geometry; legacy equal-rect records scale via presence.
+                const bool geometryCarriesScale =
+                    sampled->from.w > 0.5f && sampled->to.w > 0.5f &&
+                    sampled->to.w < sampled->from.w * 0.999f;
+                if (geometryCarriesScale) {
+                    state.scale = 1.0f;
+                } else {
+                    const float currentScale = sampled->fromPresence < 0.999f
+                        ? (geometryScale < 0.999f
+                            ? geometryScale
+                            : t1_local_scale_from_presence(sampled->fromPresence))
+                        : geometryScale;
+                    state.scale = t1_presence_scale(false, sampled->progress, currentScale);
+                }
             } else if (sampled->to.w > 0.5f) {
                 state.scale = std::clamp(sampled->shape.w / sampled->to.w, 0.5f, 1.5f);
             }

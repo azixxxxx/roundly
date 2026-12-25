@@ -506,6 +506,14 @@ public:
         (void)refreshHz;
         local_.set_qpc_frequency(qpcHz);
         lastNowQpc_ = nowQpc;
+        const float beforeFx = filter_x_unchecked();
+        const float beforeFy = filter_y_unchecked();
+        advance_filter(nowQpc, qpcHz);
+        const float afterFx = filter_x_unchecked();
+        const float afterFy = filter_y_unchecked();
+        const bool filterMoved = filterInitialized_ &&
+            (std::fabs(afterFx - beforeFx) > 1e-4f || std::fabs(afterFy - beforeFy) > 1e-4f);
+        const bool filterActive = filterInitialized_ && pointerFilter_.active();
         const MotionLocalSample next = local_.sample(nowQpc, targets_.data(), targetCount_);
         const float nextHover = std::max(next.hover, next.hoverLeaving);
         const float previousHover = std::max(lastSample_.hover, lastSample_.hoverLeaving);
@@ -513,14 +521,21 @@ public:
                              std::fabs(nextHover - previousHover) > 1e-6f ||
                              std::fabs(next.press - lastSample_.press) > 1e-6f ||
                              next.active != lastSample_.active ||
-                             next.impulse != lastSample_.impulse;
+                             next.impulse != lastSample_.impulse ||
+                             filterMoved || filterActive;
         lastSample_ = next;
         return changed;
     }
 
     bool valid() const noexcept { return sample().pointerValid; }
-    float x() const noexcept { return sample().xPx; }
-    float y() const noexcept { return sample().yPx; }
+    float x() const noexcept {
+        return filterInitialized_ ? pointerFilter_.x.value : sample().xPx;
+    }
+    float y() const noexcept {
+        return filterInitialized_ ? pointerFilter_.y.value : sample().yPx;
+    }
+    float raw_x() const noexcept { return sample().xPx; }
+    float raw_y() const noexcept { return sample().yPx; }
     float hover() const noexcept {
         const auto value = sample();
         return std::max(value.hover, value.hoverLeaving);
@@ -556,12 +571,80 @@ public:
     uint32_t applied_generation() const noexcept { return appliedGeneration_; }
 
     bool active(uint64_t nowQpc) const noexcept {
-        return local_.sample(nowQpc, targets_.data(), targetCount_).active;
+        if (local_.sample(nowQpc, targets_.data(), targetCount_).active) return true;
+        if (!filterInitialized_ || !pointerFilter_.active()) return false;
+        return nowQpc < filter_deadline_qpc();
     }
 
-    uint64_t next_deadline_qpc() const noexcept { return sample().nextDeadlineQpc; }
+    uint64_t next_deadline_qpc() const noexcept {
+        uint64_t deadline = sample().nextDeadlineQpc;
+        if (filterInitialized_ && pointerFilter_.active()) {
+            const uint64_t filterDeadline = filter_deadline_qpc();
+            if (filterDeadline != 0u && (deadline == 0u || filterDeadline < deadline)) {
+                deadline = filterDeadline;
+            }
+        }
+        return deadline;
+    }
 
 private:
+    uint64_t filter_deadline_qpc() const noexcept {
+        if (!filterInitialized_ || !pointerFilter_.active() || lastNowQpc_ == 0u) return 0u;
+        const float remainSec = pointerFilter_.settle_time_sec(2.0f);
+        if (!(remainSec > 0.0f)) return 0u;
+        const uint64_t hz = (filterQpcHz_ != 0u) ? filterQpcHz_ : kMotionQpcHzDefault;
+        const uint64_t ticks = static_cast<uint64_t>(
+            static_cast<long double>(remainSec) * static_cast<long double>(hz));
+        return lastNowQpc_ > std::numeric_limits<uint64_t>::max() - ticks
+            ? std::numeric_limits<uint64_t>::max() : lastNowQpc_ + ticks;
+    }
+
+    float filter_x_unchecked() const noexcept {
+        return filterInitialized_ ? pointerFilter_.x.value : 0.0f;
+    }
+
+    float filter_y_unchecked() const noexcept {
+        return filterInitialized_ ? pointerFilter_.y.value : 0.0f;
+    }
+
+    void configure_filter(uint64_t qpcHz) noexcept {
+        filterQpcHz_ = (qpcHz != 0u) ? qpcHz : kMotionQpcHzDefault;
+        pointerFilter_.configure(
+            kCalmPointerResponseMs,
+            kCalmSpringDampingCritical,
+            kCalmShapeSettlePosPx,
+            kCalmShapeSettleVelPxPerSec);
+    }
+
+    void snap_filter(float xPx, float yPx, uint64_t qpcHz) noexcept {
+        configure_filter(qpcHz);
+        pointerFilter_.snap(xPx, yPx);
+        filterInitialized_ = true;
+    }
+
+    void reset_filter() noexcept {
+        pointerFilter_ = SpringDamper2D{};
+        filterInitialized_ = false;
+        filterNeedSnapOnNextValid_ = false;
+        filterNowQpc_ = 0u;
+    }
+
+    void advance_filter(uint64_t nowQpc, uint64_t qpcHz) noexcept {
+        if (!filterInitialized_) return;
+        if (qpcHz == 0u) qpcHz = kMotionQpcHzDefault;
+        filterQpcHz_ = qpcHz;
+        if (filterNowQpc_ == 0u) {
+            filterNowQpc_ = nowQpc;
+            return;
+        }
+        if (nowQpc > filterNowQpc_ && pointerFilter_.active()) {
+            const float dtSec = static_cast<float>(
+                static_cast<long double>(nowQpc - filterNowQpc_) / static_cast<long double>(qpcHz));
+            pointerFilter_.advance(dtSec);
+        }
+        filterNowQpc_ = nowQpc;
+    }
+
     uint32_t token_to_index(uint64_t token) const noexcept {
         return token == 0u || token > targetCount_ ? kWorkerInvalidShape
                                                    : static_cast<uint32_t>(token - 1u);
@@ -587,6 +670,7 @@ private:
         lastNowQpc_ = 0u;
         lastPresentQpc_ = downQpc_ = 0u;
         nextToken_ = 1u;
+        reset_filter();
     }
 
     void store_targets(const RoundlyShapeRect* shapes, uint32_t count) noexcept {
@@ -652,6 +736,23 @@ private:
         const bool accepted = local_.on_phase(
             phase, pointer.xPx, pointer.yPx, nowQpc, targets_.data(), targetCount_);
         lastNowQpc_ = nowQpc;
+        if (accepted) {
+            if (phase == MotionPointerPhase::Cancel || phase == MotionPointerPhase::CaptureLost) {
+                reset_filter();
+            } else if (phase == MotionPointerPhase::Leave) {
+                advance_filter(nowQpc, qpcHz);
+                filterNeedSnapOnNextValid_ = true;
+            } else if (std::isfinite(pointer.xPx) && std::isfinite(pointer.yPx)) {
+                advance_filter(nowQpc, qpcHz);
+                if (!filterInitialized_ || filterNeedSnapOnNextValid_) {
+                    snap_filter(pointer.xPx, pointer.yPx, qpcHz);
+                    filterNeedSnapOnNextValid_ = false;
+                    filterNowQpc_ = nowQpc;
+                } else {
+                    pointerFilter_.retarget(pointer.xPx, pointer.yPx);
+                }
+            }
+        }
         if (phase == MotionPointerPhase::Down) downQpc_ = nowQpc;
         if (accepted && phase == MotionPointerPhase::Up) {
             lastSample_ = local_.sample(nowQpc, targets_.data(), targetCount_);
@@ -676,6 +777,11 @@ private:
     uint64_t lastPresentQpc_ = 0u;
     uint64_t downQpc_ = 0u;
     uint64_t nextToken_ = 1u;
+    SpringDamper2D pointerFilter_{};
+    uint64_t filterNowQpc_ = 0u;
+    uint64_t filterQpcHz_ = kMotionQpcHzDefault;
+    bool filterInitialized_ = false;
+    bool filterNeedSnapOnNextValid_ = false;
 };
 
 struct WorkerShapePointerWeights {

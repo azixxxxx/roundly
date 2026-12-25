@@ -344,6 +344,7 @@ std::vector<IslandBox> build_islands(
         float maxMain = std::numeric_limits<float>::lowest();
         bool hovered = false;
         bool active = false;
+        bool textCorridor = false;
         bool hasAny = false;
     };
     std::map<uint32_t, GroupAcc> groups;
@@ -360,6 +361,7 @@ std::vector<IslandBox> build_islands(
         g.maxMain = std::max(g.maxMain, pHi);
         g.hovered = g.hovered || el.hovered;
         g.active = g.active || el.active;
+        g.textCorridor = g.textCorridor || is_system_tray_kind(el.kind);
         g.hasAny = true;
     }
 
@@ -379,6 +381,7 @@ std::vector<IslandBox> build_islands(
         box.flags = kShapeFlagIsland;
         if (acc.hovered) box.flags |= kShapeFlagHovered;
         if (acc.active) box.flags |= kShapeFlagActive;
+        if (acc.textCorridor) box.flags |= kShapeFlagTextCorridor;
         islands.push_back(box);
     }
 
@@ -436,7 +439,7 @@ std::vector<IslandBox> build_islands(
                 : minGap;
             if ((cur.mainStart - prev.mainEnd) < pairThreshold) {
                 prev.mainEnd = std::max(prev.mainEnd, cur.mainEnd);
-                prev.flags |= (cur.flags & (kShapeFlagHovered | kShapeFlagActive));
+                prev.flags |= (cur.flags & (kShapeFlagHovered | kShapeFlagActive | kShapeFlagTextCorridor));
                 if (isClockPair) {
                     prev.groupId = 3u;
                 }
@@ -520,6 +523,7 @@ std::vector<RoundlyShapeRect> build_element_shapes(
         }
         r.groupId = RgnCalculator::element_group_id(el.kind);
         r.flags = kShapeFlagElement;
+        if (is_system_tray_kind(el.kind)) r.flags |= kShapeFlagTextCorridor;
         if (el.hovered) r.flags |= kShapeFlagHovered;
         if (el.active) r.flags |= kShapeFlagActive;
         shapes.push_back(r);
@@ -537,7 +541,7 @@ std::vector<RoundlyShapeRect> build_element_shapes(
         resolve_shape_rounding(
             input.layout.trayArea, input.layout, plan, r.w, r.h, plan.scale, false, true, r.cornerRadius, r.squircleExp);
         r.groupId = 3;
-        r.flags = kShapeFlagElement | kShapeFlagIsland;
+        r.flags = kShapeFlagElement | kShapeFlagIsland | kShapeFlagTextCorridor;
         if (trayHovered) r.flags |= kShapeFlagHovered;
         if (trayActive) r.flags |= kShapeFlagActive;
         shapes.push_back(r);
