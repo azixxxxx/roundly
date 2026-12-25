@@ -4,7 +4,9 @@
 // Pure header: wire types (messages 25..28), validation, sampling and policy helpers.
 // No Windows headers, no process state, no XAML or native button handles cross this boundary.
 
+#include "roundly_preset_codec.h"
 #include "roundly_types.h"
+#include "roundly_visual_constants.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,25 +37,12 @@ inline constexpr uint32_t kMotionPlanKnownFlags = (1u << 0) | (1u << 1) | (1u <<
 inline constexpr uint32_t kMotionPlanFlagCalmSpring = 1u << 0;
 inline constexpr uint32_t kMotionPlanFlagProfileCalm = 1u << 1;
 inline constexpr uint32_t kMotionPlanFlagProfileInstant = 1u << 2;
-// Text corridor shapes (Clock/InputIndicator/SystemTray) keep legible optical separation.
-inline constexpr uint32_t kShapeFlagTextCorridor = 1u << 6;
+// Text corridor flag (kShapeFlagTextCorridor) lives in roundly_visual_constants.h.
 inline constexpr uint64_t kMotionQpcHzDefault = 10000000ull; // Windows QPC 10 MHz default
 
-// Motion profile bits live in the local activePresetIndex bitfield (zero ABI change).
-inline constexpr uint32_t kPresetMotionProfileMask = 0x00180000u;
-inline constexpr uint32_t kPresetMotionProfileShift = 19u;
-
-enum class MotionProfile : uint32_t {
-    Fluid = 0u,
-    Calm = 1u,
-    Instant = 2u
-};
-
+// MotionProfile enum & bit masks (kPresetMotionProfileMask/Shift) live in roundly_preset_codec.h.
 inline MotionProfile decode_motion_profile(uint32_t activePresetIndex) noexcept {
-    const uint32_t bits = (activePresetIndex & kPresetMotionProfileMask) >> kPresetMotionProfileShift;
-    if (bits == static_cast<uint32_t>(MotionProfile::Calm)) return MotionProfile::Calm;
-    if (bits == static_cast<uint32_t>(MotionProfile::Instant)) return MotionProfile::Instant;
-    return MotionProfile::Fluid;
+    return sanitize_motion_profile((activePresetIndex & kPresetMotionProfileMask) >> kPresetMotionProfileShift);
 }
 
 inline MotionProfile resolve_effective_motion_profile(

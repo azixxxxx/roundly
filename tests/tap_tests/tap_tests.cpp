@@ -4592,7 +4592,7 @@ void test_wave2_material_first() {
             vp.strokeColor = winrt::Windows::UI::Color{ 76, 82, 92, 108 };
             vp.strokeOpacity = 0.30f;
             vp.appearanceFlags = kAppearanceLight | kAppearanceAdaptive;
-            vp.minBackgroundY = 0.195f;
+            vp.minBackgroundY = 0.238f;
             vp.maxBackgroundY = 1.0f;
             treeA.update(vp);
             CHECK(treeA.acrylic_effect_ready());
@@ -4747,11 +4747,11 @@ void test_wave2_material_first() {
             vpLight.tintColor = winrt::Windows::UI::Color{ 20, 229, 239, 247 };
             vpLight.tintOpacity = 0.08f;
             vpLight.blurDips = 1.2f;
-            vpLight.minBackgroundY = 0.195f;
+            vpLight.minBackgroundY = 0.238f;
             vpLight.maxBackgroundY = 1.0f;
             treeA.update(vpLight);
             const float lightBlackY1 = eval_bg_luma(0.0f, treeA.last_applied_lin_y_intercept(), treeA.last_applied_lin_slope(), vpLight.tintColor, 0.08f);
-            CHECK(lightBlackY1 >= 0.1945f);
+            CHECK(lightBlackY1 >= 0.2375f);
 
             vpLight.minBackgroundY = 0.300f;
             treeA.update(vpLight);

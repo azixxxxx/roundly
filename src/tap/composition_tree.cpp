@@ -254,7 +254,7 @@ LinearTransferSolveResult solve_linear_transfer_and_tint(
     float minBound = std::clamp(rawMinBgY, 0.0f, 1.0f);
     float maxBound = std::clamp(rawMaxBgY, 0.0f, 1.0f);
     if (minBound == 0.0f && maxBound == 1.0f) {
-        minBound = isLight ? 0.195f : 0.0f;
+        minBound = isLight ? 0.238f : 0.0f;
         maxBound = isLight ? 1.0f : 0.165f;
     }
     if (minBound > maxBound) {

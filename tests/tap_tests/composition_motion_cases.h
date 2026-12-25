@@ -75,7 +75,7 @@ inline VisualUpdateParams d3_make_base_params() {
     vp.strokeOpacity = 0.30f;
     vp.appearanceFlags = kAppearanceLight | kAppearanceAdaptive;
     vp.hasResolvedAppearance = true;
-    vp.minBackgroundY = 0.195f;
+    vp.minBackgroundY = 0.238f;
     vp.maxBackgroundY = 1.0f;
     vp.clipEnabled = true;
     vp.clipRects = {

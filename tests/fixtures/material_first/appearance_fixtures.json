@@ -18,7 +18,7 @@
     "darkMaxBackgroundY": 0.165,
     "darkMinBackgroundY": 0.0,
     "lightMaxBackgroundY": 1.0,
-    "lightMinBackgroundY": 0.195
+    "lightMinBackgroundY": 0.238
   },
   "recipes": [
     { "materialKind": 4, "light": false, "hex": "#202020", "tintOpacity": 0.80, "luminosityOpacity": 1.00, "noiseOpacity": 0.00 },

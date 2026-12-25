@@ -1203,7 +1203,7 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
     if (preSchema == kPresetSchemaV4) {
         const DecodedMaterialCode d = decode_material_code(cfg.activePresetIndex);
         cfg.activePresetIndex = encode_preset_schema4(
-            d.materialId, d.variant, d.compactPref, d.adaptiveWallpaperColor);
+            d.materialId, d.variant, d.compactPref, d.adaptiveWallpaperColor, d.motionProfile);
     } else {
         const LayoutMode actualMode = (cfg.baseLayout.mode <= static_cast<uint32_t>(LayoutMode::IndividualElements))
             ? static_cast<LayoutMode>(cfg.baseLayout.mode)

@@ -32,6 +32,7 @@ inline constexpr float kT1RimMaxAlphaIslands     = 0.10f;
 inline constexpr float kT1RimMaxAlphaFluent      = 0.13f;
 inline constexpr float kT1RimMaxAlphaSolid       = 0.08f;
 
-inline constexpr uint32_t kShapeFlagNoBleed  = 1u << 5;
+inline constexpr uint32_t kShapeFlagNoBleed      = 1u << 5;
+inline constexpr uint32_t kShapeFlagTextCorridor = 1u << 6; // Clock/InputIndicator/SystemTray: >= 4.5 DIP blur
 
 } // namespace roundly

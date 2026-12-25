@@ -607,12 +607,12 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                 const bool isLight = ((ctx.optApp->flags & kAppearanceLight) != 0u);
                 float minBgY = std::isfinite(ctx.optApp->minBackgroundY)
                     ? std::clamp(ctx.optApp->minBackgroundY, 0.0f, 1.0f)
-                    : (isLight ? 0.195f : 0.0f);
+                    : (isLight ? 0.238f : 0.0f);
                 float maxBgY = std::isfinite(ctx.optApp->maxBackgroundY)
                     ? std::clamp(ctx.optApp->maxBackgroundY, 0.0f, 1.0f)
                     : (isLight ? 1.0f : 0.165f);
                 if (minBgY > maxBgY) {
-                    minBgY = isLight ? 0.195f : 0.0f;
+                    minBgY = isLight ? 0.238f : 0.0f;
                     maxBgY = isLight ? 1.0f : 0.165f;
                 }
                 vp.minBackgroundY = minBgY;
@@ -634,7 +634,7 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                 vp.strokeOpacity = -1.0f;
                 vp.appearanceFlags = (ctx.rootEffectsDisabled ? kAppearanceDisabled : 0u) |
                     (sysLight ? kAppearanceLight : 0u);
-                vp.minBackgroundY = sysLight ? 0.195f : 0.0f;
+                vp.minBackgroundY = sysLight ? 0.238f : 0.0f;
                 vp.maxBackgroundY = sysLight ? 1.0f : 0.165f;
                 vp.hasResolvedAppearance = false;
             }

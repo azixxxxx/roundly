@@ -17,7 +17,7 @@ inline constexpr uint32_t kShapeFlagHovered  = 1u << 2;
 inline constexpr uint32_t kShapeFlagActive   = 1u << 3;
 inline constexpr uint32_t kShapeFlagOverflow = 1u << 4;
 inline constexpr uint32_t kShapeFlagNoBleed  = roundly::kShapeFlagNoBleed;
-inline constexpr uint32_t kShapeFlagTextCorridor = 1u << 6;
+inline constexpr uint32_t kShapeFlagTextCorridor = roundly::kShapeFlagTextCorridor;
 
 enum class TaskbarElementKind : uint32_t {
     Widgets = 0,

@@ -367,7 +367,7 @@ public static class AppearanceResolver
         bool nativeMica = false,
         bool surfaceReady = false)
     {
-        float minBgY = systemLight ? 0.195f : 0.0f;
+        float minBgY = systemLight ? 0.238f : 0.0f;
         float maxBgY = !systemLight ? 0.165f : 1.0f;
 
         uint flags = 0u;

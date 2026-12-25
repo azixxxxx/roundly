@@ -2,6 +2,7 @@
 
 #include "roundly_ipc.h"
 #include "roundly_types.h"
+#include "roundly_visual_constants.h"
 
 #include <algorithm>
 #include <array>
@@ -1148,8 +1149,7 @@ enum class ShapeKind : uint32_t {
 
 inline constexpr uint32_t kShapeFlagIsland = 1u << 0;
 inline constexpr uint32_t kShapeFlagElement = 1u << 1; // no smooth-min
-inline constexpr uint32_t kShapeFlagNoBleed = 1u << 5;
-inline constexpr uint32_t kShapeFlagTextCorridor = 1u << 6; // Clock/InputIndicator: >= 4.5 DIP blur
+// kShapeFlagNoBleed (1u << 5) and kShapeFlagTextCorridor (1u << 6) live in roundly_visual_constants.h.
 
 struct LensInput {
     float dPx = 0.0f;              // signed SDF distance, physical px, negative inside
