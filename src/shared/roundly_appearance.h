@@ -1156,6 +1156,7 @@ struct LensInput {
     float gradX = 1.0f;
     float gradY = 0.0f;
     float gradWeight = 1.0f;       // opposing-gradient damping from smooth-min (0..1)
+    float blendActivity = 0.0f;    // smooth-min blend activity h*(1-h), max 0.25
     float localUvX = 0.5f;
     float localUvY = 0.5f;
     float rectSizePxX = 38.0f;
@@ -1227,6 +1228,7 @@ struct SceneHit {
     float dPx = 1e6f;
     Vec2 grad{ 0.0f, -1.0f };
     float gradWeight = 1.0f;
+    float blendActivity = 0.0f;
     float localUvX = 0.5f;
     float localUvY = 0.5f;
     float rectSizePxX = 48.0f;
@@ -1413,7 +1415,8 @@ inline LensSample evaluate_lens_with_path_factor(const LensInput& in, float path
     const float uDeep = std::clamp(1.0f - z / std::max(wDeep, 0.001f), 0.0f, 1.0f);
     const float meniscus = uDeep * uDeep * uDeep * (3.0f - 2.0f * uDeep);
     const float bevel = kBevelGain * meniscus / std::max(kBevelDenomMin, 1.0f - kBevelDenomSlope * meniscus);
-    const float bevelScale = (1.0f - kPressBevelGain * press) * gradWeight * cornerGuard;
+    const float blendDamp = 1.0f - 2.0f * std::clamp(in.blendActivity, 0.0f, 0.25f);
+    const float bevelScale = blendDamp * (1.0f - kPressBevelGain * press) * gradWeight * cornerGuard;
     const Vec2 slope{
         kBodyGain * v.x * (1.0f - kBodyCubic * vv) * bodyScale + grad.x * bevel * bevelScale,
         kBodyGain * v.y * (1.0f - kBodyCubic * vv) * bodyScale + grad.y * bevel * bevelScale,
@@ -1704,6 +1707,7 @@ inline SceneHit evaluate_scene(
         float d = 1e6f;
         Vec2 nrm{ 0.0f, -1.0f };
         float gradWeight = 1.0f;
+        float blendActivity = 0.0f;
         float localUvX = 0.5f;
         float localUvY = 0.5f;
         float rectSizePxX = 48.0f;
@@ -1730,6 +1734,7 @@ inline SceneHit evaluate_scene(
             hit.dPx = cur.d;
             hit.grad = cur.nrm;
             hit.gradWeight = cur.gradWeight;
+            hit.blendActivity = cur.blendActivity;
             hit.localUvX = cur.localUvX;
             hit.localUvY = cur.localUvY;
             hit.rectSizePxX = cur.rectSizePxX;
@@ -1772,6 +1777,7 @@ inline SceneHit evaluate_scene(
             a.d = d;
             a.nrm = nrm;
             a.gradWeight = 1.0f;
+            a.blendActivity = 0.0f;
             a.localUvX = localUvX;
             a.localUvY = localUvY;
             a.rectSizePxX = s.widthPx;
@@ -1806,6 +1812,7 @@ inline SceneHit evaluate_scene(
             const auto mix = [h](float newValue, float oldValue) noexcept {
                 return appearance_detail::lerpf(newValue, oldValue, h);
             };
+            cur.blendActivity = (std::max)(cur.blendActivity, h * (1.0f - h));
             cur.localUvX = mix(localUvX, cur.localUvX);
             cur.localUvY = mix(localUvY, cur.localUvY);
             cur.rectSizePxX = mix(s.widthPx, cur.rectSizePxX);
@@ -1852,6 +1859,7 @@ inline LensInput lens_input_from_scene(
     in.gradX = hit.grad.x;
     in.gradY = hit.grad.y;
     in.gradWeight = hit.gradWeight;
+    in.blendActivity = hit.blendActivity;
     in.localUvX = hit.localUvX;
     in.localUvY = hit.localUvY;
     in.rectSizePxX = hit.rectSizePxX;

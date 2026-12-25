@@ -2540,9 +2540,10 @@ private:
 
     void ApplyMaterial(MonitorPipeline& pipe, const roundly::GlassMaterialParams& material) {
         pipe.currentMaterial = material;
-        pipe.renderer.SetMaterial(material);
         if (pipe.hasAppearance) {
-            pipe.renderer.SetAppearance(pipe.appearance);
+            pipe.renderer.SetMaterialAndAppearance(material, pipe.appearance);
+        } else {
+            pipe.renderer.SetMaterial(material);
         }
     }
 
@@ -4092,9 +4093,10 @@ private:
                     pipe->layoutFrame = frame;
                     pipe->hasLayoutFrame = true;
                     ++pipe->layoutRevision;
-                    pipe->renderer.SetMaterial(pipe->hasAppearance ? pipe->appearance.material : m_config.baseMaterial);
                     if (pipe->hasAppearance) {
-                        pipe->renderer.SetAppearance(pipe->appearance);
+                        pipe->renderer.SetMaterialAndAppearance(pipe->appearance.material, pipe->appearance);
+                    } else {
+                        pipe->renderer.SetMaterial(m_config.baseMaterial);
                     }
                     pipe->renderer.SetLayoutFrame(frame);
                     const uint64_t nowQpc = worker_qpc_now();

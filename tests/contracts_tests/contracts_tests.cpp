@@ -2004,6 +2004,7 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         CHECK(near_eq(seam.hover, 0.5f, 1e-4f));
         CHECK(near_eq(seam.press, 0.25f, 1e-4f));
         CHECK(near_eq(seam.presence, 0.875f, 1e-4f));
+        CHECK(near_eq(seam.blendActivity, 0.25f, 1e-4f));
         const std::string obj = json_object_for_id(profilesJson, "smin_seam_opposite_gradients");
         CHECK(!obj.empty());
         const size_t hitPos = obj.find("\"hit\"");
@@ -2043,6 +2044,7 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         const SceneHit gHit = evaluate_scene(groups, 2u, 124.0f, 100.0f, 12.0f);
         CHECK(near_eq(gHit.dPx, 0.0f, 1e-4f));
         CHECK(gHit.h == 1.0f);
+        CHECK(near_eq(gHit.blendActivity, 0.0f, 1e-6f));
         // Element flag: no smooth-min inside a group either.
         Shape elem = right;
         elem.flags = kShapeFlagIsland | kShapeFlagElement;
@@ -2050,6 +2052,35 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         const SceneHit eHit = evaluate_scene(elements, 2u, 124.0f, 100.0f, 12.0f);
         CHECK(near_eq(eHit.dPx, 0.0f, 1e-4f));
         CHECK(eHit.h == 1.0f || eHit.h == 0.0f);
+        CHECK(near_eq(eHit.blendActivity, 0.0f, 1e-6f));
+    }
+    // Smooth-min blend damping: bevel slope scales by (1 - 2 * clamp(blendActivity, 0, 0.25)).
+    {
+        LensInput li{};
+        li.dPx = -4.0f;
+        li.gradX = 1.0f;
+        li.gradY = 0.0f;
+        li.gradWeight = 1.0f;
+        li.localUvX = 0.5f;
+        li.localUvY = 0.5f;
+        li.rectSizePxX = 48.0f;
+        li.rectSizePxY = 48.0f;
+        li.minSidePx = 48.0f;
+        li.cornerRadiusPx = 12.0f;
+        li.edgeWidth = 10.0f;
+        li.refraction = 1.0f;
+        li.dispersion = 0.55f;
+        li.blur = 1.2f;
+        li.dpiScale = 1.0f;
+        li.presence = 1.0f;
+        const LensSample base = evaluate_lens(li);
+        CHECK(base.slope.x > 0.0f);
+        li.blendActivity = 0.25f;
+        const LensSample damped = evaluate_lens(li);
+        CHECK(near_eq(damped.slope.x, 0.5f * base.slope.x, 1e-4f));
+        li.blendActivity = 0.9f; // clamps to 0.25 -> same damping floor
+        const LensSample clamped = evaluate_lens(li);
+        CHECK(near_eq(clamped.slope.x, 0.5f * base.slope.x, 1e-4f));
     }
 
     // 6. External glint helper vectors (continuous x/y/z, only w changes) + reset.

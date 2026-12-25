@@ -174,6 +174,11 @@ public:
     HRESULT Resize(uint32_t widthPx, uint32_t heightPx);
 
     void SetMaterial(const GlassMaterialParams& material);
+    // Applies a material and its daemon appearance in one atomic commit so an active appearance
+    // transition is never reset by the intermediate local-appearance recompute.
+    void SetMaterialAndAppearance(
+        const GlassMaterialParams& material,
+        const RoundlyMonitorAppearancePayload& appearance) noexcept;
     void SetCursor(float x, float y);
     void SetDpi(uint32_t dpi) noexcept;
     void SetShapes(const RoundlyShapeRect* shapes, uint32_t count);
@@ -274,8 +279,8 @@ public:
     void FlushGpuQueries(std::vector<double>& outDurationsMs);
 
     // Enables synchronous GPU timestamp waiting inside RenderFrame (for benchmarks/tests only).
-    // In benchmark mode a waitable composition swapchain is swapped for a non-waitable one so
-    // back-to-back submissions are not throttled to display vsync (which drops iGPU clocks).
+    // Never replaces or mutates the live swapchain; callers that benchmark pure shader cost
+    // should render with present=false so waitable-swapchain pacing does not throttle frames.
     void SetSyncGpuQueries(bool enabled);
 
     // Reads back the current render target into a CPU BGRA8 buffer (for testing/verification).
@@ -360,6 +365,7 @@ private:
         bool& outTimedOut);
     void RecordIfDeviceLost(HRESULT hr) noexcept;
     void RecomputeLocalAppearance() noexcept;
+    void ApplyMaterialAndNormalize(const GlassMaterialParams& material) noexcept;
     void CommitResolvedAppearance(const roundly::ResolvedMaterialAppearance& next, bool allowAnimate) noexcept;
     static uint64_t NowQpc() noexcept;
     void RefreshPreviewUvRect() noexcept;

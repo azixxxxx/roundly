@@ -143,6 +143,7 @@ struct SceneSample {
     float cornerBias;
     float cornerRadius;
     float2 rectSize;
+    float textCorridor;
 };
 
 // Single-pass L2 SDF with AABB cull preserving group boundaries, smin neighborhood, and endcap/corner bias.
@@ -160,6 +161,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
     float bestCornerBias = 0.0f;
     float bestCornerRadius = 0.0f;
     float2 bestRectSize = float2(48.0f, 48.0f);
+    float bestTextCorridor = 0.0f;
     float bestPresence = 0.0f;
     float bestHoverWeight = 0.0f;
     float bestPressWeight = 0.0f;
@@ -179,6 +181,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
     float curOrbMask = 0.0f;
     float curCornerBias = 0.0f;
     float curCornerRadius = 0.0f;
+    float curGroupTextCorridor = 0.0f;
     bool hasGroup = false;
 
     [loop]
@@ -205,6 +208,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
         const uint sFlags = shapeFlagBits(s.packedFlags);
         const float sHoverWeight = shapeHoverWeight(s.packedFlags);
         const float sPressWeight = shapePressWeight(s.packedFlags);
+        const float sTextCorridor = ((sFlags & 64u) != 0u) ? 1.0f : 0.0f;
 
         if (!hasGroup) {
             curGroupD = d;
@@ -222,6 +226,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
             curOrbMask = s.orbMask;
             curCornerBias = shapeCornerBias;
             curCornerRadius = s.cornerRadius;
+            curGroupTextCorridor = sTextCorridor;
             hasGroup = true;
         } else if (abs(s.groupId - curGroupId) < 0.25f) {
             const uint curFlagBits = shapeFlagBits(curGroupFlags);
@@ -248,6 +253,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
             curGroupGradWeight = smoothstep(0.02f, 0.45f, lenN);
             curOrbMask = lerp(s.orbMask, curOrbMask, h);
             curCornerBias = lerp(shapeCornerBias, curCornerBias, h);
+            curGroupTextCorridor = lerp(sTextCorridor, curGroupTextCorridor, h);
         } else {
             if (curGroupD < bestD) {
                 bestD = curGroupD;
@@ -262,6 +268,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
                 bestCornerBias = curCornerBias;
                 bestCornerRadius = curCornerRadius;
                 bestRectSize = curGroupRectSize;
+                bestTextCorridor = curGroupTextCorridor;
                 bestPresence = curGroupPresence;
                 bestHoverWeight = curGroupHoverWeight;
                 bestPressWeight = curGroupPressWeight;
@@ -281,6 +288,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
             curOrbMask = s.orbMask;
             curCornerBias = shapeCornerBias;
             curCornerRadius = s.cornerRadius;
+            curGroupTextCorridor = sTextCorridor;
         }
     }
 
@@ -297,6 +305,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
         bestCornerBias = curCornerBias;
         bestCornerRadius = curCornerRadius;
         bestRectSize = curGroupRectSize;
+        bestTextCorridor = curGroupTextCorridor;
         bestPresence = curGroupPresence;
         bestHoverWeight = curGroupHoverWeight;
         bestPressWeight = curGroupPressWeight;
@@ -315,6 +324,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
     result.cornerBias = bestCornerBias;
     result.cornerRadius = bestCornerRadius;
     result.rectSize = bestRectSize;
+    result.textCorridor = bestTextCorridor;
     result.presence = bestPresence;
     result.hoverWeight = bestHoverWeight;
     result.pressWeight = bestPressWeight;
@@ -898,8 +908,8 @@ LiquidLighting computeLiquidLighting(LiquidOptics optics, float bgY) {
     l.caustic = causticBand * oppositeDot * oppositeDot * oppositeDot * oppositeDot
         * optics.gradWeight * lerp(0.075f, 0.035f, optics.frostT) * optics.presence;
 
-    const float rimRoot = sqrt(max(0.0f, 1.0f - optics.u * optics.u));
-    const float meniscusProfile = sqrt(max(0.0f, 1.0f - rimRoot));
+    // C1 meniscus darkening: u^2 is zero with zero slope at z = w (u = 0) and finite at the rim.
+    const float meniscusProfile = optics.u * optics.u;
     l.meniscus = saturate(meniscusProfile * saturate(gRimDarkening)
         * (1.0f - 0.4f * saturate(dot(optics.grad, optics.lightDir)))
         * optics.gradWeight * optics.presence);
@@ -946,7 +956,7 @@ float4 PSMain(VSOut inp) : SV_Target {
     const bool isClear = (gMaterialKind == 0);
     const uint shapeBits = shapeFlagBits(flags);
     const bool noBleed = ((shapeBits & 32u) != 0u);
-    const bool textCorridor = ((shapeBits & 64u) != 0u);
+    const float textCorridor = scene.textCorridor;
     const float dpiScale = max(gDpiScale, 0.5f);
 
     if (effectsDisabled) {
@@ -1040,9 +1050,11 @@ float4 PSMain(VSOut inp) : SV_Target {
             inp.uv, d, grad, gradWeight, blendActivity, localUv, minDimPx, rectSizePx, cornerRadiusPx,
             cornerBias, presence, hoverWeight, pressWeight);
         // Text corridor: enforce a >= 4.5 DIP interior blur behind Clock/InputIndicator shapes,
-        // only when a blur path is active so solid/clear paths stay untouched.
-        if (textCorridor && gShadowParams.w > 0.5f && liquid.blurPx > 0.001f) {
-            liquid.blurPx = clamp(max(liquid.blurPx, 4.5f * dpiScale), 0.0f, 26.0f);
+        // blended with the smooth-min weight so merged glyph/island shapes have no blur seam.
+        if (gShadowParams.w > 0.5f && liquid.blurPx > 0.001f) {
+            liquid.blurPx = clamp(
+                lerp(liquid.blurPx, max(liquid.blurPx, 4.5f * dpiScale), saturate(textCorridor)),
+                0.0f, 26.0f);
         }
         liquidPresence = liquid.presence;
         liquidDeltaDip = liquid.deltaDip;
@@ -1132,7 +1144,11 @@ float4 PSMain(VSOut inp) : SV_Target {
         const float effMaxFinal = (isAcrylic && gMaterialOptics.y > 0.0005f) ? max(0.0f, gMaterialOptics.w - 0.015f) : gMaterialOptics.w;
         const float hiY = max(loY, effMaxFinal);
         const float knee = min(0.06f, 0.30f * max(hiY - loY, 1e-4f));
-        const float yFin = luma709(colLin);
+        // Measure the knee on the display-gamut-clamped colour so out-of-gamut channels
+        // (#000080 / #0000FF in Light mode) cannot make the floor overestimate final luminance.
+        // Only the glyph zone is affected; the 0..4.5 DIP highlight rim stays untouched.
+        const float3 glyphCol = saturate(colLin);
+        const float yFin = luma709(glyphCol);
         float targetY = yFin;
         if (hiY < 0.999f && targetY > hiY - knee) {
             targetY = hiY - knee * exp(-(targetY - (hiY - knee)) / max(knee, 1e-4f));
@@ -1142,8 +1158,8 @@ float4 PSMain(VSOut inp) : SV_Target {
         }
         targetY = clamp(targetY, loY, hiY);
         float3 safeFin = (yFin > targetY)
-            ? colLin * (targetY / max(yFin, 1e-5f))
-            : lerp(colLin, float3(1.0f, 1.0f, 1.0f), saturate((targetY - yFin) / max(1.0f - yFin, 1e-5f)));
+            ? glyphCol * (targetY / max(yFin, 1e-5f))
+            : lerp(glyphCol, float3(1.0f, 1.0f, 1.0f), saturate((targetY - yFin) / max(1.0f - yFin, 1e-5f)));
         colLin = lerp(colLin, safeFin, glyphWeight);
     }
 
@@ -1172,7 +1188,10 @@ float4 PSMain(VSOut inp) : SV_Target {
         }
         if (isLiquid) {
             // Razor-clean 1 phys-px luminous inner rim with directional lighting emphasis.
-            const float innerRimBand = thinLineBand(max(0.0f, edgeDist - 0.15f * px1), px1, aa);
+            // In Light mode the dark stroke owns the outer pixel, so inset the bright rim one
+            // physical pixel inward to keep the two lines from cancelling on mid-gray backdrops.
+            const float rimInset = (isLightTheme > 0.5f) ? 1.15f * px1 : 0.15f * px1;
+            const float innerRimBand = thinLineBand(max(0.0f, edgeDist - rimInset), px1, aa);
             const float litEdge = saturate(dot(liquid.grad, liquid.lightDir));
             const float rimLit = litEdge * litEdge * liquid.gradWeight * liquidPresence;
             const float rimHeadroom = 1.0f - smoothstep(0.55f, 0.98f, luma709(colLin));
@@ -1186,7 +1205,7 @@ float4 PSMain(VSOut inp) : SV_Target {
     if (isLiquid) {
         // Etched-silica IGN micro-grain: 1/255 anti-banding dither at Frost 0, ~1.5% frost at 50..100%,
         // attenuated on bright highlights so specular rims stay pristine.
-        const float silicaAmp = lerp(1.0f / 255.0f, 0.015f, smoothstep(0.15f, 0.85f, liquid.frostT));
+        const float silicaAmp = lerp(1.0f / 255.0f, 0.015f, smoothstep(0.08f, 0.42f, liquid.frostT));
         const float highlightMask = 1.0f - smoothstep(0.65f, 0.98f, luma709(colLin));
         noiseAmp = silicaAmp * liquidPresence * highlightMask;
     } else {
@@ -1241,8 +1260,10 @@ OpticsDiagnosticOut PSDiagnosticOpticsMain(VSOut inp) {
         inp.uv, scene.d, scene.nrm, scene.gradWeight, scene.blendActivity, scene.localUv, scene.minSide,
         scene.rectSize, scene.cornerRadius, scene.cornerBias, scene.presence,
         scene.hoverWeight, scene.pressWeight);
-    if (((shapeFlagBits(scene.flags) & 64u) != 0u) && gShadowParams.w > 0.5f && optics.blurPx > 0.001f) {
-        optics.blurPx = clamp(max(optics.blurPx, 4.5f * max(gDpiScale, 0.5f)), 0.0f, 26.0f);
+    if (gShadowParams.w > 0.5f && optics.blurPx > 0.001f) {
+        optics.blurPx = clamp(
+            lerp(optics.blurPx, max(optics.blurPx, 4.5f * max(gDpiScale, 0.5f)), saturate(scene.textCorridor)),
+            0.0f, 26.0f);
     }
     float2 uvR = inp.uv;
     float2 uvG = inp.uv;
