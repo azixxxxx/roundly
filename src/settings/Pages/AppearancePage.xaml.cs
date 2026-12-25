@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -137,6 +138,8 @@ public sealed partial class AppearancePage : Page, IDisposable
     private readonly SingleFlightKeyGate<ThumbnailCacheKey> _thumbnailGate = new();
     private CancellationTokenSource? _thumbnailDecodeCts;
     private bool _pointerFrameQueued;
+    private bool _previewRenderingSubscribed;
+    private uint _activePreviewPointerId;
     private Point _pendingPointerPoint;
     private bool _pendingPointerExited;
     private bool _hasPendingPointerPoint;
@@ -751,6 +754,11 @@ public sealed partial class AppearancePage : Page, IDisposable
 
     private void TeardownPreview()
     {
+        StopPreviewRendering();
+        _activePreviewPointerId = 0u;
+        _pendingPointerExited = false;
+        _hasPendingPointerPoint = false;
+        _pointerFrameQueued = false;
         if (_previewInitRetryTimer is not null)
         {
             _previewInitRetryTimer.Stop();
@@ -2517,6 +2525,15 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
     }
 
+    private bool IsPrimaryPreviewPress(PointerRoutedEventArgs e)
+    {
+        PointerPoint point = e.GetCurrentPoint(PreviewHostGrid);
+        return (Windows.Devices.Input.PointerDeviceType)e.Pointer.PointerDeviceType ==
+            Windows.Devices.Input.PointerDeviceType.Mouse
+            ? point.Properties.IsLeftButtonPressed
+            : e.Pointer.IsInContact;
+    }
+
     private void PreviewHostGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
         if (!_cursorHintDismissed)
@@ -2524,19 +2541,171 @@ public sealed partial class AppearancePage : Page, IDisposable
             _cursorHintDismissed = true;
             PreviewCursorHintPill.Visibility = Visibility.Collapsed;
         }
+        if (_activePreviewPointerId != 0u && _activePreviewPointerId != e.Pointer.PointerId)
+        {
+            return;
+        }
 
         Point pt = e.GetCurrentPoint(PreviewHostGrid).Position;
-        _pendingPointerPoint = pt;
-        _hasPendingPointerPoint = true;
-        _pendingPointerExited = false;
-        QueuePointerPreviewFrame();
+        if (SendPreviewPointer(PreviewPointerPhase.Move, pt))
+        {
+            _pendingPointerPoint = pt;
+            _hasPendingPointerPoint = true;
+            _pendingPointerExited = false;
+            if (_previewBridge is not { SupportsPointerMotionApi: true })
+            {
+                QueuePointerPreviewFrame();
+            }
+        }
+    }
+
+    private void PreviewHostGrid_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_activePreviewPointerId != 0u || !IsPrimaryPreviewPress(e))
+        {
+            return;
+        }
+        Point pt = e.GetCurrentPoint(PreviewHostGrid).Position;
+        if (!SendPreviewPointer(PreviewPointerPhase.Down, pt))
+        {
+            return;
+        }
+        _activePreviewPointerId = e.Pointer.PointerId;
+    }
+
+    private void PreviewHostGrid_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (_activePreviewPointerId == 0u || _activePreviewPointerId != e.Pointer.PointerId)
+        {
+            return;
+        }
+        Point pt = e.GetCurrentPoint(PreviewHostGrid).Position;
+        SendPreviewPointer(PreviewPointerPhase.Up, pt);
+        _activePreviewPointerId = 0u;
+    }
+
+    private void PreviewHostGrid_PointerCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (_activePreviewPointerId != 0u && _activePreviewPointerId != e.Pointer.PointerId)
+        {
+            return;
+        }
+        SendPreviewPointer(PreviewPointerPhase.Cancel, e.GetCurrentPoint(PreviewHostGrid).Position);
+        _activePreviewPointerId = 0u;
+    }
+
+    private void PreviewHostGrid_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        if (_activePreviewPointerId != 0u && _activePreviewPointerId != e.Pointer.PointerId)
+        {
+            return;
+        }
+        SendPreviewPointer(PreviewPointerPhase.CaptureLost, e.GetCurrentPoint(PreviewHostGrid).Position);
+        _activePreviewPointerId = 0u;
     }
 
     private void PreviewHostGrid_PointerExited(object sender, PointerRoutedEventArgs e)
     {
         _hasPendingPointerPoint = false;
         _pendingPointerExited = true;
-        QueuePointerPreviewFrame();
+        SendPreviewPointer(PreviewPointerPhase.Leave, e.GetCurrentPoint(PreviewHostGrid).Position);
+        _activePreviewPointerId = 0u;
+        if (_previewBridge is not { SupportsPointerMotionApi: true })
+        {
+            QueuePointerPreviewFrame();
+        }
+    }
+
+    private bool SendPreviewPointer(PreviewPointerPhase phase, Point pt)
+    {
+        if (_disposed || !IsLoaded || _previewBridge is not { IsBound: true })
+        {
+            return false;
+        }
+
+        bool animationsEnabled = true;
+        try
+        {
+            animationsEnabled = s_uiSettings.AnimationsEnabled;
+        }
+        catch
+        {
+        }
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
+        bool motionAllowed = IsPreviewMotionAllowed(
+            animationsEnabled,
+            AppStateService.Current.IsDaemonOnline,
+            st.ActiveState,
+            st.SafeModeActive != 0,
+            cfg.Enabled != 0);
+        bool terminal = phase is PreviewPointerPhase.Up or PreviewPointerPhase.Leave or
+            PreviewPointerPhase.Cancel or PreviewPointerPhase.CaptureLost;
+        if (!motionAllowed)
+        {
+            if (!terminal)
+            {
+                return false;
+            }
+            phase = PreviewPointerPhase.Cancel;
+        }
+
+        double scale = XamlRoot?.RasterizationScale ?? 1.0;
+        float xPx = (float)(pt.X * scale);
+        float yPx = (float)(pt.Y * scale);
+        if (!_previewBridge.UpdatePointer(phase, xPx, yPx))
+        {
+            return false;
+        }
+        if (_previewBridge.SupportsPointerMotionApi)
+        {
+            EnsurePreviewRendering();
+            RenderPreviewMotionFrame();
+        }
+        return true;
+    }
+
+    private void EnsurePreviewRendering()
+    {
+        if (_disposed || !IsLoaded || _previewRenderingSubscribed)
+        {
+            return;
+        }
+        CompositionTarget.Rendering += PreviewCompositionTarget_Rendering;
+        _previewRenderingSubscribed = true;
+    }
+
+    private void StopPreviewRendering()
+    {
+        if (_previewRenderingSubscribed)
+        {
+            CompositionTarget.Rendering -= PreviewCompositionTarget_Rendering;
+            _previewRenderingSubscribed = false;
+        }
+    }
+
+    private void PreviewCompositionTarget_Rendering(object? sender, object e)
+    {
+        RenderPreviewMotionFrame();
+    }
+
+    private void RenderPreviewMotionFrame()
+    {
+        if (_disposed || !IsLoaded || _previewBridge is not { IsBound: true } bridge ||
+            !bridge.SupportsPointerMotionApi)
+        {
+            StopPreviewRendering();
+            return;
+        }
+        if (bridge.TickMotion(out bool needsNextFrame) && needsNextFrame)
+        {
+            bridge.RenderFrame(out float gpuMs);
+            UpdatePreviewModeBadge(gpuMs);
+        }
+        if (!needsNextFrame)
+        {
+            StopPreviewRendering();
+        }
     }
 
     private void QueuePointerPreviewFrame()
@@ -2581,7 +2750,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             st.SafeModeActive != 0,
             cfg.Enabled != 0);
 
-        if (_previewBridge is { IsBound: true })
+        if (_previewBridge is { IsBound: true } bridge)
         {
             if (!motionAllowed && !exited)
             {
@@ -2589,18 +2758,18 @@ public sealed partial class AppearancePage : Page, IDisposable
             }
             if (exited)
             {
-                _previewBridge.UpdateCursor(-1000f, -1000f);
+                bridge.UpdateCursor(-1000f, -1000f);
             }
             else if (hasPoint)
             {
                 double scale = XamlRoot?.RasterizationScale ?? 1.0;
-                _previewBridge.UpdateCursor((float)(pt.X * scale), (float)(pt.Y * scale));
+                bridge.UpdateCursor((float)(pt.X * scale), (float)(pt.Y * scale));
             }
             else
             {
                 return;
             }
-            _previewBridge.RenderFrame(out float gpuMs);
+            bridge.RenderFrame(out float gpuMs);
             UpdatePreviewModeBadge(gpuMs);
         }
         else if (hasPoint && !exited && motionAllowed)
@@ -2631,7 +2800,8 @@ public sealed partial class AppearancePage : Page, IDisposable
         {
             return false;
         }
-        if (daemonOnline && activeState == (uint)DynamicStateId.BatterySaver)
+        if (daemonOnline && (activeState == (uint)DynamicStateId.BatterySaver ||
+            activeState == (uint)DynamicStateId.FullscreenApp))
         {
             return false;
         }

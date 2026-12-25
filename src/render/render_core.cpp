@@ -1,5 +1,6 @@
 #include "roundly_render_api.h"
 #include "roundly_appearance.h"
+#include "roundly_motion.h"
 #include "glass_renderer.h"
 #include "wallpaper_baker.h"
 
@@ -334,6 +335,12 @@ PreviewInstance* to_instance(RoundlyPreviewHandle h) {
     return reinterpret_cast<PreviewInstance*>(h);
 }
 
+uint64_t query_qpc() noexcept {
+    LARGE_INTEGER value{};
+    QueryPerformanceCounter(&value);
+    return static_cast<uint64_t>(value.QuadPart);
+}
+
 HRESULT apply_swapchain_scale(PreviewInstance* inst) {
     if (!inst) return E_INVALIDARG;
     IDXGISwapChain1* sc1 = inst->renderer.SwapChain();
@@ -369,6 +376,8 @@ ROUNDLY_RENDER_API RoundlyPreviewHandle __stdcall RoundlyPreview_Create(uint32_t
     }
 
     inst->renderer.SetPreviewSystemLight(detect_os_system_light());
+    inst->renderer.SetExternalGlintActive(false);
+    inst->renderer.ResetPreviewPointerMotion();
     start_async_backdrop_reload(inst.get());
     return inst.release();
 }
@@ -438,6 +447,31 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_UpdateCursor(RoundlyPreviewH
 
     std::lock_guard<std::mutex> lock(inst->mutex);
     inst->renderer.SetCursor(x, y);
+    return S_OK;
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_UpdatePointer(
+    RoundlyPreviewHandle h,
+    uint32_t phase,
+    float xPx,
+    float yPx) {
+    auto* inst = to_instance(h);
+    if (!inst) {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    return inst->renderer.SetPreviewPointerPhase(phase, xPx, yPx, query_qpc()) ? S_OK : E_INVALIDARG;
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_TickMotion(RoundlyPreviewHandle h, uint32_t* needsNextFrame) {
+    auto* inst = to_instance(h);
+    if (!inst || !needsNextFrame) {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(inst->mutex);
+    *needsNextFrame = inst->renderer.TickPreviewPointerMotion(query_qpc()) ? 1u : 0u;
     return S_OK;
 }
 

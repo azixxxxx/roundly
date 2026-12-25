@@ -1,0 +1,4579 @@
+{
+  "schema": "roundly.liquid.profiles.v1",
+  "description": "Independent Python CPU reference for Roundly v1.3 Liquid Glass optics (TASKS-v1.3.md 3.1-3.3). Consumed by tests/contracts_tests/contracts_tests.cpp and C# parity checks.",
+  "constants": {
+    "ior": 1.48,
+    "fresnelF0": 0.037461,
+    "pathFactor": 0.82,
+    "pathFactorLegacy": 0.9,
+    "bevelWidthMaxDip": 13.0,
+    "pathMaxDip": 11.0,
+    "deltaCapRadiusFactor": 0.42,
+    "splitMaxPx": 0.85,
+    "blurMaxPx": 26.0,
+    "blurCenterBase": 0.62,
+    "blurCenterFog": 0.38,
+    "blurRingBase": 0.21,
+    "blurRingFog": 0.53
+  },
+  "frostCurve": [
+    {
+      "level": 0.0,
+      "materialKind": 6.0,
+      "refraction": 1.0,
+      "edgeWidth": 12.0,
+      "dispersion": 0.55,
+      "blur": 1.2,
+      "saturation": 1.08,
+      "tintOpacity": 0.08,
+      "rimDarkening": 0.045,
+      "specularIntensity": 0.45,
+      "specularSharpness": 24.0,
+      "fresnel": 1.0
+    },
+    {
+      "level": 1.0,
+      "materialKind": 6.0,
+      "refraction": 0.995576,
+      "edgeWidth": 11.96,
+      "dispersion": 0.544706,
+      "blur": 1.24444,
+      "saturation": 1.078804,
+      "tintOpacity": 0.08102,
+      "rimDarkening": 0.04595,
+      "specularIntensity": 0.4475,
+      "specularSharpness": 23.9,
+      "fresnel": 0.996
+    },
+    {
+      "level": 2.0,
+      "materialKind": 6.0,
+      "refraction": 0.991104,
+      "edgeWidth": 11.92,
+      "dispersion": 0.539424,
+      "blur": 1.28976,
+      "saturation": 1.077616,
+      "tintOpacity": 0.08208,
+      "rimDarkening": 0.0469,
+      "specularIntensity": 0.445,
+      "specularSharpness": 23.8,
+      "fresnel": 0.992
+    },
+    {
+      "level": 3.0,
+      "materialKind": 6.0,
+      "refraction": 0.986584,
+      "edgeWidth": 11.88,
+      "dispersion": 0.534154,
+      "blur": 1.33596,
+      "saturation": 1.076436,
+      "tintOpacity": 0.08318,
+      "rimDarkening": 0.04785,
+      "specularIntensity": 0.4425,
+      "specularSharpness": 23.7,
+      "fresnel": 0.988
+    },
+    {
+      "level": 4.0,
+      "materialKind": 6.0,
+      "refraction": 0.982016,
+      "edgeWidth": 11.84,
+      "dispersion": 0.528896,
+      "blur": 1.38304,
+      "saturation": 1.075264,
+      "tintOpacity": 0.08432,
+      "rimDarkening": 0.0488,
+      "specularIntensity": 0.44,
+      "specularSharpness": 23.6,
+      "fresnel": 0.984
+    },
+    {
+      "level": 5.0,
+      "materialKind": 6.0,
+      "refraction": 0.9774,
+      "edgeWidth": 11.8,
+      "dispersion": 0.52365,
+      "blur": 1.431,
+      "saturation": 1.0741,
+      "tintOpacity": 0.0855,
+      "rimDarkening": 0.04975,
+      "specularIntensity": 0.4375,
+      "specularSharpness": 23.5,
+      "fresnel": 0.98
+    },
+    {
+      "level": 6.0,
+      "materialKind": 6.0,
+      "refraction": 0.972736,
+      "edgeWidth": 11.76,
+      "dispersion": 0.518416,
+      "blur": 1.47984,
+      "saturation": 1.072944,
+      "tintOpacity": 0.08672,
+      "rimDarkening": 0.0507,
+      "specularIntensity": 0.435,
+      "specularSharpness": 23.4,
+      "fresnel": 0.976
+    },
+    {
+      "level": 7.0,
+      "materialKind": 6.0,
+      "refraction": 0.968024,
+      "edgeWidth": 11.72,
+      "dispersion": 0.513194,
+      "blur": 1.52956,
+      "saturation": 1.071796,
+      "tintOpacity": 0.08798,
+      "rimDarkening": 0.05165,
+      "specularIntensity": 0.4325,
+      "specularSharpness": 23.3,
+      "fresnel": 0.972
+    },
+    {
+      "level": 8.0,
+      "materialKind": 6.0,
+      "refraction": 0.963264,
+      "edgeWidth": 11.68,
+      "dispersion": 0.507984,
+      "blur": 1.58016,
+      "saturation": 1.070656,
+      "tintOpacity": 0.08928,
+      "rimDarkening": 0.0526,
+      "specularIntensity": 0.43,
+      "specularSharpness": 23.2,
+      "fresnel": 0.968
+    },
+    {
+      "level": 9.0,
+      "materialKind": 6.0,
+      "refraction": 0.958456,
+      "edgeWidth": 11.64,
+      "dispersion": 0.502786,
+      "blur": 1.63164,
+      "saturation": 1.069524,
+      "tintOpacity": 0.09062,
+      "rimDarkening": 0.05355,
+      "specularIntensity": 0.4275,
+      "specularSharpness": 23.1,
+      "fresnel": 0.964
+    },
+    {
+      "level": 10.0,
+      "materialKind": 6.0,
+      "refraction": 0.9536,
+      "edgeWidth": 11.6,
+      "dispersion": 0.4976,
+      "blur": 1.684,
+      "saturation": 1.0684,
+      "tintOpacity": 0.092,
+      "rimDarkening": 0.0545,
+      "specularIntensity": 0.425,
+      "specularSharpness": 23.0,
+      "fresnel": 0.96
+    },
+    {
+      "level": 11.0,
+      "materialKind": 6.0,
+      "refraction": 0.948696,
+      "edgeWidth": 11.56,
+      "dispersion": 0.492426,
+      "blur": 1.73724,
+      "saturation": 1.067284,
+      "tintOpacity": 0.09342,
+      "rimDarkening": 0.05545,
+      "specularIntensity": 0.4225,
+      "specularSharpness": 22.9,
+      "fresnel": 0.956
+    },
+    {
+      "level": 12.0,
+      "materialKind": 6.0,
+      "refraction": 0.943744,
+      "edgeWidth": 11.52,
+      "dispersion": 0.487264,
+      "blur": 1.79136,
+      "saturation": 1.066176,
+      "tintOpacity": 0.09488,
+      "rimDarkening": 0.0564,
+      "specularIntensity": 0.42,
+      "specularSharpness": 22.8,
+      "fresnel": 0.952
+    },
+    {
+      "level": 13.0,
+      "materialKind": 6.0,
+      "refraction": 0.938744,
+      "edgeWidth": 11.48,
+      "dispersion": 0.482114,
+      "blur": 1.84636,
+      "saturation": 1.065076,
+      "tintOpacity": 0.09638,
+      "rimDarkening": 0.05735,
+      "specularIntensity": 0.4175,
+      "specularSharpness": 22.7,
+      "fresnel": 0.948
+    },
+    {
+      "level": 14.0,
+      "materialKind": 6.0,
+      "refraction": 0.933696,
+      "edgeWidth": 11.44,
+      "dispersion": 0.476976,
+      "blur": 1.90224,
+      "saturation": 1.063984,
+      "tintOpacity": 0.09792,
+      "rimDarkening": 0.0583,
+      "specularIntensity": 0.415,
+      "specularSharpness": 22.6,
+      "fresnel": 0.944
+    },
+    {
+      "level": 15.0,
+      "materialKind": 6.0,
+      "refraction": 0.9286,
+      "edgeWidth": 11.4,
+      "dispersion": 0.47185,
+      "blur": 1.959,
+      "saturation": 1.0629,
+      "tintOpacity": 0.0995,
+      "rimDarkening": 0.05925,
+      "specularIntensity": 0.4125,
+      "specularSharpness": 22.5,
+      "fresnel": 0.94
+    },
+    {
+      "level": 16.0,
+      "materialKind": 6.0,
+      "refraction": 0.923456,
+      "edgeWidth": 11.36,
+      "dispersion": 0.466736,
+      "blur": 2.01664,
+      "saturation": 1.061824,
+      "tintOpacity": 0.10112,
+      "rimDarkening": 0.0602,
+      "specularIntensity": 0.41,
+      "specularSharpness": 22.4,
+      "fresnel": 0.936
+    },
+    {
+      "level": 17.0,
+      "materialKind": 6.0,
+      "refraction": 0.918264,
+      "edgeWidth": 11.32,
+      "dispersion": 0.461634,
+      "blur": 2.07516,
+      "saturation": 1.060756,
+      "tintOpacity": 0.10278,
+      "rimDarkening": 0.06115,
+      "specularIntensity": 0.4075,
+      "specularSharpness": 22.3,
+      "fresnel": 0.932
+    },
+    {
+      "level": 18.0,
+      "materialKind": 6.0,
+      "refraction": 0.913024,
+      "edgeWidth": 11.28,
+      "dispersion": 0.456544,
+      "blur": 2.13456,
+      "saturation": 1.059696,
+      "tintOpacity": 0.10448,
+      "rimDarkening": 0.0621,
+      "specularIntensity": 0.405,
+      "specularSharpness": 22.2,
+      "fresnel": 0.928
+    },
+    {
+      "level": 19.0,
+      "materialKind": 6.0,
+      "refraction": 0.907736,
+      "edgeWidth": 11.24,
+      "dispersion": 0.451466,
+      "blur": 2.19484,
+      "saturation": 1.058644,
+      "tintOpacity": 0.10622,
+      "rimDarkening": 0.06305,
+      "specularIntensity": 0.4025,
+      "specularSharpness": 22.1,
+      "fresnel": 0.924
+    },
+    {
+      "level": 20.0,
+      "materialKind": 6.0,
+      "refraction": 0.9024,
+      "edgeWidth": 11.2,
+      "dispersion": 0.4464,
+      "blur": 2.256,
+      "saturation": 1.0576,
+      "tintOpacity": 0.108,
+      "rimDarkening": 0.064,
+      "specularIntensity": 0.4,
+      "specularSharpness": 22.0,
+      "fresnel": 0.92
+    },
+    {
+      "level": 21.0,
+      "materialKind": 6.0,
+      "refraction": 0.897016,
+      "edgeWidth": 11.16,
+      "dispersion": 0.441346,
+      "blur": 2.31804,
+      "saturation": 1.056564,
+      "tintOpacity": 0.10982,
+      "rimDarkening": 0.06495,
+      "specularIntensity": 0.3975,
+      "specularSharpness": 21.9,
+      "fresnel": 0.916
+    },
+    {
+      "level": 22.0,
+      "materialKind": 6.0,
+      "refraction": 0.891584,
+      "edgeWidth": 11.12,
+      "dispersion": 0.436304,
+      "blur": 2.38096,
+      "saturation": 1.055536,
+      "tintOpacity": 0.11168,
+      "rimDarkening": 0.0659,
+      "specularIntensity": 0.395,
+      "specularSharpness": 21.8,
+      "fresnel": 0.912
+    },
+    {
+      "level": 23.0,
+      "materialKind": 6.0,
+      "refraction": 0.886104,
+      "edgeWidth": 11.08,
+      "dispersion": 0.431274,
+      "blur": 2.44476,
+      "saturation": 1.054516,
+      "tintOpacity": 0.11358,
+      "rimDarkening": 0.06685,
+      "specularIntensity": 0.3925,
+      "specularSharpness": 21.7,
+      "fresnel": 0.908
+    },
+    {
+      "level": 24.0,
+      "materialKind": 6.0,
+      "refraction": 0.880576,
+      "edgeWidth": 11.04,
+      "dispersion": 0.426256,
+      "blur": 2.50944,
+      "saturation": 1.053504,
+      "tintOpacity": 0.11552,
+      "rimDarkening": 0.0678,
+      "specularIntensity": 0.39,
+      "specularSharpness": 21.6,
+      "fresnel": 0.904
+    },
+    {
+      "level": 25.0,
+      "materialKind": 6.0,
+      "refraction": 0.875,
+      "edgeWidth": 11.0,
+      "dispersion": 0.42125,
+      "blur": 2.575,
+      "saturation": 1.0525,
+      "tintOpacity": 0.1175,
+      "rimDarkening": 0.06875,
+      "specularIntensity": 0.3875,
+      "specularSharpness": 21.5,
+      "fresnel": 0.9
+    },
+    {
+      "level": 26.0,
+      "materialKind": 6.0,
+      "refraction": 0.869376,
+      "edgeWidth": 10.96,
+      "dispersion": 0.416256,
+      "blur": 2.64144,
+      "saturation": 1.051504,
+      "tintOpacity": 0.11952,
+      "rimDarkening": 0.0697,
+      "specularIntensity": 0.385,
+      "specularSharpness": 21.4,
+      "fresnel": 0.896
+    },
+    {
+      "level": 27.0,
+      "materialKind": 6.0,
+      "refraction": 0.863704,
+      "edgeWidth": 10.92,
+      "dispersion": 0.411274,
+      "blur": 2.70876,
+      "saturation": 1.050516,
+      "tintOpacity": 0.12158,
+      "rimDarkening": 0.07065,
+      "specularIntensity": 0.3825,
+      "specularSharpness": 21.3,
+      "fresnel": 0.892
+    },
+    {
+      "level": 28.0,
+      "materialKind": 6.0,
+      "refraction": 0.857984,
+      "edgeWidth": 10.88,
+      "dispersion": 0.406304,
+      "blur": 2.77696,
+      "saturation": 1.049536,
+      "tintOpacity": 0.12368,
+      "rimDarkening": 0.0716,
+      "specularIntensity": 0.38,
+      "specularSharpness": 21.2,
+      "fresnel": 0.888
+    },
+    {
+      "level": 29.0,
+      "materialKind": 6.0,
+      "refraction": 0.852216,
+      "edgeWidth": 10.84,
+      "dispersion": 0.401346,
+      "blur": 2.84604,
+      "saturation": 1.048564,
+      "tintOpacity": 0.12582,
+      "rimDarkening": 0.07255,
+      "specularIntensity": 0.3775,
+      "specularSharpness": 21.1,
+      "fresnel": 0.884
+    },
+    {
+      "level": 30.0,
+      "materialKind": 6.0,
+      "refraction": 0.8464,
+      "edgeWidth": 10.8,
+      "dispersion": 0.3964,
+      "blur": 2.916,
+      "saturation": 1.0476,
+      "tintOpacity": 0.128,
+      "rimDarkening": 0.0735,
+      "specularIntensity": 0.375,
+      "specularSharpness": 21.0,
+      "fresnel": 0.88
+    },
+    {
+      "level": 31.0,
+      "materialKind": 6.0,
+      "refraction": 0.840536,
+      "edgeWidth": 10.76,
+      "dispersion": 0.391466,
+      "blur": 2.98684,
+      "saturation": 1.046644,
+      "tintOpacity": 0.13022,
+      "rimDarkening": 0.07445,
+      "specularIntensity": 0.3725,
+      "specularSharpness": 20.9,
+      "fresnel": 0.876
+    },
+    {
+      "level": 32.0,
+      "materialKind": 6.0,
+      "refraction": 0.834624,
+      "edgeWidth": 10.72,
+      "dispersion": 0.386544,
+      "blur": 3.05856,
+      "saturation": 1.045696,
+      "tintOpacity": 0.13248,
+      "rimDarkening": 0.0754,
+      "specularIntensity": 0.37,
+      "specularSharpness": 20.8,
+      "fresnel": 0.872
+    },
+    {
+      "level": 33.0,
+      "materialKind": 6.0,
+      "refraction": 0.828664,
+      "edgeWidth": 10.68,
+      "dispersion": 0.381634,
+      "blur": 3.13116,
+      "saturation": 1.044756,
+      "tintOpacity": 0.13478,
+      "rimDarkening": 0.07635,
+      "specularIntensity": 0.3675,
+      "specularSharpness": 20.7,
+      "fresnel": 0.868
+    },
+    {
+      "level": 34.0,
+      "materialKind": 6.0,
+      "refraction": 0.822656,
+      "edgeWidth": 10.64,
+      "dispersion": 0.376736,
+      "blur": 3.20464,
+      "saturation": 1.043824,
+      "tintOpacity": 0.13712,
+      "rimDarkening": 0.0773,
+      "specularIntensity": 0.365,
+      "specularSharpness": 20.6,
+      "fresnel": 0.864
+    },
+    {
+      "level": 35.0,
+      "materialKind": 6.0,
+      "refraction": 0.8166,
+      "edgeWidth": 10.6,
+      "dispersion": 0.37185,
+      "blur": 3.279,
+      "saturation": 1.0429,
+      "tintOpacity": 0.1395,
+      "rimDarkening": 0.07825,
+      "specularIntensity": 0.3625,
+      "specularSharpness": 20.5,
+      "fresnel": 0.86
+    },
+    {
+      "level": 36.0,
+      "materialKind": 6.0,
+      "refraction": 0.810496,
+      "edgeWidth": 10.56,
+      "dispersion": 0.366976,
+      "blur": 3.35424,
+      "saturation": 1.041984,
+      "tintOpacity": 0.14192,
+      "rimDarkening": 0.0792,
+      "specularIntensity": 0.36,
+      "specularSharpness": 20.4,
+      "fresnel": 0.856
+    },
+    {
+      "level": 37.0,
+      "materialKind": 6.0,
+      "refraction": 0.804344,
+      "edgeWidth": 10.52,
+      "dispersion": 0.362114,
+      "blur": 3.43036,
+      "saturation": 1.041076,
+      "tintOpacity": 0.14438,
+      "rimDarkening": 0.08015,
+      "specularIntensity": 0.3575,
+      "specularSharpness": 20.3,
+      "fresnel": 0.852
+    },
+    {
+      "level": 38.0,
+      "materialKind": 6.0,
+      "refraction": 0.798144,
+      "edgeWidth": 10.48,
+      "dispersion": 0.357264,
+      "blur": 3.50736,
+      "saturation": 1.040176,
+      "tintOpacity": 0.14688,
+      "rimDarkening": 0.0811,
+      "specularIntensity": 0.355,
+      "specularSharpness": 20.2,
+      "fresnel": 0.848
+    },
+    {
+      "level": 39.0,
+      "materialKind": 6.0,
+      "refraction": 0.791896,
+      "edgeWidth": 10.44,
+      "dispersion": 0.352426,
+      "blur": 3.58524,
+      "saturation": 1.039284,
+      "tintOpacity": 0.14942,
+      "rimDarkening": 0.08205,
+      "specularIntensity": 0.3525,
+      "specularSharpness": 20.1,
+      "fresnel": 0.844
+    },
+    {
+      "level": 40.0,
+      "materialKind": 6.0,
+      "refraction": 0.7856,
+      "edgeWidth": 10.4,
+      "dispersion": 0.3476,
+      "blur": 3.664,
+      "saturation": 1.0384,
+      "tintOpacity": 0.152,
+      "rimDarkening": 0.083,
+      "specularIntensity": 0.35,
+      "specularSharpness": 20.0,
+      "fresnel": 0.84
+    },
+    {
+      "level": 41.0,
+      "materialKind": 6.0,
+      "refraction": 0.779256,
+      "edgeWidth": 10.36,
+      "dispersion": 0.342786,
+      "blur": 3.74364,
+      "saturation": 1.037524,
+      "tintOpacity": 0.15462,
+      "rimDarkening": 0.08395,
+      "specularIntensity": 0.3475,
+      "specularSharpness": 19.9,
+      "fresnel": 0.836
+    },
+    {
+      "level": 42.0,
+      "materialKind": 6.0,
+      "refraction": 0.772864,
+      "edgeWidth": 10.32,
+      "dispersion": 0.337984,
+      "blur": 3.82416,
+      "saturation": 1.036656,
+      "tintOpacity": 0.15728,
+      "rimDarkening": 0.0849,
+      "specularIntensity": 0.345,
+      "specularSharpness": 19.8,
+      "fresnel": 0.832
+    },
+    {
+      "level": 43.0,
+      "materialKind": 6.0,
+      "refraction": 0.766424,
+      "edgeWidth": 10.28,
+      "dispersion": 0.333194,
+      "blur": 3.90556,
+      "saturation": 1.035796,
+      "tintOpacity": 0.15998,
+      "rimDarkening": 0.08585,
+      "specularIntensity": 0.3425,
+      "specularSharpness": 19.7,
+      "fresnel": 0.828
+    },
+    {
+      "level": 44.0,
+      "materialKind": 6.0,
+      "refraction": 0.759936,
+      "edgeWidth": 10.24,
+      "dispersion": 0.328416,
+      "blur": 3.98784,
+      "saturation": 1.034944,
+      "tintOpacity": 0.16272,
+      "rimDarkening": 0.0868,
+      "specularIntensity": 0.34,
+      "specularSharpness": 19.6,
+      "fresnel": 0.824
+    },
+    {
+      "level": 45.0,
+      "materialKind": 6.0,
+      "refraction": 0.7534,
+      "edgeWidth": 10.2,
+      "dispersion": 0.32365,
+      "blur": 4.071,
+      "saturation": 1.0341,
+      "tintOpacity": 0.1655,
+      "rimDarkening": 0.08775,
+      "specularIntensity": 0.3375,
+      "specularSharpness": 19.5,
+      "fresnel": 0.82
+    },
+    {
+      "level": 46.0,
+      "materialKind": 6.0,
+      "refraction": 0.746816,
+      "edgeWidth": 10.16,
+      "dispersion": 0.318896,
+      "blur": 4.15504,
+      "saturation": 1.033264,
+      "tintOpacity": 0.16832,
+      "rimDarkening": 0.0887,
+      "specularIntensity": 0.335,
+      "specularSharpness": 19.4,
+      "fresnel": 0.816
+    },
+    {
+      "level": 47.0,
+      "materialKind": 6.0,
+      "refraction": 0.740184,
+      "edgeWidth": 10.12,
+      "dispersion": 0.314154,
+      "blur": 4.23996,
+      "saturation": 1.032436,
+      "tintOpacity": 0.17118,
+      "rimDarkening": 0.08965,
+      "specularIntensity": 0.3325,
+      "specularSharpness": 19.3,
+      "fresnel": 0.812
+    },
+    {
+      "level": 48.0,
+      "materialKind": 6.0,
+      "refraction": 0.733504,
+      "edgeWidth": 10.08,
+      "dispersion": 0.309424,
+      "blur": 4.32576,
+      "saturation": 1.031616,
+      "tintOpacity": 0.17408,
+      "rimDarkening": 0.0906,
+      "specularIntensity": 0.33,
+      "specularSharpness": 19.2,
+      "fresnel": 0.808
+    },
+    {
+      "level": 49.0,
+      "materialKind": 6.0,
+      "refraction": 0.726776,
+      "edgeWidth": 10.04,
+      "dispersion": 0.304706,
+      "blur": 4.41244,
+      "saturation": 1.030804,
+      "tintOpacity": 0.17702,
+      "rimDarkening": 0.09155,
+      "specularIntensity": 0.3275,
+      "specularSharpness": 19.1,
+      "fresnel": 0.804
+    },
+    {
+      "level": 50.0,
+      "materialKind": 7.0,
+      "refraction": 0.72,
+      "edgeWidth": 10.0,
+      "dispersion": 0.3,
+      "blur": 4.5,
+      "saturation": 1.03,
+      "tintOpacity": 0.18,
+      "rimDarkening": 0.0925,
+      "specularIntensity": 0.325,
+      "specularSharpness": 19.0,
+      "fresnel": 0.8
+    },
+    {
+      "level": 51.0,
+      "materialKind": 7.0,
+      "refraction": 0.713176,
+      "edgeWidth": 9.96,
+      "dispersion": 0.295306,
+      "blur": 4.58844,
+      "saturation": 1.029204,
+      "tintOpacity": 0.18302,
+      "rimDarkening": 0.09345,
+      "specularIntensity": 0.3225,
+      "specularSharpness": 18.9,
+      "fresnel": 0.796
+    },
+    {
+      "level": 52.0,
+      "materialKind": 7.0,
+      "refraction": 0.706304,
+      "edgeWidth": 9.92,
+      "dispersion": 0.290624,
+      "blur": 4.67776,
+      "saturation": 1.028416,
+      "tintOpacity": 0.18608,
+      "rimDarkening": 0.0944,
+      "specularIntensity": 0.32,
+      "specularSharpness": 18.8,
+      "fresnel": 0.792
+    },
+    {
+      "level": 53.0,
+      "materialKind": 7.0,
+      "refraction": 0.699384,
+      "edgeWidth": 9.88,
+      "dispersion": 0.285954,
+      "blur": 4.76796,
+      "saturation": 1.027636,
+      "tintOpacity": 0.18918,
+      "rimDarkening": 0.09535,
+      "specularIntensity": 0.3175,
+      "specularSharpness": 18.7,
+      "fresnel": 0.788
+    },
+    {
+      "level": 54.0,
+      "materialKind": 7.0,
+      "refraction": 0.692416,
+      "edgeWidth": 9.84,
+      "dispersion": 0.281296,
+      "blur": 4.85904,
+      "saturation": 1.026864,
+      "tintOpacity": 0.19232,
+      "rimDarkening": 0.0963,
+      "specularIntensity": 0.315,
+      "specularSharpness": 18.6,
+      "fresnel": 0.784
+    },
+    {
+      "level": 55.0,
+      "materialKind": 7.0,
+      "refraction": 0.6854,
+      "edgeWidth": 9.8,
+      "dispersion": 0.27665,
+      "blur": 4.951,
+      "saturation": 1.0261,
+      "tintOpacity": 0.1955,
+      "rimDarkening": 0.09725,
+      "specularIntensity": 0.3125,
+      "specularSharpness": 18.5,
+      "fresnel": 0.78
+    },
+    {
+      "level": 56.0,
+      "materialKind": 7.0,
+      "refraction": 0.678336,
+      "edgeWidth": 9.76,
+      "dispersion": 0.272016,
+      "blur": 5.04384,
+      "saturation": 1.025344,
+      "tintOpacity": 0.19872,
+      "rimDarkening": 0.0982,
+      "specularIntensity": 0.31,
+      "specularSharpness": 18.4,
+      "fresnel": 0.776
+    },
+    {
+      "level": 57.0,
+      "materialKind": 7.0,
+      "refraction": 0.671224,
+      "edgeWidth": 9.72,
+      "dispersion": 0.267394,
+      "blur": 5.13756,
+      "saturation": 1.024596,
+      "tintOpacity": 0.20198,
+      "rimDarkening": 0.09915,
+      "specularIntensity": 0.3075,
+      "specularSharpness": 18.3,
+      "fresnel": 0.772
+    },
+    {
+      "level": 58.0,
+      "materialKind": 7.0,
+      "refraction": 0.664064,
+      "edgeWidth": 9.68,
+      "dispersion": 0.262784,
+      "blur": 5.23216,
+      "saturation": 1.023856,
+      "tintOpacity": 0.20528,
+      "rimDarkening": 0.1001,
+      "specularIntensity": 0.305,
+      "specularSharpness": 18.2,
+      "fresnel": 0.768
+    },
+    {
+      "level": 59.0,
+      "materialKind": 7.0,
+      "refraction": 0.656856,
+      "edgeWidth": 9.64,
+      "dispersion": 0.258186,
+      "blur": 5.32764,
+      "saturation": 1.023124,
+      "tintOpacity": 0.20862,
+      "rimDarkening": 0.10105,
+      "specularIntensity": 0.3025,
+      "specularSharpness": 18.1,
+      "fresnel": 0.764
+    },
+    {
+      "level": 60.0,
+      "materialKind": 7.0,
+      "refraction": 0.6496,
+      "edgeWidth": 9.6,
+      "dispersion": 0.2536,
+      "blur": 5.424,
+      "saturation": 1.0224,
+      "tintOpacity": 0.212,
+      "rimDarkening": 0.102,
+      "specularIntensity": 0.3,
+      "specularSharpness": 18.0,
+      "fresnel": 0.76
+    },
+    {
+      "level": 61.0,
+      "materialKind": 7.0,
+      "refraction": 0.642296,
+      "edgeWidth": 9.56,
+      "dispersion": 0.249026,
+      "blur": 5.52124,
+      "saturation": 1.021684,
+      "tintOpacity": 0.21542,
+      "rimDarkening": 0.10295,
+      "specularIntensity": 0.2975,
+      "specularSharpness": 17.9,
+      "fresnel": 0.756
+    },
+    {
+      "level": 62.0,
+      "materialKind": 7.0,
+      "refraction": 0.634944,
+      "edgeWidth": 9.52,
+      "dispersion": 0.244464,
+      "blur": 5.61936,
+      "saturation": 1.020976,
+      "tintOpacity": 0.21888,
+      "rimDarkening": 0.1039,
+      "specularIntensity": 0.295,
+      "specularSharpness": 17.8,
+      "fresnel": 0.752
+    },
+    {
+      "level": 63.0,
+      "materialKind": 7.0,
+      "refraction": 0.627544,
+      "edgeWidth": 9.48,
+      "dispersion": 0.239914,
+      "blur": 5.71836,
+      "saturation": 1.020276,
+      "tintOpacity": 0.22238,
+      "rimDarkening": 0.10485,
+      "specularIntensity": 0.2925,
+      "specularSharpness": 17.7,
+      "fresnel": 0.748
+    },
+    {
+      "level": 64.0,
+      "materialKind": 7.0,
+      "refraction": 0.620096,
+      "edgeWidth": 9.44,
+      "dispersion": 0.235376,
+      "blur": 5.81824,
+      "saturation": 1.019584,
+      "tintOpacity": 0.22592,
+      "rimDarkening": 0.1058,
+      "specularIntensity": 0.29,
+      "specularSharpness": 17.6,
+      "fresnel": 0.744
+    },
+    {
+      "level": 65.0,
+      "materialKind": 7.0,
+      "refraction": 0.6126,
+      "edgeWidth": 9.4,
+      "dispersion": 0.23085,
+      "blur": 5.919,
+      "saturation": 1.0189,
+      "tintOpacity": 0.2295,
+      "rimDarkening": 0.10675,
+      "specularIntensity": 0.2875,
+      "specularSharpness": 17.5,
+      "fresnel": 0.74
+    },
+    {
+      "level": 66.0,
+      "materialKind": 7.0,
+      "refraction": 0.605056,
+      "edgeWidth": 9.36,
+      "dispersion": 0.226336,
+      "blur": 6.02064,
+      "saturation": 1.018224,
+      "tintOpacity": 0.23312,
+      "rimDarkening": 0.1077,
+      "specularIntensity": 0.285,
+      "specularSharpness": 17.4,
+      "fresnel": 0.736
+    },
+    {
+      "level": 67.0,
+      "materialKind": 7.0,
+      "refraction": 0.597464,
+      "edgeWidth": 9.32,
+      "dispersion": 0.221834,
+      "blur": 6.12316,
+      "saturation": 1.017556,
+      "tintOpacity": 0.23678,
+      "rimDarkening": 0.10865,
+      "specularIntensity": 0.2825,
+      "specularSharpness": 17.3,
+      "fresnel": 0.732
+    },
+    {
+      "level": 68.0,
+      "materialKind": 7.0,
+      "refraction": 0.589824,
+      "edgeWidth": 9.28,
+      "dispersion": 0.217344,
+      "blur": 6.22656,
+      "saturation": 1.016896,
+      "tintOpacity": 0.24048,
+      "rimDarkening": 0.1096,
+      "specularIntensity": 0.28,
+      "specularSharpness": 17.2,
+      "fresnel": 0.728
+    },
+    {
+      "level": 69.0,
+      "materialKind": 7.0,
+      "refraction": 0.582136,
+      "edgeWidth": 9.24,
+      "dispersion": 0.212866,
+      "blur": 6.33084,
+      "saturation": 1.016244,
+      "tintOpacity": 0.24422,
+      "rimDarkening": 0.11055,
+      "specularIntensity": 0.2775,
+      "specularSharpness": 17.1,
+      "fresnel": 0.724
+    },
+    {
+      "level": 70.0,
+      "materialKind": 7.0,
+      "refraction": 0.5744,
+      "edgeWidth": 9.2,
+      "dispersion": 0.2084,
+      "blur": 6.436,
+      "saturation": 1.0156,
+      "tintOpacity": 0.248,
+      "rimDarkening": 0.1115,
+      "specularIntensity": 0.275,
+      "specularSharpness": 17.0,
+      "fresnel": 0.72
+    },
+    {
+      "level": 71.0,
+      "materialKind": 7.0,
+      "refraction": 0.566616,
+      "edgeWidth": 9.16,
+      "dispersion": 0.203946,
+      "blur": 6.54204,
+      "saturation": 1.014964,
+      "tintOpacity": 0.25182,
+      "rimDarkening": 0.11245,
+      "specularIntensity": 0.2725,
+      "specularSharpness": 16.9,
+      "fresnel": 0.716
+    },
+    {
+      "level": 72.0,
+      "materialKind": 7.0,
+      "refraction": 0.558784,
+      "edgeWidth": 9.12,
+      "dispersion": 0.199504,
+      "blur": 6.64896,
+      "saturation": 1.014336,
+      "tintOpacity": 0.25568,
+      "rimDarkening": 0.1134,
+      "specularIntensity": 0.27,
+      "specularSharpness": 16.8,
+      "fresnel": 0.712
+    },
+    {
+      "level": 73.0,
+      "materialKind": 7.0,
+      "refraction": 0.550904,
+      "edgeWidth": 9.08,
+      "dispersion": 0.195074,
+      "blur": 6.75676,
+      "saturation": 1.013716,
+      "tintOpacity": 0.25958,
+      "rimDarkening": 0.11435,
+      "specularIntensity": 0.2675,
+      "specularSharpness": 16.7,
+      "fresnel": 0.708
+    },
+    {
+      "level": 74.0,
+      "materialKind": 7.0,
+      "refraction": 0.542976,
+      "edgeWidth": 9.04,
+      "dispersion": 0.190656,
+      "blur": 6.86544,
+      "saturation": 1.013104,
+      "tintOpacity": 0.26352,
+      "rimDarkening": 0.1153,
+      "specularIntensity": 0.265,
+      "specularSharpness": 16.6,
+      "fresnel": 0.704
+    },
+    {
+      "level": 75.0,
+      "materialKind": 7.0,
+      "refraction": 0.535,
+      "edgeWidth": 9.0,
+      "dispersion": 0.18625,
+      "blur": 6.975,
+      "saturation": 1.0125,
+      "tintOpacity": 0.2675,
+      "rimDarkening": 0.11625,
+      "specularIntensity": 0.2625,
+      "specularSharpness": 16.5,
+      "fresnel": 0.7
+    },
+    {
+      "level": 76.0,
+      "materialKind": 7.0,
+      "refraction": 0.526976,
+      "edgeWidth": 8.96,
+      "dispersion": 0.181856,
+      "blur": 7.08544,
+      "saturation": 1.011904,
+      "tintOpacity": 0.27152,
+      "rimDarkening": 0.1172,
+      "specularIntensity": 0.26,
+      "specularSharpness": 16.4,
+      "fresnel": 0.696
+    },
+    {
+      "level": 77.0,
+      "materialKind": 7.0,
+      "refraction": 0.518904,
+      "edgeWidth": 8.92,
+      "dispersion": 0.177474,
+      "blur": 7.19676,
+      "saturation": 1.011316,
+      "tintOpacity": 0.27558,
+      "rimDarkening": 0.11815,
+      "specularIntensity": 0.2575,
+      "specularSharpness": 16.3,
+      "fresnel": 0.692
+    },
+    {
+      "level": 78.0,
+      "materialKind": 7.0,
+      "refraction": 0.510784,
+      "edgeWidth": 8.88,
+      "dispersion": 0.173104,
+      "blur": 7.30896,
+      "saturation": 1.010736,
+      "tintOpacity": 0.27968,
+      "rimDarkening": 0.1191,
+      "specularIntensity": 0.255,
+      "specularSharpness": 16.2,
+      "fresnel": 0.688
+    },
+    {
+      "level": 79.0,
+      "materialKind": 7.0,
+      "refraction": 0.502616,
+      "edgeWidth": 8.84,
+      "dispersion": 0.168746,
+      "blur": 7.42204,
+      "saturation": 1.010164,
+      "tintOpacity": 0.28382,
+      "rimDarkening": 0.12005,
+      "specularIntensity": 0.2525,
+      "specularSharpness": 16.1,
+      "fresnel": 0.684
+    },
+    {
+      "level": 80.0,
+      "materialKind": 7.0,
+      "refraction": 0.4944,
+      "edgeWidth": 8.8,
+      "dispersion": 0.1644,
+      "blur": 7.536,
+      "saturation": 1.0096,
+      "tintOpacity": 0.288,
+      "rimDarkening": 0.121,
+      "specularIntensity": 0.25,
+      "specularSharpness": 16.0,
+      "fresnel": 0.68
+    },
+    {
+      "level": 81.0,
+      "materialKind": 7.0,
+      "refraction": 0.486136,
+      "edgeWidth": 8.76,
+      "dispersion": 0.160066,
+      "blur": 7.65084,
+      "saturation": 1.009044,
+      "tintOpacity": 0.29222,
+      "rimDarkening": 0.12195,
+      "specularIntensity": 0.2475,
+      "specularSharpness": 15.9,
+      "fresnel": 0.676
+    },
+    {
+      "level": 82.0,
+      "materialKind": 7.0,
+      "refraction": 0.477824,
+      "edgeWidth": 8.72,
+      "dispersion": 0.155744,
+      "blur": 7.76656,
+      "saturation": 1.008496,
+      "tintOpacity": 0.29648,
+      "rimDarkening": 0.1229,
+      "specularIntensity": 0.245,
+      "specularSharpness": 15.8,
+      "fresnel": 0.672
+    },
+    {
+      "level": 83.0,
+      "materialKind": 7.0,
+      "refraction": 0.469464,
+      "edgeWidth": 8.68,
+      "dispersion": 0.151434,
+      "blur": 7.88316,
+      "saturation": 1.007956,
+      "tintOpacity": 0.30078,
+      "rimDarkening": 0.12385,
+      "specularIntensity": 0.2425,
+      "specularSharpness": 15.7,
+      "fresnel": 0.668
+    },
+    {
+      "level": 84.0,
+      "materialKind": 7.0,
+      "refraction": 0.461056,
+      "edgeWidth": 8.64,
+      "dispersion": 0.147136,
+      "blur": 8.00064,
+      "saturation": 1.007424,
+      "tintOpacity": 0.30512,
+      "rimDarkening": 0.1248,
+      "specularIntensity": 0.24,
+      "specularSharpness": 15.6,
+      "fresnel": 0.664
+    },
+    {
+      "level": 85.0,
+      "materialKind": 7.0,
+      "refraction": 0.4526,
+      "edgeWidth": 8.6,
+      "dispersion": 0.14285,
+      "blur": 8.119,
+      "saturation": 1.0069,
+      "tintOpacity": 0.3095,
+      "rimDarkening": 0.12575,
+      "specularIntensity": 0.2375,
+      "specularSharpness": 15.5,
+      "fresnel": 0.66
+    },
+    {
+      "level": 86.0,
+      "materialKind": 7.0,
+      "refraction": 0.444096,
+      "edgeWidth": 8.56,
+      "dispersion": 0.138576,
+      "blur": 8.23824,
+      "saturation": 1.006384,
+      "tintOpacity": 0.31392,
+      "rimDarkening": 0.1267,
+      "specularIntensity": 0.235,
+      "specularSharpness": 15.4,
+      "fresnel": 0.656
+    },
+    {
+      "level": 87.0,
+      "materialKind": 7.0,
+      "refraction": 0.435544,
+      "edgeWidth": 8.52,
+      "dispersion": 0.134314,
+      "blur": 8.35836,
+      "saturation": 1.005876,
+      "tintOpacity": 0.31838,
+      "rimDarkening": 0.12765,
+      "specularIntensity": 0.2325,
+      "specularSharpness": 15.3,
+      "fresnel": 0.652
+    },
+    {
+      "level": 88.0,
+      "materialKind": 7.0,
+      "refraction": 0.426944,
+      "edgeWidth": 8.48,
+      "dispersion": 0.130064,
+      "blur": 8.47936,
+      "saturation": 1.005376,
+      "tintOpacity": 0.32288,
+      "rimDarkening": 0.1286,
+      "specularIntensity": 0.23,
+      "specularSharpness": 15.2,
+      "fresnel": 0.648
+    },
+    {
+      "level": 89.0,
+      "materialKind": 7.0,
+      "refraction": 0.418296,
+      "edgeWidth": 8.44,
+      "dispersion": 0.125826,
+      "blur": 8.60124,
+      "saturation": 1.004884,
+      "tintOpacity": 0.32742,
+      "rimDarkening": 0.12955,
+      "specularIntensity": 0.2275,
+      "specularSharpness": 15.1,
+      "fresnel": 0.644
+    },
+    {
+      "level": 90.0,
+      "materialKind": 7.0,
+      "refraction": 0.4096,
+      "edgeWidth": 8.4,
+      "dispersion": 0.1216,
+      "blur": 8.724,
+      "saturation": 1.0044,
+      "tintOpacity": 0.332,
+      "rimDarkening": 0.1305,
+      "specularIntensity": 0.225,
+      "specularSharpness": 15.0,
+      "fresnel": 0.64
+    },
+    {
+      "level": 91.0,
+      "materialKind": 7.0,
+      "refraction": 0.400856,
+      "edgeWidth": 8.36,
+      "dispersion": 0.117386,
+      "blur": 8.84764,
+      "saturation": 1.003924,
+      "tintOpacity": 0.33662,
+      "rimDarkening": 0.13145,
+      "specularIntensity": 0.2225,
+      "specularSharpness": 14.9,
+      "fresnel": 0.636
+    },
+    {
+      "level": 92.0,
+      "materialKind": 7.0,
+      "refraction": 0.392064,
+      "edgeWidth": 8.32,
+      "dispersion": 0.113184,
+      "blur": 8.97216,
+      "saturation": 1.003456,
+      "tintOpacity": 0.34128,
+      "rimDarkening": 0.1324,
+      "specularIntensity": 0.22,
+      "specularSharpness": 14.8,
+      "fresnel": 0.632
+    },
+    {
+      "level": 93.0,
+      "materialKind": 7.0,
+      "refraction": 0.383224,
+      "edgeWidth": 8.28,
+      "dispersion": 0.108994,
+      "blur": 9.09756,
+      "saturation": 1.002996,
+      "tintOpacity": 0.34598,
+      "rimDarkening": 0.13335,
+      "specularIntensity": 0.2175,
+      "specularSharpness": 14.7,
+      "fresnel": 0.628
+    },
+    {
+      "level": 94.0,
+      "materialKind": 7.0,
+      "refraction": 0.374336,
+      "edgeWidth": 8.24,
+      "dispersion": 0.104816,
+      "blur": 9.22384,
+      "saturation": 1.002544,
+      "tintOpacity": 0.35072,
+      "rimDarkening": 0.1343,
+      "specularIntensity": 0.215,
+      "specularSharpness": 14.6,
+      "fresnel": 0.624
+    },
+    {
+      "level": 95.0,
+      "materialKind": 7.0,
+      "refraction": 0.3654,
+      "edgeWidth": 8.2,
+      "dispersion": 0.10065,
+      "blur": 9.351,
+      "saturation": 1.0021,
+      "tintOpacity": 0.3555,
+      "rimDarkening": 0.13525,
+      "specularIntensity": 0.2125,
+      "specularSharpness": 14.5,
+      "fresnel": 0.62
+    },
+    {
+      "level": 96.0,
+      "materialKind": 7.0,
+      "refraction": 0.356416,
+      "edgeWidth": 8.16,
+      "dispersion": 0.096496,
+      "blur": 9.47904,
+      "saturation": 1.001664,
+      "tintOpacity": 0.36032,
+      "rimDarkening": 0.1362,
+      "specularIntensity": 0.21,
+      "specularSharpness": 14.4,
+      "fresnel": 0.616
+    },
+    {
+      "level": 97.0,
+      "materialKind": 7.0,
+      "refraction": 0.347384,
+      "edgeWidth": 8.12,
+      "dispersion": 0.092354,
+      "blur": 9.60796,
+      "saturation": 1.001236,
+      "tintOpacity": 0.36518,
+      "rimDarkening": 0.13715,
+      "specularIntensity": 0.2075,
+      "specularSharpness": 14.3,
+      "fresnel": 0.612
+    },
+    {
+      "level": 98.0,
+      "materialKind": 7.0,
+      "refraction": 0.338304,
+      "edgeWidth": 8.08,
+      "dispersion": 0.088224,
+      "blur": 9.73776,
+      "saturation": 1.000816,
+      "tintOpacity": 0.37008,
+      "rimDarkening": 0.1381,
+      "specularIntensity": 0.205,
+      "specularSharpness": 14.2,
+      "fresnel": 0.608
+    },
+    {
+      "level": 99.0,
+      "materialKind": 7.0,
+      "refraction": 0.329176,
+      "edgeWidth": 8.04,
+      "dispersion": 0.084106,
+      "blur": 9.86844,
+      "saturation": 1.000404,
+      "tintOpacity": 0.37502,
+      "rimDarkening": 0.13905,
+      "specularIntensity": 0.2025,
+      "specularSharpness": 14.1,
+      "fresnel": 0.604
+    },
+    {
+      "level": 100.0,
+      "materialKind": 7.0,
+      "refraction": 0.32,
+      "edgeWidth": 8.0,
+      "dispersion": 0.08,
+      "blur": 10.0,
+      "saturation": 1.0,
+      "tintOpacity": 0.38,
+      "rimDarkening": 0.14,
+      "specularIntensity": 0.2,
+      "specularSharpness": 14.0,
+      "fresnel": 0.6
+    }
+  ],
+  "profiles": {
+    "description": "Straight side 38 DIP, 96 DPI, q=|xshort|/19, p=1, H=P=0, g=refraction, both pyramids available. Values match the table in TASKS-v1.3.md 3.3.",
+    "widthDip": 38.0,
+    "radiusDip": 19.0,
+    "dpi": 1.0,
+    "frosts": [
+      {
+        "level": 0.0,
+        "materialKind": 6.0,
+        "refraction": 1.0,
+        "edgeWidth": 12.0,
+        "dispersion": 0.55,
+        "blur": 1.2,
+        "wDip": 11.4912,
+        "tDip": 9.31,
+        "deltaDip": {
+          "q25": 0.576185,
+          "q50": 1.185496,
+          "q75": 2.755857,
+          "q90": 4.441797
+        },
+        "splitPxAtQ90": 0.85,
+        "blurCenterPx": 0.744,
+        "blurEdgePx": 0.252,
+        "uAtQ90": 0.834656,
+        "frostF": 0.0,
+        "ice": 0.0
+      },
+      {
+        "level": 35.0,
+        "materialKind": 6.0,
+        "refraction": 0.8166,
+        "edgeWidth": 10.6,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "wDip": 10.62936,
+        "tDip": 8.716075,
+        "deltaDip": {
+          "q25": 0.440497,
+          "q50": 0.855688,
+          "q75": 1.985183,
+          "q90": 3.315346
+        },
+        "splitPxAtQ90": 0.576084,
+        "blurCenterPx": 2.03298,
+        "blurEdgePx": 0.68859,
+        "uAtQ90": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0
+      },
+      {
+        "level": 50.0,
+        "materialKind": 7.0,
+        "refraction": 0.72,
+        "edgeWidth": 10.0,
+        "dispersion": 0.3,
+        "blur": 4.5,
+        "wDip": 10.26,
+        "tDip": 8.4132,
+        "deltaDip": {
+          "q25": 0.374114,
+          "q50": 0.713555,
+          "q75": 1.639311,
+          "q90": 2.783486
+        },
+        "splitPxAtQ90": 0.46301,
+        "blurCenterPx": 2.916667,
+        "blurEdgePx": 1.121667,
+        "uAtQ90": 0.814815,
+        "frostF": 0.375,
+        "ice": 0.004324
+      },
+      {
+        "level": 100.0,
+        "materialKind": 7.0,
+        "refraction": 0.32,
+        "edgeWidth": 8.0,
+        "dispersion": 0.08,
+        "blur": 10.0,
+        "wDip": 9.0288,
+        "tDip": 7.403616,
+        "deltaDip": {
+          "q25": 0.076245,
+          "q50": 0.142895,
+          "q75": 0.300279,
+          "q90": 0.542199
+        },
+        "splitPxAtQ90": 0.0,
+        "blurCenterPx": 10.0,
+        "blurEdgePx": 7.4,
+        "uAtQ90": 0.789562,
+        "frostF": 1.0,
+        "ice": 1.0
+      }
+    ]
+  },
+  "monotonicity480": {
+    "qStep": 0.001,
+    "radiiDip": [
+      6,
+      8,
+      12,
+      16,
+      19,
+      22,
+      24,
+      32,
+      48,
+      60
+    ],
+    "dpiScales": [
+      1.0,
+      1.25,
+      1.5,
+      2.0
+    ],
+    "edgeScales": [
+      -1.0,
+      0.0,
+      1.0
+    ],
+    "hoverValues": [
+      0.0,
+      1.0
+    ],
+    "pressValues": [
+      0.0,
+      1.0
+    ],
+    "fixed": {
+      "refraction": 1.0,
+      "blur": 1.2,
+      "dispersion": 0.55,
+      "presence": 1.0,
+      "parallax": 0.0
+    },
+    "currentPathFactor": 0.82,
+    "legacyPathFactor": 0.9,
+    "current": {
+      "sectionsEvaluated": 480.0,
+      "samplesPerSection": 1001.0,
+      "maxDerivative": 0.889546,
+      "argmax": {
+        "R": 22.0,
+        "dpi": 1.0,
+        "e": 1.0,
+        "H": 0.0,
+        "P": 0.0,
+        "q": 1.0,
+        "channel": "delta"
+      },
+      "maxDeltaDerivative": 0.889546,
+      "maxRDerivative": 0.889546,
+      "maxBDerivative": 0.889546
+    },
+    "legacy": {
+      "sectionsEvaluated": 480.0,
+      "samplesPerSection": 1001.0,
+      "maxDerivative": 0.975709,
+      "argmax": {
+        "R": 19.0,
+        "dpi": 1.0,
+        "e": 0.0,
+        "H": 0.0,
+        "P": 0.0,
+        "q": 1.0,
+        "channel": "delta"
+      },
+      "maxDeltaDerivative": 0.975709,
+      "maxRDerivative": 0.975709,
+      "maxBDerivative": 0.975709
+    }
+  },
+  "opticsSamples": [
+    {
+      "id": "frost0_q90",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 12.0,
+        "refraction": 1.0,
+        "dispersion": 0.55,
+        "blur": 1.2,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 11.4912,
+        "pathDip": 9.31,
+        "effectivePathDip": 9.31,
+        "u": 0.834656,
+        "frostF": 0.0,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.898046,
+          0.0
+        ],
+        "normal": [
+          0.884721,
+          0.0,
+          0.466122
+        ],
+        "deltaDip": [
+          -4.441797,
+          0.0
+        ],
+        "deltaLengthDip": 4.441797,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -4.441797,
+          0.0
+        ],
+        "blurPx": 0.252,
+        "splitPx": 0.85,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -4.016797,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -4.441797,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -4.866797,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q25",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.25,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 14.25,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.0,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.25,
+          0.0
+        ],
+        "rawVLength": 0.25,
+        "v": [
+          0.25,
+          0.0
+        ],
+        "vLength": 0.25,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          0.191588,
+          0.0
+        ],
+        "normal": [
+          0.188165,
+          0.0,
+          0.982137
+        ],
+        "deltaDip": [
+          -0.440497,
+          0.0
+        ],
+        "deltaLengthDip": 0.440497,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -0.440497,
+          0.0
+        ],
+        "blurPx": 2.03298,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -0.440497,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -0.440497,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -0.440497,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q50",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.5,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 9.5,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.106249,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.5,
+          0.0
+        ],
+        "rawVLength": 0.5,
+        "v": [
+          0.5,
+          0.0
+        ],
+        "vLength": 0.5,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          0.376331,
+          0.0
+        ],
+        "normal": [
+          0.352216,
+          0.0,
+          0.935919
+        ],
+        "deltaDip": [
+          -0.855688,
+          0.0
+        ],
+        "deltaLengthDip": 0.855688,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -0.855688,
+          0.0
+        ],
+        "blurPx": 2.03298,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -0.855688,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -0.855688,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -0.855688,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q75",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.75,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 4.75,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.553125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.75,
+          0.0
+        ],
+        "rawVLength": 0.75,
+        "v": [
+          0.75,
+          0.0
+        ],
+        "vLength": 0.75,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          0.934276,
+          0.0
+        ],
+        "normal": [
+          0.682686,
+          0.0,
+          0.730712
+        ],
+        "deltaDip": [
+          -1.985183,
+          0.0
+        ],
+        "deltaLengthDip": 1.985183,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -1.985183,
+          0.0
+        ],
+        "blurPx": 1.144775,
+        "splitPx": 0.367518,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -1.801424,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -1.985183,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -2.168943,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q90",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.576084,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -3.027304,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.603388,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost50_q90",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.0,
+        "refraction": 0.72,
+        "dispersion": 0.3,
+        "blur": 4.5,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.26,
+        "pathDip": 8.4132,
+        "effectivePathDip": 8.4132,
+        "u": 0.814815,
+        "frostF": 0.375,
+        "ice": 0.004324,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.797756,
+          0.0
+        ],
+        "normal": [
+          0.8739,
+          0.0,
+          0.486106
+        ],
+        "deltaDip": [
+          -2.783486,
+          0.0
+        ],
+        "deltaLengthDip": 2.783486,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -2.783486,
+          0.0
+        ],
+        "blurPx": 1.121667,
+        "splitPx": 0.46301,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -2.551982,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -2.783486,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.014991,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost100_q90",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 8.0,
+        "refraction": 0.32,
+        "dispersion": 0.08,
+        "blur": 10.0,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 9.0288,
+        "pathDip": 7.403616,
+        "effectivePathDip": 7.403616,
+        "u": 0.789562,
+        "frostF": 1.0,
+        "ice": 1.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.681215,
+          0.0
+        ],
+        "normal": [
+          0.859455,
+          0.0,
+          0.511211
+        ],
+        "deltaDip": [
+          -0.542199,
+          0.0
+        ],
+        "deltaLengthDip": 0.542199,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -0.542199,
+          0.0
+        ],
+        "blurPx": 7.4,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -0.542199,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -0.542199,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -0.542199,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q0_center",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.0,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 19.0,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.0,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.0,
+          0.0
+        ],
+        "rawVLength": 0.0,
+        "v": [
+          0.0,
+          0.0
+        ],
+        "vLength": 0.0,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          0.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "deltaDip": [
+          0.0,
+          0.0
+        ],
+        "deltaLengthDip": 0.0,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          0.0,
+          0.0
+        ],
+        "blurPx": 2.03298,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          0.0,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          0.0,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_left_q90",
+      "input": {
+        "radiusDip": 19.0,
+        "q": -0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          -0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          -0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          -1.0,
+          0.0
+        ],
+        "slope": [
+          -1.829392,
+          0.0
+        ],
+        "normal": [
+          -0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          3.315346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.576084,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          3.027304,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          3.603388,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q90_dpi2",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 2.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "blurPx": 1.37718,
+        "splitPx": 0.576084,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -3.171325,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.459367,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q90_hover",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 1.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.856531,
+          0.0
+        ],
+        "normal": [
+          0.880406,
+          0.0,
+          0.474221
+        ],
+        "deltaDip": [
+          -3.347455,
+          0.0
+        ],
+        "deltaLengthDip": 3.347455,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.347455,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.576084,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -3.059413,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.347455,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.635497,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q90_press",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 1.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.417276,
+          0.0
+        ],
+        "normal": [
+          0.817085,
+          0.0,
+          0.576518
+        ],
+        "deltaDip": [
+          -2.107261,
+          0.0
+        ],
+        "deltaLengthDip": 2.107261,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -2.107261,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.403259,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -1.905632,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -2.107261,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -2.30889,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_q90_hover_press",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 1.0,
+        "press": 1.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.444416,
+          0.0
+        ],
+        "normal": [
+          0.822187,
+          0.0,
+          0.569218
+        ],
+        "deltaDip": [
+          -2.137009,
+          0.0
+        ],
+        "deltaLengthDip": 2.137009,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -2.137009,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.403259,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -1.93538,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -2.137009,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -2.338639,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_g0",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.0,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0,
+        "parallaxDipX": 0.6
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -0.0,
+          0.0
+        ],
+        "deltaLengthDip": 0.0,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          0.0,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          0.0,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          0.0,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_parallax",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0,
+        "parallaxDipX": 0.6
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.6,
+          0.0
+        ],
+        "uvShiftDip": [
+          -2.715346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.576084,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -2.427304,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -2.715346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.003388,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_no_blur_srv",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0,
+        "hasBlurSrv": false
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.0,
+        "rgbEnabled": false,
+        "rSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.315346,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_no_allow_rgb",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0,
+        "allowRgb": false
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.0,
+        "rgbEnabled": false,
+        "rSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.315346,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_crossfade_missing_prev",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0,
+        "crossfadeActive": true,
+        "bothSourcesHavePyramid": false
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.0,
+        "rgbEnabled": false,
+        "rSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.315346,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_crossfade_ok",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.9,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0,
+        "crossfadeActive": true,
+        "bothSourcesHavePyramid": true
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 1.9,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.82125,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.9,
+          0.0
+        ],
+        "rawVLength": 0.9,
+        "v": [
+          0.9,
+          0.0
+        ],
+        "vLength": 0.9,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          1.829392,
+          0.0
+        ],
+        "normal": [
+          0.877462,
+          0.0,
+          0.479647
+        ],
+        "deltaDip": [
+          -3.315346,
+          0.0
+        ],
+        "deltaLengthDip": 3.315346,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.576084,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -3.027304,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -3.315346,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -3.603388,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_seam_eps_pos",
+      "input": {
+        "radiusDip": 19.0,
+        "q": 0.0001,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 18.9981,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.0,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.0001,
+          0.0
+        ],
+        "rawVLength": 0.0001,
+        "v": [
+          0.0001,
+          0.0
+        ],
+        "vLength": 0.0001,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          7.8e-05,
+          0.0
+        ],
+        "normal": [
+          7.8e-05,
+          0.0,
+          1.0
+        ],
+        "deltaDip": [
+          -0.00018,
+          0.0
+        ],
+        "deltaLengthDip": 0.00018,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -0.00018,
+          0.0
+        ],
+        "blurPx": 2.03298,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -0.00018,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -0.00018,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -0.00018,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "frost35_seam_eps_neg",
+      "input": {
+        "radiusDip": 19.0,
+        "q": -0.0001,
+        "dpi": 1.0,
+        "edgeWidth": 10.6,
+        "refraction": 0.8166,
+        "dispersion": 0.37185,
+        "blur": 3.279,
+        "hover": 0.0,
+        "press": 0.0,
+        "presence": 1.0
+      },
+      "expected": {
+        "radiusDip": 19.0,
+        "depthDip": 18.9981,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.0,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          -0.0001,
+          0.0
+        ],
+        "rawVLength": 0.0001,
+        "v": [
+          -0.0001,
+          0.0
+        ],
+        "vLength": 0.0001,
+        "grad": [
+          -1.0,
+          0.0
+        ],
+        "slope": [
+          -7.8e-05,
+          0.0
+        ],
+        "normal": [
+          -7.8e-05,
+          0.0,
+          1.0
+        ],
+        "deltaDip": [
+          0.00018,
+          0.0
+        ],
+        "deltaLengthDip": 0.00018,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          0.00018,
+          0.0
+        ],
+        "blurPx": 2.03298,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          0.00018,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          0.00018,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          0.00018,
+          0.0
+        ]
+      }
+    }
+  ],
+  "geometrySamples": [
+    {
+      "id": "capsule_endcap_axis",
+      "shapes": [
+        {
+          "kind": "Capsule",
+          "centerX": 100.0,
+          "centerY": 19.0,
+          "widthPx": 200.0,
+          "heightPx": 38.0,
+          "cornerRadiusPx": 19.0,
+          "squircleExp": 2.0,
+          "groupId": 0.0,
+          "flags": 1,
+          "hover": 0.0,
+          "press": 0.0,
+          "presence": 1.0
+        }
+      ],
+      "point": [
+        190.0,
+        19.0
+      ],
+      "smoothK": 0.0,
+      "hit": {
+        "dPx": -10.0,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "gradWeight": 1.0,
+        "localUv": [
+          0.95,
+          0.5
+        ],
+        "cornerRadiusPx": 19.0,
+        "minSide": 38.0,
+        "h": 1.0
+      },
+      "lens": {
+        "radiusDip": 19.0,
+        "depthDip": 10.0,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.05921,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.473684,
+          0.0
+        ],
+        "rawVLength": 0.473684,
+        "v": [
+          0.473684,
+          0.0
+        ],
+        "vLength": 0.473684,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          0.350476,
+          0.0
+        ],
+        "normal": [
+          0.330751,
+          0.0,
+          0.943718
+        ],
+        "deltaDip": [
+          -0.798465,
+          0.0
+        ],
+        "deltaLengthDip": 0.798465,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -0.798465,
+          0.0
+        ],
+        "blurPx": 2.03298,
+        "splitPx": 0.0,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -0.798465,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -0.798465,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -0.798465,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "capsule_endcap_corner",
+      "shapes": [
+        {
+          "kind": "Capsule",
+          "centerX": 100.0,
+          "centerY": 19.0,
+          "widthPx": 200.0,
+          "heightPx": 38.0,
+          "cornerRadiusPx": 19.0,
+          "squircleExp": 2.0,
+          "groupId": 0.0,
+          "flags": 1,
+          "hover": 0.0,
+          "press": 0.0,
+          "presence": 1.0
+        }
+      ],
+      "point": [
+        190.0,
+        28.0
+      ],
+      "smoothK": 0.0,
+      "hit": {
+        "dPx": -6.272077938642145,
+        "grad": [
+          0.7071067811865476,
+          0.7071067811865476
+        ],
+        "gradWeight": 1.0,
+        "localUv": [
+          0.95,
+          0.7368421052631579
+        ],
+        "cornerRadiusPx": 19.0,
+        "minSide": 38.0,
+        "h": 1.0
+      },
+      "lens": {
+        "radiusDip": 19.0,
+        "depthDip": 6.272078,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.409929,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.473684,
+          0.473684
+        ],
+        "rawVLength": 0.669891,
+        "v": [
+          0.473684,
+          0.473684
+        ],
+        "vLength": 0.669891,
+        "grad": [
+          0.707107,
+          0.707107
+        ],
+        "slope": [
+          0.480158,
+          0.480158
+        ],
+        "normal": [
+          0.397231,
+          0.397231,
+          0.827294
+        ],
+        "deltaDip": [
+          -1.057928,
+          -1.057928
+        ],
+        "deltaLengthDip": 1.496136,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -1.057928,
+          -1.057928
+        ],
+        "blurPx": 1.632107,
+        "splitPx": 0.188264,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -0.991367,
+          -0.991367
+        ],
+        "gSampleShiftDip": [
+          -1.057928,
+          -1.057928
+        ],
+        "bSampleShiftDip": [
+          -1.124489,
+          -1.124489
+        ]
+      }
+    },
+    {
+      "id": "capsule_outside_aa",
+      "shapes": [
+        {
+          "kind": "Capsule",
+          "centerX": 100.0,
+          "centerY": 19.0,
+          "widthPx": 200.0,
+          "heightPx": 38.0,
+          "cornerRadiusPx": 19.0,
+          "squircleExp": 2.0,
+          "groupId": 0.0,
+          "flags": 1,
+          "hover": 0.0,
+          "press": 0.0,
+          "presence": 1.0
+        }
+      ],
+      "point": [
+        200.5,
+        19.0
+      ],
+      "smoothK": 0.0,
+      "hit": {
+        "dPx": 0.5,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "gradWeight": 1.0,
+        "localUv": [
+          1.0,
+          0.5
+        ],
+        "cornerRadiusPx": 19.0,
+        "minSide": 38.0,
+        "h": 1.0
+      },
+      "lens": {
+        "radiusDip": 19.0,
+        "depthDip": 0.0,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 1.0,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          1.0,
+          0.0
+        ],
+        "rawVLength": 1.0,
+        "v": [
+          1.0,
+          0.0
+        ],
+        "vLength": 1.0,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "slope": [
+          3.228267,
+          0.0
+        ],
+        "normal": [
+          0.955221,
+          0.0,
+          0.295893
+        ],
+        "deltaDip": [
+          -4.55042,
+          0.0
+        ],
+        "deltaLengthDip": 4.55042,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -4.55042,
+          0.0
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.576368,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -4.262236,
+          0.0
+        ],
+        "gSampleShiftDip": [
+          -4.55042,
+          0.0
+        ],
+        "bSampleShiftDip": [
+          -4.838604,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "squircle_corner_saturation",
+      "shapes": [
+        {
+          "kind": "Superellipse",
+          "centerX": 100.0,
+          "centerY": 19.0,
+          "widthPx": 200.0,
+          "heightPx": 38.0,
+          "cornerRadiusPx": 19.0,
+          "squircleExp": 8.0,
+          "groupId": 0.0,
+          "flags": 1,
+          "hover": 0.0,
+          "press": 0.0,
+          "presence": 1.0
+        }
+      ],
+      "point": [
+        197.0,
+        35.0
+      ],
+      "smoothK": 0.0,
+      "hit": {
+        "dPx": -2.012534540399663,
+        "grad": [
+          0.7071067811865476,
+          0.7071067811865476
+        ],
+        "gradWeight": 1.0,
+        "localUv": [
+          0.985,
+          0.9210526315789473
+        ],
+        "cornerRadiusPx": 19.0,
+        "minSide": 38.0,
+        "h": 1.0
+      },
+      "lens": {
+        "radiusDip": 19.0,
+        "depthDip": 2.012535,
+        "bevelWidthDip": 10.62936,
+        "pathDip": 8.716075,
+        "effectivePathDip": 8.716075,
+        "u": 0.810663,
+        "frostF": 0.23625,
+        "ice": 0.0,
+        "cornerAttenuation": 1.0,
+        "rawV": [
+          0.842105,
+          0.842105
+        ],
+        "rawVLength": 1.190917,
+        "v": [
+          0.707107,
+          0.707107
+        ],
+        "vLength": 1.0,
+        "grad": [
+          0.707107,
+          0.707107
+        ],
+        "slope": [
+          1.270382,
+          1.270382
+        ],
+        "normal": [
+          0.617846,
+          0.617846,
+          0.486347
+        ],
+        "deltaDip": [
+          -2.316468,
+          -2.316468
+        ],
+        "deltaLengthDip": 3.275981,
+        "parallaxDip": [
+          0.0,
+          0.0
+        ],
+        "uvShiftDip": [
+          -2.316468,
+          -2.316468
+        ],
+        "blurPx": 0.68859,
+        "splitPx": 0.574996,
+        "rgbEnabled": true,
+        "rSampleShiftDip": [
+          -2.113176,
+          -2.113176
+        ],
+        "gSampleShiftDip": [
+          -2.316468,
+          -2.316468
+        ],
+        "bSampleShiftDip": [
+          -2.51976,
+          -2.51976
+        ]
+      }
+    },
+    {
+      "id": "smin_seam_opposite_gradients",
+      "shapes": [
+        {
+          "kind": "RoundedRect",
+          "centerX": 100.0,
+          "centerY": 100.0,
+          "widthPx": 48.0,
+          "heightPx": 48.0,
+          "cornerRadiusPx": 12.0,
+          "squircleExp": 2.0,
+          "groupId": 0.0,
+          "flags": 1,
+          "hover": 0.0,
+          "press": 0.0,
+          "presence": 1.0
+        },
+        {
+          "kind": "RoundedRect",
+          "centerX": 148.0,
+          "centerY": 100.0,
+          "widthPx": 48.0,
+          "heightPx": 48.0,
+          "cornerRadiusPx": 12.0,
+          "squircleExp": 2.0,
+          "groupId": 0.0,
+          "flags": 1,
+          "hover": 1.0,
+          "press": 0.5,
+          "presence": 0.75
+        }
+      ],
+      "point": [
+        124.0,
+        100.0
+      ],
+      "smoothK": 12.0,
+      "hit": {
+        "dPx": -3.0,
+        "grad": [
+          1.0,
+          0.0
+        ],
+        "gradWeight": 0.0,
+        "localUv": [
+          0.5,
+          0.5
+        ],
+        "rectSize": [
+          48.0,
+          48.0
+        ],
+        "minSide": 48.0,
+        "cornerRadiusPx": 12.0,
+        "squircleExp": 2.0,
+        "h": 0.5,
+        "hover": 0.5,
+        "press": 0.25,
+        "presence": 0.875
+      }
+    }
+  ],
+  "glintVectors": [
+    {
+      "id": "idle_shader",
+      "input": [
+        0.0,
+        0.0,
+        false
+      ],
+      "expected": {
+        "hover": 0.0,
+        "press": 0.0,
+        "parallaxDip": 0.0,
+        "shaderGlintEnabled": 1.0
+      }
+    },
+    {
+      "id": "hover_shader",
+      "input": [
+        1.0,
+        0.0,
+        false
+      ],
+      "expected": {
+        "hover": 1.0,
+        "press": 0.0,
+        "parallaxDip": 0.8,
+        "shaderGlintEnabled": 1.0
+      }
+    },
+    {
+      "id": "hover_external_keeps_xyz",
+      "input": [
+        1.0,
+        0.0,
+        true
+      ],
+      "expected": {
+        "hover": 1.0,
+        "press": 0.0,
+        "parallaxDip": 0.8,
+        "shaderGlintEnabled": 0.0
+      }
+    },
+    {
+      "id": "continuous_external_keeps_xyz",
+      "input": [
+        0.5,
+        0.6,
+        true
+      ],
+      "expected": {
+        "hover": 0.5,
+        "press": 0.6,
+        "parallaxDip": 0.6000000000000001,
+        "shaderGlintEnabled": 0.0
+      }
+    },
+    {
+      "id": "continuous_shader",
+      "input": [
+        0.5,
+        0.6,
+        false
+      ],
+      "expected": {
+        "hover": 0.5,
+        "press": 0.6,
+        "parallaxDip": 0.6000000000000001,
+        "shaderGlintEnabled": 1.0
+      }
+    },
+    {
+      "id": "no_rounding_external",
+      "input": [
+        0.37,
+        0.62,
+        true
+      ],
+      "expected": {
+        "hover": 0.37,
+        "press": 0.62,
+        "parallaxDip": 0.548,
+        "shaderGlintEnabled": 0.0
+      }
+    },
+    {
+      "id": "no_rounding_shader",
+      "input": [
+        0.37,
+        0.62,
+        false
+      ],
+      "expected": {
+        "hover": 0.37,
+        "press": 0.62,
+        "parallaxDip": 0.548,
+        "shaderGlintEnabled": 1.0
+      }
+    },
+    {
+      "id": "hover_threshold_low",
+      "input": [
+        0.001,
+        1.0,
+        false
+      ],
+      "expected": {
+        "hover": 0.001,
+        "press": 1.0,
+        "parallaxDip": 0.0,
+        "shaderGlintEnabled": 1.0
+      }
+    },
+    {
+      "id": "hover_threshold_above",
+      "input": [
+        0.0011,
+        1.0,
+        false
+      ],
+      "expected": {
+        "hover": 0.0011,
+        "press": 1.0,
+        "parallaxDip": 0.40044,
+        "shaderGlintEnabled": 1.0
+      }
+    },
+    {
+      "id": "clamp_bounds",
+      "input": [
+        -1.0,
+        2.0,
+        false
+      ],
+      "expected": {
+        "hover": 0.0,
+        "press": 1.0,
+        "parallaxDip": 0.0,
+        "shaderGlintEnabled": 1.0
+      }
+    }
+  ],
+  "lumaVectors": [
+    {
+      "id": "dark",
+      "p10": 0.0,
+      "p50": 0.05,
+      "p90": 0.1,
+      "expected": {
+        "valid": true,
+        "lightBackground": false,
+        "darkBackground": true,
+        "reflectionGain": 1.146056,
+        "shadowGain": 0.75,
+        "noiseOpacity": 0.003922
+      },
+      "resolvedF35DarkStroke": 0.253393,
+      "resolvedF35LightStroke": 0.319635
+    },
+    {
+      "id": "light",
+      "p10": 0.75,
+      "p50": 0.9,
+      "p90": 1.0,
+      "expected": {
+        "valid": true,
+        "lightBackground": true,
+        "darkBackground": false,
+        "reflectionGain": 0.594145,
+        "shadowGain": 1.35,
+        "noiseOpacity": 0.003922
+      },
+      "resolvedF35DarkStroke": 0.131366,
+      "resolvedF35LightStroke": 0.165707
+    },
+    {
+      "id": "gradient",
+      "p10": 0.2,
+      "p50": 0.45,
+      "p90": 0.7,
+      "expected": {
+        "valid": true,
+        "lightBackground": false,
+        "darkBackground": false,
+        "reflectionGain": 0.7965,
+        "shadowGain": 1.05,
+        "noiseOpacity": 0.003922
+      },
+      "resolvedF35DarkStroke": 0.176106,
+      "resolvedF35LightStroke": 0.222144
+    },
+    {
+      "id": "mid_flat",
+      "p10": 0.45,
+      "p50": 0.5,
+      "p90": 0.55,
+      "expected": {
+        "valid": true,
+        "lightBackground": false,
+        "darkBackground": false,
+        "reflectionGain": 0.816554,
+        "shadowGain": 1.124306,
+        "noiseOpacity": 0.003922
+      },
+      "resolvedF35DarkStroke": 0.18054,
+      "resolvedF35LightStroke": 0.227737
+    }
+  ],
+  "resolverVectors": [
+    {
+      "id": "frost0_dark",
+      "level": 0,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.08,
+        "luminosityOpacity": 0.08,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.24,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 0.0
+      }
+    },
+    {
+      "id": "frost0_light",
+      "level": 0,
+      "systemLight": true,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.898039,
+          0.937255,
+          0.968627
+        ],
+        "tintOpacity": 0.08,
+        "luminosityOpacity": 0.08,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.259762,
+          0.259762,
+          0.259762
+        ],
+        "strokeOpacity": 0.26,
+        "minBackgroundY": 0.195,
+        "maxBackgroundY": 1.0,
+        "flags": 2.0
+      }
+    },
+    {
+      "id": "frost35_dark",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.1395,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.2211,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 0.0
+      }
+    },
+    {
+      "id": "frost35_light",
+      "level": 35,
+      "systemLight": true,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.898039,
+          0.937255,
+          0.968627
+        ],
+        "tintOpacity": 0.1395,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.259762,
+          0.259762,
+          0.259762
+        ],
+        "strokeOpacity": 0.2789,
+        "minBackgroundY": 0.195,
+        "maxBackgroundY": 1.0,
+        "flags": 2.0
+      }
+    },
+    {
+      "id": "frost50_dark",
+      "level": 50,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.18,
+        "luminosityOpacity": 0.25625,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.21,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 0.0
+      }
+    },
+    {
+      "id": "frost50_light",
+      "level": 50,
+      "systemLight": true,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.898039,
+          0.937255,
+          0.968627
+        ],
+        "tintOpacity": 0.18,
+        "luminosityOpacity": 0.25625,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.259762,
+          0.259762,
+          0.259762
+        ],
+        "strokeOpacity": 0.29,
+        "minBackgroundY": 0.195,
+        "maxBackgroundY": 1.0,
+        "flags": 2.0
+      }
+    },
+    {
+      "id": "frost100_dark",
+      "level": 100,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.38,
+        "luminosityOpacity": 0.55,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.16,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 0.0
+      }
+    },
+    {
+      "id": "frost100_light",
+      "level": 100,
+      "systemLight": true,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.898039,
+          0.937255,
+          0.968627
+        ],
+        "tintOpacity": 0.38,
+        "luminosityOpacity": 0.55,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.259762,
+          0.259762,
+          0.259762
+        ],
+        "strokeOpacity": 0.34,
+        "minBackgroundY": 0.195,
+        "maxBackgroundY": 1.0,
+        "flags": 2.0
+      }
+    },
+    {
+      "id": "frost35_dark_luma_dark",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": {
+        "flags": 145,
+        "p10": 0.0,
+        "p50": 0.05,
+        "p90": 0.1
+      },
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.1395,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.003922,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.253393,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 10240.0
+      }
+    },
+    {
+      "id": "frost35_dark_luma_light",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": {
+        "flags": 145,
+        "p10": 0.75,
+        "p50": 0.9,
+        "p90": 1.0
+      },
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.1395,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.003922,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.131366,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 6144.0
+      }
+    },
+    {
+      "id": "frost35_dark_luma_gradient",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "analysis": {
+        "flags": 145,
+        "p10": 0.2,
+        "p50": 0.45,
+        "p90": 0.7
+      },
+      "expected": {
+        "tint": [
+          0.14902,
+          0.192157,
+          0.231373
+        ],
+        "tintOpacity": 0.1395,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.003922,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.176106,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 2048.0
+      }
+    },
+    {
+      "id": "frost35_custom_manual_zero",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": true,
+      "transparency": true,
+      "manualTint": [
+        0.1,
+        0.2,
+        0.3
+      ],
+      "manualTintOpacity": 0.0,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.1,
+          0.2,
+          0.3
+        ],
+        "tintOpacity": 0.0,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.2211,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 512.0
+      }
+    },
+    {
+      "id": "frost35_custom_manual_high",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": true,
+      "transparency": true,
+      "manualTint": [
+        0.1,
+        0.2,
+        0.3
+      ],
+      "manualTintOpacity": 0.42,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.1,
+          0.2,
+          0.3
+        ],
+        "tintOpacity": 0.42,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.2211,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 512.0
+      }
+    },
+    {
+      "id": "frost35_custom_manual_mid",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": true,
+      "transparency": true,
+      "manualTint": [
+        0.1,
+        0.2,
+        0.3
+      ],
+      "manualTintOpacity": 0.21,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.1,
+          0.2,
+          0.3
+        ],
+        "tintOpacity": 0.21,
+        "luminosityOpacity": 0.191037,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "strokeOpacity": 0.2211,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 512.0
+      }
+    },
+    {
+      "id": "frost35_light_transparency_off",
+      "level": 35,
+      "systemLight": true,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": false,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.898039,
+          0.937255,
+          0.968627
+        ],
+        "tintOpacity": 1.0,
+        "luminosityOpacity": 1.0,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.259762,
+          0.259762,
+          0.259762
+        ],
+        "strokeOpacity": 0.2789,
+        "minBackgroundY": 0.195,
+        "maxBackgroundY": 1.0,
+        "flags": 10.0
+      }
+    },
+    {
+      "id": "frost35_light_high_contrast",
+      "level": 35,
+      "systemLight": true,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "highContrast": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "tintOpacity": 1.0,
+        "luminosityOpacity": 1.0,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "strokeOpacity": 1.0,
+        "minBackgroundY": 0.195,
+        "maxBackgroundY": 1.0,
+        "flags": 6.0
+      }
+    },
+    {
+      "id": "frost35_dark_effects_disabled",
+      "level": 35,
+      "systemLight": false,
+      "adaptive": false,
+      "customOverride": false,
+      "transparency": true,
+      "effectsDisabled": true,
+      "analysis": null,
+      "expected": {
+        "tint": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "tintOpacity": 0.0,
+        "luminosityOpacity": 0.0,
+        "noiseOpacity": 0.0,
+        "stroke": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "strokeOpacity": 0.0,
+        "minBackgroundY": 0.0,
+        "maxBackgroundY": 0.165,
+        "flags": 1024.0
+      }
+    }
+  ],
+  "normalizationVectors": [
+    {
+      "id": "kind6_ew-5.0_sh0.0_di-1.0",
+      "material": 6,
+      "input": {
+        "edgeWidth": -5.0,
+        "specularSharpness": 0.0,
+        "dispersion": -1.0
+      },
+      "expected": {
+        "edgeWidth": 8.0,
+        "specularSharpness": 14.0,
+        "dispersion": 0.0
+      }
+    },
+    {
+      "id": "kind6_ew8.0_sh14.0_di0.0",
+      "material": 6,
+      "input": {
+        "edgeWidth": 8.0,
+        "specularSharpness": 14.0,
+        "dispersion": 0.0
+      },
+      "expected": {
+        "edgeWidth": 8.0,
+        "specularSharpness": 14.0,
+        "dispersion": 0.0
+      }
+    },
+    {
+      "id": "kind6_ew10.0_sh19.0_di0.3",
+      "material": 6,
+      "input": {
+        "edgeWidth": 10.0,
+        "specularSharpness": 19.0,
+        "dispersion": 0.3
+      },
+      "expected": {
+        "edgeWidth": 10.0,
+        "specularSharpness": 19.0,
+        "dispersion": 0.3
+      }
+    },
+    {
+      "id": "kind6_ew12.0_sh24.0_di0.55",
+      "material": 6,
+      "input": {
+        "edgeWidth": 12.0,
+        "specularSharpness": 24.0,
+        "dispersion": 0.55
+      },
+      "expected": {
+        "edgeWidth": 12.0,
+        "specularSharpness": 24.0,
+        "dispersion": 0.55
+      }
+    },
+    {
+      "id": "kind6_ew20.0_sh100.0_di2.0",
+      "material": 6,
+      "input": {
+        "edgeWidth": 20.0,
+        "specularSharpness": 100.0,
+        "dispersion": 2.0
+      },
+      "expected": {
+        "edgeWidth": 12.0,
+        "specularSharpness": 24.0,
+        "dispersion": 0.55
+      }
+    },
+    {
+      "id": "kind7_ew-5.0_sh0.0_di-1.0",
+      "material": 7,
+      "input": {
+        "edgeWidth": -5.0,
+        "specularSharpness": 0.0,
+        "dispersion": -1.0
+      },
+      "expected": {
+        "edgeWidth": 8.0,
+        "specularSharpness": 14.0,
+        "dispersion": 0.0
+      }
+    },
+    {
+      "id": "kind7_ew8.0_sh14.0_di0.0",
+      "material": 7,
+      "input": {
+        "edgeWidth": 8.0,
+        "specularSharpness": 14.0,
+        "dispersion": 0.0
+      },
+      "expected": {
+        "edgeWidth": 8.0,
+        "specularSharpness": 14.0,
+        "dispersion": 0.0
+      }
+    },
+    {
+      "id": "kind7_ew10.0_sh19.0_di0.3",
+      "material": 7,
+      "input": {
+        "edgeWidth": 10.0,
+        "specularSharpness": 19.0,
+        "dispersion": 0.3
+      },
+      "expected": {
+        "edgeWidth": 10.0,
+        "specularSharpness": 19.0,
+        "dispersion": 0.3
+      }
+    },
+    {
+      "id": "kind7_ew12.0_sh24.0_di0.55",
+      "material": 7,
+      "input": {
+        "edgeWidth": 12.0,
+        "specularSharpness": 24.0,
+        "dispersion": 0.55
+      },
+      "expected": {
+        "edgeWidth": 12.0,
+        "specularSharpness": 24.0,
+        "dispersion": 0.55
+      }
+    },
+    {
+      "id": "kind7_ew20.0_sh100.0_di2.0",
+      "material": 7,
+      "input": {
+        "edgeWidth": 20.0,
+        "specularSharpness": 100.0,
+        "dispersion": 2.0
+      },
+      "expected": {
+        "edgeWidth": 12.0,
+        "specularSharpness": 24.0,
+        "dispersion": 0.55
+      }
+    },
+    {
+      "id": "acrylic_untouched",
+      "material": 2,
+      "input": {
+        "edgeWidth": 20.0,
+        "specularSharpness": 100.0,
+        "dispersion": 2.0
+      },
+      "expected": {
+        "edgeWidth": 20.0,
+        "specularSharpness": 100.0,
+        "dispersion": 2.0
+      }
+    }
+  ]
+}

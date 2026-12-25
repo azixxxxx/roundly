@@ -74,3 +74,49 @@
   - Замер всех собственных GPU-ресурсов левой панели `48x1440` (`<= 2 МиБ` постоянно, `<= 3 МиБ` при переходе) и DXGI Dedicated/Shared/TotalCommitted.
   - Проверка возврата T2 после освобождения GPU в реальном воркере и штатного выхода воркера (согласование с D).
 - Штатный `perf_gate` измеряет изолированный рендер; его результат не заменяет живые замеры двух процессов.
+
+## v1.3 Liquid Glass: стенд, измерения и память (D4)
+
+Раздел дополняет контракт v1.2 для ветки `v1.3/liquid-glass` (база `3da1c6d`). Пороги `perf_gate.ps1`, wire, VERSION и упаковка не менялись.
+
+### Бюджет strip до выделения
+
+- В `WallpaperBaker` добавлены `kStripBudgetBytes = 4 194 304 Б` (4 МиБ на монитор), `ValidateStripBudget`, `IsStripPlanWithinBudget`, `ComputeBlurredPyramidBytes` и `ComputeBackdropVramBytes`.
+- `ComputeStripCropPlan` сначала строит номинальный план с запрошенным запасом 48 px. Если `texWidth * texHeight * 4 > 4 МиБ`, он:
+  1. уменьшает запас до минимально допустимого `kMinStripBlurMarginPx = 32 px` без потери разрешения;
+  2. если и этого недостаточно, равномерно уменьшает разрешение текстуры с сохранением физического прямоугольника полосы, пересчётом `taskbarUvInStrip` и записью `texelScale`, `budgetLimited`, `resolutionReduced`, `effectiveBlurMarginPx`.
+- Контрольные числа: 4K `3840x144x4 = 2 211 840 Б`; 8K `7680x144x4 = 4 423 680 Б` превышает лимит, план становится `7680x136x4 = 4 177 920 Б` (запас 40 px); 8K с высокой панелью `7680x232x4 = 7 127 040 Б` уменьшается до `5890x178x4 = 4 193 680 Б` (запас 32 px); боковая 8K `242x4320x4 = 4 181 760 Б` (запас 42 px). Для 8K считаются отдельно blur `1 386 240 Б` (после downscale `1 388 452 Б`), Mica `36 864 Б`, сумма `5 601 024 Б` и `5 618 996 Б`; при crossfade одновременно живут две версии, поэтому бюджет считается на каждую.
+- `DecodeStripFromImageFileCpu` проверяет `ValidateStripBudget(plan.vramBytes)` до открытия WIC и любых выделений. `UploadCpuBackdropToGpu` повторно отклоняет `> 4 МиБ` с `E_OUTOFMEMORY` до создания GPU-текстур и проверяет размеры пикселей/мипов. `ComputePreviewCropPlan`, `CreateSyntheticBackdrop` и `build_synthetic_cpu_backdrop` также ограничены 4 МиБ.
+- Пиксельная выборка полосы использует физический `stripRectInMonitor` и коэффициенты `texToMonX/Y`, поэтому UV и анализ taskbar не зависят от уменьшения разрешения. `make_strip_taskbar_view` берёт область taskbar из `taskbarUvInStrip`, а не из предположения 1:1.
+
+### UV, фоны и переключение Fit/Tile
+
+- Проверены все 4 края, отрицательное начало монитора (`-7680,-100`), `ComputeStripUvRect` для полного монитора и pre-cropped полосы, `ComputeMicaUvRect`, `ComputeBackdropMicaUv` для synthetic/solid.
+- На одном мониторе `640x480` с изображением `320x180` проверено переключение `DWPOS_FIT` → `DWPOS_TILE`: у Fit `v0=-1/6`, `v1=7/6`, нижняя строка получает цвет фона desktop; у Tile `u1=2`, `v1=480/180`, нижняя строка повторяет обои. Taskbar UV в обоих случаях равен `[0.5..1]` по вертикали.
+- Solid и synthetic fallbacks сохраняют полный Mica UV и не превышают бюджет strip.
+
+### GPU readback и интеграция тестовых заголовков
+
+- В `tests/render_tests/render_tests.cpp` подключены `worker_motion_cases.h` (S2) и `optics_vectors.h` (S1). Для S2 вызывается `run_worker_motion_cases()`; для S1 проверяются `kStraightSide`, `kFrostCurve`, `kPackedFlags`.
+- Добавлен `OpticsDiagnosticHarness`: компилирует `VSMain` и `PSDiagnosticOpticsMain` из `roundly_glass.hlsl` во время теста, рисует в 5 float MRT `R32G32B32A32_FLOAT` и читает их staging-копией. На 16 сечениях Frost 0/35/50/100 при `q=0.25/0.50/0.75/0.90` сверяются UV R/G/B, `splitPx`, `blurPx`, центр в покое (`<=0,05 DIP`), `g=0`, отсутствие blur SRV, независимость от ручного `tintOpacity`, `presence=0`, не-Liquid материалы и декодирование `packedFlags` (включая `0x80FE7F3F`). Допуски V01: `0,15 DIP` в теле и `0,35 DIP` при `q=0,90`; V02: `0,08 px` для split.
+- Отдельный тест `V13S4GpuDataControlExamples` проверяет контрпример пары: перестановку групп с разными весами через `SetShapes(..., ShapeVisualState*)` (результат совпадает с отсортированным входом) и максимум битов wire (`0xFFFFFFFF` даёт тот же кадр, что `0x3F`).
+- Прежний тест `V12MotionRenderContracts` обновлён: `SetExternalGlintActive(true)` сохраняет непрерывные `x/y/z` и меняет только `w`; `false` возвращает `w=1`; `SetMotionOptics(0,0,0,false)` явно обнуляет все компоненты.
+
+### Замеры и обязательные метрики
+
+- Штатные бенчмарки сохранены: 24 SDF 2880x96 (12 прогревочных и 120 измеряемых кадров, `avg<2,0 мс`, `p95<=1,2 мс`), 64 SDF 3840x96 (`p95<3,5 мс`), crossfade 2880x96 (`p95<3,0 мс`). В их строки добавлены `median`, `frames` и сырые `[SAMPLES]`.
+- Добавлены отдельные сцены G04: `OpticsFrost0/35/100_2880x96`, `OpticsHoverPress_2880x96`, `OpticsMorph_2880x96`, `OpticsTwoPyramids_2880x96`, `OpticsNoBlur_2880x96`, `OpticsMoving64_3840x96` (12 прогревочных и 120 измеряемых кадров каждая, минимум 60 валидных GPU-замеров).
+- `scripts/measure_optics.ps1` требует все 11 сцен, сырые `[SAMPLES]`, `bench3`, Liquid 0/50/100% и строки `StripBudget8K` / `StripBudgetDownscale` с точными байтами. Отсутствующая или нулевая/NaN метрика завершает проверку ошибкой; неверная арифметика бюджета, формата или порядка статистик также отклоняется.
+- `tests/script_tests/measure_optics_tests.ps1` расширен до 9 случаев: полный набор, отсутствие bench24, изменённый формат, отсутствие Liquid 100%, отсутствие сцены Frost 35, отсутствие StripBudget8K, отсутствие сырых сэмплов, нулевой GPU-замер, неверный бюджет. Полный набор дополнительно проверяет JSON (11 сцен, 124 сэмпла, точные байты, медиана).
+
+### Результаты изолированных проверок D4
+
+- `pwsh -NoProfile -File tests\script_tests\measure_optics_tests.ps1`: exit 0, 9/9 PASS.
+- `roundly_render_tests.exe` из `build/x64-release/tests/render_tests` (изолированно, без Explorer): `V13WallpaperStripBudgetAndUV` PASS, `V13OpticsScenes` PASS, `V13S4GpuDataControlExamples` PASS, `[worker-motion] PASS`.
+- На момент отчёта остаются сторонние для зоны D4 сбои: `ShaderAndAll9Materials` (Liquid 50% default `luma=31,6` при полосе 32..46), `V12MotionRenderContracts` (Ready после первого кадра в worker), а также несовпадение `kFrostCurve` S1 (линейная интерполяция 49/51 вместо `eval_quad`). Подробности в отчёте `agents/D4.md`.
+
+### Остаточные риски
+
+- При downscale 8K `texelScale` записывается в план и timings, но renderer не имеет отдельного uniform для LOD-сдвига: выборка идёт по UV и встроенной пирамиде уменьшенной текстуры. Для 8K с панелью 96 px обычно достаточно уменьшения запаса до 40 px без downscale; сцена с высокой панелью требует визуальной проверки на живом стенде.
+- Снимок `CaptureVisibleFrameAsBackdrop` и память T1/T2 на живом рабочем столе в этой итерации не измерялись; проверка памяти L07 остаётся за интегратором.
+- Пять прогретых прогонов базы и кандидата на одном адаптере, `perf_gate` и `build_all` выполняет интегратор после раунда.

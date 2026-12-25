@@ -42,18 +42,26 @@ inline constexpr float eval_quad(float y0, float yMid, float y1, float t) noexce
     return u * u * y0 + 2.0f * u * t * ctrl + t * t * y1;
 }
 
+inline float finite_clamp(float v, float lo, float hi, float fallback) noexcept {
+    if (!std::isfinite(v)) {
+        return fallback;
+    }
+    return std::clamp(v, lo, hi);
+}
+
 } // namespace detail
 
-// v1.2 glass-optics (C): render-boundary normalization for Liquid Glass parameters.
-// Keeps old/custom configs inside the preset ranges used by the HLSL optics without changing
-// snapshot layout, preset IDs, defaults, or migration semantics.
+// v1.3 liquid-glass (D1): render-boundary normalization for Liquid Glass parameters.
+// Keeps old/custom configs finite and inside the preset ranges used by the HLSL optics without
+// changing snapshot layout, preset IDs, defaults, or migration semantics. Non-finite inputs
+// fall back to neutral mid-range values (edgeWidth 10, sharpness 19, dispersion 0).
 inline GlassMaterialParams normalize_liquid_render_optics(GlassMaterialParams m) noexcept {
     const bool isLiquidKind = (m.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos26)) ||
                               (m.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos27));
     if (isLiquidKind) {
-        m.edgeWidth = std::clamp(m.edgeWidth, 8.0f, 12.0f);
-        m.specularSharpness = std::clamp(m.specularSharpness, 14.0f, 24.0f);
-        m.dispersion = std::clamp(m.dispersion, 0.0f, 0.55f);
+        m.edgeWidth = detail::finite_clamp(m.edgeWidth, 8.0f, 12.0f, 10.0f);
+        m.specularSharpness = detail::finite_clamp(m.specularSharpness, 14.0f, 24.0f, 19.0f);
+        m.dispersion = detail::finite_clamp(m.dispersion, 0.0f, 0.55f, 0.0f);
     }
     return m;
 }
@@ -111,7 +119,11 @@ inline uint8_t compute_liquid_frost_level(float blur, float tintOpacity) noexcep
         }
         bestT = (std::max)(bestT, 0.5f * (lo + hi));
     }
-    return static_cast<uint8_t>(std::lround(bestT * 100.0f));
+    if (!std::isfinite(bestT)) {
+        bestT = 0.0f;
+    }
+    const long percent = std::lround(bestT * 100.0f);
+    return static_cast<uint8_t>(std::clamp<long>(percent, 0L, 100L));
 }
 
 inline GlassMaterialParams make_material_ios26() noexcept {

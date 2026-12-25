@@ -1031,6 +1031,10 @@
                     BorderThickness="1"
                     SizeChanged="PreviewHostGrid_SizeChanged"
                     PointerMoved="PreviewHostGrid_PointerMoved"
+                    PointerPressed="PreviewHostGrid_PointerPressed"
+                    PointerReleased="PreviewHostGrid_PointerReleased"
+                    PointerCanceled="PreviewHostGrid_PointerCanceled"
+                    PointerCaptureLost="PreviewHostGrid_PointerCaptureLost"
                     PointerExited="PreviewHostGrid_PointerExited">
                     <Grid.Background>
                         <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">

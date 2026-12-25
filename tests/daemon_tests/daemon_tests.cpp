@@ -2814,6 +2814,25 @@ void test_fix2_ipc_contract() {
         CHECK(q.pop_front(popped) && popped.kind == DispatchKind::PushConfig && popped.config.revision == 2u);
         CHECK(q.pop_front(popped) && popped.kind == DispatchKind::ForwardLayout && popped.layout.shapeCount == 7u);
 
+        // Replaceable jobs keep their FIFO slot. Repeated LayoutUpdate traffic must not
+        // push the first analysis/surface-transfer job behind an endless Ready stream.
+        q.clear();
+        DispatchItem sync{};
+        sync.kind = DispatchKind::SyncMonitorAnalysis;
+        sync.monitorKey = 1001u;
+        sync.retryAttempt = 0u;
+        q.enqueue(sync);
+        DispatchItem ready{};
+        ready.kind = DispatchKind::ForwardSurfaceState;
+        ready.surfaceState.monitorKey = 1001u;
+        ready.surfaceState.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        q.enqueue(ready);
+        sync.retryAttempt = 1u;
+        q.enqueue(sync);
+        CHECK(q.size() == 2u);
+        CHECK(q.pop_front(popped) && popped.kind == DispatchKind::SyncMonitorAnalysis && popped.retryAttempt == 1u);
+        CHECK(q.pop_front(popped) && popped.kind == DispatchKind::ForwardSurfaceState);
+
         q.clear();
         for (uint32_t i = 0; i < 64u; ++i) {
             DispatchItem l{};
@@ -3845,6 +3864,61 @@ void test_v12_motion_state_and_router() {
         CHECK(router.route_pointer(ptr).accepted);
     }
 
+    // CapsRetryBackoff: exponential backoff (250 -> 500 -> 1000 -> 2000 ms), no immediate spin, reset on success
+    {
+        CapsRetryBackoff backoff;
+        uint64_t t = 1000ull;
+        CHECK(backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Render)] == 250u);
+        CHECK(!backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(!backoff.try_arm_retry(MotionPeer::Render, t + 249ull));
+        // Per-peer isolation: Tap is unaffected by Render backoff
+        CHECK(backoff.try_arm_retry(MotionPeer::Tap, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Tap)] == 250u);
+
+        // Doubling capped at 2000 ms
+        t += 250ull;
+        CHECK(backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Render)] == 500u);
+        t += 500ull;
+        CHECK(backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Render)] == 1000u);
+        t += 1000ull;
+        CHECK(backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Render)] == 2000u);
+        t += 2000ull;
+        CHECK(backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Render)] == 2000u);
+
+        // Reset clears backoff so immediate retry succeeds at 250 ms initial step
+        backoff.reset_peer(MotionPeer::Render);
+        CHECK(backoff.try_arm_retry(MotionPeer::Render, t));
+        CHECK(backoff.backoffMs[CapsRetryBackoff::peer_index(MotionPeer::Render)] == 250u);
+
+        // Rate-limited warning logger (2000 ms window)
+        CHECK(backoff.should_log_warn(MotionPeer::Render, 5000ull));
+        CHECK(!backoff.should_log_warn(MotionPeer::Render, 5000ull));
+        CHECK(!backoff.should_log_warn(MotionPeer::Render, 6999ull));
+        CHECK(backoff.should_log_warn(MotionPeer::Render, 7000ull));
+    }
+
+    // EventDrivenStateMonitor: cached taskbarEdge + 2000 ms env-refresh throttle + stop cleanup
+    {
+        EventDrivenStateMonitor monitor;
+        CHECK(!monitor.has_cached_taskbar_edge());
+        CHECK(monitor.should_refresh_env_on_window_event(1000ull));
+
+        monitor.set_cached_taskbar_edge_for_test(TaskbarEdge::Left, 5000ull);
+        CHECK(monitor.has_cached_taskbar_edge());
+        CHECK(monitor.cached_taskbar_edge() == TaskbarEdge::Left);
+        CHECK(!monitor.should_refresh_env_on_window_event(5000ull));
+        CHECK(!monitor.should_refresh_env_on_window_event(6999ull));
+        CHECK(monitor.should_refresh_env_on_window_event(7000ull));
+
+        monitor.stop();
+        CHECK(!monitor.has_cached_taskbar_edge());
+    }
+
     // Surface state gate: Prepare -> Ready(first frame) -> Released; stale Ready and failure do not switch source
     {
         MotionRouter router;
@@ -3892,6 +3966,11 @@ void test_v12_motion_state_and_router() {
         CHECK(router.monitor_state(1001u).surfaceInUse);
         CHECK(router.monitor_state(1001u).surfaceReady);
         CHECK(router.route_surface_state(ready).reason == MotionRejectReason::DuplicateReady);
+        auto duplicatePrepare = ready;
+        duplicatePrepare.state = static_cast<uint32_t>(SurfaceStateKind::Prepare);
+        d = router.route_surface_state(duplicatePrepare);
+        CHECK(d.accepted && !d.forward);
+        CHECK(router.monitor_state(1001u).surfaceReady);
         // Cannot release before Released
         CHECK(!router.can_release_surface(1001u, 50u));
 
@@ -3929,19 +4008,29 @@ void test_v12_motion_state_and_router() {
         CHECK(router.route_surface_state(released).accepted);
         CHECK(router.can_release_surface(1001u, 60u));
         CHECK(!router.can_release_surface(1001u, 50u));
-        CHECK(router.route_surface_state(released).reason == MotionRejectReason::SurfaceNotInUse);
+        MotionRouteDecision duplicateReleased = router.route_surface_state(released);
+        CHECK(duplicateReleased.accepted && !duplicateReleased.forward);
 
-        // Connection break resets caps/epoch but keeps in-use guard until Released arrives
-        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u));
-        CHECK(router.route_surface_state(ready2).accepted);
+        // Connection break resets caps/epoch but keeps in-use guard until Released arrives.
+        auto ph3 = ph2;
+        ph3.generation = 3u;
+        ph3.transitionId = 70u;
+        CHECK(router.route_plan(ph3, &rec, bytes, now).accepted);
+        CHECK(router.note_surface_prepare(1001u, 1u, 3u, 70u));
+        auto ready3 = ready2;
+        ready3.generation = 3u;
+        ready3.transitionId = 70u;
+        CHECK(router.route_surface_state(ready3).accepted);
         router.reset_connection();
         CHECK(!router.can_forward_surface_state());
         CHECK(router.should_query_caps(MotionPeer::Render));
-        CHECK(!router.can_release_surface(1001u, 60u));
+        CHECK(!router.can_release_surface(1001u, 70u));
         router.note_peer_caps(MotionPeer::Tap, true, caps);
         router.note_peer_caps(MotionPeer::Render, true, caps);
-        CHECK(router.route_surface_state(released).accepted);
-        CHECK(router.can_release_surface(1001u, 60u));
+        auto released3 = ready3;
+        released3.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+        CHECK(router.route_surface_state(released3).accepted);
+        CHECK(router.can_release_surface(1001u, 70u));
     }
 }
 
@@ -4219,6 +4308,46 @@ void test_v12_fix8_regressions() {
         CHECK(d.accepted && d.forward);
     }
 
+    // Ready/Failed reach TAP even when render caps were dropped by a transient delivery timeout.
+    {
+        MotionRouter router;
+        RoundlyMotionCapsPayload caps{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        router.note_peer_caps(MotionPeer::Tap, true, caps);
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 30u;
+        ph.startQpc = 1000u * kMotionQpcHzDefault;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t now = ph.startQpc + motion_ms_to_qpc(10u);
+        CHECK(router.route_plan(ph, &rec, bytes, now).accepted);
+        RoundlySurfaceStatePayload prep{};
+        prep.monitorKey = 1001u; prep.epoch = 1u; prep.generation = 1u;
+        prep.state = static_cast<uint32_t>(SurfaceStateKind::Prepare); prep.transitionId = 30u;
+        CHECK(router.route_surface_state(prep, now).accepted);
+        router.note_delivery_failure(MotionPeer::Render);
+        RoundlySurfaceStatePayload ready = prep;
+        ready.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        const MotionRouteDecision readyDecision =
+            router.route_surface_state(ready, now + motion_ms_to_qpc(5u));
+        CHECK(readyDecision.accepted && readyDecision.forward);
+        RoundlySurfaceStatePayload prep2 = prep;
+        prep2.generation = 2u; prep2.transitionId = 31u;
+        const MotionRouteDecision prepDecision = router.route_surface_state(prep2, now);
+        CHECK(!prepDecision.accepted && prepDecision.reason == MotionRejectReason::NoCaps && prepDecision.staticFallback);
+    }
+
     // VD05: wake evicted by queue overflow re-arms; latest coordinate delivered once.
     {
         MotionPointerMailbox mb;
@@ -4346,6 +4475,1179 @@ void test_v12_fix8_regressions() {
 }
 
 
+void test_v13_motion_fifo_and_router() {
+    std::printf("[TEST] v1.3 motion FIFO mailbox, router pointer/press, surface timeout...\n");
+    const uint64_t hz = kMotionQpcHzDefault;
+    auto ms = [hz](uint32_t v) { return motion_ms_to_qpc(v, hz); };
+    auto make_ptr = [](uint32_t mon, uint32_t ep, uint32_t gen, MotionPointerPhase ph, float x, float y, uint64_t qpc) {
+        RoundlyMotionPointerPayload p{};
+        p.monitorKey = mon;
+        p.epoch = ep;
+        p.generation = gen;
+        p.phase = static_cast<uint32_t>(ph);
+        p.xPx = x;
+        p.yPx = y;
+        p.qpc = qpc;
+        return p;
+    };
+
+    // FIFO: only adjacent Move for same monitor/epoch/generation coalesces; barriers stay in order.
+    {
+        MotionPointerMailbox mb;
+        const uint64_t t0 = 1000000u;
+        CHECK(mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 10.0f, 20.0f, t0)));
+        CHECK(!mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 15.0f, 25.0f, t0 + 10u)));
+        CHECK(mb.pending_count(1u) == 1u);
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Down, 15.0f, 25.0f, t0 + 20u));
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 16.0f, 26.0f, t0 + 30u));
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Up, 16.0f, 26.0f, t0 + 40u));
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 17.0f, 27.0f, t0 + 50u));
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 18.0f, 28.0f, t0 + 60u));
+        CHECK(mb.pending_count(1u) == 5u);
+        mb.post(make_ptr(1u, 1u, 2u, MotionPointerPhase::Move, 19.0f, 29.0f, t0 + 70u));
+        mb.post(make_ptr(1u, 1u, 2u, MotionPointerPhase::Move, 20.0f, 30.0f, t0 + 80u));
+        CHECK(mb.pending_count(1u) == 6u);
+        RoundlyMotionPointerPayload batch[8]{};
+        CHECK(mb.take_batch(1u, batch, 8u) == 6u);
+        CHECK(static_cast<MotionPointerPhase>(batch[0].phase) == MotionPointerPhase::Move && approx_eq(batch[0].xPx, 15.0f));
+        CHECK(static_cast<MotionPointerPhase>(batch[1].phase) == MotionPointerPhase::Down);
+        CHECK(static_cast<MotionPointerPhase>(batch[2].phase) == MotionPointerPhase::Move && approx_eq(batch[2].xPx, 16.0f));
+        CHECK(static_cast<MotionPointerPhase>(batch[3].phase) == MotionPointerPhase::Up);
+        CHECK(static_cast<MotionPointerPhase>(batch[4].phase) == MotionPointerPhase::Move && approx_eq(batch[4].xPx, 18.0f));
+        CHECK(static_cast<MotionPointerPhase>(batch[5].phase) == MotionPointerPhase::Move && approx_eq(batch[5].xPx, 20.0f) && batch[5].generation == 2u);
+        CHECK(!mb.has_pending(1u));
+        CHECK(mb.wake_count() == 1u);
+    }
+
+    // One wake drains up to 8 FIFO events; remainder stays pending; two monitors are independent.
+    {
+        MotionPointerMailbox mb;
+        const uint64_t t0 = 2000000u;
+        for (int i = 0; i < 10; ++i) {
+            const auto ph = (i % 2 == 0) ? MotionPointerPhase::Down : MotionPointerPhase::Up;
+            CHECK(!mb.post(make_ptr(100u, 1u, 1u, ph, 10.0f + static_cast<float>(i), 20.0f, t0 + static_cast<uint64_t>(i) * 10u)) || i == 0);
+        }
+        CHECK(mb.pending_count(100u) == 10u);
+        CHECK(mb.wake_count() == 1u);
+        RoundlyMotionPointerPayload batch[8]{};
+        CHECK(mb.take_batch(100u, batch, 8u) == 8u);
+        CHECK(static_cast<MotionPointerPhase>(batch[0].phase) == MotionPointerPhase::Down);
+        CHECK(static_cast<MotionPointerPhase>(batch[7].phase) == MotionPointerPhase::Up);
+        CHECK(mb.has_pending(100u));
+        CHECK(mb.pending_count(100u) == 2u);
+        CHECK(mb.take_batch(100u, batch, 8u) == 2u);
+        CHECK(!mb.has_pending(100u));
+        CHECK(mb.post(make_ptr(100u, 1u, 1u, MotionPointerPhase::Move, 1.0f, 1.0f, t0 + 100u)));
+        CHECK(mb.post(make_ptr(200u, 1u, 1u, MotionPointerPhase::Move, 2.0f, 2.0f, t0 + 101u)));
+        CHECK(mb.pending_monitor_count() == 2u);
+        mb.drop_monitor(100u);
+        CHECK(!mb.has_pending(100u));
+        CHECK(mb.has_pending(200u));
+        mb.stop();
+        CHECK(mb.stopped());
+        CHECK(!mb.post(make_ptr(200u, 1u, 1u, MotionPointerPhase::Move, 3.0f, 3.0f, t0 + 102u)));
+        CHECK(mb.pending_monitor_count() == 0u);
+        mb.reset();
+        CHECK(!mb.stopped());
+        CHECK(mb.post(make_ptr(200u, 1u, 1u, MotionPointerPhase::Move, 4.0f, 4.0f, t0 + 103u)));
+        mb.reset();
+        // Reconnect: old Down is not carried into the new session.
+        CHECK(mb.post(make_ptr(300u, 1u, 1u, MotionPointerPhase::Down, 5.0f, 5.0f, t0 + 200u)));
+        mb.reset();
+        CHECK(!mb.has_pending(300u));
+        CHECK(mb.post(make_ptr(300u, 2u, 1u, MotionPointerPhase::Move, 6.0f, 6.0f, t0 + 201u)));
+        RoundlyMotionPointerPayload out{};
+        CHECK(mb.take_batch(300u, &out, 1u) == 1u);
+        CHECK(static_cast<MotionPointerPhase>(out.phase) == MotionPointerPhase::Move && out.epoch == 2u);
+
+        // Wake race: remainder keeps wake armed (no duplicate wake from a new post);
+        // evicted wake re-arms once and next post arms exactly one new wake.
+        MotionPointerMailbox race;
+        const uint64_t r0 = 2500000u;
+        for (int i = 0; i < 10; ++i) {
+            const auto ph = (i % 2 == 0) ? MotionPointerPhase::Down : MotionPointerPhase::Up;
+            race.post(make_ptr(7u, 1u, 1u, ph, 1.0f, 1.0f, r0 + static_cast<uint64_t>(i)));
+        }
+        CHECK(race.wake_count() == 1u);
+        RoundlyMotionPointerPayload b8[8]{};
+        CHECK(race.take_batch(7u, b8, 8u) == 8u);
+        CHECK(race.has_pending(7u));
+        CHECK(race.pending_count(7u) == 2u);
+        CHECK(!race.post(make_ptr(7u, 1u, 1u, MotionPointerPhase::Move, 2.0f, 2.0f, r0 + 20u)));
+        CHECK(race.wake_count() == 1u);
+        CHECK(race.pending_count(7u) == 3u);
+        CHECK(race.take_batch(7u, b8, 8u) == 3u);
+        CHECK(!race.has_pending(7u));
+        CHECK(race.post(make_ptr(7u, 1u, 1u, MotionPointerPhase::Down, 3.0f, 3.0f, r0 + 30u)));
+        CHECK(race.wake_count() == 2u);
+        CHECK(race.rearm_wake(7u)); // queued wake item evicted
+        CHECK(race.post(make_ptr(7u, 1u, 1u, MotionPointerPhase::Up, 3.0f, 3.0f, r0 + 31u)));
+        CHECK(race.wake_count() == 3u);
+        CHECK(race.take_batch(7u, b8, 8u) == 2u);
+        CHECK(static_cast<MotionPointerPhase>(b8[0].phase) == MotionPointerPhase::Down);
+        CHECK(static_cast<MotionPointerPhase>(b8[1].phase) == MotionPointerPhase::Up);
+    }
+
+    // Overflow: 32 phases per monitor; drop an intermediate Move, else clear with guaranteed Cancel and wait for Down.
+    {
+        MotionPointerMailbox mb;
+        const uint64_t t0 = 3000000u;
+        for (int i = 0; i < 15; ++i) {
+            mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Down, 1.0f, 1.0f, t0 + static_cast<uint64_t>(i) * 4u));
+            mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Up, 1.0f, 1.0f, t0 + static_cast<uint64_t>(i) * 4u + 1u));
+        }
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 5.0f, 5.0f, t0 + 200u));
+        mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Down, 6.0f, 6.0f, t0 + 210u));
+        CHECK(mb.pending_count(1u) == 32u);
+        CHECK(!mb.post(make_ptr(1u, 1u, 1u, MotionPointerPhase::Move, 7.0f, 7.0f, t0 + 220u)));
+        CHECK(mb.pending_count(1u) == 32u);
+        CHECK(!mb.awaiting_down(1u));
+        bool sawOldMove = false;
+        bool sawLastMove = false;
+        for (int i = 0; i < 4; ++i) {
+            RoundlyMotionPointerPayload batch[8]{};
+            const uint32_t n = mb.take_batch(1u, batch, 8u);
+            for (uint32_t j = 0; j < n; ++j) {
+                if (static_cast<MotionPointerPhase>(batch[j].phase) == MotionPointerPhase::Move) {
+                    if (approx_eq(batch[j].xPx, 5.0f)) sawOldMove = true;
+                    if (approx_eq(batch[j].xPx, 7.0f)) sawLastMove = true;
+                }
+            }
+        }
+        CHECK(!sawOldMove);
+        CHECK(sawLastMove);
+        CHECK(!mb.has_pending(1u));
+
+        MotionPointerMailbox mb2;
+        for (int i = 0; i < 16; ++i) {
+            mb2.post(make_ptr(2u, 1u, 1u, MotionPointerPhase::Down, 1.0f, 1.0f, t0 + static_cast<uint64_t>(i) * 4u));
+            mb2.post(make_ptr(2u, 1u, 1u, MotionPointerPhase::Up, 1.0f, 1.0f, t0 + static_cast<uint64_t>(i) * 4u + 1u));
+        }
+        CHECK(mb2.pending_count(2u) == 32u);
+        // Simulate evicted wake then overflow without any Move: must clear and guarantee Cancel + arm wake.
+        CHECK(mb2.rearm_wake(2u));
+        CHECK(mb2.post(make_ptr(2u, 1u, 1u, MotionPointerPhase::Move, 8.0f, 8.0f, t0 + 300u)));
+        CHECK(mb2.awaiting_down(2u));
+        CHECK(mb2.pending_count(2u) == 1u);
+        CHECK(mb2.wake_count() == 2u);
+        RoundlyMotionPointerPayload c{};
+        CHECK(mb2.take_batch(2u, &c, 1u) == 1u);
+        CHECK(static_cast<MotionPointerPhase>(c.phase) == MotionPointerPhase::Cancel);
+        // While awaiting Down, other phases are ignored; a new Down is accepted.
+        CHECK(!mb2.post(make_ptr(2u, 1u, 1u, MotionPointerPhase::Up, 9.0f, 9.0f, t0 + 310u)));
+        CHECK(!mb2.post(make_ptr(2u, 1u, 1u, MotionPointerPhase::Move, 9.0f, 9.0f, t0 + 311u)));
+        CHECK(!mb2.has_pending(2u));
+        CHECK(mb2.post(make_ptr(2u, 1u, 1u, MotionPointerPhase::Down, 10.0f, 10.0f, t0 + 320u)));
+        CHECK(!mb2.awaiting_down(2u));
+        RoundlyMotionPointerPayload d{};
+        CHECK(mb2.take_batch(2u, &d, 1u) == 1u);
+        CHECK(static_cast<MotionPointerPhase>(d.phase) == MotionPointerPhase::Down);
+    }
+
+    // Router pointer rules: initial static pair, stale QPC, future generation, press reset, mixed peers.
+    {
+        MotionRouter router;
+        const RoundlyMotionCapsPayload all{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        const RoundlyMotionCapsPayload planOnly{ kMotionCapsVersion, kMotionCapsFlagPlan | kMotionCapsFlagSurface };
+        router.note_peer_caps(MotionPeer::Tap, true, all);
+        router.note_peer_caps(MotionPeer::Render, true, planOnly);
+        CHECK(router.can_forward_plan());
+        CHECK(!router.can_forward_pointer());
+        auto p0 = make_ptr(1001u, 1u, 1u, MotionPointerPhase::Move, 10.0f, 10.0f, 5000u);
+        MotionRouteDecision d = router.route_pointer(p0);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::NoCaps && d.staticFallback);
+        router.note_peer_caps(MotionPeer::Render, true, all);
+        CHECK(router.can_forward_pointer());
+
+        // Static layout: valid initial pointer pair before any plan.
+        d = router.route_pointer(p0);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.has_monitor(1001u));
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 1u, MotionPointerPhase::Move, 11.0f, 11.0f, 4999u)).reason == MotionRejectReason::StaleQpc);
+        auto pDown = make_ptr(1001u, 1u, 1u, MotionPointerPhase::Down, 11.0f, 11.0f, 5000u);
+        CHECK(router.route_pointer(pDown).accepted);
+        CHECK(router.monitor_state(1001u).pressActive);
+
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 1u;
+        ph.startQpc = 5000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 10.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t now = ph.startQpc + ms(10u);
+        d = router.route_plan(ph, &rec, bytes, now, hz);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.monitor_state(1001u).pressActive); // same generation plan keeps press
+
+        // Future generation/epoch pointer is not applied to the old surface.
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Move, 12.0f, 12.0f, now + 1u)).reason ==
+              MotionRejectReason::FutureGeneration);
+        CHECK(router.route_pointer(make_ptr(1001u, 2u, 1u, MotionPointerPhase::Move, 12.0f, 12.0f, now + 2u)).reason ==
+              MotionRejectReason::FutureEpoch);
+
+        // New generation plan confirms new generation and resets press; old Up is rejected.
+        ph.generation = 2u;
+        ph.transitionId = 2u;
+        ph.startQpc = now;
+        CHECK(router.route_plan(ph, &rec, bytes, now, hz).accepted);
+        CHECK(!router.monitor_state(1001u).pressActive);
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 1u, MotionPointerPhase::Up, 11.0f, 11.0f, now + 3u)).reason ==
+              MotionRejectReason::StaleGeneration);
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Move, 12.0f, 12.0f, now + 4u)).accepted);
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Up, 12.0f, 12.0f, now + 5u)).reason ==
+              MotionRejectReason::StalePress); // Up without accepted Down is never applied
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Down, 12.0f, 12.0f, now + 6u)).accepted);
+        CHECK(router.monitor_state(1001u).pressActive);
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Up, 12.0f, 12.0f, now + 7u)).accepted);
+        CHECK(!router.monitor_state(1001u).pressActive);
+
+        // Reconnect resets pointer/press tracking without losing the in-use surface guard.
+        router.reset_connection();
+        CHECK(!router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Up, 12.0f, 12.0f, now + 8u)).accepted);
+        router.note_peer_caps(MotionPeer::Tap, true, all);
+        router.note_peer_caps(MotionPeer::Render, true, all);
+        CHECK(router.route_pointer(make_ptr(1001u, 2u, 1u, MotionPointerPhase::Move, 13.0f, 13.0f, now + 9u)).accepted);
+
+        // New epoch plan resets press and confirms epoch; old epoch pointer rejected.
+        ph.epoch = 2u;
+        ph.generation = 1u;
+        ph.transitionId = 3u;
+        ph.startQpc = now + 10u;
+        CHECK(router.route_plan(ph, &rec, bytes, now + 10u, hz).accepted);
+        CHECK(router.route_pointer(make_ptr(1001u, 1u, 2u, MotionPointerPhase::Move, 13.0f, 13.0f, now + 11u)).reason ==
+              MotionRejectReason::StaleEpoch);
+        CHECK(router.route_pointer(make_ptr(1001u, 2u, 1u, MotionPointerPhase::Down, 13.0f, 13.0f, now + 12u)).accepted);
+        CHECK(router.route_pointer(make_ptr(1001u, 2u, 1u, MotionPointerPhase::Leave, 0.0f, 0.0f, now + 13u)).accepted);
+        CHECK(!router.monitor_state(1001u).pressActive);
+    }
+
+    // Surface state: 500 ms prepare timeout, late Ready rejected, retired surface release keeps new surface.
+    {
+        MotionRouter router;
+        const RoundlyMotionCapsPayload all{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        router.note_peer_caps(MotionPeer::Tap, true, all);
+        router.note_peer_caps(MotionPeer::Render, true, all);
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1001u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 50u;
+        ph.startQpc = 1000u * hz;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        const uint64_t t0 = ph.startQpc + ms(10u);
+        CHECK(router.route_plan(ph, &rec, bytes, t0, hz).accepted);
+
+        RoundlySurfaceStatePayload st{};
+        st.monitorKey = 1001u;
+        st.epoch = 1u;
+        st.generation = 1u;
+        st.transitionId = 50u;
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Prepare);
+        CHECK(router.note_surface_prepare(1001u, 1u, 1u, 50u, t0));
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        // Ready before first frame invalid flag is tested via source_switch; router accepts valid Ready before timeout.
+        MotionRouteDecision d = router.route_surface_state(st, t0 + ms(499u), hz);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 50u && router.monitor_state(1001u).surfaceInUse);
+
+        // New plan closes old plan progression but keeps active surface identity.
+        auto ph2 = ph;
+        ph2.generation = 2u;
+        ph2.transitionId = 60u;
+        ph2.startQpc = t0 + ms(500u);
+        CHECK(router.route_plan(ph2, &rec, bytes, t0 + ms(500u), hz).accepted);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 50u);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+
+        // Prepare timeout at 500 ms: late Ready rejected, old T1/surface remains.
+        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u, t0 + ms(500u)));
+        st.generation = 2u;
+        st.transitionId = 60u;
+        st.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+        d = router.route_surface_state(st, t0 + ms(500u) + ms(500u), hz);
+        CHECK(!d.accepted && d.reason == MotionRejectReason::PrepareTimeout);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 50u);
+
+        // Failed during prepare keeps old source; late Ready rejected.
+        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u, t0 + ms(1001u)));
+        RoundlySurfaceStatePayload failed = st;
+        failed.state = static_cast<uint32_t>(SurfaceStateKind::Failed);
+        CHECK(router.route_surface_state(failed, t0 + ms(1002u), hz).accepted);
+        CHECK(!router.monitor_state(1001u).hasPreparedSurface);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 50u);
+        CHECK(router.route_surface_state(st, t0 + ms(1003u), hz).reason == MotionRejectReason::SurfaceNotPrepared);
+
+        // New surface Ready retires old surface 50; Released 50 frees old only, not just-shown 60.
+        CHECK(router.note_surface_prepare(1001u, 1u, 2u, 60u, t0 + ms(1100u)));
+        CHECK(router.route_surface_state(st, t0 + ms(1200u), hz).accepted);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 60u);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        RoundlySurfaceStatePayload releasedOld = st;
+        releasedOld.transitionId = 50u;
+        releasedOld.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+        const MotionRouteDecision releasedOldDecision =
+            router.route_surface_state(releasedOld, t0 + ms(1300u), hz);
+        CHECK(releasedOldDecision.accepted);
+        CHECK(!releasedOldDecision.forward); // superseded release is daemon cleanup, not a render message
+        CHECK(router.can_release_surface(1001u, 50u));
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 60u);
+        CHECK(!router.can_release_surface(1001u, 60u));
+        RoundlySurfaceStatePayload releasedNew = st;
+        releasedNew.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+        CHECK(router.route_surface_state(releasedNew, t0 + ms(1400u), hz).accepted);
+        CHECK(router.can_release_surface(1001u, 60u));
+        MotionRouteDecision duplicateReleasedNew = router.route_surface_state(releasedNew, t0 + ms(1401u), hz);
+        CHECK(duplicateReleasedNew.accepted && !duplicateReleasedNew.forward);
+    }
+}
+
+void test_v13_motion_timeline_and_local() {
+    std::printf("[TEST] v1.3 motion timeline curves, sampler presence/stagger, local pointer helper...\n");
+    const uint64_t hz = kMotionQpcHzDefault;
+    auto ms = [hz](uint32_t v) { return motion_ms_to_qpc(v, hz); };
+
+    // Unified curves and QPC progress with delay.
+    CHECK(approx_eq(motion_ease_smoothstep(0.0f), 0.0f));
+    CHECK(approx_eq(motion_ease_smoothstep(0.5f), 0.5f));
+    CHECK(approx_eq(motion_ease_smoothstep(1.0f), 1.0f));
+    CHECK(approx_eq(motion_ease_smoothstep(0.25f), 0.25f * 0.25f * (3.0f - 0.5f)));
+    CHECK(approx_eq(motion_ease_out_cubic(0.5f), 0.875f));
+    CHECK(approx_eq(motion_qpc_progress(1000u + 500000u, 1000u, 0u, 1000000u), 0.5f));
+    CHECK(motion_qpc_progress(1000u, 1000u, 0u, 1000000u) == 0.0f);
+    CHECK(motion_qpc_progress(1000u + 1000000u, 1000u, 0u, 1000000u) == 1.0f);
+    CHECK(approx_eq(motion_qpc_progress(1000u + 500000u, 1000u, 250000u, 1000000u), 0.25f));
+    CHECK(motion_qpc_progress(1000u + 100000u, 1000u, 250000u, 1000000u) == 0.0f);
+    // Unified QPC scale at real 3/10/24 MHz frequencies (exact endpoint, no ms rounding drift).
+    for (uint64_t freq : { 3000000ull, 10000000ull, 24000000ull }) {
+        const uint64_t start = 12345u;
+        const uint64_t dur = motion_ms_to_qpc(160u, freq);
+        CHECK(approx_eq(motion_qpc_progress(start + dur / 2u, start, 0u, dur), 0.5f, 1e-3f));
+        CHECK(motion_qpc_progress(start + dur, start, 0u, dur) == 1.0f);
+        CHECK(motion_qpc_progress(start - 1u, start, 0u, dur) == 0.0f);
+        MotionSampler freqSampler;
+        RoundlyMotionPlanHeader fh{};
+        fh.monitorKey = 1u;
+        fh.epoch = 1u;
+        fh.generation = 1u;
+        fh.durationMs = 160u;
+        fh.count = 1u;
+        fh.transitionId = 1u;
+        fh.startQpc = start;
+        RoundlyMotionPlanRecord fr{};
+        fr.token = 1u;
+        fr.role = static_cast<uint32_t>(MotionRole::AppButton);
+        fr.action = static_cast<uint32_t>(MotionAction::Move);
+        fr.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        fr.to = RoundlyShapeRect{ 0.0f, 80.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(freqSampler.submit(fh, &fr, start, freq));
+        CHECK(freqSampler.next_deadline_qpc() == start + dur);
+        CHECK(approx_eq(freqSampler.sample(start + dur / 2u).progress, 0.5f, 1e-3f));
+        CHECK(!freqSampler.active(start + dur));
+    }
+
+    RoundlyShapeRect full{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    RoundlyShapeRect wide{ 0.0f, 0.0f, 96.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    RoundlyShapeRect scaled = full;
+    scaled.x = 24.0f - 24.0f * kMotionBackdropScaleFrom;
+    scaled.y = 24.0f - 24.0f * kMotionBackdropScaleFrom;
+    scaled.w = 48.0f * kMotionBackdropScaleFrom;
+    scaled.h = 48.0f * kMotionBackdropScaleFrom;
+    scaled.cornerRadius = 24.0f * kMotionBackdropScaleFrom;
+
+    // Action timing and curves.
+    CHECK(motion_record_duration_ms(static_cast<uint32_t>(MotionAction::Appear), full, full, 160u) == 160u);
+    CHECK(motion_record_duration_ms(static_cast<uint32_t>(MotionAction::Remove), full, full, 160u) == 90u);
+    CHECK(motion_record_duration_ms(static_cast<uint32_t>(MotionAction::Move), full, wide, 100u) == 100u);
+    CHECK(motion_record_duration_ms(static_cast<uint32_t>(MotionAction::Morph), full, wide, 160u) == 200u);
+    CHECK(motion_record_duration_ms(static_cast<uint32_t>(MotionAction::Morph), wide, full, 160u) == 160u);
+    CHECK(motion_record_duration_ms(static_cast<uint32_t>(MotionAction::Dissolve), full, wide, 160u) == 160u);
+    CHECK(motion_record_curve(static_cast<uint32_t>(MotionAction::Appear), full, full) == MotionCurve::EaseOutCubic);
+    CHECK(motion_record_curve(static_cast<uint32_t>(MotionAction::Remove), full, full) == MotionCurve::Smoothstep);
+    CHECK(motion_record_curve(static_cast<uint32_t>(MotionAction::Move), full, wide) == MotionCurve::EaseOutCubic);
+    CHECK(motion_record_curve(static_cast<uint32_t>(MotionAction::Morph), full, wide) == MotionCurve::EaseOutCubic);
+    CHECK(motion_record_curve(static_cast<uint32_t>(MotionAction::Morph), wide, full) == MotionCurve::Smoothstep);
+    CHECK(motion_record_curve(static_cast<uint32_t>(MotionAction::Dissolve), full, wide) == MotionCurve::Smoothstep);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 0u, scaled, full) == 0u);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 1u, scaled, full) == 20u);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 3u, scaled, full) == 60u);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 4u, scaled, full) == 72u);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 10u, scaled, full) == 72u);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 2u, full, full) == 0u);
+    CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Move), 5u, full, wide) == 0u);
+
+    // Appear: p = E(t), stagger delay 20 ms capped at 72 ms, full duration = max(delay + duration).
+    {
+        MotionSampler sm;
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 2u;
+        ph.transitionId = 7u;
+        ph.startQpc = 1000000u;
+        RoundlyMotionPlanRecord recs[2]{};
+        recs[0].token = 11u;
+        recs[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+        recs[0].action = static_cast<uint32_t>(MotionAction::Appear);
+        recs[0].from = scaled;
+        recs[0].to = full;
+        recs[1] = recs[0];
+        recs[1].token = 12u;
+        recs[1].to.x = 60.0f;
+        recs[1].from.x = 60.0f + (24.0f - 24.0f * kMotionBackdropScaleFrom);
+        CHECK(motion_plan_deadline_with_records_qpc(ph, recs, 2u, hz) == ph.startQpc + ms(180u));
+        CHECK(sm.submit(ph, recs, ph.startQpc, hz));
+        MotionSample s0 = sm.sample(ph.startQpc);
+        CHECK(approx_eq(s0.shapes[0].presence, 0.0f) && approx_eq(s0.shapes[1].presence, 0.0f));
+        CHECK(s0.shapes[0].delayMs == 0u && s0.shapes[1].delayMs == 20u);
+        CHECK(approx_eq(s0.shapes[0].shape.x, scaled.x));
+        MotionSample s80 = sm.sample(ph.startQpc + ms(80u));
+        CHECK(approx_eq(s80.shapes[0].progress, 0.5f, 1e-3f));
+        CHECK(approx_eq(s80.shapes[0].presence, motion_ease_out_cubic(0.5f), 1e-3f));
+        CHECK(approx_eq(s80.shapes[1].progress, 0.375f, 1e-3f));
+        CHECK(approx_eq(s80.shapes[1].presence, motion_ease_out_cubic(0.375f), 1e-3f));
+        MotionSample s160 = sm.sample(ph.startQpc + ms(160u));
+        CHECK(s160.shapes[0].shape.x == full.x && s160.shapes[0].shape.w == full.w);
+        CHECK(s160.shapes[0].presence == 1.0f);
+        CHECK(s160.shapes[1].presence < 1.0f);
+        CHECK(s160.active);
+        MotionSample s180 = sm.sample(ph.startQpc + ms(180u));
+        CHECK(!s180.active);
+        CHECK(s180.shapes[1].shape.x == recs[1].to.x && s180.shapes[1].shape.w == recs[1].to.w);
+        CHECK(s180.shapes[1].presence == 1.0f);
+        CHECK(approx_eq(s180.progress, 1.0f));
+        // Already shown glyph (from == to): no stagger delay.
+        RoundlyMotionPlanRecord shown = recs[1];
+        shown.from = shown.to;
+        CHECK(motion_record_delay_ms(static_cast<uint32_t>(MotionAction::Appear), 3u, shown.from, shown.to) == 0u);
+    }
+
+    // Remove: 90 ms, p = 1 - S(t), exact endpoint.
+    {
+        MotionSampler sm;
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 8u;
+        ph.startQpc = 2000000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 21u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Remove);
+        rec.from = full;
+        rec.to = scaled;
+        CHECK(sm.submit(ph, &rec, ph.startQpc, hz));
+        CHECK(sm.next_deadline_qpc() == ph.startQpc + ms(90u));
+        MotionSample s45 = sm.sample(ph.startQpc + ms(45u));
+        CHECK(approx_eq(s45.shapes[0].progress, 0.5f, 1e-3f));
+        CHECK(approx_eq(s45.shapes[0].presence, 0.5f, 1e-3f));
+        MotionSample s90 = sm.sample(ph.startQpc + ms(90u));
+        CHECK(!s90.active);
+        CHECK(s90.shapes[0].presence == 0.0f);
+        CHECK(s90.shapes[0].shape.w == scaled.w && s90.shapes[0].shape.cornerRadius == scaled.cornerRadius);
+    }
+
+    // Repeat same target does not restart the clock; retarget during Appear starts from visible presence.
+    {
+        MotionSampler sm;
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 1u;
+        ph.epoch = 1u;
+        ph.generation = 1u;
+        ph.durationMs = 160u;
+        ph.count = 1u;
+        ph.transitionId = 30u;
+        ph.startQpc = 3000000u;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 31u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 100.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(sm.submit(ph, &rec, ph.startQpc, hz));
+        const uint64_t mid = ph.startQpc + ms(80u);
+        MotionSample a = sm.sample(mid);
+        CHECK(approx_eq(a.progress, 0.5f, 1e-3f));
+        auto phRepeat = ph;
+        phRepeat.generation = 2u;
+        phRepeat.transitionId = 31u;
+        phRepeat.startQpc = mid;
+        CHECK(sm.submit(phRepeat, &rec, mid, hz));
+        MotionSample b = sm.sample(mid);
+        CHECK(approx_eq(b.progress, 0.5f, 1e-3f)); // clock not restarted
+        CHECK(sm.next_deadline_qpc() == ph.startQpc + ms(160u));
+        CHECK(!sm.active(ph.startQpc + ms(160u)));
+
+        // Retarget during Appear keeps current presence/geometry as visible start.
+        MotionSampler sm2;
+        RoundlyMotionPlanHeader pa{};
+        pa.monitorKey = 1u;
+        pa.epoch = 1u;
+        pa.generation = 1u;
+        pa.durationMs = 160u;
+        pa.count = 1u;
+        pa.transitionId = 40u;
+        pa.startQpc = 4000000u;
+        RoundlyMotionPlanRecord ra{};
+        ra.token = 41u;
+        ra.role = static_cast<uint32_t>(MotionRole::AppButton);
+        ra.action = static_cast<uint32_t>(MotionAction::Appear);
+        ra.from = scaled;
+        ra.to = full;
+        CHECK(sm2.submit(pa, &ra, pa.startQpc, hz));
+        const uint64_t half = pa.startQpc + ms(80u);
+        MotionSample vis = sm2.sample(half);
+        const float visPresence = vis.shapes[0].presence;
+        const float visX = vis.shapes[0].shape.x;
+        CHECK(visPresence > 0.8f && visPresence < 1.0f);
+        auto pb = pa;
+        pb.generation = 2u;
+        pb.transitionId = 41u;
+        pb.startQpc = half;
+        CHECK(sm2.submit(pb, &ra, half, hz));
+        MotionSample retarget = sm2.sample(half);
+        CHECK(approx_eq(retarget.shapes[0].presence, visPresence, 1e-3f));
+        CHECK(approx_eq(retarget.shapes[0].shape.x, visX, 1e-3f));
+        MotionSample end = sm2.sample(pb.startQpc + ms(160u));
+        CHECK(end.shapes[0].presence == 1.0f && end.shapes[0].shape.x == full.x);
+    }
+
+    // State policy: priority, 140/200/160 S, restore, and forbidden states.
+    {
+        StateSignals s{};
+        s.visibleWindow = true;
+        s.maximizedWindow = true;
+        s.searchOpen = true;
+        s.startOpen = true;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::StartOpen);
+        s.startOpen = false;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::SearchOpen);
+        s.searchOpen = false;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::MaximizedWindow);
+        s.maximizedWindow = false;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::VisibleWindow);
+        s.visibleWindow = false;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::Desktop);
+        s.batterySaver = true;
+        s.startOpen = true;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::BatterySaver);
+        s.fullscreenApp = true;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::FullscreenApp);
+
+        auto pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, false, false, false, true);
+        CHECK(pol.styleChanged && pol.motionAllowed && !pol.stopDecorations && !pol.useSpring && pol.useSmoothstep);
+        CHECK(pol.durationMs == kMotionStateStartDurationMs && pol.durationMs == 140u);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::SearchOpen, true, true, false, false, false, true);
+        CHECK(pol.durationMs == 140u && pol.useSmoothstep);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::MaximizedWindow, true, true, false, false, false, true);
+        CHECK(pol.durationMs == kMotionStateMaximizeDurationMs && pol.durationMs == 200u && pol.useSmoothstep && !pol.useSpring);
+        pol = motion_state_transition_policy(DynamicStateId::MaximizedWindow, DynamicStateId::VisibleWindow, true, true, false, false, false, true);
+        CHECK(pol.durationMs == 200u && pol.useSmoothstep); // restore
+        pol = motion_state_transition_policy(DynamicStateId::MaximizedWindow, DynamicStateId::Desktop, true, true, false, false, false, true);
+        CHECK(pol.durationMs == 200u && pol.useSmoothstep);
+        pol = motion_state_transition_policy(DynamicStateId::StartOpen, DynamicStateId::Desktop, true, true, false, false, false, true);
+        CHECK(pol.durationMs == 160u && pol.useSmoothstep);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::VisibleWindow, true, true, false, false, false, true);
+        CHECK(pol.durationMs == kMotionStateDefaultDurationMs && pol.durationMs == 160u);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::VisibleWindow, false, true, false, false, false, true);
+        CHECK(pol.durationMs == 0u && !pol.stopDecorations);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, true, false, false, true);
+        CHECK(pol.stopDecorations && !pol.motionAllowed && pol.durationMs == 0u);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, false, true, false, true);
+        CHECK(pol.stopDecorations && !pol.motionAllowed && pol.durationMs == 0u);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, false, false, true, true);
+        CHECK(pol.stopDecorations && !pol.motionAllowed && pol.durationMs == 0u);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, false, false, false, false, true);
+        CHECK(pol.stopDecorations && !pol.motionAllowed && pol.durationMs == 0u);
+        pol = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, false, false, false, false);
+        CHECK(pol.stopDecorations && !pol.motionAllowed && pol.durationMs == 0u); // transparency off
+
+        RoundlyConfigSnapshot cfg = make_default_config();
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].enabled = 1u;
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = cfg.baseMaterial;
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].material.tintR = 0.4f;
+        cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].layout = cfg.baseLayout;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].enabled = 1u;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material = cfg.baseMaterial;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].layout = cfg.baseLayout;
+        cfg.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].layout.mode = static_cast<uint32_t>(LayoutMode::Docked);
+        cfg.baseLayout.mode = static_cast<uint32_t>(LayoutMode::Islands);
+        StateSignals desk{};
+        StateSignals startSig{};
+        startSig.startOpen = true;
+        StateSignals maxSig{};
+        maxSig.maximizedWindow = true;
+        StateSignals visSig{};
+        visSig.visibleWindow = true;
+        EffectiveConfig effDesk = resolve_effective_config(cfg, desk);
+        EffectiveConfig effStart = resolve_effective_config(cfg, startSig);
+        EffectiveConfig effMax = resolve_effective_config(cfg, maxSig);
+        EffectiveConfig effVis = resolve_effective_config(cfg, visSig);
+        StateMotionPlan pStart = plan_state_motion(effDesk, effStart, startSig, true);
+        CHECK(pStart.styleChanged && pStart.durationMs == 140u && pStart.useSmoothstep && !pStart.useSpring);
+        StateMotionPlan pRestore = plan_state_motion(effMax, effVis, visSig, true);
+        CHECK(pRestore.styleChanged && pRestore.durationMs == 200u && pRestore.useSmoothstep && !pRestore.useSpring);
+        StateSignals hc{};
+        hc.highContrast = true;
+        hc.startOpen = true;
+        StateMotionPlan pHc = plan_state_motion(effDesk, effStart, hc, true);
+        CHECK(pHc.stopDecorations && !pHc.motionAllowed && pHc.durationMs == 0u);
+        StateSignals trOff{};
+        trOff.transparencyEnabled = false;
+        trOff.startOpen = true;
+        StateMotionPlan pTr = plan_state_motion(effDesk, effStart, trOff, true);
+        CHECK(pTr.stopDecorations && !pTr.motionAllowed && pTr.durationMs == 0u);
+    }
+
+    // Local target selection: rounded rect, squircle, gap, shadow, Remove, not-ready, topmost order.
+    {
+        const RoundlyShapeRect rectA{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(motion_shape_contains_point(rectA, 24.0f, 24.0f));
+        CHECK(motion_shape_contains_point(rectA, 0.0f, 24.0f));
+        CHECK(!motion_shape_contains_point(rectA, -1.0f, 24.0f));
+        const RoundlyShapeRect circle{ 0.0f, 0.0f, 40.0f, 40.0f, 20.0f, 2.0f, 1u, 0u };
+        CHECK(motion_shape_contains_point(circle, 20.0f, 0.0f));
+        CHECK(!motion_shape_contains_point(circle, 1.0f, 1.0f));
+        const RoundlyShapeRect squircle{ 0.0f, 0.0f, 40.0f, 40.0f, 8.0f, 4.0f, 1u, 0u };
+        CHECK(motion_shape_contains_point(squircle, 2.0f, 2.0f));
+        CHECK(!motion_shape_contains_point(squircle, 0.1f, 0.1f));
+
+        MotionHitShape hitShapes[6]{};
+        hitShapes[0].token = 1u;
+        hitShapes[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+        hitShapes[0].groupId = 2u;
+        hitShapes[0].action = static_cast<uint32_t>(MotionAction::Move);
+        hitShapes[0].rect = RoundlyShapeRect{ 0.0f, 0.0f, 44.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        hitShapes[1] = hitShapes[0];
+        hitShapes[1].token = 2u;
+        hitShapes[1].rect = RoundlyShapeRect{ 48.0f, 0.0f, 44.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        hitShapes[2] = hitShapes[0];
+        hitShapes[2].token = 3u;
+        hitShapes[2].action = static_cast<uint32_t>(MotionAction::Remove);
+        hitShapes[2].rect = RoundlyShapeRect{ 100.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        hitShapes[3] = hitShapes[0];
+        hitShapes[3].token = 4u;
+        hitShapes[3].ready = false;
+        hitShapes[3].rect = RoundlyShapeRect{ 150.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        hitShapes[4] = hitShapes[0];
+        hitShapes[4].token = 5u;
+        hitShapes[4].rect = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        hitShapes[5] = hitShapes[0];
+        hitShapes[5].token = 6u;
+        hitShapes[5].rect = RoundlyShapeRect{ 20.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        CHECK(motion_select_target_token(hitShapes, 6u, 10.0f, 24.0f) == 5u); // last in draw order wins
+        CHECK(motion_select_target_token(hitShapes, 6u, 30.0f, 24.0f) == 6u);
+        CHECK(motion_select_target_token(hitShapes, 2u, 46.0f, 24.0f) == 0u); // gap between islands
+        CHECK(motion_select_target_token(hitShapes, 6u, 110.0f, 24.0f) == 0u); // Remove excluded
+        CHECK(motion_select_target_token(hitShapes, 6u, 160.0f, 24.0f) == 0u); // not ready excluded
+        CHECK(motion_select_target_token(hitShapes, 6u, 30.0f, -1.0f) == 0u); // shadow excluded
+        CHECK(motion_select_target_token(hitShapes, 6u, std::numeric_limits<float>::quiet_NaN(), 1.0f) == 0u);
+
+        // Docked: one continuous backdrop is a valid target even in the gap between children.
+        MotionHitShape docked[3]{};
+        docked[0] = hitShapes[0];
+        docked[0].token = 900u;
+        docked[0].role = static_cast<uint32_t>(MotionRole::Background);
+        docked[0].groupId = 0u;
+        docked[0].rect = RoundlyShapeRect{ 0.0f, 0.0f, 200.0f, 48.0f, 24.0f, 2.0f, 0u, 0u };
+        docked[1] = hitShapes[0];
+        docked[1].token = 1u;
+        docked[1].groupId = 2u;
+        docked[1].rect = RoundlyShapeRect{ 0.0f, 0.0f, 44.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        docked[2] = hitShapes[1];
+        docked[2].token = 2u;
+        docked[2].groupId = 2u;
+        docked[2].rect = RoundlyShapeRect{ 48.0f, 0.0f, 44.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        CHECK(motion_select_target_token(docked, 3u, 46.0f, 24.0f) == 900u);
+        CHECK(motion_select_target_token(docked, 3u, 10.0f, 24.0f) == 1u);
+        CHECK(motion_select_target_token(docked, 3u, 60.0f, 24.0f) == 2u);
+        CHECK(motion_select_target_token(docked, 3u, 220.0f, 24.0f) == 0u);
+    }
+
+    // Local pointer state machine: hover/press/hold/impulse/cancel/leave/removal/motion ban.
+    {
+        const RoundlyShapeRect rectA{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const RoundlyShapeRect rectB{ 48.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        MotionLocalTarget targets[3]{};
+        targets[0].token = 101u;
+        targets[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+        targets[0].groupId = 2u;
+        targets[0].action = static_cast<uint32_t>(MotionAction::Move);
+        targets[0].rect = rectA;
+        targets[1].token = 102u;
+        targets[1].role = static_cast<uint32_t>(MotionRole::AppButton);
+        targets[1].groupId = 2u;
+        targets[1].action = static_cast<uint32_t>(MotionAction::Move);
+        targets[1].rect = rectB;
+        targets[2].token = 103u;
+        targets[2].role = static_cast<uint32_t>(MotionRole::AppButton);
+        targets[2].groupId = 2u;
+        targets[2].action = static_cast<uint32_t>(MotionAction::Remove);
+        targets[2].rect = RoundlyShapeRect{ 100.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+
+        MotionLocalPointerState local;
+        const uint64_t q0 = 1000000u;
+        CHECK(local.on_phase(MotionPointerPhase::Move, 10.0f, 24.0f, q0, targets, 3u));
+        MotionLocalSample smp0 = local.sample(q0, targets, 3u);
+        CHECK(smp0.hoverToken == 101u && smp0.hover == 0.0f && smp0.active);
+        CHECK(local.next_deadline_qpc(q0, targets, 3u) == q0 + ms(200u));
+        MotionLocalSample smp100 = local.sample(q0 + ms(100u), targets, 3u);
+        CHECK(smp100.hoverToken == 101u && smp100.hover > 0.3f && smp100.hover < 1.0f && smp100.active);
+        MotionLocalSample smp200 = local.sample(q0 + ms(200u), targets, 3u);
+        CHECK(smp200.hoverToken == 101u && approx_eq(smp200.hover, 1.0f));
+        CHECK(!smp200.active && smp200.nextDeadlineQpc == 0u);
+
+        const uint64_t tDown = q0 + ms(300u);
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, tDown, targets, 3u));
+        MotionLocalSample d0 = local.sample(tDown, targets, 3u);
+        CHECK(d0.heldToken == 101u && d0.pressToken == 101u && d0.press == 0.0f && d0.active);
+        CHECK(local.next_deadline_qpc(tDown, targets, 3u) == tDown + ms(70u));
+        MotionLocalSample d70 = local.sample(tDown + ms(70u), targets, 3u);
+        CHECK(approx_eq(d70.press, 1.0f) && d70.pressToken == 101u);
+
+        const uint64_t tMove = tDown + ms(100u);
+        CHECK(local.on_phase(MotionPointerPhase::Move, 60.0f, 24.0f, tMove, targets, 3u));
+        MotionLocalSample m0 = local.sample(tMove, targets, 3u);
+        CHECK(m0.hoverToken == 102u && m0.heldToken == 101u && m0.pressToken == 101u);
+        MotionLocalSample m65 = local.sample(tMove + ms(65u), targets, 3u);
+        CHECK(m65.heldToken == 101u && m65.pressToken == 101u && m65.press > 0.0f && m65.press < 1.0f);
+        float h102 = 0.0f, p102 = 0.0f;
+        motion_local_weights_for_token(m65, 102u, h102, p102);
+        CHECK(p102 == 0.0f && h102 >= 0.0f);
+        // Neighbor press is never transferred.
+        float h101 = 0.0f, p101 = 0.0f;
+        motion_local_weights_for_token(m65, 101u, h101, p101);
+        CHECK(approx_eq(p101, m65.press));
+
+        const uint64_t tBack = tMove + ms(100u);
+        CHECK(local.on_phase(MotionPointerPhase::Move, 10.0f, 24.0f, tBack, targets, 3u));
+        MotionLocalSample b0 = local.sample(tBack, targets, 3u);
+        CHECK(b0.heldToken == 101u && b0.pressToken == 101u && b0.press > 0.0f && b0.press < 1.0f);
+        MotionLocalSample b70 = local.sample(tBack + ms(70u), targets, 3u);
+        CHECK(approx_eq(b70.press, 1.0f));
+
+        const uint64_t tUp = tBack + ms(80u);
+        CHECK(local.on_phase(MotionPointerPhase::Up, 10.0f, 24.0f, tUp, targets, 3u));
+        MotionLocalSample u0 = local.sample(tUp, targets, 3u);
+        CHECK(u0.heldToken == 0u && u0.hoverToken == 101u && u0.pressToken == 101u && approx_eq(u0.press, 1.0f));
+        MotionLocalSample u130 = local.sample(tUp + ms(130u), targets, 3u);
+        CHECK(u130.pressToken == 0u && u130.press == 0.0f && !u130.active);
+
+        // Fast Down -> Up before any frame: one short impulse on the same visible target.
+        local.reset();
+        const uint64_t f0 = q0 + ms(1000u);
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0, targets, 3u));
+        CHECK(local.on_phase(MotionPointerPhase::Up, 10.0f, 24.0f, f0 + ms(10u), targets, 3u));
+        MotionLocalSample fi = local.sample(f0 + ms(20u), targets, 3u);
+        CHECK(fi.pressToken == 101u && fi.press > 0.0f && fi.heldToken == 0u && fi.impulse && fi.active);
+
+        // Cancel: no impulse.
+        local.reset();
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0, targets, 3u));
+        CHECK(local.on_phase(MotionPointerPhase::Cancel, 0.0f, 0.0f, f0 + ms(10u), targets, 3u));
+        MotionLocalSample ca = local.sample(f0 + ms(20u), targets, 3u);
+        CHECK(ca.pressToken == 0u && ca.press == 0.0f && ca.hoverToken == 0u && !ca.impulse && !ca.active);
+        CHECK(!ca.pointerValid);
+
+        // CaptureLost and Leave clear hold; Leave exits hover from current value.
+        local.reset();
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0, targets, 3u));
+        CHECK(local.on_phase(MotionPointerPhase::Leave, 0.0f, 0.0f, f0 + ms(50u), targets, 3u));
+        MotionLocalSample lv = local.sample(f0 + ms(50u), targets, 3u);
+        CHECK(lv.heldToken == 0u && !lv.pointerValid && lv.hoverToken == 0u);
+        CHECK(local.next_deadline_qpc(f0 + ms(50u), targets, 3u) == f0 + ms(50u) + ms(kMotionPressReleaseDurationMs));
+        local.reset();
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0, targets, 3u));
+        CHECK(local.on_phase(MotionPointerPhase::CaptureLost, 0.0f, 0.0f, f0 + ms(10u), targets, 3u));
+        MotionLocalSample cl = local.sample(f0 + ms(20u), targets, 3u);
+        CHECK(cl.heldToken == 0u && cl.pressToken == 0u && !cl.active);
+
+        // Target removal clears hold immediately.
+        local.reset();
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0, targets, 3u));
+        MotionLocalSample removed = local.sample(f0 + ms(10u), &targets[1], 1u);
+        CHECK(removed.heldToken == 0u && removed.pressToken == 0u && removed.press == 0.0f);
+        // Target becomes not ready: same immediate clear.
+        local.reset();
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0, targets, 3u));
+        MotionLocalTarget notReady[1] = { targets[0] };
+        notReady[0].ready = false;
+        MotionLocalSample nr = local.sample(f0 + ms(10u), notReady, 1u);
+        CHECK(nr.heldToken == 0u && nr.pressToken == 0u);
+
+        // Motion ban: immediate final state, zero hover/press, no impulse.
+        local.reset();
+        CHECK(local.on_phase(MotionPointerPhase::Move, 10.0f, 24.0f, f0, targets, 3u));
+        local.set_motion_allowed(false, f0 + ms(10u));
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0 + ms(20u), targets, 3u));
+        CHECK(local.on_phase(MotionPointerPhase::Up, 10.0f, 24.0f, f0 + ms(30u), targets, 3u));
+        MotionLocalSample ban = local.sample(f0 + ms(40u), targets, 3u);
+        CHECK(ban.hover == 0.0f && ban.press == 0.0f && ban.hoverToken == 0u && ban.pressToken == 0u);
+        CHECK(ban.heldToken == 0u && !ban.impulse && !ban.active && ban.nextDeadlineQpc == 0u);
+        local.set_motion_allowed(true, f0 + ms(50u));
+        CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, f0 + ms(60u), targets, 3u));
+        MotionLocalSample afterBan = local.sample(f0 + ms(70u), targets, 3u);
+        CHECK(afterBan.pressToken == 101u && afterBan.press > 0.0f);
+
+        // Presence coverage helper: full coverage immediately when a glyph exists.
+        CHECK(motion_presence_coverage(1.0f, false) == 1.0f);
+        CHECK(motion_presence_coverage(0.0f, false) == 0.0f);
+        CHECK(approx_eq(motion_presence_coverage(0.075f, false), 0.5f, 1e-3f));
+        CHECK(motion_presence_coverage(0.0f, true) == 1.0f);
+    }
+}
+
+void test_v13_d2_review_counterexample() {
+    std::printf("[TEST] v1.3 D2 review counterexample: layout stopped, short click, tier change, motion ban...\n");
+    const uint64_t hz = kMotionQpcHzDefault;
+    auto ms = [hz](uint32_t v) { return motion_ms_to_qpc(v, hz); };
+    auto make_ptr = [](uint32_t mon, uint32_t ep, uint32_t gen, MotionPointerPhase ph, float x, float y, uint64_t qpc) {
+        RoundlyMotionPointerPayload p{};
+        p.monitorKey = mon;
+        p.epoch = ep;
+        p.generation = gen;
+        p.phase = static_cast<uint32_t>(ph);
+        p.xPx = x;
+        p.yPx = y;
+        p.qpc = qpc;
+        return p;
+    };
+
+    // 1) Layout stopped (no MotionPlan/LayoutUpdate): initial pointer pair works on static layout.
+    MotionRouter router;
+    const RoundlyMotionCapsPayload all{ kMotionCapsVersion,
+        kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+    router.note_peer_caps(MotionPeer::Tap, true, all);
+    router.note_peer_caps(MotionPeer::Render, true, all);
+    const uint64_t t0 = 1000000u;
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 1u, MotionPointerPhase::Move, 10.0f, 24.0f, t0)).accepted);
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 1u, MotionPointerPhase::Down, 10.0f, 24.0f, t0 + ms(10u))).accepted);
+    CHECK(router.monitor_state(1001u).pressActive);
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 1u, MotionPointerPhase::Up, 10.0f, 24.0f, t0 + ms(20u))).accepted);
+    CHECK(!router.monitor_state(1001u).pressActive);
+
+    // Local helper keeps a short click impulse without any layout update or plan.
+    const RoundlyShapeRect rectA{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    MotionLocalTarget target{};
+    target.token = 101u;
+    target.role = static_cast<uint32_t>(MotionRole::AppButton);
+    target.groupId = 2u;
+    target.action = static_cast<uint32_t>(MotionAction::Move);
+    target.rect = rectA;
+    MotionLocalPointerState local;
+    CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, t0, &target, 1u));
+    CHECK(local.on_phase(MotionPointerPhase::Up, 10.0f, 24.0f, t0 + ms(10u), &target, 1u));
+    MotionLocalSample impulse = local.sample(t0 + ms(20u), &target, 1u);
+    CHECK(impulse.pressToken == 101u && impulse.press > 0.0f && impulse.impulse && impulse.heldToken == 0u);
+    MotionLocalSample impulseEnd = local.sample(t0 + ms(200u), &target, 1u);
+    CHECK(impulseEnd.pressToken == 0u && impulseEnd.press == 0.0f && !impulseEnd.active);
+
+    // 2) Tier change: source switch keeps T1 until Ready, blends linearly 150 ms, timeout keeps old T1.
+    SourceSwitchState sw{};
+    CHECK(source_switch_begin(sw, 1001u, 5u, 2u, 77u, t0 + ms(300u), 150u));
+    SourceBlendSample pre = source_switch_sample(sw, t0 + ms(400u), hz);
+    CHECK(pre.active && approx_eq(pre.oldWeight, 1.0f) && approx_eq(pre.newWeight, 0.0f));
+    CHECK(source_switch_on_ready(sw, 5u, 2u, 77u, true, t0 + ms(500u), hz));
+    SourceBlendSample mid = source_switch_sample(sw, t0 + ms(575u), hz);
+    CHECK(mid.active && mid.progress > 0.45f && mid.progress < 0.55f);
+    CHECK(approx_eq(mid.oldWeight + mid.newWeight, 1.0f));
+    SourceBlendSample done = source_switch_sample(sw, t0 + ms(650u), hz);
+    CHECK(!done.active && approx_eq(done.newWeight, 1.0f) && sw.phase == SourceSwitchPhase::Settled);
+    SourceSwitchState swTimeout{};
+    CHECK(source_switch_begin(swTimeout, 1001u, 5u, 3u, 78u, t0, 150u));
+    SourceBlendSample to = source_switch_sample(swTimeout, t0 + ms(500u), hz);
+    CHECK(swTimeout.phase == SourceSwitchPhase::Failed && !to.active && approx_eq(to.oldWeight, 1.0f));
+    CHECK(!source_switch_on_ready(swTimeout, 5u, 3u, 78u, true, t0 + ms(501u), hz));
+    // Device loss during blend fails the switch and keeps old T1 fully visible.
+    SourceSwitchState swLost{};
+    CHECK(source_switch_begin(swLost, 1001u, 5u, 4u, 79u, t0, 150u));
+    CHECK(source_switch_on_ready(swLost, 5u, 4u, 79u, true, t0 + ms(100u), hz));
+    SourceBlendSample lostMid = source_switch_sample(swLost, t0 + ms(175u), hz);
+    CHECK(lostMid.active && lostMid.progress > 0.45f && lostMid.progress < 0.55f);
+    CHECK(source_switch_on_device_lost(swLost));
+    SourceBlendSample lostAfter = source_switch_sample(swLost, t0 + ms(180u), hz);
+    CHECK(swLost.phase == SourceSwitchPhase::Failed && !lostAfter.active);
+    CHECK(approx_eq(lostAfter.oldWeight, 1.0f) && approx_eq(lostAfter.newWeight, 0.0f));
+
+    // Tier switch plan with unchanged geometry confirms next generation and rejects old Up.
+    RoundlyMotionPlanHeader ph{};
+    ph.monitorKey = 1001u;
+    ph.epoch = 5u;
+    ph.generation = 2u;
+    ph.durationMs = 150u;
+    ph.count = 1u;
+    ph.transitionId = 77u;
+    ph.startQpc = t0 + ms(300u);
+    RoundlyMotionPlanRecord rec{};
+    rec.token = 101u;
+    rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+    rec.action = static_cast<uint32_t>(MotionAction::Move);
+    rec.from = rectA;
+    rec.to = rectA;
+    const size_t bytes = motion_plan_wire_size(1u);
+    CHECK(router.route_plan(ph, &rec, bytes, ph.startQpc + ms(10u), hz).accepted);
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 1u, MotionPointerPhase::Up, 10.0f, 24.0f, ph.startQpc + ms(20u))).reason ==
+          MotionRejectReason::StaleGeneration);
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 2u, MotionPointerPhase::Down, 10.0f, 24.0f, ph.startQpc + ms(30u))).accepted);
+    CHECK(router.monitor_state(1001u).pressActive);
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 2u, MotionPointerPhase::Up, 10.0f, 24.0f, ph.startQpc + ms(40u))).accepted);
+
+    // 3) Motion banned (High Contrast / animations off / transparency off): no click impulse, zero state.
+    auto polHC = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, false, true, false, true);
+    CHECK(polHC.stopDecorations && !polHC.motionAllowed && polHC.durationMs == 0u);
+    auto polAnim = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, false, false, false, false, true);
+    CHECK(polAnim.stopDecorations && !polAnim.motionAllowed && polAnim.durationMs == 0u);
+    auto polTr = motion_state_transition_policy(DynamicStateId::Desktop, DynamicStateId::StartOpen, true, true, false, false, false, false);
+    CHECK(polTr.stopDecorations && !polTr.motionAllowed && polTr.durationMs == 0u);
+
+    RoundlyConfigSnapshot cfg = make_default_config();
+    cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].enabled = 1u;
+    cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].material = cfg.baseMaterial;
+    cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].material.tintR = 0.4f;
+    cfg.states[static_cast<size_t>(DynamicStateId::StartOpen)].layout = cfg.baseLayout;
+    StateSignals desk{};
+    StateSignals startSig{};
+    startSig.startOpen = true;
+    startSig.highContrast = true;
+    EffectiveConfig effDesk = resolve_effective_config(cfg, desk);
+    EffectiveConfig effStart = resolve_effective_config(cfg, startSig);
+    StateMotionPlan pHC = plan_state_motion(effDesk, effStart, startSig, true);
+    CHECK(pHC.stopDecorations && !pHC.motionAllowed && pHC.durationMs == 0u);
+
+    local.set_motion_allowed(false, ph.startQpc + ms(50u));
+    CHECK(local.on_phase(MotionPointerPhase::Down, 10.0f, 24.0f, ph.startQpc + ms(60u), &target, 1u));
+    CHECK(local.on_phase(MotionPointerPhase::Up, 10.0f, 24.0f, ph.startQpc + ms(70u), &target, 1u));
+    MotionLocalSample banned = local.sample(ph.startQpc + ms(80u), &target, 1u);
+    CHECK(banned.hover == 0.0f && banned.press == 0.0f && banned.pressToken == 0u && banned.heldToken == 0u);
+    CHECK(!banned.impulse && !banned.active && banned.nextDeadlineQpc == 0u);
+    // Router still rejects stale pointer after ban/tier switch without applying old Up.
+    CHECK(router.route_pointer(make_ptr(1001u, 5u, 2u, MotionPointerPhase::Up, 10.0f, 24.0f, ph.startQpc + ms(90u))).reason ==
+          MotionRejectReason::StalePress);
+}
+
+void test_v13_r13_04_surface_release_isolation() {
+    std::printf("[TEST] v1.3 R13-04 surface release isolation...\n");
+    const uint64_t hz = kMotionQpcHzDefault;
+    auto ms = [hz](uint32_t v) { return motion_ms_to_qpc(v, hz); };
+    const uint64_t t0 = 1000000u;
+
+    auto make_router = [] {
+        MotionRouter router;
+        const RoundlyMotionCapsPayload all{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        router.note_peer_caps(MotionPeer::Tap, true, all);
+        router.note_peer_caps(MotionPeer::Render, true, all);
+        return router;
+    };
+    auto make_state = [](SurfaceStateKind kind, uint32_t generation, uint64_t transitionId) {
+        RoundlySurfaceStatePayload state{};
+        state.monitorKey = 1001u;
+        state.epoch = 1u;
+        state.generation = generation;
+        state.transitionId = transitionId;
+        state.state = static_cast<uint32_t>(kind);
+        return state;
+    };
+
+    RoundlyMotionPlanRecord rec{};
+    rec.token = 1u;
+    rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+    rec.action = static_cast<uint32_t>(MotionAction::Move);
+    rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+    const size_t bytes = motion_plan_wire_size(1u);
+    auto accept_plan = [&](MotionRouter& router, uint32_t generation, uint64_t transitionId, uint64_t startQpc) {
+        RoundlyMotionPlanHeader plan{};
+        plan.monitorKey = 1001u;
+        plan.epoch = 1u;
+        plan.generation = generation;
+        plan.durationMs = 160u;
+        plan.count = 1u;
+        plan.transitionId = transitionId;
+        plan.startQpc = startQpc;
+        return router.route_plan(plan, &rec, bytes, startQpc + ms(1u), hz).accepted;
+    };
+    auto ready_surface = [&](MotionRouter& router, uint32_t generation, uint64_t transitionId, uint64_t nowQpc) {
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Prepare, generation, transitionId), nowQpc, hz).accepted);
+        return router.route_surface_state(make_state(SurfaceStateKind::Ready, generation, transitionId), nowQpc + ms(1u), hz);
+    };
+
+    // A -> B retires A. Prepare C, then late Released A must not invalidate C.
+    {
+        MotionRouter router = make_router();
+        CHECK(accept_plan(router, 1u, 10u, t0));
+        CHECK(ready_surface(router, 1u, 10u, t0 + ms(10u)).accepted);
+        CHECK(accept_plan(router, 2u, 20u, t0 + ms(500u)));
+        CHECK(ready_surface(router, 2u, 20u, t0 + ms(510u)).accepted);
+        CHECK(router.monitor_state(1001u).hasRetiredSurface);
+        CHECK(router.monitor_state(1001u).retiredTransitionId == 10u);
+
+        CHECK(accept_plan(router, 3u, 30u, t0 + ms(1000u)));
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Prepare, 3u, 30u), t0 + ms(1010u), hz).accepted);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+        CHECK(router.monitor_state(1001u).hasPreparedSurface);
+        CHECK(router.monitor_state(1001u).preparedTransitionId == 30u);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 20u);
+
+        const auto releasedA = make_state(SurfaceStateKind::Released, 1u, 10u);
+        MotionRouteDecision d = router.route_surface_state(releasedA, t0 + ms(1020u), hz);
+        CHECK(d.accepted && !d.forward);
+        CHECK(!router.monitor_state(1001u).hasRetiredSurface);
+        CHECK(router.monitor_state(1001u).retiredTransitionId == 0u);
+        CHECK(!router.monitor_state(1001u).surfaceReleased);
+        CHECK(router.can_release_surface(1001u, 10u));
+        CHECK(!router.can_release_surface(1001u, 20u));
+        CHECK(router.monitor_state(1001u).hasPreparedSurface);
+        CHECK(router.monitor_state(1001u).preparedTransitionId == 30u);
+
+        d = router.route_surface_state(releasedA, t0 + ms(1021u), hz);
+        CHECK(d.accepted && !d.forward);
+        CHECK(router.monitor_state(1001u).hasPreparedSurface);
+        CHECK(!router.monitor_state(1001u).surfaceReleased);
+
+        d = router.route_surface_state(make_state(SurfaceStateKind::Ready, 3u, 30u), t0 + ms(1030u), hz);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.monitor_state(1001u).surfaceReady);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 30u);
+        CHECK(router.can_release_surface(1001u, 10u));
+        CHECK(!router.can_release_surface(1001u, 30u));
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Ready, 3u, 30u), t0 + ms(1031u), hz).reason ==
+              MotionRejectReason::DuplicateReady);
+
+        // B became retired when C was shown. Its later release must not erase A's release history.
+        CHECK(router.monitor_state(1001u).hasRetiredSurface);
+        CHECK(router.monitor_state(1001u).retiredTransitionId == 20u);
+        const auto releasedB = make_state(SurfaceStateKind::Released, 2u, 20u);
+        d = router.route_surface_state(releasedB, t0 + ms(1040u), hz);
+        CHECK(d.accepted && !d.forward);
+        CHECK(router.can_release_surface(1001u, 10u));
+        CHECK(router.can_release_surface(1001u, 20u));
+        CHECK(!router.can_release_surface(1001u, 30u));
+        CHECK(router.route_surface_state(releasedB, t0 + ms(1041u), hz).accepted);
+        CHECK(!router.route_surface_state(releasedB, t0 + ms(1042u), hz).forward);
+    }
+
+    // Released active B during Prepare C ends B only. C becomes Ready; A and B stay releasable.
+    {
+        MotionRouter router = make_router();
+        CHECK(accept_plan(router, 1u, 10u, t0));
+        CHECK(ready_surface(router, 1u, 10u, t0 + ms(10u)).accepted);
+        CHECK(accept_plan(router, 2u, 20u, t0 + ms(500u)));
+        CHECK(ready_surface(router, 2u, 20u, t0 + ms(510u)).accepted);
+        CHECK(accept_plan(router, 3u, 30u, t0 + ms(1000u)));
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Prepare, 3u, 30u), t0 + ms(1010u), hz).accepted);
+
+        const auto releasedB = make_state(SurfaceStateKind::Released, 2u, 20u);
+        MotionRouteDecision d = router.route_surface_state(releasedB, t0 + ms(1020u), hz);
+        CHECK(d.accepted && d.forward);
+        CHECK(!router.monitor_state(1001u).surfaceInUse);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+        CHECK(router.monitor_state(1001u).hasPreparedSurface);
+        CHECK(router.monitor_state(1001u).preparedTransitionId == 30u);
+        CHECK(router.can_release_surface(1001u, 20u));
+        CHECK(!router.can_release_surface(1001u, 30u));
+
+        d = router.route_surface_state(releasedB, t0 + ms(1021u), hz);
+        CHECK(d.accepted && !d.forward);
+        CHECK(router.monitor_state(1001u).hasPreparedSurface);
+
+        // Retired cleanup remains independent even after active B was released.
+        const auto releasedA = make_state(SurfaceStateKind::Released, 1u, 10u);
+        d = router.route_surface_state(releasedA, t0 + ms(1022u), hz);
+        CHECK(d.accepted && !d.forward);
+        CHECK(router.can_release_surface(1001u, 10u));
+        CHECK(router.can_release_surface(1001u, 20u));
+        CHECK(router.monitor_state(1001u).hasPreparedSurface);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+
+        d = router.route_surface_state(make_state(SurfaceStateKind::Ready, 3u, 30u), t0 + ms(1030u), hz);
+        CHECK(d.accepted && d.forward);
+        CHECK(router.monitor_state(1001u).surfaceReady);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 30u);
+        CHECK(router.can_release_surface(1001u, 10u));
+        CHECK(router.can_release_surface(1001u, 20u));
+        CHECK(!router.can_release_surface(1001u, 30u));
+        CHECK(router.route_surface_state(releasedA, t0 + ms(1031u), hz).accepted);
+        CHECK(!router.route_surface_state(releasedA, t0 + ms(1032u), hz).forward);
+        CHECK(router.route_surface_state(releasedB, t0 + ms(1033u), hz).accepted);
+        CHECK(!router.route_surface_state(releasedB, t0 + ms(1034u), hz).forward);
+    }
+
+    // Duplicate Prepare B after retired A release is Ack-only and preserves B Ready.
+    {
+        MotionRouter router = make_router();
+        CHECK(accept_plan(router, 1u, 10u, t0));
+        CHECK(ready_surface(router, 1u, 10u, t0 + ms(10u)).accepted);
+        CHECK(accept_plan(router, 2u, 20u, t0 + ms(500u)));
+        CHECK(ready_surface(router, 2u, 20u, t0 + ms(510u)).accepted);
+        const auto releasedA = make_state(SurfaceStateKind::Released, 1u, 10u);
+        CHECK(router.route_surface_state(releasedA, t0 + ms(520u), hz).accepted);
+        CHECK(!router.monitor_state(1001u).surfaceReleased);
+
+        MotionRouteDecision d = router.route_surface_state(make_state(SurfaceStateKind::Prepare, 2u, 20u), t0 + ms(530u), hz);
+        CHECK(d.accepted && !d.forward);
+        CHECK(router.monitor_state(1001u).surfaceReady);
+        CHECK(router.monitor_state(1001u).readyTransitionId == 20u);
+        CHECK(router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Ready, 2u, 20u), t0 + ms(531u), hz).reason ==
+              MotionRejectReason::DuplicateReady);
+        // A late duplicate Ready after the 500 ms prepare window stays DuplicateReady and
+        // keeps the active surface; duplicate Prepare remains Ack-only.
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Ready, 2u, 20u), t0 + ms(1500u), hz).reason ==
+              MotionRejectReason::DuplicateReady);
+        CHECK(router.monitor_state(1001u).surfaceReady);
+        const MotionRouteDecision dupLate =
+            router.route_surface_state(make_state(SurfaceStateKind::Prepare, 2u, 20u), t0 + ms(1501u), hz);
+        CHECK(dupLate.accepted && !dupLate.forward);
+        CHECK(router.monitor_state(1001u).surfaceReady);
+    }
+
+    // A Released prepared transition cannot later become Ready; its duplicate stays idempotent.
+    {
+        MotionRouter router = make_router();
+        CHECK(accept_plan(router, 1u, 40u, t0));
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Prepare, 1u, 40u), t0 + ms(10u), hz).accepted);
+        const auto releasedPrepared = make_state(SurfaceStateKind::Released, 1u, 40u);
+        CHECK(router.route_surface_state(releasedPrepared, t0 + ms(20u), hz).accepted);
+        CHECK(router.route_surface_state(make_state(SurfaceStateKind::Ready, 1u, 40u), t0 + ms(21u), hz).reason ==
+              MotionRejectReason::SurfaceNotPrepared);
+        CHECK(!router.monitor_state(1001u).surfaceReady);
+        CHECK(!router.monitor_state(1001u).surfaceInUse);
+        CHECK(router.can_release_surface(1001u, 40u));
+        CHECK(router.route_surface_state(releasedPrepared, t0 + ms(22u), hz).accepted);
+        CHECK(!router.route_surface_state(releasedPrepared, t0 + ms(23u), hz).forward);
+    }
+}
+
 } // namespace
 
 void test_ipc_peer_role_offline() {
@@ -4453,6 +5755,10 @@ int main() {
     test_v12_motion_state_and_router();
     test_v12_motion_scheduler_and_cadence();
     test_v12_fix8_regressions();
+    test_v13_motion_fifo_and_router();
+    test_v13_motion_timeline_and_local();
+    test_v13_d2_review_counterexample();
+    test_v13_r13_04_surface_release_isolation();
     test_ipc_peer_role_offline();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);

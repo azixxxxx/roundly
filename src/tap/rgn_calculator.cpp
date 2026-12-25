@@ -998,6 +998,9 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
     const float bleedDips = std::max(input.shadowExpandPx, kVisualBleedDips);
     const float guard = std::ceil(bleedDips * dpiScale);
     const float minClickPx = std::ceil(kMinClickThroughDips * dpiScale);
+    // Keep inter-island click-through gaps open: never let visual bleed eat the gap below
+    // 3 DIP (6 px at 200%) or the live-soak L5 floor of 6 physical pixels.
+    const float minGapPx = std::max(minClickPx, std::max(6.0f, std::ceil(3.0f * dpiScale)));
     const bool fitts = (input.layout.fittsEdgeExtend != 0);
 
     // Merge adjacent islands/shapes only when gap drops below minClickPx (or < 2*guard + minClickPx for grouped Circles)
@@ -1042,10 +1045,10 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
         if (i > 0) {
             AxisSpan prev = to_axis(targetShapes[i - 1].x, targetShapes[i - 1].y, targetShapes[i - 1].w, targetShapes[i - 1].h, vertical);
             float gap = sp.mainStart - prev.mainEnd;
-            if (gap <= minClickPx) {
+            if (gap <= minGapPx) {
                 expandPrev = 0.0f;
             } else {
-                expandPrev = std::min(guard, std::floor((gap - minClickPx) * 0.5f));
+                expandPrev = std::min(guard, std::floor((gap - minGapPx) * 0.5f));
             }
         }
 
@@ -1053,10 +1056,10 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
         if (i + 1 < targetShapes.size()) {
             AxisSpan next = to_axis(targetShapes[i + 1].x, targetShapes[i + 1].y, targetShapes[i + 1].w, targetShapes[i + 1].h, vertical);
             float gap = next.mainStart - sp.mainEnd;
-            if (gap <= minClickPx) {
+            if (gap <= minGapPx) {
                 expandNext = 0.0f;
             } else {
-                expandNext = std::min(guard, std::floor((gap - minClickPx) * 0.5f));
+                expandNext = std::min(guard, std::floor((gap - minGapPx) * 0.5f));
             }
         }
 

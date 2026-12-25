@@ -1,15 +1,15 @@
 // Unified single-draw-call 64-SDF HLSL shader (SM 5.0) for Roundly
 // Supports Material-First Liquid Glass, Mica, Mica Alt, Acrylic, Blur, Solid, and Clear
-// over a 288 B float4-aligned cbuffer with 48 B precomputed SDF shapes, 4-level blur mip pyramid,
-// full-monitor Mica microtexture, physical Snell rim refraction (0.15 / 0.85), twin-pole Fresnel,
-// ITU-R BT.709 Luminosity + Tint with linear contrast bounds, and exact 1-phys-px AA outline.
+// over a 288 B float4-aligned cbuffer with 64 B packed-flag SDF shapes, 4-level blur mip pyramid,
+// full-monitor Mica microtexture, one Snell rim ray, RGB dispersion, directed light,
+// ITU-R BT.709 luminosity + tint with linear contrast bounds, and exact 1-phys-px AA outline.
 
 struct GlassShape {
     float4 rect;          // x, y, width, height (pixels)
     float  cornerRadius;  // clamped radius (pixels)
     float  squircleExp;   // 2.0 = rounded rect/circle, ~4.2 = superellipse squircle
     float  groupId;       // island group ID for smooth-min morphing
-    float  flags;         // bit 0: island, bit 1: element (no smin), bit 5 (32): noBleed
+    uint   packedFlags;  // b0..7 wire flags, b8..15 round(255*(1-presence)), b16..23 hover, b24..31 press
     float2 center;        // precomputed rect.xy + 0.5 * rect.zw
     float2 innerHalf;     // precomputed halfSize - cornerRadius
     float2 invSize;       // precomputed 1.0 / max(rect.zw, 1.0)
@@ -110,55 +110,84 @@ float sminBlend(float a, float b, float k, out float outH) {
     return lerp(b, a, outH) - k * outH * (1.0f - outH);
 }
 
-// Single-pass L2 SDF with AABB cull preserving group boundaries, smin neighborhood, and endcap/corner bias.
-float evalSceneSdf(
-    float2 px,
-    float cullLimit,
-    out float2 outNrm,
-    out float outGroupId,
-    out float outFlags,
-    out float2 outLocalUv,
-    out float outMinSide,
-    out float outOrbMask,
-    out float outCornerBias,
-    out float2 outRectSize) {
-    int count = clamp(gShapeCount, 0, 64);
-    if (count <= 0) {
-        outNrm = float2(0.0f, -1.0f);
-        outGroupId = 0.0f;
-        outFlags = 0.0f;
-        outLocalUv = float2(0.5f, 0.5f);
-        outMinSide = 48.0f;
-        outOrbMask = 0.0f;
-        outCornerBias = 0.0f;
-        outRectSize = float2(48.0f, 48.0f);
-        return 1e6f;
-    }
+uint shapeFlagBits(uint packedFlags) {
+    return packedFlags & 0xFFu;
+}
 
+float shapePresence(uint packedFlags) {
+    const uint inversePresence = (packedFlags >> 8u) & 0xFFu;
+    return 1.0f - float(inversePresence) * (1.0f / 255.0f);
+}
+
+float shapeHoverWeight(uint packedFlags) {
+    return float((packedFlags >> 16u) & 0xFFu) * (1.0f / 255.0f);
+}
+
+float shapePressWeight(uint packedFlags) {
+    return float((packedFlags >> 24u) & 0xFFu) * (1.0f / 255.0f);
+}
+
+struct SceneSample {
+    float d;
+    float2 nrm;
+    float gradWeight;
+    float blendActivity;
+    float groupId;
+    uint flags;
+    float presence;
+    float hoverWeight;
+    float pressWeight;
+    float2 localUv;
+    float minSide;
+    float orbMask;
+    float cornerBias;
+    float cornerRadius;
+    float2 rectSize;
+};
+
+// Single-pass L2 SDF with AABB cull preserving group boundaries, smin neighborhood, and endcap/corner bias.
+SceneSample evalSceneSdf(float2 px, float cullLimit) {
+    const int count = clamp(gShapeCount, 0, 64);
     float bestD = 1e6f;
+    float bestGroupId = 0.0f;
+    uint bestFlags = 0u;
     float2 bestNrm = float2(0.0f, -1.0f);
+    float bestGradWeight = 0.0f;
+    float bestBlendActivity = 0.0f;
     float2 bestLocalUv = float2(0.5f, 0.5f);
     float bestMinSide = 48.0f;
     float bestOrbMask = 0.0f;
     float bestCornerBias = 0.0f;
+    float bestCornerRadius = 0.0f;
     float2 bestRectSize = float2(48.0f, 48.0f);
-    outGroupId = 0.0f;
-    outFlags = 0.0f;
+    float bestPresence = 0.0f;
+    float bestHoverWeight = 0.0f;
+    float bestPressWeight = 0.0f;
 
     float curGroupD = 1e6f;
     float2 curGroupNrm = float2(0.0f, -1.0f);
+    float curGroupGradWeight = 0.0f;
+    float curGroupBlendActivity = 0.0f;
     float2 curGroupLocalUv = float2(0.5f, 0.5f);
     float curGroupMinSide = 48.0f;
     float2 curGroupRectSize = float2(48.0f, 48.0f);
     float curGroupId = 0.0f;
-    float curGroupFlags = 0.0f;
+    uint curGroupFlags = 0u;
+    float curGroupPresence = 0.0f;
+    float curGroupHoverWeight = 0.0f;
+    float curGroupPressWeight = 0.0f;
     float curOrbMask = 0.0f;
     float curCornerBias = 0.0f;
+    float curCornerRadius = 0.0f;
     bool hasGroup = false;
 
     [loop]
     for (int i = 0; i < count; ++i) {
         GlassShape s = gShapes[i];
+        const float shapeP = shapePresence(s.packedFlags);
+        if (shapeP <= 0.0f) {
+            continue;
+        }
         float2 offset = px - s.center;
         float2 qShape = abs(offset) - s.innerHalf;
         float2 bq = qShape - s.cornerRadius;
@@ -173,81 +202,123 @@ float evalSceneSdf(
             -max(s.minSide * 0.45f, s.cornerRadius + 8.0f),
             max(2.0f, s.cornerRadius * 0.25f),
             min(qShape.x, qShape.y));
+        const uint sFlags = shapeFlagBits(s.packedFlags);
+        const float sHoverWeight = shapeHoverWeight(s.packedFlags);
+        const float sPressWeight = shapePressWeight(s.packedFlags);
 
         if (!hasGroup) {
             curGroupD = d;
             curGroupNrm = nrm;
+            curGroupGradWeight = 1.0f;
+            curGroupBlendActivity = 0.0f;
             curGroupLocalUv = localUv;
             curGroupMinSide = s.minSide;
             curGroupRectSize = s.rect.zw;
             curGroupId = s.groupId;
-            curGroupFlags = s.flags;
+            curGroupFlags = sFlags;
+            curGroupPresence = shapeP;
+            curGroupHoverWeight = sHoverWeight;
+            curGroupPressWeight = sPressWeight;
             curOrbMask = s.orbMask;
             curCornerBias = shapeCornerBias;
+            curCornerRadius = s.cornerRadius;
             hasGroup = true;
         } else if (abs(s.groupId - curGroupId) < 0.25f) {
-            int sFlagBits = int(s.flags + 0.5f);
-            int curFlagBits = int(curGroupFlags + 0.5f);
-            float effK = (((sFlagBits & 2) != 0) || ((curFlagBits & 2) != 0)) ? 0.0f : gSmoothK;
+            const uint curFlagBits = shapeFlagBits(curGroupFlags);
+            float effK = (((sFlags & 2u) != 0u) || ((curFlagBits & 2u) != 0u)) ? 0.0f : gSmoothK;
             bool useShapeFlags = d < curGroupD;
             float h = 1.0f;
             curGroupD = sminBlend(curGroupD, d, effK, h);
-            // All dome coordinates must follow the same smooth-min weight as distance. Selecting
-            // a local shape by d< creates a visible normal/UV jump at the ownership seam.
+            curGroupBlendActivity = max(curGroupBlendActivity, h * (1.0f - h));
+            // All optical coordinates follow the same smooth-min weight as distance.
             curGroupLocalUv = lerp(localUv, curGroupLocalUv, h);
             curGroupMinSide = lerp(s.minSide, curGroupMinSide, h);
             curGroupRectSize = lerp(s.rect.zw, curGroupRectSize, h);
+            curCornerRadius = lerp(s.cornerRadius, curCornerRadius, h);
+            curGroupPresence = lerp(shapeP, curGroupPresence, h);
+            curGroupHoverWeight = lerp(sHoverWeight, curGroupHoverWeight, h);
+            curGroupPressWeight = lerp(sPressWeight, curGroupPressWeight, h);
             if (useShapeFlags) {
-                curGroupFlags = s.flags;
+                curGroupFlags = sFlags;
             }
             float2 mixN = lerp(nrm, curGroupNrm, h);
             float lenN = length(mixN);
             curGroupNrm = (lenN > 1e-4f) ? (mixN / lenN) : curGroupNrm;
+            // Opposite normals cancel before normalization; fade the steep bevel by that length.
+            curGroupGradWeight = smoothstep(0.02f, 0.45f, lenN);
             curOrbMask = lerp(s.orbMask, curOrbMask, h);
             curCornerBias = lerp(shapeCornerBias, curCornerBias, h);
         } else {
             if (curGroupD < bestD) {
                 bestD = curGroupD;
+                bestGroupId = curGroupId;
+                bestFlags = curGroupFlags;
                 bestNrm = curGroupNrm;
+                bestGradWeight = curGroupGradWeight;
+                bestBlendActivity = curGroupBlendActivity;
                 bestLocalUv = curGroupLocalUv;
                 bestMinSide = curGroupMinSide;
                 bestOrbMask = curOrbMask;
                 bestCornerBias = curCornerBias;
+                bestCornerRadius = curCornerRadius;
                 bestRectSize = curGroupRectSize;
-                outGroupId = curGroupId;
-                outFlags = curGroupFlags;
+                bestPresence = curGroupPresence;
+                bestHoverWeight = curGroupHoverWeight;
+                bestPressWeight = curGroupPressWeight;
             }
             curGroupD = d;
             curGroupNrm = nrm;
+            curGroupGradWeight = 1.0f;
+            curGroupBlendActivity = 0.0f;
             curGroupLocalUv = localUv;
             curGroupMinSide = s.minSide;
             curGroupRectSize = s.rect.zw;
             curGroupId = s.groupId;
-            curGroupFlags = s.flags;
+            curGroupFlags = sFlags;
+            curGroupPresence = shapeP;
+            curGroupHoverWeight = sHoverWeight;
+            curGroupPressWeight = sPressWeight;
             curOrbMask = s.orbMask;
             curCornerBias = shapeCornerBias;
+            curCornerRadius = s.cornerRadius;
         }
     }
 
     if (hasGroup && curGroupD < bestD) {
         bestD = curGroupD;
+        bestGroupId = curGroupId;
+        bestFlags = curGroupFlags;
         bestNrm = curGroupNrm;
+        bestGradWeight = curGroupGradWeight;
+        bestBlendActivity = curGroupBlendActivity;
         bestLocalUv = curGroupLocalUv;
         bestMinSide = curGroupMinSide;
         bestOrbMask = curOrbMask;
         bestCornerBias = curCornerBias;
+        bestCornerRadius = curCornerRadius;
         bestRectSize = curGroupRectSize;
-        outGroupId = curGroupId;
-        outFlags = curGroupFlags;
+        bestPresence = curGroupPresence;
+        bestHoverWeight = curGroupHoverWeight;
+        bestPressWeight = curGroupPressWeight;
     }
 
-    outNrm = bestNrm;
-    outLocalUv = bestLocalUv;
-    outMinSide = bestMinSide;
-    outOrbMask = bestOrbMask;
-    outCornerBias = bestCornerBias;
-    outRectSize = bestRectSize;
-    return bestD;
+    SceneSample result;
+    result.d = bestD;
+    result.nrm = bestNrm;
+    result.gradWeight = bestGradWeight;
+    result.blendActivity = bestBlendActivity;
+    result.groupId = bestGroupId;
+    result.flags = bestFlags;
+    result.localUv = bestLocalUv;
+    result.minSide = bestMinSide;
+    result.orbMask = bestOrbMask;
+    result.cornerBias = bestCornerBias;
+    result.cornerRadius = bestCornerRadius;
+    result.rectSize = bestRectSize;
+    result.presence = bestPresence;
+    result.hoverWeight = bestHoverWeight;
+    result.pressWeight = bestPressWeight;
+    return result;
 }
 
 float luma709(float3 c) {
@@ -295,6 +366,21 @@ float hash12(float2 p) {
     float3 p3 = frac(float3(p.xyx) * 0.1031f);
     p3 += dot(p3, p3.yzx + 33.33f);
     return frac((p3.x + p3.y) * p3.z);
+}
+
+float2 capLength2(float2 value, float maxLength) {
+    const float len = length(value);
+    return (len > maxLength && len > 1e-6f) ? value * (maxLength / len) : value;
+}
+
+float2 safeNormalize2(float2 value) {
+    const float len = length(value);
+    return (len > 1e-6f) ? value / len : float2(0.0f, 0.0f);
+}
+
+float3 safeNormalize3(float3 value) {
+    const float len = length(value);
+    return (len > 1e-6f) ? value / len : float3(0.0f, 0.0f, 1.0f);
 }
 
 float3 sampleTexWithRectLod(Texture2D<float4> tex, float4 uvRect, bool tiled, float2 viewportUv, float mipLod) {
@@ -425,8 +511,394 @@ float3 sampleMicaBackdrop(float2 viewportUv, float fallbackBlurPx) {
     return curCol;
 }
 
+struct LiquidUvBounds {
+    float2 lo;
+    float2 hi;
+    bool valid;
+};
+
+void intersectUvDimensions(inout LiquidUvBounds bounds, float4 uvRect, float2 halfTexel) {
+    const float2 span = uvRect.zw - uvRect.xy;
+    if (abs(span.x) < 1e-6f) {
+        if (uvRect.x < halfTexel.x || uvRect.x > 1.0f - halfTexel.x) bounds.valid = false;
+    } else {
+        const float t0 = (halfTexel.x - uvRect.x) / span.x;
+        const float t1 = (1.0f - halfTexel.x - uvRect.x) / span.x;
+        bounds.lo.x = max(bounds.lo.x, min(t0, t1));
+        bounds.hi.x = min(bounds.hi.x, max(t0, t1));
+    }
+    if (abs(span.y) < 1e-6f) {
+        if (uvRect.y < halfTexel.y || uvRect.y > 1.0f - halfTexel.y) bounds.valid = false;
+    } else {
+        const float t0 = (halfTexel.y - uvRect.y) / span.y;
+        const float t1 = (1.0f - halfTexel.y - uvRect.y) / span.y;
+        bounds.lo.y = max(bounds.lo.y, min(t0, t1));
+        bounds.hi.y = min(bounds.hi.y, max(t0, t1));
+    }
+    bounds.valid = bounds.valid && bounds.lo.x <= bounds.hi.x && bounds.lo.y <= bounds.hi.y;
+}
+
+void intersectTextureUvBounds(
+    inout LiquidUvBounds bounds,
+    Texture2D<float4> sharpTex,
+    float4 uvRect,
+    bool tiled,
+    bool hasBlur,
+    Texture2D<float4> blurTex) {
+    if (tiled) {
+        return;
+    }
+    uint sharpWidth = 0u;
+    uint sharpHeight = 0u;
+    sharpTex.GetDimensions(sharpWidth, sharpHeight);
+    if (sharpWidth == 0u || sharpHeight == 0u) {
+        bounds.valid = false;
+        return;
+    }
+    intersectUvDimensions(bounds, uvRect, float2(0.5f / float(sharpWidth), 0.5f / float(sharpHeight)));
+    if (hasBlur) {
+        uint blurWidth = 0u;
+        uint blurHeight = 0u;
+        blurTex.GetDimensions(blurWidth, blurHeight);
+        if (blurWidth == 0u || blurHeight == 0u) {
+            bounds.valid = false;
+            return;
+        }
+        // The blur pyramid has four levels; mip3 has the largest half-texel footprint.
+        intersectUvDimensions(bounds, uvRect, float2(4.0f / float(blurWidth), 4.0f / float(blurHeight)));
+    }
+}
+
+bool liquidPreviousParticipates() {
+    return gCrossfadeParams.z > 0.5f && gCrossfadeParams.x < 0.999f;
+}
+
+bool liquidRgbAllowed() {
+    if (gShadowParams.w <= 0.5f) {
+        return false;
+    }
+    if (!liquidPreviousParticipates()) {
+        return true;
+    }
+    const uint prevBits = uint(gAppearanceFlags.w + 0.5f);
+    return (prevBits & 2u) != 0u;
+}
+
+LiquidUvBounds buildLiquidUvBounds() {
+    LiquidUvBounds bounds;
+    bounds.lo = float2(-1e20f, -1e20f);
+    bounds.hi = float2(1e20f, 1e20f);
+    bounds.valid = true;
+    intersectTextureUvBounds(
+        bounds, gBackdrop, gBackdropUvRect, gBackdropBgColor.a > 0.5f,
+        gShadowParams.w > 0.5f, gBlurredBackdrop);
+    if (liquidPreviousParticipates()) {
+        const uint prevBits = uint(gAppearanceFlags.w + 0.5f);
+        intersectTextureUvBounds(
+            bounds, gPrevBackdrop, gPrevBackdropUvRect, gCrossfadeParams.y > 0.5f,
+            (prevBits & 2u) != 0u, gPrevBlurredBackdrop);
+    }
+    return bounds;
+}
+
+float constrainLiquidShiftScale(float2 baseUv, float2 stepUv, LiquidUvBounds bounds) {
+    if (!bounds.valid) {
+        return 0.0f;
+    }
+    float tMin = 0.0f;
+    float tMax = 1.0f;
+    if (abs(stepUv.x) < 1e-8f) {
+        if (baseUv.x < bounds.lo.x || baseUv.x > bounds.hi.x) return 0.0f;
+    } else {
+        const float t0 = (bounds.lo.x - baseUv.x) / stepUv.x;
+        const float t1 = (bounds.hi.x - baseUv.x) / stepUv.x;
+        tMin = max(tMin, min(t0, t1));
+        tMax = min(tMax, max(t0, t1));
+    }
+    if (abs(stepUv.y) < 1e-8f) {
+        if (baseUv.y < bounds.lo.y || baseUv.y > bounds.hi.y) return 0.0f;
+    } else {
+        const float t0 = (bounds.lo.y - baseUv.y) / stepUv.y;
+        const float t1 = (bounds.hi.y - baseUv.y) / stepUv.y;
+        tMin = max(tMin, min(t0, t1));
+        tMax = min(tMax, max(t0, t1));
+    }
+    if (tMax < max(tMin, 0.0f)) {
+        return 0.0f;
+    }
+    return saturate(tMax);
+}
+
+float3 sampleLiquidSource(
+    Texture2D<float4> sharpTex,
+    Texture2D<float4> blurTex,
+    float4 uvRect,
+    bool tiled,
+    bool hasBlur,
+    float2 viewportUv,
+    float blurPx) {
+    return hasBlur
+        ? samplePyramidWithTex(sharpTex, blurTex, uvRect, tiled, true, viewportUv, blurPx)
+        : sampleTexWithRectLod(sharpTex, uvRect, tiled, viewportUv, 0.0f);
+}
+
+float3 sampleLiquidBackdrop(float2 viewportUv, float blurPx) {
+    const bool hasCurBlur = gShadowParams.w > 0.5f;
+    float3 curCol = sampleLiquidSource(
+        gBackdrop, gBlurredBackdrop, gBackdropUvRect, gBackdropBgColor.a > 0.5f,
+        hasCurBlur, viewportUv, blurPx);
+    if (liquidPreviousParticipates()) {
+        const uint prevBits = uint(gAppearanceFlags.w + 0.5f);
+        const float3 prevCol = sampleLiquidSource(
+            gPrevBackdrop, gPrevBlurredBackdrop, gPrevBackdropUvRect, gCrossfadeParams.y > 0.5f,
+            (prevBits & 2u) != 0u, viewportUv, blurPx);
+        curCol = lerp(prevCol, curCol, saturate(gCrossfadeParams.x));
+    }
+    return curCol;
+}
+
+struct LiquidOptics {
+    float2 baseUv;
+    float2 deltaDip;
+    float2 parallaxDip;
+    float2 grad;
+    float3 normal;
+    float2 lightDir;
+    float blurPx;
+    float splitPx;
+    float u;
+    float w;
+    float thickness;
+    float frostT;
+    float edgeDistDip;
+    float presence;
+    float hover;
+    float press;
+    float gradWeight;
+    float blendActivity;
+    float cornerBias;
+    float coverage;
+    float glintAllowed;
+    float cursorDistDip;
+};
+
+LiquidOptics computeLiquidOptics(
+    float2 baseUv,
+    float d,
+    float2 grad,
+    float gradWeight,
+    float blendActivity,
+    float2 localUv,
+    float minSidePx,
+    float2 rectSizePx,
+    float cornerRadiusPx,
+    float cornerBias,
+    float presence,
+    float hoverWeight,
+    float pressWeight) {
+    LiquidOptics o;
+    o.baseUv = baseUv;
+    o.grad = grad;
+    o.gradWeight = gradWeight;
+    o.blendActivity = saturate(blendActivity);
+    o.cornerBias = cornerBias;
+    o.presence = saturate(presence);
+    o.coverage = smoothstep(0.0f, 0.15f, o.presence);
+    o.glintAllowed = saturate(gMotionOptics.w);
+
+    const float dpi = max(gDpiScale, 0.5f);
+    const float2 px = baseUv * gViewportSize;
+    const float2 cursorDeltaDip = (gCursorPos - px) / dpi;
+    o.cursorDistDip = length(cursorDeltaDip);
+    const float falloff = 1.0f - smoothstep(0.0f, 36.0f, o.cursorDistDip);
+    o.hover = saturate(gMotionOptics.x) * saturate(hoverWeight) * falloff;
+    o.press = saturate(gMotionOptics.y) * saturate(pressWeight) * falloff;
+
+    const float radius = max(0.5f, 0.5f * minSidePx / dpi);
+    const float z = max(-d, 0.0f) / dpi;
+    o.edgeDistDip = z;
+    const float2 halfSize = max(0.5f, 0.5f * rectSizePx / dpi);
+    const float2 xDip = (localUv - 0.5f) * rectSizePx / dpi;
+    const float2 axis = max(halfSize - radius, 0.0f);
+    float2 rawV = (xDip - clamp(xDip, -axis, axis)) / radius;
+
+    const float cornerRadiusDip = max(cornerRadiusPx, 0.0f) / dpi;
+    const float longAxisTaper = smoothstep(0.0f, 1.0f, cornerRadiusDip / radius);
+    // Fade the long-axis taper by aspect ratio so equal sides never switch axis abruptly.
+    const float aspect = (rectSizePx.x - rectSizePx.y) / max(rectSizePx.x, rectSizePx.y);
+    const float longXWeight = smoothstep(0.02f, 0.2f, aspect);
+    const float longYWeight = smoothstep(0.02f, 0.2f, -aspect);
+    rawV.x *= lerp(1.0f, longAxisTaper, longXWeight);
+    rawV.y *= lerp(1.0f, longAxisTaper, longYWeight);
+    float2 v = capLength2(rawV, 1.0f);
+
+    const float edgeDev = clamp((gEdgeWidth - 10.0f) * 0.5f, -1.0f, 1.0f);
+    o.w = min(13.0f, 0.54f * radius * (1.0f + 0.12f * edgeDev));
+    o.u = saturate(1.0f - z / max(o.w, 0.001f));
+    o.thickness = min(11.0f, min(0.49f * radius, 0.82f * o.w));
+    o.frostT = saturate((gBlur - 1.2f) / 8.8f);
+    const float ice = smoothstep(0.35f, 1.0f, o.frostT);
+
+    // Attenuate only inside the actual rounded-corner zone. Straight sides keep the
+    // calibrated section even when the corner radius is smaller than the bevel width.
+    const float2 inner = max(halfSize - cornerRadiusDip, 0.0f);
+    const float2 qShape = abs(xDip) - inner;
+    const float cornerZone = smoothstep(0.0f, max(cornerRadiusDip, 0.001f), min(qShape.x, qShape.y));
+    const float smallRadius = 1.0f - smoothstep(0.0f, max(o.w, 0.001f), cornerRadiusDip);
+    const float cornerGuard = 1.0f - 0.45f * smallRadius * cornerZone;
+
+    const float2 body = 0.78f * v * (1.0f - 0.28f * dot(v, v));
+    const float bevel = 1.20f * o.u * o.u / max(0.45f, 1.0f - 0.55f * o.u * o.u);
+    float2 slope = body * (1.0f + 0.05f * o.hover - 0.38f * o.press)
+        + grad * bevel * gradWeight * cornerGuard * (1.0f - 0.16f * o.press);
+    o.normal = safeNormalize3(float3(slope, 1.0f));
+
+    const float g = saturate(gRefraction);
+    const float3 ray = refract(float3(0.0f, 0.0f, -1.0f), o.normal, 1.0f / 1.48f);
+    o.deltaDip = capLength2(
+        o.presence * g * (1.0f - 0.48f * ice) * (1.0f - 0.24f * o.press)
+            * o.thickness * cornerGuard * ray.xy / max(-ray.z, 0.15f),
+        0.42f * radius);
+
+    float2 light2 = (dot(gLightDir, gLightDir) > 1e-4f) ? normalize(gLightDir) : float2(-0.52f, -0.85f);
+    const float2 cursorDir = safeNormalize2(cursorDeltaDip);
+    const float lightAngle = 0.174532925f * o.hover * o.glintAllowed;
+    o.lightDir = normalize(light2 * cos(lightAngle) + cursorDir * sin(lightAngle));
+
+    const float2 tangent = float2(-grad.y, grad.x);
+    const float2 projected = tangent * dot(cursorDeltaDip, tangent);
+    o.parallaxDip = projected / max(18.0f, length(projected))
+        * saturate(gMotionOptics.z) * o.hover * o.presence * g * (1.0f - o.press)
+        * (1.0f - smoothstep(0.45f, 0.90f, o.u)) * gradWeight;
+
+    const float fog = smoothstep(0.25f, 1.0f, o.frostT);
+    const float ring = smoothstep(0.20f, 0.78f, o.u);
+    o.blurPx = clamp(
+        o.presence * gBlur * dpi * lerp(0.62f + 0.38f * fog, 0.21f + 0.53f * fog, ring),
+        0.0f, 26.0f);
+
+    float s = min(0.85f, 1.55f * clamp(gDispersion, 0.0f, 0.55f)) * smoothstep(0.15f, 0.83f, o.u);
+    s *= (1.0f - 0.65f * ice) * (1.0f - 0.30f * o.press)
+        * smoothstep(0.15f, 0.90f, length(o.deltaDip) * dpi)
+        * smoothstep(3.0f, 8.0f, o.w * dpi) * o.presence;
+    o.splitPx = liquidRgbAllowed() ? s * smoothstep(0.06f, 0.12f, s) : 0.0f;
+    return o;
+}
+
+LiquidOptics makeZeroLiquidOptics() {
+    LiquidOptics o;
+    o.baseUv = float2(0.0f, 0.0f);
+    o.deltaDip = float2(0.0f, 0.0f);
+    o.parallaxDip = float2(0.0f, 0.0f);
+    o.grad = float2(0.0f, -1.0f);
+    o.normal = float3(0.0f, 0.0f, 1.0f);
+    o.lightDir = float2(-0.52f, -0.85f);
+    o.blurPx = 0.0f;
+    o.splitPx = 0.0f;
+    o.u = 0.0f;
+    o.w = 0.0f;
+    o.thickness = 0.0f;
+    o.frostT = 0.0f;
+    o.edgeDistDip = 0.0f;
+    o.presence = 1.0f;
+    o.hover = 0.0f;
+    o.press = 0.0f;
+    o.gradWeight = 0.0f;
+    o.blendActivity = 0.0f;
+    o.cornerBias = 0.0f;
+    o.coverage = 0.0f;
+    o.glintAllowed = 0.0f;
+    o.cursorDistDip = 0.0f;
+    return o;
+}
+
+void resolveLiquidSampleUvs(
+    LiquidOptics optics,
+    out float2 uvR,
+    out float2 uvG,
+    out float2 uvB,
+    out float splitPx) {
+    const LiquidUvBounds bounds = buildLiquidUvBounds();
+    const float dpi = max(gDpiScale, 0.5f);
+    const float2 invViewport = 1.0f / max(gViewportSize, float2(1.0f, 1.0f));
+    const float2 shiftUv = (optics.deltaDip + optics.parallaxDip) * dpi * invViewport;
+    const float shiftScale = constrainLiquidShiftScale(optics.baseUv, shiftUv, bounds);
+    uvG = optics.baseUv + shiftUv * shiftScale;
+
+    const float2 offsetUv = 0.5f * optics.splitPx * safeNormalize2(optics.deltaDip) * invViewport;
+    const float splitScale = min(
+        constrainLiquidShiftScale(uvG, offsetUv, bounds),
+        constrainLiquidShiftScale(uvG, -offsetUv, bounds));
+    splitPx = optics.splitPx * splitScale;
+    uvR = uvG - offsetUv * splitScale;
+    uvB = uvG + offsetUv * splitScale;
+}
+
 float thinLineBand(float edgeDist, float widthPx, float aa) {
     return saturate((widthPx - edgeDist) / aa + 0.5f) * saturate(edgeDist / aa + 0.5f);
+}
+
+struct LiquidLighting {
+    float environment;
+    float fresnel;
+    float specular;
+    float caustic;
+    float meniscus;
+    float innerShadow;
+    float softArc;
+    float counterArc;
+    float pressGlow;
+    float hairlineDirection;
+    float localBrightT;
+};
+
+LiquidLighting computeLiquidLighting(LiquidOptics optics, float bgY) {
+    LiquidLighting l;
+    const float isLightTheme = gAppearanceFlags.y;
+    l.localBrightT = smoothstep(0.25f, 0.75f, bgY);
+
+    const float f0 = 0.037461f;
+    l.fresnel = f0 + (1.0f - f0) * pow(max(1.0f - saturate(optics.normal.z), 0.0f), 5.0f);
+    const float envY = (isLightTheme > 0.5f) ? 0.16f : 0.08f;
+    l.environment = l.fresnel * saturate(gFresnel) * envY * optics.presence;
+
+    const float3 light3 = normalize(float3(optics.lightDir, 0.65f));
+    const float3 halfVector = normalize(light3 + float3(0.0f, 0.0f, 1.0f));
+    const float specSharp = clamp(gSpecularSharpness, 14.0f, 24.0f);
+    const float specBand = smoothstep(0.12f, 0.48f, optics.u);
+    const float staticSpec = pow(saturate(dot(optics.normal, halfVector)), specSharp) * specBand;
+    const float staticAmp = 0.23f * saturate(gSpecularIntensity)
+        * (0.4f + 0.6f * saturate(gFresnel)) * lerp(0.35f, 1.0f, saturate(optics.cornerBias))
+        * (1.0f - 0.20f * optics.press) * (1.0f + 0.20f * optics.hover) * optics.presence;
+    const float cursorSpec = 0.10f * optics.hover * optics.glintAllowed * specBand
+        * saturate(gSpecularIntensity) * optics.presence;
+    l.specular = max(staticSpec * staticAmp, cursorSpec);
+
+    const float arcFalloff = exp(-optics.edgeDistDip / 3.0f) * optics.gradWeight * optics.presence;
+    const float litDot = max(dot(optics.grad, optics.lightDir), 0.0f);
+    const float oppositeDot = max(dot(optics.grad, -optics.lightDir), 0.0f);
+    const float arcAmp = 0.28f * saturate(gResolvedStroke.a) * arcFalloff;
+    l.softArc = arcAmp * litDot * litDot * litDot;
+    l.counterArc = 0.35f * arcAmp * oppositeDot * oppositeDot * oppositeDot;
+
+    const float causticBand = smoothstep(0.32f, 0.58f, optics.u)
+        * (1.0f - smoothstep(0.70f, 0.94f, optics.u));
+    l.caustic = causticBand * oppositeDot * oppositeDot * oppositeDot * oppositeDot
+        * optics.gradWeight * lerp(0.075f, 0.035f, optics.frostT) * optics.presence;
+
+    const float rimRoot = sqrt(max(0.0f, 1.0f - optics.u * optics.u));
+    const float meniscusProfile = sqrt(max(0.0f, 1.0f - rimRoot));
+    l.meniscus = saturate(meniscusProfile * saturate(gRimDarkening)
+        * (1.0f - 0.4f * saturate(dot(optics.grad, optics.lightDir)))
+        * optics.gradWeight * optics.presence);
+    l.innerShadow = clamp(lerp(0.04f, 0.08f, l.localBrightT)
+        * exp(-optics.edgeDistDip / 3.0f) * oppositeDot
+        * optics.gradWeight * optics.presence, 0.0f, 0.08f);
+
+    l.pressGlow = exp(-0.5f * (optics.cursorDistDip / 26.0f) * (optics.cursorDistDip / 26.0f))
+        * 0.06f * optics.press * optics.presence * optics.glintAllowed;
+    l.hairlineDirection = lerp(0.32f, 1.0f, max(litDot, oppositeDot * 0.65f)) * optics.gradWeight;
+    return l;
 }
 
 float4 PSMain(VSOut inp) : SV_Target {
@@ -434,18 +906,25 @@ float4 PSMain(VSOut inp) : SV_Target {
     float ext = max(gShadowParams.x, 1.5f);
     float cullLimit = ext + max(gSmoothK, 0.0f) + 2.0f;
 
-    float2 grad = float2(0.0f, -1.0f);
-    float gid = 0.0f;
-    float flags = 0.0f;
-    float2 localUv = float2(0.5f, 0.5f);
-    float minDimPx = 48.0f;
-    float orbMask = 0.0f;
-    float cornerBias = 0.0f;
-    float2 rectSizePx = float2(48.0f, 48.0f);
-    float d = evalSceneSdf(px, cullLimit, grad, gid, flags, localUv, minDimPx, orbMask, cornerBias, rectSizePx);
+    SceneSample scene = evalSceneSdf(px, cullLimit);
+    float2 grad = scene.nrm;
+    float gradWeight = scene.gradWeight;
+    float blendActivity = scene.blendActivity;
+    float gid = scene.groupId;
+    uint flags = scene.flags;
+    float presence = scene.presence;
+    float hoverWeight = scene.hoverWeight;
+    float pressWeight = scene.pressWeight;
+    float2 localUv = scene.localUv;
+    float minDimPx = scene.minSide;
+    float orbMask = scene.orbMask;
+    float cornerBias = scene.cornerBias;
+    float cornerRadiusPx = scene.cornerRadius;
+    float2 rectSizePx = scene.rectSize;
+    float d = scene.d;
 
     float aa = clamp(fwidth(d), 0.75f, 1.5f);
-    float alpha = saturate(0.5f - d / aa);
+    float alpha = saturate(0.5f - d / aa) * smoothstep(0.0f, 0.15f, presence);
 
     const bool drawPreviewBg = (gCrossfadeParams.w > 0.5f);
     const int appBits = int(gAppearanceFlags.x + 0.5f);
@@ -453,8 +932,8 @@ float4 PSMain(VSOut inp) : SV_Target {
     const bool highContrast = ((appBits & 4) != 0);
     const bool transparencyOff = ((appBits & 8) != 0);
     const bool isClear = (gMaterialKind == 0);
-    const int shapeFlagBits = int(flags + 0.5f);
-    const bool noBleed = ((shapeFlagBits & 32) != 0);
+    const uint shapeBits = shapeFlagBits(flags);
+    const bool noBleed = ((shapeBits & 32u) != 0u);
     const float dpiScale = max(gDpiScale, 0.5f);
 
     if (effectsDisabled) {
@@ -467,7 +946,7 @@ float4 PSMain(VSOut inp) : SV_Target {
     float shadowA = 0.0f;
     if (!isClear && !highContrast && !noBleed && d > 0.0f && d <= ext && gShadowParams.z > 0.001f) {
         float sigma = max(gShadowParams.y, 0.5f);
-        shadowA = gShadowParams.z * exp(-(d * d) / (2.0f * sigma * sigma)) * saturate(1.0f - d / ext);
+        shadowA = gShadowParams.z * exp(-(d * d) / (2.0f * sigma * sigma)) * saturate(1.0f - d / ext) * saturate(presence);
     }
 
     if (alpha <= 0.001f) {
@@ -482,8 +961,6 @@ float4 PSMain(VSOut inp) : SV_Target {
     }
 
     float edgeDist = max(-d, 0.0f);
-    float2 light2 = (dot(gLightDir, gLightDir) > 1e-4f) ? normalize(gLightDir) : float2(-0.52f, -0.85f);
-    float rimLightDot = saturate(dot(grad, light2));
 
     float3 effTintSrgb = gResolvedTint.rgb;
     float effTintOpacity = saturate(gResolvedTint.a);
@@ -531,123 +1008,53 @@ float4 PSMain(VSOut inp) : SV_Target {
         return float4(solidCol * outAlpha, finalAlpha);
     }
 
-    const bool isLiquid = (gMaterialKind != 2 && gMaterialKind != 3 && gMaterialKind != 4 && gMaterialKind != 5 && gMaterialKind != 8);
+    const bool isLiquid = (gMaterialKind == 6 || gMaterialKind == 7);
     const bool isMica = (gMaterialKind == 4 || gMaterialKind == 5);
     const bool isAcrylic = (gMaterialKind == 2 || gMaterialKind == 8);
     const bool isBlur = (gMaterialKind == 3);
 
     float2 primaryUv = inp.uv;
-    float primaryBlur = gBlur;
-    float edgeT = 0.0f;
-    float uLens = 0.0f;
-    float frostT = 0.0f;
-    float edgeDistDip = 0.0f;
-    float3 domeN = float3(0.0f, 0.0f, 1.0f);
-    float2 shiftPx = float2(0.0f, 0.0f);
-    float2 invVp = 1.0f / max(gViewportSize, float2(1.0f, 1.0f));
-
-    // C1: broad zero-slope-center dome coordinates from localUv. Radial for circles,
-    // transverse across the short axis for long shapes with a smooth radial transition at the ends.
-    float domeQ = 0.0f;
-    float2 domeDir = float2(0.0f, 0.0f);
-    {
-        float2 rectPx = max(rectSizePx, float2(1.0f, 1.0f));
-        float2 localPx = (localUv - 0.5f) * rectPx;
-        float halfShort = 0.5f * min(rectPx.x, rectPx.y);
-        float halfLong = 0.5f * max(rectPx.x, rectPx.y);
-        float safeHalfShort = max(halfShort, 1e-3f);
-        bool wide = (rectPx.x >= rectPx.y);
-        float pShort = wide ? localPx.y : localPx.x;
-        float pLong = wide ? localPx.x : localPx.y;
-        float2 shortAxis = wide ? float2(0.0f, 1.0f) : float2(1.0f, 0.0f);
-        float radialLen = length(localPx);
-        float2 radialDir = (radialLen > 1e-4f) ? (localPx / radialLen) : float2(0.0f, 0.0f);
-        float qRad = saturate(radialLen / safeHalfShort);
-        float qShort = saturate(abs(pShort) / safeHalfShort);
-        float2 dirShort = shortAxis * ((pShort >= 0.0f) ? 1.0f : -1.0f);
-        bool isRadial = (orbMask > 0.5f) || (halfLong <= halfShort * 1.02f);
-        float endStart = saturate((halfLong - halfShort) / max(halfLong, 1e-3f));
-        float endT = isRadial ? 1.0f : smoothstep(endStart, 1.0f, abs(pLong) / max(halfLong, 1e-3f));
-        domeQ = saturate(lerp(qShort, qRad, endT));
-        float2 mixedDir = lerp(dirShort, radialDir, endT);
-        float mixedLen = length(mixedDir);
-        domeDir = (mixedLen > 1e-4f) ? (mixedDir / mixedLen) : float2(0.0f, 0.0f);
-    }
-    // Profile 4*q*(1-q^2): zero slope at center and at the edge, max 1.5396 at q = 1/sqrt(3).
-    float domeProfile = 4.0f * domeQ * (1.0f - domeQ * domeQ);
-
+    float blurPhysPx = gBlur * dpiScale;
+    float rimRelax = 0.0f;
+    float liquidSplitPx = 0.0f;
+    float liquidPresence = 1.0f;
+    float2 liquidDeltaDip = float2(0.0f, 0.0f);
+    float liquidHairlineDirection = 0.0f;
+    float liquidLocalBright = 0.0f;
+    LiquidOptics liquid = makeZeroLiquidOptics();
     if (isLiquid) {
-        float minDimDip = max(minDimPx, 16.0f) / dpiScale;
-        edgeDistDip = edgeDist / dpiScale;
-        float opticalStrength = saturate(gRefraction);
-        frostT = saturate(max((gBlur - 1.2f) / 8.8f, (effTintOpacity - 0.08f) / 0.30f));
-
-        // C2: normalized deviation of gEdgeWidth from the current preset range [8..12] DIP, bounded to +/-15%.
-        float edgeDev = clamp((clamp(gEdgeWidth, 8.0f, 12.0f) - 10.0f) / 2.0f, -1.0f, 1.0f);
-        float wDip = clamp(minDimDip * (orbMask > 0.5f ? 0.18f : 0.20f), 6.0f, 9.5f) * (1.0f + 0.15f * edgeDev);
-        wDip = clamp(wDip, 6.0f, 9.5f);
-        uLens = saturate(1.0f - edgeDistDip / wDip);
-        edgeT = uLens;
-
-        // C1: dome amplitude 0.3-0.8 DIP at Frost 35%, weakening toward 100%.
-        float domeAmpBaseDip = 0.60f * (1.0f - 0.55f * smoothstep(0.45f, 1.0f, frostT));
-        float domeSlopeMax = domeAmpBaseDip / (0.324f * max(wDip, 1.0f) * 1.5396f);
-
-        float qLens = max(1.0f - uLens * uLens * uLens, 1e-4f);
-        float rLens = pow(qLens, 1.0f / 3.0f);
-        float hDip = wDip * (0.15f + 0.85f * rLens);
-        float slopeBevel = 0.85f * uLens * uLens / (rLens * rLens);
-        float2 slopeVec = grad * slopeBevel + domeDir * (domeSlopeMax * domeProfile);
-        slopeVec *= (1.0f - 0.55f * saturate(gMotionOptics.y));
-        domeN = normalize(float3(slopeVec, 1.0f));
-        float slopeLen = length(slopeVec);
-
-        if (opticalStrength > 1e-4f && slopeLen > 1e-5f) {
-            float3 rayT = refract(float3(0.0f, 0.0f, -1.0f), domeN, 1.0f / 1.48f);
-            float rayLen = length(rayT.xy);
-            float rawShiftDip = rayLen * hDip / max(-rayT.z, 0.1f);
-            float limitDip = 0.22f * minDimDip;
-            float2 lensDir = (rayLen > 1e-6f) ? (rayT.xy / rayLen) : float2(0.0f, 0.0f);
-            float shiftDip = clamp(rawShiftDip * opticalStrength, -limitDip, limitDip);
-            shiftPx = lensDir * (shiftDip * dpiScale);
-            // NEVER saturate primaryUv before gBackdropUvRect mapping so 48px blur margin is preserved.
-            primaryUv = inp.uv + shiftPx * invVp;
-        }
-        float motionParallaxPx = saturate(gMotionOptics.z) * dpiScale * saturate(gMotionOptics.x);
-        if (motionParallaxPx > 0.001f) {
-            float2 parDir = (length(domeDir) > 1e-4f) ? domeDir : float2(0.0f, -1.0f);
-            primaryUv += parDir * (motionParallaxPx * invVp);
-        }
-
-        float midBell = smoothstep(0.08f, 0.25f, frostT) * (1.0f - smoothstep(0.55f, 0.85f, frostT));
-        float centerBlurScale = lerp(0.85f, 0.36f, midBell);
-        float edgeBlurScale = lerp(1.0f, 1.12f, uLens * uLens);
-        primaryBlur = gBlur * lerp(centerBlurScale, edgeBlurScale, smoothstep(0.0f, 0.75f, uLens));
+        liquid = computeLiquidOptics(
+            inp.uv, d, grad, gradWeight, blendActivity, localUv, minDimPx, rectSizePx, cornerRadiusPx,
+            cornerBias, presence, hoverWeight, pressWeight);
+        liquidPresence = liquid.presence;
+        liquidDeltaDip = liquid.deltaDip;
+        float2 uvR = inp.uv;
+        float2 uvB = inp.uv;
+        resolveLiquidSampleUvs(liquid, uvR, primaryUv, uvB, liquidSplitPx);
+        blurPhysPx = liquid.blurPx;
+        // Relax contrast only inside the outer 2 DIP. Glyph area farther in stays fully clamped.
+        rimRelax = smoothstep(0.35f, 1.0f, liquid.u)
+            * (1.0f - smoothstep(1.5f, 2.0f, liquid.edgeDistDip));
     }
 
-    float blurPhysPx = primaryBlur * dpiScale;
     float3 sampledBg = isMica
         ? sampleMicaBackdrop(inp.uv, (gMaterialKind == 5) ? 26.0f : 22.0f)
-        : samplePyramidBackdrop(primaryUv, blurPhysPx);
+        : (isLiquid ? sampleLiquidBackdrop(primaryUv, blurPhysPx)
+                    : samplePyramidBackdrop(primaryUv, blurPhysPx));
 
-    if (isLiquid) {
-        // C4: dispersion only on the outer bevel, capped at 0.45 physical px (down from 0.55).
-        float dispPx = clamp(gDispersion, 0.0f, 0.45f) * smoothstep(0.55f, 0.85f, uLens);
-        float shiftLen = length(shiftPx);
-        if (dispPx > 0.02f && shiftLen > 0.05f) {
-            float2 dispDir = shiftPx / shiftLen;
-            float3 rSamp = samplePyramidBackdrop(primaryUv + dispDir * (dispPx * 0.5f * invVp), blurPhysPx);
-            float3 bSamp = samplePyramidBackdrop(primaryUv - dispDir * (dispPx * 0.5f * invVp), blurPhysPx);
-            sampledBg.r = rSamp.r;
-            sampledBg.b = bSamp.b;
-        }
+    if (isLiquid && liquidSplitPx > 0.0f) {
+        const float2 invViewport = 1.0f / max(gViewportSize, float2(1.0f, 1.0f));
+        const float2 splitOffset = 0.5f * liquidSplitPx * safeNormalize2(liquidDeltaDip) * invViewport;
+        const float3 rSamp = sampleLiquidBackdrop(primaryUv - splitOffset, blurPhysPx);
+        const float3 bSamp = sampleLiquidBackdrop(primaryUv + splitOffset, blurPhysPx);
+        sampledBg.r = rSamp.r;
+        sampledBg.b = bSamp.b;
     }
 
     // Composite Material-First Luminosity + Tint + Contrast Bounds strictly in Linear RGB.
     float3 satBgSrgb = adjustSaturation(sampledBg, max(gSaturation, 0.0f) * ((gMaterialKind == 5) ? 0.92f : 1.0f));
     float3 bgLin = srgbToLinear(satBgSrgb);
     float bgY = luma709(bgLin);
-    float rimRelax = smoothstep(0.35f, 1.0f, edgeT);
     float effMinY = lerp(gMaterialOptics.z, 0.0f, rimRelax * 0.65f);
     float effMaxY = lerp(gMaterialOptics.w, 1.0f, rimRelax * 0.75f);
     if (bgY > effMaxY && bgY > 1e-4f) {
@@ -661,83 +1068,46 @@ float4 PSMain(VSOut inp) : SV_Target {
     }
 
     float3 tintLin = srgbToLinear(effTintSrgb);
-    float lumAlpha = saturate(gMaterialOptics.x);
+    const float materialPresence = liquidPresence;
+    float lumAlpha = saturate(gMaterialOptics.x) * materialPresence;
     float3 lumLin = (lumAlpha > 0.001f) ? lerp(bgLin, setLum709(bgLin, luma709(tintLin)), lumAlpha) : bgLin;
-    float3 colLin = lerp(lumLin, tintLin, effTintOpacity);
+    float3 colLin = lerp(lumLin, tintLin, effTintOpacity * materialPresence);
 
     if (isAcrylic) {
         float cursorDist = length(px - gCursorPos);
         colLin += exp(-cursorDist / (54.0f * dpiScale)) * gSpecularIntensity * 0.045f;
     } else if (isLiquid) {
-        colLin *= (1.0f - pow(max(uLens, 0.0f), 1.5f) * saturate(gRimDarkening));
+        LiquidLighting liquidLight = computeLiquidLighting(liquid, bgY);
+        liquidHairlineDirection = liquidLight.hairlineDirection;
+        liquidLocalBright = liquidLight.localBrightT;
+        const float colLumPre = luma709(colLin);
+        const float whiteHeadroom = 1.0f - smoothstep(0.55f, 0.95f, colLumPre);
+        const float totalDarkening = min(0.20f, liquidLight.meniscus + liquidLight.innerShadow);
+        colLin *= 1.0f - totalDarkening;
 
-        float isLightTheme = gAppearanceFlags.y;
-        float colLumPre = luma709(colLin);
-        float whiteHeadroom = 1.0f - smoothstep(0.55f, 0.95f, colLumPre);
-        float spanGain = lerp(0.35f, 1.0f, cornerBias);
-
-        // C3: combine resolver strip-luma flags with local background luminance for reflection/shadow balance.
-        bool lumaLightBg = ((appBits & 4096) != 0);
-        bool lumaDarkBg = ((appBits & 8192) != 0);
-        float localBrightT = smoothstep(0.25f, 0.75f, bgY);
-        float reflectTone = lumaLightBg ? max(localBrightT, 0.65f) : (lumaDarkBg ? min(localBrightT, 0.35f) : localBrightT);
-        float2 nLat = (length(domeN.xy) > 1e-4f) ? normalize(domeN.xy) : grad;
-        float edgeLightEnergy = saturate(gResolvedStroke.a);
-
-        // Dielectric Fresnel (F0 = 0.037) attenuated by bright-surface headroom + frosted ambient scatter
-        float fresnelGain = saturate(gFresnel);
-        float ndotv = saturate(domeN.z);
-        float fresnelDielectric = 0.037f + (1.0f - 0.037f) * pow(max(1.0f - ndotv, 0.0f), 5.0f);
-        float envY = (isLightTheme > 0.5f) ? 0.16f : 0.08f;
-        float frostScatter = (isLightTheme > 0.5f) ? 0.0f : (0.013f * frostT);
-        colLin += fresnelDielectric * envY * fresnelGain * whiteHeadroom + frostScatter;
-
-        // C2/C4: single shared-normal glint lobe; gSpecularSharpness normalized to [14..24].
-        float glintBand = smoothstep(0.72f, 0.92f, uLens);
-        float3 light3 = normalize(float3(light2, 0.65f));
-        float3 half1 = normalize(light3 + float3(0.0f, 0.0f, 1.0f));
-        float specSharpDev = clamp((gSpecularSharpness - 19.0f) / 5.0f, -1.0f, 1.0f);
-        float specExp = 19.0f + 5.0f * specSharpDev;
-        float spec1 = pow(saturate(dot(domeN, half1)), specExp);
-        float specMod = saturate(gSpecularIntensity) * (0.4f + 0.6f * fresnelGain);
-        float glintMag = spec1 * 0.14f * specMod * glintBand * spanGain * whiteHeadroom;
-
-        // Narrow opposite-edge internal caustic tied to the same shared normal
-        float causticBand = smoothstep(0.40f, 0.69f, uLens) * (1.0f - smoothstep(0.76f, 0.94f, uLens));
-        float opposite = pow(saturate(dot(nLat, -light2)), 5.0f);
-        float causticGain = lerp(0.075f, 0.035f, frostT);
-        float tintChroma = max(max(tintLin.r, tintLin.g), tintLin.b) - min(min(tintLin.r, tintLin.g), tintLin.b);
-        float3 normTintDir = (tintChroma > 1e-4f)
-            ? (normalize(max(tintLin, float3(0.001f, 0.001f, 0.001f))) * 1.732f)
-            : float3(1.0f, 1.0f, 1.0f);
-        float3 causticColor = lerp(float3(1.0f, 1.0f, 1.0f), normTintDir, (isLightTheme > 0.5f) ? 0.30f : 0.18f);
-        float3 caustic = causticColor * (causticBand * opposite * causticGain * spanGain * (0.4f + 0.6f * fresnelGain));
-
-        // Subtle inner meniscus band (~0.25..0.75) using existing pyramid sample
-        float meniscusMask = smoothstep(0.20f, 0.45f, uLens) * (1.0f - smoothstep(0.65f, 0.85f, uLens));
-        float meniscusGain = ((isLightTheme > 0.5f) ? 0.006f : 0.012f) * meniscusMask * (0.5f + 0.5f * fresnelGain) * whiteHeadroom;
-        float3 meniscusCol = lerp(float3(1.0f, 1.0f, 1.0f), saturate(sampledBg), 0.35f) * meniscusGain;
-
-        // C2: soft reflected light 2-4 DIP on the light side, opposite inner shadow 3-6% with smooth falloff.
-        float softWidthDip = clamp(lerp(2.4f, 3.6f, reflectTone), 2.0f, 4.0f);
-        float softGain = lerp(1.35f, 0.55f, reflectTone);
-        float softLight = exp(-edgeDistDip / max(softWidthDip, 1.0f)) * saturate(rimLightDot)
-            * edgeLightEnergy * 0.35f * softGain * whiteHeadroom;
-        float3 softCol = lerp(float3(1.0f, 1.0f, 1.0f), saturate(sampledBg), 0.25f) * softLight;
-        float shadowGain = lerp(0.75f, 1.40f, reflectTone);
-        float shadowAmt = clamp(0.045f * shadowGain, 0.03f, 0.06f);
-        float shadowMask = exp(-edgeDistDip / 3.0f) * saturate(dot(nLat, -light2));
-
-        float cursorDist = length(px - gCursorPos);
-        float cursorGlint = exp(-cursorDist / (42.0f * dpiScale)) * (0.20f + 0.80f * uLens) * gSpecularIntensity * 0.06f * glintBand * saturate(gMotionOptics.w);
-        // C4: never sum two strong highlights; keep a single glint source at any moment.
-        float glintTotal = max(glintMag, cursorGlint);
-        colLin = colLin * (1.0f - shadowAmt * shadowMask) + caustic + meniscusCol + glintTotal + softCol;
+        const float3 causticColor = lerp(float3(1.0f, 1.0f, 1.0f), bgLin, 0.25f);
+        colLin += whiteHeadroom * (
+            liquidLight.environment + liquidLight.specular + liquidLight.softArc
+            + liquidLight.counterArc + liquidLight.pressGlow);
+        colLin += causticColor * liquidLight.caustic * whiteHeadroom;
+        // Smooth-min changes the local optical depth across a seam. A small neutral
+        // lift in the blend band keeps that transition below the visible step.
+        colLin += (0.003f * smoothstep(0.02f, 0.25f, liquid.blendActivity)
+            * liquid.presence * whiteHeadroom).xxx;
+        // Keep the dark Liquid preset inside its readability bands on a true black
+        // backdrop. The base lift is about one sRGB code; high Frost gets enough
+        // material body to remain above the 52-code floor. Both fade out off black.
+        const float nearBlack = 1.0f - smoothstep(0.0f, 0.02f, bgY);
+        const float darkTheme = 1.0f - step(0.5f, gAppearanceFlags.y);
+        const float midFrostBody = 0.0008f * smoothstep(0.20f, 0.35f, liquid.frostT);
+        const float highFrostBody = 0.011f * smoothstep(0.50f, 1.0f, liquid.frostT);
+        colLin += float3(midFrostBody + highFrostBody, midFrostBody + highFrostBody, midFrostBody + highFrostBody)
+            * nearBlack * liquid.presence * darkTheme * whiteHeadroom;
     }
 
     // Final post-lighting linear luminance clamp guaranteeing white/black glyph contrast headroom (3B.2.D)
     {
-        float centerMask = isLiquid ? (1.0f - smoothstep(0.30f, 0.88f, uLens)) : 1.0f;
+        float centerMask = isLiquid ? (1.0f - rimRelax) : 1.0f;
         float effMaxFinal = (isAcrylic && gMaterialOptics.y > 0.0005f) ? max(0.0f, gMaterialOptics.w - 0.015f) : gMaterialOptics.w;
         float yFin = luma709(colLin);
         float targetY = clamp(yFin, gMaterialOptics.z, effMaxFinal);
@@ -749,31 +1119,34 @@ float4 PSMain(VSOut inp) : SV_Target {
 
     // Unified 1.0-physical-pixel anti-aliased hairline outline (NEVER scaled by dpiScale).
     {
-        float px1 = 1.0f;
-        float isLightTheme = gAppearanceFlags.y;
-        float outerDarkOpacity = (isLightTheme > 0.5f)
+        const float px1 = 1.0f;
+        const float isLightTheme = gAppearanceFlags.y;
+        const float outerDarkOpacity = (isLightTheme > 0.5f)
             ? 0.0f
             : (isLiquid ? 0.09f : 0.06f);
         if (outerDarkOpacity > 0.001f) {
-            float outerBand = thinLineBand(edgeDist, 0.85f * px1, aa);
+            const float outerBand = thinLineBand(edgeDist, 0.85f * px1, aa);
             colLin *= (1.0f - outerBand * outerDarkOpacity);
         }
-        float oppDotRim = saturate(dot(grad, -light2));
-        float dirFactor = isLiquid
-            ? lerp(0.32f, 1.0f, max(rimLightDot, oppDotRim * 0.65f))
-            : 1.0f;
-        // C2: reduce constant hairline line energy by 32% for Liquid Glass (25-40% target).
-        float strokeScale = isLiquid ? 0.68f : 1.0f;
-        float strokeAlpha = saturate(gResolvedStroke.a) * dirFactor * strokeScale;
+        float strokeAlpha = saturate(gResolvedStroke.a);
+        if (isLiquid) {
+            strokeAlpha *= liquidHairlineDirection * 0.60f * liquidPresence;
+        }
         if (strokeAlpha > 0.001f) {
-            float strokeBand = thinLineBand(max(0.0f, edgeDist - 0.15f * px1), px1, aa);
-            float3 strokeLin = srgbToLinear(gResolvedStroke.rgb);
+            const float strokeBand = thinLineBand(max(0.0f, edgeDist - 0.15f * px1), px1, aa);
+            const float3 strokeLin = srgbToLinear(gResolvedStroke.rgb);
             colLin = lerp(colLin, strokeLin, strokeBand * strokeAlpha);
+            if (isLiquid && isLightTheme > 0.5f) {
+                colLin *= 1.0f - strokeBand * strokeAlpha * 0.25f * liquidLocalBright;
+            }
         }
     }
 
     float3 colSrgb = linearToSrgb(colLin);
     float noiseOpacity = saturate(gMaterialOptics.y);
+    if (isLiquid) {
+        noiseOpacity *= liquidPresence;
+    }
     if (noiseOpacity > 0.0005f) {
         colSrgb = saturate(colSrgb + (hash12(floor(px)) - 0.5f) * noiseOpacity);
     }
@@ -786,4 +1159,59 @@ float4 PSMain(VSOut inp) : SV_Target {
 
     float finalAlpha = alpha + shadowA * (1.0f - alpha);
     return float4(saturate(colSrgb) * alpha, finalAlpha);
+}
+
+struct OpticsDiagnosticOut {
+    float4 uvRg : SV_Target0;
+    float4 uvBSplitBlur : SV_Target1;
+    float4 state : SV_Target2;
+    float4 lightProfile : SV_Target3;
+    float4 shadowProfile : SV_Target4;
+};
+
+// Test-only MRT entrypoint. Release PSMain never branches on diagnostics.
+// Target0 = uvR.xy, uvG.xy; Target1 = uvB.xy, splitPx, blurPx;
+// Target2 = u, presence, coverage, gradWeight; Target3 = F, specular, softArc, hairline;
+// Target4 = caustic, meniscus, innerShadow, counterArc.
+OpticsDiagnosticOut PSDiagnosticOpticsMain(VSOut inp) {
+    OpticsDiagnosticOut output;
+    output.uvRg = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    output.uvBSplitBlur = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    output.state = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    output.lightProfile = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    output.shadowProfile = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (gMaterialKind != 6 && gMaterialKind != 7) {
+        return output;
+    }
+
+    const float2 px = inp.uv * gViewportSize;
+    const float ext = max(gShadowParams.x, 1.5f);
+    const float cullLimit = ext + max(gSmoothK, 0.0f) + 2.0f;
+    const SceneSample scene = evalSceneSdf(px, cullLimit);
+    if (scene.presence <= 0.0f || scene.d >= 0.0f) {
+        return output;
+    }
+
+    const LiquidOptics optics = computeLiquidOptics(
+        inp.uv, scene.d, scene.nrm, scene.gradWeight, scene.blendActivity, scene.localUv, scene.minSide,
+        scene.rectSize, scene.cornerRadius, scene.cornerBias, scene.presence,
+        scene.hoverWeight, scene.pressWeight);
+    float2 uvR = inp.uv;
+    float2 uvG = inp.uv;
+    float2 uvB = inp.uv;
+    float splitPx = 0.0f;
+    resolveLiquidSampleUvs(optics, uvR, uvG, uvB, splitPx);
+    const float3 bg = sampleLiquidBackdrop(uvG, optics.blurPx);
+    const float bgY = luma709(srgbToLinear(bg));
+    const LiquidLighting lighting = computeLiquidLighting(optics, bgY);
+
+    const float aa = clamp(fwidth(scene.d), 0.75f, 1.5f);
+    const float hairline = thinLineBand(max(0.0f, -scene.d - 0.15f), 1.0f, aa);
+    output.uvRg = float4(uvR, uvG);
+    output.uvBSplitBlur = float4(uvB, splitPx, optics.blurPx);
+    output.state = float4(optics.u, optics.presence, optics.coverage, optics.gradWeight);
+    output.lightProfile = float4(lighting.fresnel, lighting.specular, lighting.softArc, hairline);
+    output.shadowProfile = float4(
+        lighting.caustic, lighting.meniscus, lighting.innerShadow, lighting.counterArc);
+    return output;
 }

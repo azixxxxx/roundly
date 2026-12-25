@@ -1,19 +1,27 @@
 #pragma once
 
-// Roundly v1.2 stream D integration adapters for TAP (pure, no WinRT/OS handles).
+// Roundly v1.3 stream C integration adapters for TAP. Pure planning/state helpers
+// plus the Docked HRGN guard used by tap_site.cpp and covered by tap_tests.
 // Builds MotionPlan records from anim-sync geometry, tracks epoch/generation/transition
 // uniqueness, gates the motion channel on negotiated caps and maps samples to T1 own-layer
 // visual parameters. Used by tap_site.cpp and covered by tap_tests.
 
 #include "roundly_motion.h"
 #include "anim_sync.h"
+#include "composition_tree.h"
+#include "compact_dock_controller.h"
 #include "rgn_calculator.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <limits>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace roundly::tap {
@@ -63,6 +71,10 @@ struct TapMotionElement {
     MotionAction action = MotionAction::Move;
     float cornerRadius = 0.0f;
     float squircleExp = 2.0f;
+    RoundlyShapeRect fromShape{};
+    RoundlyShapeRect toShape{};
+    bool hasFromShape = false;
+    bool hasToShape = false;
 };
 
 inline bool motion_rect_valid_for_plan(const anim_sync::RectF& r) noexcept {
@@ -124,13 +136,999 @@ inline std::vector<RoundlyMotionPlanRecord> build_tap_motion_plan_records(
         rec.token = el.token;
         rec.role = el.role;
         rec.action = static_cast<uint32_t>(action);
-        rec.from = motion_shape_from_rect(from, el.cornerRadius, el.squircleExp, groupId, 0u);
-        rec.to = motion_shape_from_rect(el.to, el.cornerRadius, el.squircleExp, groupId, 0u);
+        if (el.hasToShape && motion_shape_is_valid(el.toShape) && el.toShape.w > 0.5f && el.toShape.h > 0.5f) {
+            rec.to = el.toShape;
+        } else {
+            rec.to = motion_shape_from_rect(el.to, el.cornerRadius, el.squircleExp, groupId, 0u);
+        }
+        if (el.hasFromShape && motion_shape_is_valid(el.fromShape) && el.fromShape.w > 0.5f && el.fromShape.h > 0.5f) {
+            rec.from = el.fromShape;
+        } else {
+            rec.from = motion_shape_from_rect(from, el.cornerRadius, el.squircleExp,
+                rec.to.groupId, rec.to.flags);
+        }
+        if (action == MotionAction::Appear && !el.hasFromShape) {
+            rec.from = motion_shape_from_rect(
+                motion_rect_scaled_about_center(el.to, kMotionBackdropScaleFrom),
+                rec.to.cornerRadius, rec.to.squircleExp, rec.to.groupId, rec.to.flags);
+        }
         if (is_valid_motion_plan_record(rec)) {
             out.push_back(rec);
         }
     }
     return out;
+}
+
+struct TapLayoutShape {
+    RoundlyShapeRect shape{};
+    uint64_t token = 0u;
+    uint32_t role = static_cast<uint32_t>(MotionRole::Unknown);
+};
+
+struct TapLayoutSnapshot {
+    RoundlyLayoutFrame frame{};
+    std::vector<TapLayoutShape> shapes;
+};
+
+inline bool tap_layout_frames_equal(
+    const RoundlyLayoutFrame& a,
+    const RoundlyLayoutFrame& b,
+    float tolerancePx = 0.5f) noexcept {
+    if (a.protocolVersion != b.protocolVersion || a.monitorIndex != b.monitorIndex ||
+        a.edge != b.edge || a.dpi != b.dpi || a.widthPx != b.widthPx ||
+        a.heightPx != b.heightPx || a.shapeCount != b.shapeCount) {
+        return false;
+    }
+    const uint32_t count = (std::min)(a.shapeCount, static_cast<uint32_t>(kMaxShapes));
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& sa = a.shapes[i];
+        const auto& sb = b.shapes[i];
+        if (sa.groupId != sb.groupId || sa.flags != sb.flags ||
+            std::fabs(sa.x - sb.x) > tolerancePx ||
+            std::fabs(sa.y - sb.y) > tolerancePx ||
+            std::fabs(sa.w - sb.w) > tolerancePx ||
+            std::fabs(sa.h - sb.h) > tolerancePx ||
+            std::fabs(sa.cornerRadius - sb.cornerRadius) > tolerancePx ||
+            std::fabs(sa.squircleExp - sb.squircleExp) > tolerancePx) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool tap_layout_snapshots_equal(
+    const TapLayoutSnapshot& a,
+    const TapLayoutSnapshot& b,
+    float tolerancePx = 0.5f) noexcept {
+    if (!tap_layout_frames_equal(a.frame, b.frame, tolerancePx) ||
+        a.shapes.size() != b.shapes.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.shapes.size(); ++i) {
+        const auto& sa = a.shapes[i];
+        const auto& sb = b.shapes[i];
+        if (sa.token != sb.token || sa.role != sb.role ||
+            !motion_shape_rect_equal(sa.shape, sb.shape, tolerancePx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool tap_should_emit_layout_motion_plan(
+    const TapLayoutSnapshot* previous,
+    const TapLayoutSnapshot& current,
+    bool animNewTransition) noexcept {
+    return previous == nullptr || animNewTransition ||
+        !tap_layout_snapshots_equal(*previous, current);
+}
+
+inline bool tap_visible_elements_have_valid_boxes(
+    const std::vector<MeasuredElement>& elements) noexcept {
+    for (const auto& element : elements) {
+        if (!element.visible) continue;
+        if (!std::isfinite(element.x) || !std::isfinite(element.y) ||
+            !std::isfinite(element.w) || !std::isfinite(element.h) ||
+            element.w <= 0.5f || element.h <= 0.5f) {
+            return false;
+        }
+        // ShowDesktop is a thin outer hit target and may not expose chrome/content.
+        if (element.kind != TaskbarElementKind::ShowDesktop &&
+            !element.chrome.valid() && !element.content.valid()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct TapLayoutCommitInput {
+    bool hasUnarrangedElement = false;
+    bool animFirstFrameOk = true;
+    bool needStabilizationCheck = false;
+    bool allVisibleBoxesValid = true;
+};
+
+struct TapLayoutCommitDecision {
+    bool accepted = false;
+    bool changed = false;
+    bool hasCommitted = false;
+    RoundlyLayoutFrame committedFrame{};
+    uint32_t refreshDelayMs = 24u;
+    const char* rejectReason = "unstable";
+    bool stopRefresh = false;
+    bool usedFallback = false;
+    uint32_t consecutiveRejects = 0u;
+};
+
+// A layout becomes visible only after two identical valid refreshes. Any invalid
+// intermediate Arrange clears the agreement, so a burst cannot become a new target.
+// Invalid refreshes and a continuously changing candidate have separate bounded
+// budgets. Forming the first valid candidate is free, and the candidate survives a
+// stopped window so the next external event can complete agreement.
+class TapLayoutCommitGate {
+public:
+    static constexpr uint32_t kMaxConsecutiveRejects = 8u;
+
+    struct Checkpoint {
+        bool hasCommitted = false;
+        RoundlyLayoutFrame committedFrame{};
+        bool hasCandidate = false;
+        RoundlyLayoutFrame candidateFrame{};
+        uint32_t agreeingFrames = 0u;
+        uint32_t consecutiveRejects = 0u;
+        uint32_t candidateChanges = 0u;
+        bool refreshStopped = false;
+    };
+
+    Checkpoint checkpoint() const noexcept {
+        Checkpoint out{};
+        out.hasCommitted = hasCommitted_;
+        out.committedFrame = committedFrame_;
+        out.hasCandidate = hasCandidate_;
+        out.candidateFrame = candidateFrame_;
+        out.agreeingFrames = agreeingFrames_;
+        out.consecutiveRejects = consecutiveRejects_;
+        out.candidateChanges = candidateChanges_;
+        out.refreshStopped = refreshStopped_;
+        return out;
+    }
+
+    void restore(const Checkpoint& state) noexcept {
+        hasCommitted_ = state.hasCommitted;
+        committedFrame_ = state.committedFrame;
+        hasCandidate_ = state.hasCandidate;
+        candidateFrame_ = state.candidateFrame;
+        agreeingFrames_ = state.agreeingFrames;
+        consecutiveRejects_ = state.consecutiveRejects;
+        candidateChanges_ = state.candidateChanges;
+        refreshStopped_ = state.refreshStopped;
+    }
+
+    TapLayoutCommitDecision observe(
+        const RoundlyLayoutFrame& candidate,
+        const TapLayoutCommitInput& input,
+        const RoundlyLayoutFrame* fallbackFrame = nullptr) noexcept {
+        TapLayoutCommitDecision out{};
+        out.hasCommitted = hasCommitted_;
+        out.committedFrame = committedFrame_;
+        out.consecutiveRejects = consecutiveRejects_ + candidateChanges_;
+        if (input.hasUnarrangedElement) {
+            reset_candidate();
+            return reject("unarranged", fallbackFrame);
+        }
+        if (!input.animFirstFrameOk) {
+            reset_candidate();
+            return reject("first_frame", fallbackFrame);
+        }
+        if (input.needStabilizationCheck) {
+            reset_candidate();
+            return reject("solver", fallbackFrame);
+        }
+        if (!input.allVisibleBoxesValid) {
+            reset_candidate();
+            return reject("boxes", fallbackFrame);
+        }
+
+        // A stopped gate starts one new bounded window on the next valid external
+        // observation. Invalid observations keep it stopped without scheduling work.
+        const bool rearmAfterStop = refreshStopped_;
+        if (rearmAfterStop) {
+            refreshStopped_ = false;
+            consecutiveRejects_ = 0u;
+            candidateChanges_ = 0u;
+        }
+
+        if (hasCommitted_ && tap_layout_frames_equal(candidate, committedFrame_)) {
+            candidateFrame_ = committedFrame_;
+            hasCandidate_ = true;
+            agreeingFrames_ = 2u;
+            consecutiveRejects_ = 0u;
+            candidateChanges_ = 0u;
+            refreshStopped_ = false;
+            out.accepted = true;
+            out.changed = false;
+            out.hasCommitted = true;
+            out.committedFrame = committedFrame_;
+            out.refreshDelayMs = 0u;
+            out.rejectReason = nullptr;
+            out.consecutiveRejects = 0u;
+            return out;
+        }
+
+        const bool hadCandidate = hasCandidate_;
+        if (hasCandidate_ && tap_layout_frames_equal(candidate, candidateFrame_)) {
+            agreeingFrames_ = (std::min)(2u, agreeingFrames_ + 1u);
+        } else {
+            candidateFrame_ = candidate;
+            hasCandidate_ = true;
+            agreeingFrames_ = 1u;
+            if (hadCandidate && !rearmAfterStop) {
+                candidateChanges_ = (std::min)(kMaxConsecutiveRejects, candidateChanges_ + 1u);
+            }
+        }
+        if (agreeingFrames_ < 2u) {
+            return reject("unstable", fallbackFrame, false);
+        }
+        consecutiveRejects_ = 0u;
+        candidateChanges_ = 0u;
+        refreshStopped_ = false;
+        out.changed = !hasCommitted_ || !tap_layout_frames_equal(candidate, committedFrame_);
+        committedFrame_ = candidate;
+        hasCommitted_ = true;
+        candidateFrame_ = committedFrame_;
+        agreeingFrames_ = 2u;
+        out.accepted = true;
+        out.hasCommitted = true;
+        out.committedFrame = committedFrame_;
+        out.refreshDelayMs = 0u;
+        out.rejectReason = nullptr;
+        out.consecutiveRejects = 0u;
+        return out;
+    }
+
+    void reset() noexcept {
+        hasCommitted_ = false;
+        committedFrame_ = {};
+        consecutiveRejects_ = 0u;
+        candidateChanges_ = 0u;
+        refreshStopped_ = false;
+        reset_candidate();
+    }
+
+private:
+    TapLayoutCommitDecision reject(
+        const char* reason,
+        const RoundlyLayoutFrame* fallbackFrame,
+        bool consumesInvalidBudget = true) noexcept {
+        TapLayoutCommitDecision out{};
+        out.hasCommitted = hasCommitted_;
+        out.committedFrame = committedFrame_;
+        out.rejectReason = reason;
+        out.refreshDelayMs = 24u;
+        if (consumesInvalidBudget && !refreshStopped_) {
+            consecutiveRejects_ = (std::min)(kMaxConsecutiveRejects, consecutiveRejects_ + 1u);
+        }
+        out.consecutiveRejects = consecutiveRejects_ + candidateChanges_;
+        if (!refreshStopped_ &&
+            (consecutiveRejects_ >= kMaxConsecutiveRejects || candidateChanges_ >= kMaxConsecutiveRejects)) {
+            refreshStopped_ = true;
+        }
+        if (refreshStopped_) {
+            out.stopRefresh = true;
+            out.refreshDelayMs = 0u;
+            if (fallbackFrame != nullptr) {
+                hasCommitted_ = true;
+                committedFrame_ = *fallbackFrame;
+                out.hasCommitted = true;
+                out.committedFrame = committedFrame_;
+                out.usedFallback = true;
+            } else {
+                out.usedFallback = hasCommitted_;
+            }
+        }
+        return out;
+    }
+
+    void reset_candidate() noexcept {
+        hasCandidate_ = false;
+        candidateFrame_ = {};
+        agreeingFrames_ = 0u;
+        candidateChanges_ = 0u;
+    }
+
+    bool hasCommitted_ = false;
+    RoundlyLayoutFrame committedFrame_{};
+    bool hasCandidate_ = false;
+    RoundlyLayoutFrame candidateFrame_{};
+    uint32_t agreeingFrames_ = 0u;
+    uint32_t consecutiveRejects_ = 0u;
+    uint32_t candidateChanges_ = 0u;
+    bool refreshStopped_ = false;
+};
+
+inline uint32_t tap_motion_role_for_group(uint32_t groupId) noexcept {
+    switch (groupId) {
+        case 0u: return static_cast<uint32_t>(MotionRole::Background);
+        case 1u: return static_cast<uint32_t>(MotionRole::StartButton);
+        case 2u: return static_cast<uint32_t>(MotionRole::AppButton);
+        case 3u: return static_cast<uint32_t>(MotionRole::SystemTray);
+        case 4u: return static_cast<uint32_t>(MotionRole::AppButton);
+        default: return static_cast<uint32_t>(MotionRole::Unknown);
+    }
+}
+
+inline uint64_t tap_layout_group_token(uint32_t monitorKey, uint32_t groupId) noexcept {
+    return 0x8000000000000000ull | (static_cast<uint64_t>(monitorKey) << 32u) |
+        (static_cast<uint64_t>(groupId) & 0xFFFFFFFFull);
+}
+
+inline bool tap_layout_token_is_group(uint64_t token) noexcept {
+    return (token & 0x8000000000000000ull) != 0u;
+}
+
+struct TapBackgroundGeometry {
+    float widthPx = 0.0f;
+    float heightPx = 0.0f;
+    float originX = 0.0f;
+    float originY = 0.0f;
+};
+
+// Docked is the full HWND backdrop. BackgroundControl.ActualWidth/ActualHeight can
+// still describe the previous Arrange pass during a shape switch; never let that
+// transient shrink the Docked layout or its hit region.
+inline TapBackgroundGeometry tap_background_geometry_for_mode(
+    LayoutMode mode,
+    uint32_t windowWidthPx,
+    uint32_t windowHeightPx,
+    float measuredWidthPx,
+    float measuredHeightPx,
+    float measuredOriginX,
+    float measuredOriginY) noexcept {
+    if (mode == LayoutMode::Docked) {
+        return TapBackgroundGeometry{
+            static_cast<float>(windowWidthPx),
+            static_cast<float>(windowHeightPx),
+            0.0f,
+            0.0f
+        };
+    }
+    return TapBackgroundGeometry{
+        measuredWidthPx,
+        measuredHeightPx,
+        measuredOriginX,
+        measuredOriginY
+    };
+}
+
+inline float tap_rect_overlap_ratio(
+    float ax, float ay, float aw, float ah,
+    float bx, float by, float bw, float bh) noexcept {
+    const float x0 = std::max(ax, bx);
+    const float y0 = std::max(ay, by);
+    const float x1 = std::min(ax + aw, bx + bw);
+    const float y1 = std::min(ay + ah, by + bh);
+    if (x1 <= x0 || y1 <= y0 || aw <= 0.0f || ah <= 0.0f || bw <= 0.0f || bh <= 0.0f) {
+        return 0.0f;
+    }
+    const float intersection = (x1 - x0) * (y1 - y0);
+    const float minArea = std::min(aw * ah, bw * bh);
+    return (minArea > 0.0f) ? intersection / minArea : 0.0f;
+}
+
+inline TapLayoutSnapshot make_tap_layout_snapshot(
+    const RoundlyLayoutFrame& frame,
+    const std::vector<TapMotionElement>& readyElements,
+    uint32_t monitorKey,
+    bool docked) {
+    TapLayoutSnapshot out{};
+    out.frame = frame;
+    out.shapes.reserve(frame.shapeCount);
+    for (uint32_t i = 0; i < frame.shapeCount && i < kMaxShapes; ++i) {
+        const RoundlyShapeRect& shape = frame.shapes[i];
+        TapLayoutShape item{};
+        item.shape = shape;
+        item.role = tap_motion_role_for_group(shape.groupId);
+        if (docked) {
+            item.token = tap_layout_group_token(monitorKey, 0u);
+            item.role = static_cast<uint32_t>(MotionRole::Background);
+            out.shapes.push_back(item);
+            continue;
+        }
+
+        float bestOverlap = 0.0f;
+        const TapMotionElement* bestElement = nullptr;
+        for (const auto& element : readyElements) {
+            if (element.token == 0u || element.role == 0u ||
+                element.role >= static_cast<uint32_t>(MotionRole::Count) ||
+                !motion_rect_valid_for_plan(element.to)) {
+                continue;
+            }
+            const float overlap = tap_rect_overlap_ratio(
+                shape.x, shape.y, shape.w, shape.h,
+                element.to.x, element.to.y, element.to.w, element.to.h);
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap;
+                bestElement = &element;
+            }
+        }
+        if (bestOverlap < 0.20f || bestElement == nullptr) {
+            out.shapes.push_back(item);
+            continue;
+        }
+
+        if ((shape.flags & kShapeFlagElement) != 0u) {
+            item.token = bestElement->token;
+            item.role = bestElement->role;
+        } else {
+            item.token = tap_layout_group_token(monitorKey, shape.groupId);
+            item.role = tap_motion_role_for_group(shape.groupId);
+        }
+        out.shapes.push_back(item);
+    }
+    return out;
+}
+
+inline bool tap_layout_snapshot_has_tokenless_shape(const TapLayoutSnapshot& snapshot) noexcept {
+    for (const auto& shape : snapshot.shapes) {
+        if (shape.token == 0u) return true;
+    }
+    return false;
+}
+
+inline RoundlyShapeRect tap_layout_union_shape(const RoundlyLayoutFrame& frame) noexcept {
+    RoundlyShapeRect out{};
+    if (frame.shapeCount == 0u) return out;
+    float x0 = std::numeric_limits<float>::max();
+    float y0 = std::numeric_limits<float>::max();
+    float x1 = std::numeric_limits<float>::lowest();
+    float y1 = std::numeric_limits<float>::lowest();
+    for (uint32_t i = 0; i < frame.shapeCount && i < kMaxShapes; ++i) {
+        const auto& s = frame.shapes[i];
+        x0 = std::min(x0, s.x);
+        y0 = std::min(y0, s.y);
+        x1 = std::max(x1, s.x + s.w);
+        y1 = std::max(y1, s.y + s.h);
+    }
+    out.x = x0;
+    out.y = y0;
+    out.w = std::max(0.0f, x1 - x0);
+    out.h = std::max(0.0f, y1 - y0);
+    out.cornerRadius = 0.0f;
+    out.squircleExp = 2.0f;
+    out.groupId = 0u;
+    out.flags = kShapeFlagIsland;
+    return out;
+}
+
+inline std::vector<RoundlyMotionPlanRecord> build_tap_static_surface_records(
+    const RoundlyLayoutFrame& frame,
+    uint32_t monitorKey) {
+    std::vector<RoundlyMotionPlanRecord> out;
+    if (monitorKey == 0u) return out;
+    out.reserve(std::min<uint32_t>(frame.shapeCount, kMaxShapes));
+    for (uint32_t i = 0u; i < frame.shapeCount && i < kMaxShapes; ++i) {
+        const RoundlyShapeRect& shape = frame.shapes[i];
+        if (!motion_shape_is_valid(shape) || shape.w <= 0.5f || shape.h <= 0.5f) continue;
+        RoundlyMotionPlanRecord rec{};
+        // Static readiness plans do not depend on glyph tokens. The identity only has
+        // to be unique and stable for this monitor/layout while the plan is retried.
+        rec.token = 0x4000000000000000ull | (static_cast<uint64_t>(monitorKey) << 32u) |
+            static_cast<uint64_t>(i + 1u);
+        rec.role = tap_motion_role_for_group(shape.groupId);
+        if (rec.role == static_cast<uint32_t>(MotionRole::Unknown)) {
+            rec.role = static_cast<uint32_t>(MotionRole::Background);
+        }
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = shape;
+        rec.to = shape;
+        if (is_valid_motion_plan_record(rec)) out.push_back(rec);
+    }
+    return out;
+}
+
+inline constexpr uint32_t kTapStaticSurfacePlanDurationMs = 50u;
+inline constexpr uint32_t kTapMotionRejectMaxAttempts = 8u;
+inline constexpr uint32_t kTapStaticSurfacePlanRetryMaxAttempts = 8u;
+inline constexpr uint32_t kTapStaticSurfacePlanRetryDelayMs = 500u;
+inline constexpr uint32_t kTapSurfaceDrainTimeoutMs = 750u;
+
+inline uint32_t tap_surface_drain_wait_ms(bool requested, bool daemonAvailable) noexcept {
+    return requested && daemonAvailable ? kTapSurfaceDrainTimeoutMs : 0u;
+}
+
+inline bool tap_motion_retry_allowed(uint32_t rejectedAttempts) noexcept {
+    return rejectedAttempts < kTapMotionRejectMaxAttempts;
+}
+
+inline uint32_t tap_motion_reject_retry_delay_ms(uint32_t rejectedAttempts) noexcept {
+    const uint32_t shift = std::min(rejectedAttempts, 4u);
+    return 50u << shift;
+}
+
+// Binding-scoped Ready gate. A Ready belongs to the exact surface transfer that
+// produced its Prepare; a new handle invalidates both Ready and the old switch.
+class TapSurfaceBindingState {
+public:
+    uint64_t begin_transfer(uint64_t handleValue) noexcept {
+        handleValue_ = handleValue;
+        ++serial_;
+        pending_ = true;
+        valid_ = false;
+        return serial_;
+    }
+
+    bool bind(uint64_t serial) noexcept {
+        if (serial == 0u || serial != serial_ || handleValue_ == 0u) return false;
+        pending_ = false;
+        valid_ = true;
+        return true;
+    }
+
+    void invalidate() noexcept {
+        pending_ = false;
+        valid_ = false;
+    }
+
+    bool accepts_ready() const noexcept { return serial_ != 0u && (pending_ || valid_); }
+    bool valid() const noexcept { return valid_ && serial_ != 0u && handleValue_ != 0u; }
+    bool pending() const noexcept { return pending_; }
+    uint64_t serial() const noexcept { return serial_; }
+    uint64_t handle_value() const noexcept { return handleValue_; }
+
+private:
+    uint64_t handleValue_ = 0u;
+    uint64_t serial_ = 0u;
+    bool pending_ = false;
+    bool valid_ = false;
+};
+
+struct TapReadyBinding {
+    RoundlySurfaceStatePayload state{};
+    uint64_t bindingSerial = 0u;
+};
+
+// Protocol-side source state kept separately from the Composition tree. Leaving
+// External resets the Ready-gated switch so a later T2 request on the same
+// layout signature can emit a fresh static plan.
+struct TapSourceSwitchState {
+    SourceSwitchState source{};
+    T1SourceKind target = T1SourceKind::InProcess;
+    uint64_t bindingSerial = 0u;
+
+    bool begin_external(
+        uint32_t monitorKey,
+        uint32_t epoch,
+        uint32_t generation,
+        uint64_t transitionId,
+        uint64_t nowQpc,
+        uint64_t prepareBindingSerial) noexcept {
+        if (!source_switch_begin(source, monitorKey, epoch, generation, transitionId, nowQpc)) {
+            depart_to_t1();
+            return false;
+        }
+        target = T1SourceKind::External;
+        bindingSerial = prepareBindingSerial;
+        return true;
+    }
+
+    void depart_to_t1() noexcept {
+        source = {};
+        target = T1SourceKind::InProcess;
+        bindingSerial = 0u;
+    }
+
+    bool fail(uint64_t transitionId) noexcept {
+        if (transitionId != 0u && source.transitionId != transitionId) return false;
+        // source_switch_on_failed intentionally rejects Settled. TAP still has
+        // to tombstone a Failed for the already-active external transition.
+        if (source.phase == SourceSwitchPhase::Settled && source.transitionId != 0u) {
+            source.phase = SourceSwitchPhase::Failed;
+            return true;
+        }
+        return source_switch_on_failed(source, transitionId);
+    }
+
+    bool blocks_static_plan() const noexcept {
+        if (target == T1SourceKind::InProcess) return false;
+        return source.phase != SourceSwitchPhase::Idle &&
+            source.phase != SourceSwitchPhase::Failed;
+    }
+
+    bool active() const noexcept {
+        return source.phase == SourceSwitchPhase::Preparing ||
+            source.phase == SourceSwitchPhase::Ready ||
+            source.phase == SourceSwitchPhase::Blending;
+    }
+};
+
+enum class TapExternalReadySyncAction : uint32_t {
+    None = 0,
+    NotifyReady = 1,
+    BeginExternal = 2
+};
+
+inline TapExternalReadySyncAction tap_external_ready_sync_action(
+    bool treeSwitching,
+    T1SourceKind pendingSource,
+    uint64_t treeTransitionId,
+    uint64_t readyTransitionId,
+    SourceSwitchPhase treePhase) noexcept {
+    if (!treeSwitching) return TapExternalReadySyncAction::BeginExternal;
+    if (pendingSource == T1SourceKind::External && treeTransitionId == readyTransitionId) {
+        return treePhase == SourceSwitchPhase::Preparing
+            ? TapExternalReadySyncAction::NotifyReady
+            : TapExternalReadySyncAction::None;
+    }
+    return TapExternalReadySyncAction::BeginExternal;
+}
+
+// SurfaceState is transition-scoped, not monitor-scoped: one monitor can have
+// several unsent Released records after rapid A->B->C retargeting.
+class TapSurfaceStateQueue {
+public:
+    struct PendingState {
+        RoundlySurfaceStatePayload payload{};
+        uint32_t rejectAttempts = 0u;
+    };
+
+    void queue(const RoundlySurfaceStatePayload& state) noexcept {
+        try {
+            pending_[state.transitionId] = PendingState{ state, 0u };
+        } catch (...) {
+        }
+    }
+
+    void erase_prepare_except(uint32_t monitorKey, uint64_t transitionId) noexcept {
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (it->second.payload.state == static_cast<uint32_t>(SurfaceStateKind::Prepare) &&
+                it->second.payload.monitorKey == monitorKey &&
+                it->second.payload.transitionId != transitionId) {
+                it = pending_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = retry_.begin(); it != retry_.end();) {
+            if (it->second.payload.state == static_cast<uint32_t>(SurfaceStateKind::Prepare) &&
+                it->second.payload.monitorKey == monitorKey &&
+                it->second.payload.transitionId != transitionId) {
+                it = retry_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void erase_all_prepares() noexcept {
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (it->second.payload.state == static_cast<uint32_t>(SurfaceStateKind::Prepare)) {
+                it = pending_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = retry_.begin(); it != retry_.end();) {
+            if (it->second.payload.state == static_cast<uint32_t>(SurfaceStateKind::Prepare)) {
+                it = retry_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    bool pending_empty() const noexcept { return pending_.empty(); }
+    bool retry_empty() const noexcept { return retry_.empty(); }
+    size_t pending_size() const noexcept { return pending_.size(); }
+    size_t retry_size() const noexcept { return retry_.size(); }
+
+    void clear() noexcept {
+        pending_.clear();
+        retry_.clear();
+    }
+
+    void promote_retries() noexcept {
+        for (auto& [transitionId, state] : retry_) {
+            (void)transitionId;
+            pending_[state.payload.transitionId] = std::move(state);
+        }
+        retry_.clear();
+    }
+
+    std::vector<PendingState> drain_pending() {
+        std::vector<PendingState> out;
+        out.reserve(pending_.size());
+        for (auto& [transitionId, state] : pending_) {
+            (void)transitionId;
+            out.push_back(std::move(state));
+        }
+        pending_.clear();
+        return out;
+    }
+
+    void retry(const PendingState& state, uint32_t rejectAttempts) noexcept {
+        try {
+            PendingState next = state;
+            next.rejectAttempts = rejectAttempts;
+            retry_[next.payload.transitionId] = std::move(next);
+        } catch (...) {
+        }
+    }
+
+    // A protocol rejection of another motion message must not destroy Released
+    // records already removed from pending_ by the outbound sender.
+    void restore_released(const std::vector<PendingState>& states, size_t begin) noexcept {
+        try {
+            for (size_t i = begin; i < states.size(); ++i) {
+                const PendingState& state = states[i];
+                if (state.payload.state == static_cast<uint32_t>(SurfaceStateKind::Released)) {
+                    pending_[state.payload.transitionId] = state;
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+private:
+    std::unordered_map<uint64_t, PendingState> pending_;
+    std::unordered_map<uint64_t, PendingState> retry_;
+};
+
+inline bool tap_accept_surface_ready(
+    TapSurfaceBindingState& binding,
+    TapReadyBinding& ready,
+    SourceSwitchState& source,
+    uint64_t prepareBindingSerial,
+    const RoundlySurfaceStatePayload& state,
+    uint64_t nowQpc,
+    uint64_t qpcFrequency) noexcept {
+    if (prepareBindingSerial == 0u || prepareBindingSerial != binding.serial() ||
+        !binding.accepts_ready() || source.phase != SourceSwitchPhase::Preparing) {
+        return false;
+    }
+    if (!source_switch_on_ready(source, state.epoch, state.generation, state.transitionId,
+            true, nowQpc, qpcFrequency)) {
+        return false;
+    }
+    ready.state = state;
+    ready.bindingSerial = binding.serial();
+    return true;
+}
+
+inline bool tap_ready_binding_usable(
+    const TapSurfaceBindingState& binding,
+    const TapReadyBinding& ready,
+    uint32_t currentEpoch,
+    bool switchFailed) noexcept {
+    const auto& state = ready.state;
+    return binding.valid() && ready.bindingSerial != 0u &&
+        ready.bindingSerial == binding.serial() &&
+        state.monitorKey != 0u && state.epoch != 0u && state.generation != 0u &&
+        state.transitionId != 0u && state.epoch == currentEpoch && !switchFailed;
+}
+
+inline bool tap_ready_matches_state(
+    const TapReadyBinding& ready,
+    const RoundlySurfaceStatePayload& state) noexcept {
+    return ready.bindingSerial != 0u &&
+        ready.state.monitorKey == state.monitorKey &&
+        ready.state.epoch == state.epoch &&
+        ready.state.generation == state.generation &&
+        ready.state.transitionId == state.transitionId;
+}
+
+// One static readiness plan per monitor/layout, with bounded backoff only after a real
+// failure. An accepted Ready closes the gate for that layout until the layout changes.
+// This keeps TransferSurfaceHandle/ApplyTap time to arrive without Prepare/Ready spam.
+class TapStaticSurfacePlanGate {
+public:
+    bool should_attempt(
+        uint32_t monitorKey,
+        uint64_t layoutSignature,
+        uint64_t nowMs,
+        bool readyPending) noexcept {
+        if (monitorKey == 0u || readyPending) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        State& state = states_[monitorKey];
+        if (state.signature != layoutSignature) {
+            state = State{};
+            state.signature = layoutSignature;
+        }
+        if (state.ready) {
+            // Callers only ask when no usable ready surface exists (first activation,
+            // source-switch failure/timeout or release). A previously noted Ready must
+            // not block recovery on the same layout signature forever.
+            state.ready = false;
+            state.attempts = 0u;
+            state.nextAttemptMs = 0u;
+        }
+        if (state.attempts >= kTapStaticSurfacePlanRetryMaxAttempts) {
+            return false;
+        }
+        if (state.attempts != 0u && nowMs < state.nextAttemptMs) return false;
+        ++state.attempts;
+        state.nextAttemptMs = nowMs + kTapStaticSurfacePlanRetryDelayMs;
+        return true;
+    }
+
+    void note_ready(uint32_t monitorKey) noexcept {
+        if (monitorKey == 0u) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = states_.find(monitorKey);
+        if (it != states_.end()) it->second.ready = true;
+    }
+
+    void reset(uint32_t monitorKey = 0u) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (monitorKey == 0u) states_.clear();
+        else states_.erase(monitorKey);
+    }
+
+private:
+    struct State {
+        uint64_t signature = 0u;
+        uint64_t nextAttemptMs = 0u;
+        uint32_t attempts = 0u;
+        bool ready = false;
+    };
+
+    std::mutex mutex_;
+    std::unordered_map<uint32_t, State> states_;
+};
+
+// Diagnostic motion logs are useful only while a defect is being reproduced. Cap each
+// monitor's burst so a protocol loop cannot rotate the main log or hide other evidence.
+class TapMotionLogLimiter {
+public:
+    static constexpr uint32_t kWindowMs = 5000u;
+    static constexpr uint32_t kMaxLinesPerWindow = 24u;
+
+    bool allow(uint32_t monitorKey, uint64_t nowMs) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Window& window = windows_[monitorKey];
+        if (window.startMs == 0u || nowMs >= window.startMs + kWindowMs) {
+            window = Window{};
+            window.startMs = nowMs;
+        }
+        if (window.count >= kMaxLinesPerWindow) return false;
+        ++window.count;
+        return true;
+    }
+
+    void reset() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        windows_.clear();
+    }
+
+private:
+    struct Window {
+        uint64_t startMs = 0u;
+        uint32_t count = 0u;
+    };
+
+    std::mutex mutex_;
+    std::unordered_map<uint32_t, Window> windows_;
+};
+
+inline std::vector<RoundlyMotionPlanRecord> build_tap_layout_motion_records(
+    const TapLayoutSnapshot* previous,
+    const TapLayoutSnapshot& current,
+    uint32_t monitorKey,
+    bool staticGeometry = false) {
+    std::vector<TapMotionElement> candidates;
+    candidates.reserve(current.shapes.size() + (previous ? previous->shapes.size() : 0u));
+    std::vector<bool> previousUsed(previous ? previous->shapes.size() : 0u, false);
+
+    for (const auto& cur : current.shapes) {
+        if (cur.token == 0u || cur.role == 0u ||
+            cur.role >= static_cast<uint32_t>(MotionRole::Count) ||
+            !motion_shape_is_valid(cur.shape) || cur.shape.w <= 0.5f || cur.shape.h <= 0.5f) {
+            continue;
+        }
+        int exact = -1;
+        if (previous != nullptr) {
+            for (size_t i = 0; i < previous->shapes.size(); ++i) {
+                if (!previousUsed[i] && previous->shapes[i].token == cur.token) {
+                    exact = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        int best = -1;
+        float bestOverlap = 0.0f;
+        float secondOverlap = 0.0f;
+        if (exact < 0 && previous != nullptr) {
+            for (size_t i = 0; i < previous->shapes.size(); ++i) {
+                if (previousUsed[i] || previous->shapes[i].token == 0u ||
+                    previous->shapes[i].role != cur.role) {
+                    continue;
+                }
+                const auto& prevShape = previous->shapes[i].shape;
+                const float overlap = tap_rect_overlap_ratio(
+                    prevShape.x, prevShape.y, prevShape.w, prevShape.h,
+                    cur.shape.x, cur.shape.y, cur.shape.w, cur.shape.h);
+                if (overlap > bestOverlap) {
+                    secondOverlap = bestOverlap;
+                    bestOverlap = overlap;
+                    best = static_cast<int>(i);
+                } else if (overlap > secondOverlap) {
+                    secondOverlap = overlap;
+                }
+            }
+        }
+
+        TapMotionElement element{};
+        element.token = cur.token;
+        element.role = cur.role;
+        element.to = anim_sync::RectF{ cur.shape.x, cur.shape.y, cur.shape.w, cur.shape.h };
+        element.toShape = cur.shape;
+        element.hasToShape = true;
+        element.cornerRadius = cur.shape.cornerRadius;
+        element.squircleExp = cur.shape.squircleExp;
+        if (exact >= 0) {
+            previousUsed[static_cast<size_t>(exact)] = true;
+            element.fromShape = previous->shapes[static_cast<size_t>(exact)].shape;
+            element.hasFromShape = true;
+            element.action = MotionAction::Move;
+        } else if (best >= 0 && bestOverlap >= 0.20f) {
+            previousUsed[static_cast<size_t>(best)] = true;
+            element.fromShape = previous->shapes[static_cast<size_t>(best)].shape;
+            element.hasFromShape = true;
+            element.action = (secondOverlap > 0.0f && std::fabs(secondOverlap - bestOverlap) <= 0.05f)
+                ? MotionAction::Dissolve : MotionAction::Move;
+        } else {
+            element.action = MotionAction::Appear;
+        }
+        candidates.push_back(element);
+    }
+
+    if (previous != nullptr) {
+        for (size_t i = 0; i < previous->shapes.size(); ++i) {
+            const auto& prev = previous->shapes[i];
+            if (previousUsed[i] || prev.token == 0u || prev.role == 0u ||
+                prev.role >= static_cast<uint32_t>(MotionRole::Count) ||
+                !motion_shape_is_valid(prev.shape) || prev.shape.w <= 0.5f || prev.shape.h <= 0.5f) {
+                continue;
+            }
+            TapMotionElement element{};
+            element.token = prev.token;
+            element.role = prev.role;
+            element.to = anim_sync::RectF{ prev.shape.x, prev.shape.y, prev.shape.w, prev.shape.h };
+            element.from = element.to;
+            element.fromShape = prev.shape;
+            element.toShape = prev.shape;
+            element.hasFromShape = true;
+            element.hasToShape = true;
+            element.action = MotionAction::Remove;
+            candidates.push_back(element);
+        }
+    }
+
+    if (candidates.size() > kMotionMaxPlanRecords) {
+        const RoundlyShapeRect from = previous ? tap_layout_union_shape(previous->frame) : RoundlyShapeRect{};
+        const RoundlyShapeRect to = tap_layout_union_shape(current.frame);
+        TapMotionElement fallback{};
+        fallback.token = tap_layout_group_token(monitorKey, 0u);
+        fallback.role = static_cast<uint32_t>(MotionRole::Background);
+        fallback.from = anim_sync::RectF{ from.x, from.y, from.w, from.h };
+        fallback.to = anim_sync::RectF{ to.x, to.y, to.w, to.h };
+        fallback.fromShape = from;
+        fallback.toShape = to;
+        fallback.hasFromShape = previous != nullptr && previous->frame.shapeCount > 0u;
+        fallback.hasToShape = true;
+        fallback.action = fallback.hasFromShape ? MotionAction::Dissolve
+            : ((to.w > 0.5f && to.h > 0.5f) ? MotionAction::Appear : MotionAction::None);
+        candidates.clear();
+        if (fallback.action != MotionAction::None) candidates.push_back(fallback);
+    }
+    std::vector<RoundlyMotionPlanRecord> records = build_tap_motion_plan_records(candidates);
+    if (staticGeometry) {
+        // T2/T3 silhouette must match the TAP clip immediately. Presence still
+        // animates through MotionAction, but geometry has zero delta.
+        for (auto& record : records) {
+            record.from = record.to;
+        }
+    }
+    return records;
 }
 
 inline uint64_t motion_plan_records_signature(const std::vector<RoundlyMotionPlanRecord>& records) noexcept {
@@ -155,10 +1153,137 @@ inline uint64_t motion_plan_records_signature(const std::vector<RoundlyMotionPla
             std::memcpy(&bits, &f, sizeof(bits));
             mix(bits);
         }
+        mix(r.from.groupId);
+        mix(r.from.flags);
         mix(r.to.groupId);
         mix(r.to.flags);
     }
     return h;
+}
+
+inline std::vector<anim_sync::RectF> tap_collect_protected_boxes(
+    const std::vector<MeasuredElement>& elements,
+    const RoundlyLayoutFrame* clipFrame = nullptr) {
+    auto inside_window = [&](const anim_sync::RectF& box) {
+        if (clipFrame == nullptr || !box.valid()) return true;
+        const float winW = static_cast<float>(clipFrame->widthPx);
+        const float winH = static_cast<float>(clipFrame->heightPx);
+        if (!(winW > 0.0f && winH > 0.0f)) return true;
+        // Visible but parked far offscreen (e.g. XAML recycle pool) or transiently
+        // sliding past the taskbar window edge (Win11 native icon open/close) is not
+        // part of the settled taskbar layout and must not fail protected-span coverage.
+        // On-window boxes stay protected even if they fall between island shapes.
+        constexpr float kEdgeTolerancePx = 1.5f;
+        return box.x >= -kEdgeTolerancePx && box.y >= -kEdgeTolerancePx &&
+               box.x + box.w <= winW + kEdgeTolerancePx &&
+               box.y + box.h <= winH + kEdgeTolerancePx;
+    };
+    std::vector<anim_sync::RectF> boxes;
+    boxes.reserve(elements.size() * 2u);
+    for (const auto& element : elements) {
+        if (!element.visible) continue;
+        // ShowDesktop is a full-width window-edge strip without content/chrome; its
+        // rectangle is not an island-contained glyph and is skipped like FITCHECK.
+        if (element.kind == TaskbarElementKind::ShowDesktop) continue;
+        if (element.content.valid()) {
+            const anim_sync::RectF box{
+                element.content.x, element.content.y, element.content.w, element.content.h };
+            if (inside_window(box)) boxes.push_back(box);
+        }
+        if (element.chrome.valid()) {
+            const anim_sync::RectF box{
+                element.chrome.x, element.chrome.y, element.chrome.w, element.chrome.h };
+            if (inside_window(box)) boxes.push_back(box);
+        }
+    }
+    return boxes;
+}
+
+inline const RoundlyShapeRect* tap_best_shape_for_protected_box(
+    const RoundlyShapeRect* shapes,
+    size_t count,
+    const anim_sync::RectF& box) noexcept {
+    if (shapes == nullptr || !box.valid()) return nullptr;
+    const RoundlyShapeRect* best = nullptr;
+    float bestOverlap = 0.0f;
+    float bestDistance = std::numeric_limits<float>::max();
+    const float boxCx = box.x + box.w * 0.5f;
+    const float boxCy = box.y + box.h * 0.5f;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& shape = shapes[i];
+        if (!motion_shape_is_valid(shape) || shape.w <= 0.5f || shape.h <= 0.5f) continue;
+        const float overlap = tap_rect_overlap_ratio(
+            shape.x, shape.y, shape.w, shape.h, box.x, box.y, box.w, box.h);
+        const float dx = boxCx - (shape.x + shape.w * 0.5f);
+        const float dy = boxCy - (shape.y + shape.h * 0.5f);
+        const float distance = dx * dx + dy * dy;
+        if (overlap > bestOverlap || (overlap == bestOverlap && distance < bestDistance)) {
+            bestOverlap = overlap;
+            bestDistance = distance;
+            best = &shapes[i];
+        }
+    }
+    return bestOverlap > 0.0f ? best : nullptr;
+}
+
+inline bool tap_motion_sample_covers_protected_boxes(
+    const MotionSample& sample,
+    const RoundlyLayoutFrame& clipFrame,
+    const std::vector<anim_sync::RectF>& protectedBoxes,
+    float tolerancePx = 1.5f) noexcept {
+    RoundlyShapeRect sampledShapes[kMotionMaxPlanRecords]{};
+    const uint32_t sampledCount = (std::min)(sample.count, static_cast<uint32_t>(kMotionMaxPlanRecords));
+    for (uint32_t i = 0; i < sampledCount; ++i) {
+        sampledShapes[i] = sample.shapes[i].shape;
+    }
+    for (const auto& box : protectedBoxes) {
+        const auto* sampled = tap_best_shape_for_protected_box(
+            sampledShapes, sampledCount, box);
+        const auto* clipped = tap_best_shape_for_protected_box(
+            clipFrame.shapes, (std::min)(clipFrame.shapeCount, static_cast<uint32_t>(kMaxShapes)), box);
+        if (sampled == nullptr || clipped == nullptr ||
+            !anim_sync::fitcheck_box_within_shape(
+                box, anim_sync::RectF{ sampled->x, sampled->y, sampled->w, sampled->h },
+                tolerancePx, 1.0f) ||
+            !anim_sync::fitcheck_box_within_shape(
+                box, anim_sync::RectF{ clipped->x, clipped->y, clipped->w, clipped->h },
+                tolerancePx, 1.0f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool tap_motion_plan_covers_protected_boxes(
+    const std::vector<RoundlyMotionPlanRecord>& records,
+    uint32_t durationMs,
+    const RoundlyLayoutFrame& clipFrame,
+    const std::vector<anim_sync::RectF>& protectedBoxes,
+    float tolerancePx = 1.5f) {
+    if (protectedBoxes.empty()) return true;
+    if (records.empty() || records.size() > kMotionMaxPlanRecords) return false;
+    RoundlyMotionPlanHeader header{};
+    header.monitorKey = clipFrame.monitorIndex != 0u ? clipFrame.monitorIndex : 1u;
+    header.epoch = 1u;
+    header.generation = 1u;
+    header.durationMs = (std::max)(1u, durationMs);
+    header.count = static_cast<uint32_t>(records.size());
+    header.transitionId = 1u;
+    header.startQpc = 0u;
+    MotionSampler sampler;
+    const uint64_t qpcHz = 1000u;
+    if (!sampler.submit(header, records.data(), 0u, qpcHz, true)) return false;
+    const uint32_t totalMs = motion_plan_total_duration_ms(header, records.data(), header.count);
+    for (uint32_t percent : { 0u, 25u, 50u, 75u, 100u }) {
+        const uint64_t nowQpc = motion_ms_to_qpc(
+            (totalMs * percent) / 100u, qpcHz);
+        const MotionSample sample = sampler.sample(nowQpc);
+        if (!tap_motion_sample_covers_protected_boxes(
+                sample, clipFrame, protectedBoxes, tolerancePx)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Per-monitor epoch/generation/transition ordering for MotionPlan emission.
@@ -315,6 +1440,276 @@ private:
     uint32_t attempts_ = 0u;
 };
 
+// TAP-owned bounded pointer FIFO. The shared v1.2 mailbox intentionally keeps only
+// the latest payload; v1.3 must preserve phase barriers. Only adjacent Move records
+// for the same monitor/epoch/generation may coalesce.
+class TapPointerFifo {
+public:
+    static constexpr size_t kCapacityPerMonitor = 32u;
+    static constexpr size_t kDrainBatch = 8u;
+
+    struct Slot {
+        std::deque<RoundlyMotionPointerPayload> pending;
+        bool wakeQueued = false;
+        bool waitingForDown = false;
+        uint32_t dropped = 0u;
+    };
+
+    void reset() noexcept {
+        slots_.clear();
+        stopped_ = false;
+        wakes_ = 0u;
+        overflowCount_ = 0u;
+    }
+
+    void stop() noexcept {
+        slots_.clear();
+        stopped_ = true;
+    }
+
+    bool stopped() const noexcept { return stopped_; }
+    uint32_t wake_count() const noexcept { return wakes_; }
+    uint32_t overflow_count() const noexcept { return overflowCount_; }
+
+    bool post(const RoundlyMotionPointerPayload& p) noexcept {
+        if (stopped_ || !is_valid_motion_pointer(p)) return false;
+        Slot& slot = slots_[p.monitorKey];
+        const auto phase = static_cast<MotionPointerPhase>(p.phase);
+        if (slot.waitingForDown && phase != MotionPointerPhase::Down) return false;
+
+        if (!slot.pending.empty() && phase == MotionPointerPhase::Move &&
+            static_cast<MotionPointerPhase>(slot.pending.back().phase) == MotionPointerPhase::Move &&
+            slot.pending.back().monitorKey == p.monitorKey &&
+            slot.pending.back().epoch == p.epoch &&
+            slot.pending.back().generation == p.generation) {
+            slot.pending.back() = p;
+            return false;
+        }
+
+        if (slot.pending.size() >= kCapacityPerMonitor) {
+            auto middleMove = slot.pending.end();
+            for (auto it = slot.pending.begin() + 1; it != slot.pending.end(); ++it) {
+                if (static_cast<MotionPointerPhase>(it->phase) == MotionPointerPhase::Move) {
+                    middleMove = it;
+                    break;
+                }
+            }
+            if (middleMove != slot.pending.end()) {
+                slot.pending.erase(middleMove);
+                ++slot.dropped;
+            } else {
+                slot.pending.clear();
+                slot.waitingForDown = true;
+                ++slot.dropped;
+                ++overflowCount_;
+                RoundlyMotionPointerPayload cancel = p;
+                cancel.phase = static_cast<uint32_t>(MotionPointerPhase::Cancel);
+                cancel.xPx = 0.0f;
+                cancel.yPx = 0.0f;
+                slot.pending.push_back(cancel);
+                if (phase != MotionPointerPhase::Down) {
+                    if (!slot.wakeQueued) {
+                        slot.wakeQueued = true;
+                        ++wakes_;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if (phase == MotionPointerPhase::Down) slot.waitingForDown = false;
+        slot.pending.push_back(p);
+        if (!slot.wakeQueued) {
+            slot.wakeQueued = true;
+            ++wakes_;
+            return true;
+        }
+        return false;
+    }
+
+    bool has_pending(uint32_t monitorKey) const noexcept {
+        auto it = slots_.find(monitorKey);
+        return it != slots_.end() && !it->second.pending.empty();
+    }
+
+    size_t take_batch(uint32_t monitorKey, RoundlyMotionPointerPayload* out, size_t capacity) noexcept {
+        auto it = slots_.find(monitorKey);
+        if (it == slots_.end() || it->second.pending.empty() || out == nullptr || capacity == 0u) {
+            return 0u;
+        }
+        Slot& slot = it->second;
+        const size_t count = std::min(capacity, slot.pending.size());
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = slot.pending.front();
+            slot.pending.pop_front();
+        }
+        if (slot.pending.empty()) slot.wakeQueued = false;
+        return count;
+    }
+
+    bool rearm_wake(uint32_t monitorKey) noexcept {
+        auto it = slots_.find(monitorKey);
+        if (it == slots_.end() || it->second.pending.empty()) {
+            if (it != slots_.end()) it->second.wakeQueued = false;
+            return false;
+        }
+        it->second.wakeQueued = false;
+        return true;
+    }
+
+    size_t pending_count(uint32_t monitorKey) const noexcept {
+        auto it = slots_.find(monitorKey);
+        return (it == slots_.end()) ? 0u : it->second.pending.size();
+    }
+
+    bool waiting_for_down(uint32_t monitorKey) const noexcept {
+        auto it = slots_.find(monitorKey);
+        return it != slots_.end() && it->second.waitingForDown;
+    }
+
+    uint32_t dropped_count(uint32_t monitorKey) const noexcept {
+        auto it = slots_.find(monitorKey);
+        return (it == slots_.end()) ? 0u : it->second.dropped;
+    }
+
+    size_t pending_monitor_count() const noexcept {
+        size_t count = 0u;
+        for (const auto& [monitorKey, slot] : slots_) {
+            (void)monitorKey;
+            if (!slot.pending.empty()) ++count;
+        }
+        return count;
+    }
+
+private:
+    std::unordered_map<uint32_t, Slot> slots_;
+    bool stopped_ = false;
+    uint32_t wakes_ = 0u;
+    uint32_t overflowCount_ = 0u;
+};
+
+// v1.1 Docked cleared the window region. v1.2 HwndRgnDeduplicator started
+// restoring the saved original HRGN for a non-custom result, which can reintroduce
+// a partial stock region after Circles/Islands. Keep the generic deduplicator
+// unchanged for floating layouts and explicitly normalize only Docked.
+class TapDockedRegionGuard {
+public:
+    bool apply(HwndRgnDeduplicator& dedup, HWND hwnd, bool docked) noexcept {
+        if (!docked) {
+            active_.erase(hwnd);
+            return true;
+        }
+        if (!hwnd || !IsWindow(hwnd)) return false;
+        if (active_.find(hwnd) != active_.end()) return true;
+        dedup.restore_hwnd(hwnd);
+        if (SetWindowRgn(hwnd, nullptr, TRUE) == 0) return false;
+        active_.insert(hwnd);
+        return true;
+    }
+
+    void forget(HWND hwnd) noexcept { active_.erase(hwnd); }
+    void reset() noexcept { active_.clear(); }
+
+private:
+    std::unordered_set<HWND> active_;
+};
+
+inline bool tap_pointer_to_background_px(
+    float hostXDip,
+    float hostYDip,
+    float backgroundOriginXPx,
+    float backgroundOriginYPx,
+    float dpiScale,
+    float& outXPx,
+    float& outYPx) noexcept {
+    if (!std::isfinite(hostXDip) || !std::isfinite(hostYDip) ||
+        !std::isfinite(backgroundOriginXPx) || !std::isfinite(backgroundOriginYPx) ||
+        !std::isfinite(dpiScale) || dpiScale < 0.5f) {
+        return false;
+    }
+    outXPx = hostXDip * dpiScale - backgroundOriginXPx;
+    outYPx = hostYDip * dpiScale - backgroundOriginYPx;
+    return std::isfinite(outXPx) && std::isfinite(outYPx);
+}
+
+inline bool tap_pointer_to_background_dip(
+    float hostXDip,
+    float hostYDip,
+    float backgroundOriginXPx,
+    float backgroundOriginYPx,
+    float dpiScale,
+    float& outXDip,
+    float& outYDip) noexcept {
+    float xPx = 0.0f;
+    float yPx = 0.0f;
+    if (!tap_pointer_to_background_px(hostXDip, hostYDip, backgroundOriginXPx,
+            backgroundOriginYPx, dpiScale, xPx, yPx)) {
+        return false;
+    }
+    outXDip = xPx / dpiScale;
+    outYDip = yPx / dpiScale;
+    return std::isfinite(outXDip) && std::isfinite(outYDip);
+}
+
+// Local pointer identity and physical hold. Move never clears press; only the
+// terminal phase for the same pointer or a panel-level cancel does.
+class TapPointerState {
+public:
+    bool on_enter(uint32_t pointerId, bool primary) noexcept {
+        if (!accepts(pointerId, primary)) return false;
+        hovered_ = true;
+        return true;
+    }
+
+    bool on_press(uint32_t pointerId, bool primary, bool rightButton, bool middleButton) noexcept {
+        if (rightButton || middleButton || !accepts(pointerId, primary)) return false;
+        activePointerId_ = pointerId;
+        pressed_ = true;
+        hovered_ = true;
+        return true;
+    }
+
+    bool on_move(uint32_t pointerId, bool primary) noexcept {
+        if (!accepts(pointerId, primary)) return false;
+        hovered_ = true;
+        return true;
+    }
+
+    bool on_release(uint32_t pointerId) noexcept {
+        if (activePointerId_ == 0u || activePointerId_ != pointerId) return false;
+        activePointerId_ = 0u;
+        pressed_ = false;
+        return true;
+    }
+
+    bool on_leave() noexcept {
+        activePointerId_ = 0u;
+        pressed_ = false;
+        hovered_ = false;
+        return true;
+    }
+
+    bool on_cancel() noexcept { return on_leave(); }
+    bool on_capture_lost() noexcept { return on_leave(); }
+    void reset() noexcept { on_leave(); }
+
+    uint32_t active_pointer_id() const noexcept { return activePointerId_; }
+    bool pressed() const noexcept { return pressed_; }
+    bool hovered() const noexcept { return hovered_; }
+
+private:
+    bool accepts(uint32_t pointerId, bool primary) const noexcept {
+        if (pointerId == 0u) return false;
+        if (activePointerId_ != 0u) return activePointerId_ == pointerId;
+        return primary;
+    }
+
+    uint32_t activePointerId_ = 0u;
+    bool pressed_ = false;
+    bool hovered_ = false;
+};
+
 struct TapVisualMotion {
     float offsetX = 0.0f;
     float offsetY = 0.0f;
@@ -322,9 +1717,48 @@ struct TapVisualMotion {
     float opacity = 1.0f;
 };
 
-// Maps a sampled MotionPlan to T1 own-layer Offset/Scale/Opacity. Only the dominant
-// record drives the shared glass layer; geometry-only moves of individual buttons stay
-// neutral on T1 (the renderer owns per-shape interpolation in T2).
+struct TapHandoffSample {
+    bool externalVisible = false;
+    bool pressActive = false;
+    float oldAlpha = 1.0f;
+    float newAlpha = 0.0f;
+    float totalAlpha = 1.0f;
+    HighlightSource highlightSource = HighlightSource::None;
+};
+
+inline TapHandoffSample sample_tap_handoff(
+    SourceSwitchState& source,
+    bool wucAvailable,
+    bool shaderGlintEnabled,
+    bool pressActive,
+    float oldAlpha,
+    float newAlpha,
+    uint64_t nowQpc,
+    uint64_t qpcFrequency = tap_qpc_frequency()) noexcept {
+    TapHandoffSample out{};
+    out.pressActive = pressActive;
+    const SourceBlendSample blend = source_switch_sample(source, nowQpc, qpcFrequency);
+    out.externalVisible = (source.phase == SourceSwitchPhase::Ready ||
+        source.phase == SourceSwitchPhase::Blending ||
+        source.phase == SourceSwitchPhase::Settled);
+    if (out.externalVisible) {
+        const PremultipliedBlend alpha = source_blend_premultiplied(oldAlpha, newAlpha, blend.progress);
+        out.oldAlpha = alpha.oldAlpha;
+        out.newAlpha = alpha.newAlpha;
+        out.totalAlpha = alpha.totalAlpha;
+    } else {
+        out.oldAlpha = motion_clamp01(oldAlpha);
+        out.newAlpha = 0.0f;
+        out.totalAlpha = out.oldAlpha;
+    }
+    out.highlightSource = select_highlight_source(
+        wucAvailable && !out.externalVisible,
+        shaderGlintEnabled && source.phase == SourceSwitchPhase::Settled);
+    return out;
+}
+
+// Maps a sampled MotionPlan to the legacy shared T1 layer. This remains the fallback
+// only when per-shape identities are unavailable; normal TAP updates use local states.
 inline TapVisualMotion motion_sample_to_t1_visual(const MotionSample& sample) noexcept {
     TapVisualMotion out{};
     if (sample.count == 0u || sample.progress >= 1.0f) {
@@ -369,6 +1803,228 @@ inline TapVisualMotion motion_sample_to_t1_visual(const MotionSample& sample) no
         out.opacity = 1.0f - motion_ease_out_cubic(sample.progress);
     }
     return out;
+}
+
+// Remove -> Appear keeps the scale reached by the removal. The Appear record's
+// from-shape may be the decorative 0.94 scale, so a carried presence must recover
+// the visible scale from the Remove curve instead of trusting that geometry.
+inline float t1_local_scale_from_presence(float fromPresence) noexcept {
+    const float presence = motion_clamp01(fromPresence);
+    if (presence <= 1e-6f) return kT1RemoveScaleTo;
+    if (presence >= 0.999f) return 1.0f;
+    float lo = 0.0f;
+    float hi = 1.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float mid = (lo + hi) * 0.5f;
+        const float removePresence = motion_action_presence_from(
+            static_cast<uint32_t>(MotionAction::Remove), 1.0f, mid);
+        if (removePresence > presence) lo = mid;
+        else hi = mid;
+    }
+    return t1_presence_scale(false, (lo + hi) * 0.5f, 1.0f);
+}
+
+inline const MotionSampledShape* t1_local_sample_for_shape(
+    const MotionSample& sample,
+    const TapLayoutShape& target) noexcept {
+    if (target.token != 0u) {
+        for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
+            if (sample.shapes[i].token == target.token) return &sample.shapes[i];
+        }
+    }
+
+    const MotionSampledShape* roleMatch = nullptr;
+    uint32_t roleMatches = 0u;
+    for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
+        const auto& candidate = sample.shapes[i];
+        if (candidate.role != target.role) continue;
+        roleMatch = &candidate;
+        ++roleMatches;
+    }
+    if (roleMatches == 1u) {
+        // A tokenless shape is not ready. Role identity alone must not animate it;
+        // only an actually overlapping sampled contour may supply local state.
+        if (target.token != 0u) return roleMatch;
+        const float overlap = tap_rect_overlap_ratio(
+            target.shape.x, target.shape.y, target.shape.w, target.shape.h,
+            roleMatch->to.x, roleMatch->to.y, roleMatch->to.w, roleMatch->to.h);
+        return overlap > 0.0f ? roleMatch : nullptr;
+    }
+    if (roleMatches == 0u) return nullptr;
+
+    // Repeated roles (AppButton, SystemTray) need geometry to disambiguate a token
+    // change. Static readiness plans use synthetic tokens, so their from == to records
+    // resolve to the overlapping contour without introducing motion.
+    const MotionSampledShape* best = nullptr;
+    float bestScore = -std::numeric_limits<float>::max();
+    for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
+        const auto& candidate = sample.shapes[i];
+        if (candidate.role != target.role) continue;
+        const float overlap = tap_rect_overlap_ratio(
+            target.shape.x, target.shape.y, target.shape.w, target.shape.h,
+            candidate.to.x, candidate.to.y, candidate.to.w, candidate.to.h);
+        if (target.token == 0u && overlap <= 0.0f) continue;
+        const float targetCx = target.shape.x + target.shape.w * 0.5f;
+        const float targetCy = target.shape.y + target.shape.h * 0.5f;
+        const float candidateCx = candidate.to.x + candidate.to.w * 0.5f;
+        const float candidateCy = candidate.to.y + candidate.to.h * 0.5f;
+        const float distance = std::hypot(targetCx - candidateCx, targetCy - candidateCy);
+        const float score = overlap * 1000.0f - distance;
+        if (best == nullptr || score > bestScore) {
+            best = &candidate;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+inline MotionLocalTarget tap_local_target_for_shape(
+    const TapLayoutShape& shape,
+    const MotionSample& sample,
+    bool ready) noexcept {
+    MotionLocalTarget target{};
+    target.token = shape.token;
+    target.role = shape.role;
+    target.groupId = shape.shape.groupId;
+    target.action = static_cast<uint32_t>(MotionAction::Move);
+    target.ready = ready;
+    target.visible = true;
+    target.presence = 1.0f;
+    target.rect = shape.shape;
+    if (const MotionSampledShape* sampled = t1_local_sample_for_shape(sample, shape)) {
+        target.action = sampled->action;
+        target.presence = motion_clamp01(sampled->presence);
+    }
+    return target;
+}
+
+// The committed layout owns hit-test and HRGN. T1 additionally keeps active Remove
+// contours in its visual list until their own 90 ms endpoint, so the last outline can
+// fade without keeping the removed shape clickable. A current contour with the same
+// token or identical geometry already represents the returning instance and wins.
+inline std::vector<TapLayoutShape> tap_t1_visual_shapes_with_removals(
+    const TapLayoutSnapshot& current,
+    const MotionSample& sample) {
+    std::vector<TapLayoutShape> out = current.shapes;
+    for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
+        const MotionSampledShape& sampled = sample.shapes[i];
+        if (sampled.action != static_cast<uint32_t>(MotionAction::Remove) ||
+            sampled.progress >= 1.0f || !(sampled.presence > 0.0001f) ||
+            sampled.token == 0u || !motion_shape_is_valid(sampled.shape) ||
+            sampled.shape.w <= 0.5f || sampled.shape.h <= 0.5f) {
+            continue;
+        }
+        bool alreadyRepresented = false;
+        for (const auto& present : out) {
+            if (present.token == sampled.token) {
+                alreadyRepresented = true;
+                break;
+            }
+            if (present.role == sampled.role &&
+                tap_rect_overlap_ratio(
+                    present.shape.x, present.shape.y, present.shape.w, present.shape.h,
+                    sampled.shape.x, sampled.shape.y, sampled.shape.w, sampled.shape.h) >= 0.999f) {
+                alreadyRepresented = true;
+                break;
+            }
+        }
+        if (alreadyRepresented || out.size() >= kMaxShapes) continue;
+        TapLayoutShape removed{};
+        removed.token = sampled.token;
+        removed.role = sampled.role;
+        removed.shape = sampled.shape;
+        out.push_back(removed);
+    }
+    return out;
+}
+
+// Shared by RoundlyTapSite::update_local_pointer_phase and its offline regression.
+// Holding is observed only by the frame sample in update(); sampling here would
+// consume the fast Down->Up impulse before the next rendered frame.
+inline bool tap_update_local_pointer_phase(
+    MotionLocalPointerState& state,
+    bool hoverEligible,
+    bool animationsEnabled,
+    MotionPointerPhase phase,
+    float xPx,
+    float yPx,
+    uint64_t nowQpc,
+    uint64_t qpcFrequency,
+    const MotionLocalTarget* targets,
+    size_t targetCount) noexcept {
+    state.set_qpc_frequency(qpcFrequency);
+    if (!hoverEligible || !animationsEnabled) {
+        state.set_motion_allowed(false, nowQpc);
+        return false;
+    }
+    return state.on_phase(phase, xPx, yPx, nowQpc, targets, targetCount);
+}
+
+// Builds one T1LocalShapeState per clipRects entry, in the same order as the layout.
+// Exact token identity wins; a unique role or overlapping geometry covers synthetic
+// readiness tokens. Hover/press always use the layout token and never move to a neighbor.
+inline std::vector<T1LocalShapeState> motion_sample_to_t1_local_states(
+    const MotionSample& sample,
+    const std::vector<TapLayoutShape>& shapes,
+    const std::vector<SquircleRect>& clipRects,
+    const std::unordered_set<uint64_t>& glyphReadyTokens,
+    const MotionLocalSample& interaction = {}) {
+    if (shapes.empty() || shapes.size() != clipRects.size()) return {};
+    std::vector<T1LocalShapeState> out;
+    out.reserve(shapes.size());
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const TapLayoutShape& target = shapes[i];
+        T1LocalShapeState state{};
+        state.hasGlyph = target.token != 0u &&
+            glyphReadyTokens.find(target.token) != glyphReadyTokens.end();
+        const MotionSampledShape* sampled = t1_local_sample_for_shape(sample, target);
+        if (sampled != nullptr) {
+            state.presence = motion_clamp01(sampled->presence);
+            const float geometryScale = (sampled->to.w > 0.5f && sampled->from.w > 0.5f)
+                ? std::clamp(sampled->from.w / sampled->to.w, 0.5f, 1.5f)
+                : 1.0f;
+            if (sampled->action == static_cast<uint32_t>(MotionAction::Appear)) {
+                const float currentScale = sampled->carriedPresence
+                    ? t1_local_scale_from_presence(sampled->fromPresence)
+                    : geometryScale;
+                state.scale = t1_presence_scale(true, sampled->progress, currentScale);
+            } else if (sampled->action == static_cast<uint32_t>(MotionAction::Remove)) {
+                const float currentScale = sampled->fromPresence < 0.999f
+                    ? (geometryScale < 0.999f
+                        ? geometryScale
+                        : t1_local_scale_from_presence(sampled->fromPresence))
+                    : geometryScale;
+                state.scale = t1_presence_scale(false, sampled->progress, currentScale);
+            } else if (sampled->to.w > 0.5f) {
+                state.scale = std::clamp(sampled->shape.w / sampled->to.w, 0.5f, 1.5f);
+            }
+        }
+        motion_local_weights_for_token(interaction, target.token, state.hover, state.press);
+        out.push_back(state);
+    }
+    return out;
+}
+
+// Applies local T1 motion to VisualUpdateParams and explicitly neutralizes the legacy
+// shared transform. Returns false when clip/shape identity is incomplete so TAP can keep
+// the dominant-record fallback without inventing per-shape state.
+inline bool apply_motion_sample_to_t1_local_states(
+    VisualUpdateParams& vp,
+    const MotionSample& sample,
+    const std::vector<TapLayoutShape>& shapes,
+    const std::unordered_set<uint64_t>& glyphReadyTokens,
+    const MotionLocalSample& interaction = {}) {
+    std::vector<T1LocalShapeState> states = motion_sample_to_t1_local_states(
+        sample, shapes, vp.clipRects, glyphReadyTokens, interaction);
+    if (states.empty() || states.size() != vp.clipRects.size()) return false;
+    vp.useLocalShapeStates = true;
+    vp.localShapeStates = std::move(states);
+    vp.motionOffsetX = 0.0f;
+    vp.motionOffsetY = 0.0f;
+    vp.motionScale = 1.0f;
+    vp.motionOpacity = 1.0f;
+    vp.motionClipTransition = false;
+    return true;
 }
 
 } // namespace roundly::tap

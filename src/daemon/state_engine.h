@@ -4,6 +4,7 @@
 #include "roundly_types.h"
 
 #include <Windows.h>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -104,6 +105,8 @@ struct StateMotionPlan {
     bool stopDecorations = false;
     bool motionAllowed = true;
     bool useSpring = false;
+    bool useSmoothstep = true;
+    uint32_t delayMs = 0u;
     uint32_t durationMs = 0u;
     DynamicStateId fromState = DynamicStateId::Desktop;
     DynamicStateId toState = DynamicStateId::Desktop;
@@ -136,7 +139,12 @@ enum class MotionRejectReason : uint32_t {
     StaleReady = 7,
     SurfaceNotPrepared = 8,
     DuplicateReady = 9,
-    SurfaceNotInUse = 10
+    SurfaceNotInUse = 10,
+    StaleQpc = 11,
+    StalePress = 12,
+    FutureGeneration = 13,
+    FutureEpoch = 14,
+    PrepareTimeout = 15
 };
 
 struct MotionPeerCapsState {
@@ -151,6 +159,56 @@ struct MotionPeerCapsState {
 // Bounded retries for peers that are simply not ready yet (worker still starting).
 inline constexpr uint32_t kMotionCapsMaxNotReadyAttempts = 3u;
 
+// Per-peer exponential backoff for MotionCaps re-probes and delivery-failure warning logs.
+struct CapsRetryBackoff {
+    static constexpr uint32_t kInitialMs = 250u;
+    static constexpr uint32_t kMaxMs = 2000u;
+    static constexpr uint64_t kLogThrottleMs = 2000ull;
+
+    uint64_t nextRetryTick[2] = { 0ull, 0ull };
+    uint32_t backoffMs[2] = { 0u, 0u };
+    uint64_t lastWarnTick[2] = { 0ull, 0ull };
+
+    static constexpr size_t peer_index(MotionPeer peer) noexcept {
+        return (peer == MotionPeer::Render) ? 1u : 0u;
+    }
+
+    // Returns true if a caps re-probe is allowed now; when allowed, advances the backoff deadline.
+    bool try_arm_retry(MotionPeer peer, uint64_t nowTick) noexcept {
+        const size_t idx = peer_index(peer);
+        if (nowTick < nextRetryTick[idx]) {
+            return false;
+        }
+        const uint32_t nextDelay = (backoffMs[idx] == 0u)
+            ? kInitialMs
+            : ((backoffMs[idx] * 2u > kMaxMs) ? kMaxMs : (backoffMs[idx] * 2u));
+        backoffMs[idx] = nextDelay;
+        nextRetryTick[idx] = nowTick + nextDelay;
+        return true;
+    }
+
+    void reset_peer(MotionPeer peer) noexcept {
+        const size_t idx = peer_index(peer);
+        nextRetryTick[idx] = 0ull;
+        backoffMs[idx] = 0u;
+    }
+
+    void reset_all() noexcept {
+        reset_peer(MotionPeer::Tap);
+        reset_peer(MotionPeer::Render);
+    }
+
+    bool should_log_warn(MotionPeer peer, uint64_t nowTick) noexcept {
+        const size_t idx = peer_index(peer);
+        if (lastWarnTick[idx] != 0ull && nowTick >= lastWarnTick[idx] &&
+            (nowTick - lastWarnTick[idx]) < kLogThrottleMs) {
+            return false;
+        }
+        lastWarnTick[idx] = nowTick;
+        return true;
+    }
+};
+
 struct MotionMonitorState {
     uint32_t epoch = 0u;
     uint32_t generation = 0u;
@@ -161,8 +219,27 @@ struct MotionMonitorState {
     bool surfaceReady = false;
     uint64_t readyTransitionId = 0u;
     bool surfaceInUse = false;
+    // Legacy diagnostic flag for the active/prepared surface. Ready/Prepare gating uses
+    // releasedTransitionIds so a retired surface release cannot invalidate a newer one.
     bool surfaceReleased = false;
     uint64_t releasedTransitionId = 0u;
+    // Bounded per-epoch history makes duplicate Released idempotent and keeps can_release_surface
+    // valid when active and retired releases arrive in either order.
+    static constexpr uint32_t kReleasedTransitionHistoryCapacity = 16u;
+    std::array<uint64_t, kReleasedTransitionHistoryCapacity> releasedTransitionIds{};
+    uint32_t releasedTransitionCount = 0u;
+    // v1.3 pointer/press tracking independent from plan progression (static layout initial pair).
+    bool hasPointer = false;
+    uint32_t pointerEpoch = 0u;
+    uint32_t pointerGeneration = 0u;
+    uint64_t lastPointerQpc = 0u;
+    bool pressActive = false;
+    uint32_t pressEpoch = 0u;
+    uint32_t pressGeneration = 0u;
+    // v1.3 surface lifecycle: prepare deadline, retired surface awaiting Released.
+    uint64_t prepareQpc = 0u;
+    bool hasRetiredSurface = false;
+    uint64_t retiredTransitionId = 0u;
 };
 
 struct MotionRouteDecision {
@@ -205,8 +282,16 @@ public:
         uint32_t monitorKey,
         uint32_t epoch,
         uint32_t generation,
-        uint64_t transitionId) noexcept;
-    MotionRouteDecision route_surface_state(const RoundlySurfaceStatePayload& state) noexcept;
+        uint64_t transitionId,
+        uint64_t nowQpc = 0u) noexcept;
+    MotionRouteDecision route_surface_state(
+        const RoundlySurfaceStatePayload& state,
+        uint64_t nowQpc = 0u,
+        uint64_t qpcHz = kMotionQpcHzDefault) noexcept;
+    bool expire_prepared_surface(
+        uint32_t monitorKey,
+        uint64_t nowQpc,
+        uint64_t qpcHz = kMotionQpcHzDefault) noexcept;
     bool can_release_surface(uint32_t monitorKey, uint64_t transitionId) const noexcept;
     bool has_monitor(uint32_t monitorKey) const noexcept;
     MotionMonitorState monitor_state(uint32_t monitorKey) const noexcept;
@@ -269,6 +354,14 @@ public:
     StateSignals current_signals() const;
     DynamicStateId current_state() const;
     UINT taskbar_created_msg() const noexcept { return taskbarCreatedMsg_; }
+    bool should_refresh_env_on_window_event(uint64_t nowTick) const noexcept;
+    bool has_cached_taskbar_edge() const noexcept;
+    TaskbarEdge cached_taskbar_edge() const noexcept;
+    void set_cached_taskbar_edge_for_test(TaskbarEdge edge, uint64_t lastEnvRefreshTick = 0ull) noexcept;
+
+    static constexpr UINT_PTR kStateEvalDebounceTimerId = 0x53544154u; // "STAT"
+    static constexpr UINT kStateEvalDebounceMs = 50u;
+    static constexpr uint64_t kEnvRefreshThrottleMs = 2000ull;
 
 private:
     static void CALLBACK win_event_proc(
@@ -281,6 +374,7 @@ private:
         DWORD eventTime);
 
     void on_win_event(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
+    void schedule_debounced_eval(bool refreshEnvironment);
     void evaluate_and_notify(bool forceNotify, bool refreshEnvironment);
 
     HWND hostHwnd_ = nullptr;
@@ -294,6 +388,11 @@ private:
     bool batterySaver_ = false;
     bool cachedLiveWallpaper_ = false;
     ShellThemeSignals cachedTheme_{};
+    TaskbarEdge cachedTaskbarEdge_ = TaskbarEdge::Bottom;
+    bool hasCachedTaskbarEdge_ = false;
+    uint64_t lastEnvRefreshTick_ = 0ull;
+    bool pendingRefreshEnv_ = false;
+    bool debounceTimerActive_ = false;
     StateSignals lastSignals_{};
     DynamicStateId lastState_ = DynamicStateId::Desktop;
     bool initialized_ = false;

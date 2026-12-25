@@ -360,11 +360,22 @@ inline constexpr float lerpf(float a, float b, float t) noexcept {
 }
 
 inline float smoothstep01(float e0, float e1, float x) noexcept {
+    if (!std::isfinite(x)) {
+        return 0.0f;
+    }
     if (e1 <= e0) {
         return (x >= e1) ? 1.0f : 0.0f;
     }
     const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
+}
+
+inline float finite_clamp01(float v, float fallback = 0.0f) noexcept {
+    return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : fallback;
+}
+
+inline float finite_or(float v, float fallback) noexcept {
+    return std::isfinite(v) ? v : fallback;
 }
 
 } // namespace appearance_detail
@@ -670,9 +681,9 @@ inline LiquidLumaAdaptation compute_liquid_luma_adaptation(const WallpaperAnalys
     if ((analysis.flags & kAnalysisHasLuma) == 0u) {
         return out;
     }
-    const float p10 = std::clamp(analysis.stripLumaP10, 0.0f, 1.0f);
-    const float p50 = std::clamp(analysis.stripLumaP50, 0.0f, 1.0f);
-    const float p90 = std::clamp(analysis.stripLumaP90, 0.0f, 1.0f);
+    const float p10 = appearance_detail::finite_clamp01(analysis.stripLumaP10);
+    const float p50 = appearance_detail::finite_clamp01(analysis.stripLumaP50);
+    const float p90 = appearance_detail::finite_clamp01(analysis.stripLumaP90);
     const float lo = (std::min)(p10, (std::min)(p50, p90));
     const float hi = (std::max)(p10, (std::max)(p50, p90));
     const float spread = hi - lo;
@@ -818,11 +829,12 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
         case MaterialKind::LiquidGlassIos26:
         case MaterialKind::LiquidGlassIos27:
         default: {
-            const float frostT = std::clamp((material.blur - 1.2f) / 8.8f, 0.0f, 1.0f);
+            const float frostT = appearance_detail::finite_clamp01((material.blur - 1.2f) / 8.8f);
+            const float manualTintOpacity = appearance_detail::finite_or(material.tintOpacity, 0.0f);
             r.baseTint = isLight ? SrgbColor{ 0xE5 / 255.0f, 0xEF / 255.0f, 0xF7 / 255.0f }
                                  : SrgbColor{ 0x26 / 255.0f, 0x31 / 255.0f, 0x3B / 255.0f };
             r.tintOpacity = std::clamp(
-                (material.tintOpacity > 0.001f) ? material.tintOpacity : appearance_detail::lerpf(0.08f, 0.38f, frostT),
+                (manualTintOpacity > 0.001f) ? manualTintOpacity : appearance_detail::lerpf(0.08f, 0.38f, frostT),
                 0.08f,
                 0.38f);
             r.luminosityOpacity = appearance_detail::lerpf(0.08f, 0.55f, frostT);
@@ -858,11 +870,11 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
 
     if (context.customOverride) {
         if (!context.adaptiveWallpaperColor) {
-            res.tint = { std::clamp(material.tintR, 0.0f, 1.0f),
-                         std::clamp(material.tintG, 0.0f, 1.0f),
-                         std::clamp(material.tintB, 0.0f, 1.0f) };
+            res.tint = { appearance_detail::finite_clamp01(material.tintR),
+                         appearance_detail::finite_clamp01(material.tintG),
+                         appearance_detail::finite_clamp01(material.tintB) };
         }
-        res.tintOpacity = std::clamp(material.tintOpacity, 0.0f, 1.0f);
+        res.tintOpacity = appearance_detail::finite_clamp01(material.tintOpacity);
     }
 
     // Adaptive wallpaper selection owns tint hue only. Manual opacity remains independent in both modes.
@@ -1003,23 +1015,810 @@ inline float compute_liquid_dispersion_px(float dispersion, float uLens) noexcep
     return std::clamp(dispersion, 0.0f, kLiquidDispersionMaxPx) * mask;
 }
 
-// C4: motionOptics contract for the future 288 B cbuffer extension (B/C integration step).
-// Returns all zeros when an external WUC glint owns the highlight (default 0,0,0,0).
+// v1.3 motionOptics contract: continuous hover/press/parallax (x/y/z) are preserved regardless
+// of external glint ownership; only the shader glint resolution w changes. When animation is
+// forbidden (or there is no active target), reset every component explicitly.
 inline LiquidMotionOptics compute_liquid_motion_optics(
     float hover,
     float press,
     bool externalGlintActive) noexcept {
     LiquidMotionOptics out{};
-    if (externalGlintActive) {
-        return out;
-    }
-    out.hover = std::clamp(hover, 0.0f, 1.0f);
-    out.press = std::clamp(press, 0.0f, 1.0f);
+    out.hover = appearance_detail::finite_clamp01(hover);
+    out.press = appearance_detail::finite_clamp01(press);
     out.parallaxDip = (out.hover > 0.001f)
         ? appearance_detail::lerpf(kLiquidMotionParallaxMinDip, kLiquidMotionParallaxMaxDip, out.hover)
         : 0.0f;
-    out.shaderGlintEnabled = 1.0f;
+    out.shaderGlintEnabled = externalGlintActive ? 0.0f : 1.0f;
     return out;
 }
+
+// Owner switch (WUC <-> shader): changes only w, never rounds or clears x/y/z.
+inline LiquidMotionOptics set_liquid_external_glint_active(
+    LiquidMotionOptics optics,
+    bool externalGlintActive) noexcept {
+    optics.shaderGlintEnabled = externalGlintActive ? 0.0f : 1.0f;
+    return optics;
+}
+
+inline LiquidMotionOptics reset_liquid_motion_optics() noexcept {
+    return LiquidMotionOptics{};
+}
+
+// v1.3 liquid-glass (D1): independent CPU reference for the T2 lens, focus and RGB split
+// described in TASKS-v1.3.md sections 3.2-3.3. It mirrors the specification (not the shader
+// implementation) and is used by contract tests, fixtures and S1 GPU parity checks.
+namespace liquid_optics {
+
+inline constexpr float kIor = 1.48f;
+inline constexpr float kFresnelF0 = 0.037461f;
+inline constexpr float kBevelWidthFactor = 0.54f;
+inline constexpr float kBevelWidthMaxDip = 13.0f;
+inline constexpr float kBevelWidthEdgeGain = 0.12f;
+inline constexpr float kPathRadiusFactor = 0.49f;
+inline constexpr float kPathBevelFactor = 0.82f;        // v1.3: 0.82*w
+inline constexpr float kPathBevelFactorLegacy = 0.90f;  // previous prototype 0.90*w
+inline constexpr float kPathMaxDip = 11.0f;
+inline constexpr float kDeltaCapRadiusFactor = 0.42f;
+inline constexpr float kBodyGain = 0.78f;
+inline constexpr float kBodyCubic = 0.28f;
+inline constexpr float kBevelGain = 1.20f;
+inline constexpr float kBevelDenomMin = 0.45f;
+inline constexpr float kBevelDenomSlope = 0.55f;
+inline constexpr float kHoverSlopeGain = 0.05f;
+inline constexpr float kPressSlopeGain = 0.38f;
+inline constexpr float kPressBevelGain = 0.16f;
+inline constexpr float kIceBevelReduction = 0.48f;
+inline constexpr float kPressDeltaGain = 0.24f;
+inline constexpr float kDispersionMax = 0.55f;
+inline constexpr float kSplitMaxPx = 0.85f;
+inline constexpr float kSplitDispersionScale = 1.55f;
+inline constexpr float kSplitIceReduction = 0.65f;
+inline constexpr float kSplitPressGain = 0.30f;
+inline constexpr float kBlurMaxPx = 26.0f;
+inline constexpr float kBlurCenterBase = 0.62f;
+inline constexpr float kBlurCenterFog = 0.38f;
+inline constexpr float kBlurRingBase = 0.21f;
+inline constexpr float kBlurRingFog = 0.53f;
+
+struct Vec2 {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 1.0f;
+};
+
+enum class ShapeKind : uint32_t {
+    RoundedRect = 0,
+    Circle = 1,
+    Capsule = 2,
+    Superellipse = 3,
+};
+
+inline constexpr uint32_t kShapeFlagIsland = 1u << 0;
+inline constexpr uint32_t kShapeFlagElement = 1u << 1; // no smooth-min
+inline constexpr uint32_t kShapeFlagNoBleed = 1u << 5;
+
+struct LensInput {
+    float dPx = 0.0f;              // signed SDF distance, physical px, negative inside
+    float gradX = 1.0f;
+    float gradY = 0.0f;
+    float gradWeight = 1.0f;       // opposing-gradient damping from smooth-min (0..1)
+    float localUvX = 0.5f;
+    float localUvY = 0.5f;
+    float rectSizePxX = 38.0f;
+    float rectSizePxY = 38.0f;
+    float minSidePx = 38.0f;
+    float cornerRadiusPx = 19.0f;
+    float edgeWidth = 10.0f;
+    float refraction = 1.0f;
+    float dispersion = 0.55f;
+    float blur = 1.2f;
+    float dpiScale = 1.0f;
+    float hover = 0.0f;            // H
+    float press = 0.0f;            // P
+    float presence = 1.0f;         // p
+    float parallaxDipX = 0.0f;
+    float parallaxDipY = 0.0f;
+    bool hasBlurSrv = true;
+    bool allowRgb = true;
+    bool bothSourcesHavePyramid = true;
+    bool crossfadeActive = false;
+};
+
+struct LensSample {
+    float radiusDip = 0.5f;
+    float depthDip = 0.0f;
+    float bevelWidthDip = 0.0f;
+    float pathDip = 0.0f;
+    float effectivePathDip = 0.0f;
+    float u = 0.0f;
+    float frostF = 0.0f;
+    float ice = 0.0f;
+    float cornerAttenuation = 1.0f;
+    Vec2 rawV{};
+    float rawVLength = 0.0f;
+    Vec2 v{};
+    float vLength = 0.0f;
+    Vec2 grad{};
+    Vec2 slope{};
+    Vec3 normal{};
+    Vec2 deltaDip{};               // inward displacement from lens, DIP
+    float deltaLengthDip = 0.0f;
+    Vec2 parallaxDip{};
+    Vec2 uvShiftDip{};             // delta + parallax, DIP
+    float blurPx = 0.0f;
+    float splitPx = 0.0f;          // full R..B sample separation, physical px
+    bool rgbEnabled = false;
+    Vec2 rSampleShiftDip{};        // uvShift - 0.5*splitPx/dpi * U(delta)
+    Vec2 gSampleShiftDip{};        // uvShift
+    Vec2 bSampleShiftDip{};        // uvShift + 0.5*splitPx/dpi * U(delta)
+};
+
+struct Shape {
+    float centerX = 0.0f;
+    float centerY = 0.0f;
+    float widthPx = 48.0f;
+    float heightPx = 48.0f;
+    float cornerRadiusPx = 0.0f;
+    float squircleExp = 2.0f;
+    float groupId = 0.0f;
+    uint32_t flags = 0u;
+    ShapeKind kind = ShapeKind::RoundedRect;
+    float hover = 0.0f;
+    float press = 0.0f;
+    float presence = 1.0f;
+};
+
+struct SceneHit {
+    bool valid = false;
+    float dPx = 1e6f;
+    Vec2 grad{ 0.0f, -1.0f };
+    float gradWeight = 1.0f;
+    float localUvX = 0.5f;
+    float localUvY = 0.5f;
+    float rectSizePxX = 48.0f;
+    float rectSizePxY = 48.0f;
+    float minSidePx = 48.0f;
+    float cornerRadiusPx = 0.0f;
+    float squircleExp = 2.0f;
+    float groupId = 0.0f;
+    uint32_t flags = 0u;
+    float hover = 0.0f;
+    float press = 0.0f;
+    float presence = 1.0f;
+    float h = 1.0f;
+};
+
+struct StraightSideInput {
+    float radiusDip = 19.0f;
+    float q = 0.0f;                // signed normalized short-side coordinate [-1..1]
+    float dpi = 1.0f;
+    float edgeWidth = 10.0f;
+    float refraction = 1.0f;
+    float dispersion = 0.55f;
+    float blur = 1.2f;
+    float hover = 0.0f;
+    float press = 0.0f;
+    float presence = 1.0f;
+    float parallaxDipX = 0.0f;
+    float parallaxDipY = 0.0f;
+    bool hasBlurSrv = true;
+    bool allowRgb = true;
+    bool bothSourcesHavePyramid = true;
+    bool crossfadeActive = false;
+};
+
+struct StraightSideMonotonicityResult {
+    uint32_t sectionsEvaluated = 0u;
+    uint32_t samplesPerSection = 0u;
+    float maxDerivative = 0.0f;
+    float maxDeltaDerivative = 0.0f;
+    float maxRDerivative = 0.0f;
+    float maxBDerivative = 0.0f;
+    float argRadiusDip = 0.0f;
+    float argDpi = 0.0f;
+    float argEdgeScale = 0.0f;
+    float argHover = 0.0f;
+    float argPress = 0.0f;
+    float argQ = 0.0f;
+    uint32_t argChannel = 0u;      // 0 = delta, 1 = R, 2 = B
+};
+
+namespace detail {
+
+inline float finite_clamp(float v, float lo, float hi, float fallback) noexcept {
+    if (!std::isfinite(v)) {
+        return fallback;
+    }
+    return std::clamp(v, lo, hi);
+}
+
+inline float smoothstep(float e0, float e1, float x) noexcept {
+    if (!std::isfinite(x)) {
+        return 0.0f;
+    }
+    if (e1 <= e0) {
+        return (x >= e1) ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float length2(Vec2 v) noexcept {
+    return std::hypot(v.x, v.y);
+}
+
+inline Vec2 cap_length(Vec2 v, float maxLength) noexcept {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(maxLength) || maxLength <= 0.0f) {
+        return Vec2{};
+    }
+    const float len = length2(v);
+    if (len > maxLength && len > 1e-12f) {
+        const float scale = maxLength / len;
+        return Vec2{ v.x * scale, v.y * scale };
+    }
+    return v;
+}
+
+inline Vec3 normalize3(Vec3 v, Vec3 fallback = Vec3{ 0.0f, 0.0f, 1.0f }) noexcept {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+        return fallback;
+    }
+    const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len <= 1e-12f) {
+        return fallback;
+    }
+    return Vec3{ v.x / len, v.y / len, v.z / len };
+}
+
+inline Vec3 refract_incident(Vec3 incident, Vec3 normal, float eta) noexcept {
+    const float dotNI = incident.x * normal.x + incident.y * normal.y + incident.z * normal.z;
+    const float k = 1.0f - eta * eta * (1.0f - dotNI * dotNI);
+    if (!(k >= 0.0f)) {
+        return Vec3{ 0.0f, 0.0f, 0.0f };
+    }
+    const float c = eta * dotNI + std::sqrt(k);
+    return Vec3{
+        eta * incident.x - c * normal.x,
+        eta * incident.y - c * normal.y,
+        eta * incident.z - c * normal.z,
+    };
+}
+
+inline LensSample evaluate_lens_with_path_factor(const LensInput& in, float pathFactor) noexcept {
+    LensSample out{};
+    const float dpi = std::isfinite(in.dpiScale) ? std::max(in.dpiScale, 0.5f) : 1.0f;
+    const float rectW = std::isfinite(in.rectSizePxX) ? std::max(in.rectSizePxX, 0.001f) : 38.0f;
+    const float rectH = std::isfinite(in.rectSizePxY) ? std::max(in.rectSizePxY, 0.001f) : 38.0f;
+    const float minSide = std::isfinite(in.minSidePx) ? std::max(in.minSidePx, 0.001f) : std::min(rectW, rectH);
+    const float dPx = std::isfinite(in.dPx) ? in.dPx : 0.0f;
+    const float hover = appearance_detail::finite_clamp01(in.hover);
+    const float press = appearance_detail::finite_clamp01(in.press);
+    const float presence = appearance_detail::finite_clamp01(in.presence, 1.0f);
+    const float edgeWidth = finite_clamp(in.edgeWidth, 8.0f, 12.0f, 10.0f);
+    const float refraction = finite_clamp(in.refraction, 0.0f, 1.0f, 0.0f);
+    const float dispersion = finite_clamp(in.dispersion, 0.0f, kDispersionMax, 0.0f);
+    const float blur = finite_clamp(in.blur, 0.0f, 128.0f, 1.2f);
+    const float pathCoef = std::isfinite(pathFactor) ? pathFactor : kPathBevelFactor;
+    const float gradWeight = appearance_detail::finite_clamp01(in.gradWeight, 1.0f);
+
+    Vec2 grad{ in.gradX, in.gradY };
+    const float gradLen = length2(grad);
+    if (!std::isfinite(grad.x) || !std::isfinite(grad.y) || gradLen <= 1e-4f) {
+        grad = Vec2{ 0.0f, -1.0f };
+    } else {
+        grad.x /= gradLen;
+        grad.y /= gradLen;
+    }
+
+    const float R = std::max(0.5f, 0.5f * minSide / dpi);
+    const float z = std::max(-dPx, 0.0f) / dpi;
+    const Vec2 a{ std::max(0.5f, 0.5f * rectW / dpi), std::max(0.5f, 0.5f * rectH / dpi) };
+    const Vec2 x{ (in.localUvX - 0.5f) * rectW / dpi, (in.localUvY - 0.5f) * rectH / dpi };
+    const Vec2 axis{ std::max(a.x - R, 0.0f), std::max(a.y - R, 0.0f) };
+    Vec2 rawV{
+        (x.x - std::clamp(x.x, -axis.x, axis.x)) / R,
+        (x.y - std::clamp(x.y, -axis.y, axis.y)) / R,
+    };
+
+    const float rDip = std::max(0.0f, finite_clamp(in.cornerRadiusPx / dpi, 0.0f, 1e6f, 0.0f));
+    const float longAtten = smoothstep(0.0f, 1.0f, rDip / R);
+    // Long-axis taper fades smoothly with aspect ratio so equal sides never switch axis abruptly.
+    const float aspect = (rectW - rectH) / std::max(rectW, rectH);
+    const float longXWeight = smoothstep(0.02f, 0.2f, aspect);
+    const float longYWeight = smoothstep(0.02f, 0.2f, -aspect);
+    rawV.x *= appearance_detail::lerpf(1.0f, longAtten, longXWeight);
+    rawV.y *= appearance_detail::lerpf(1.0f, longAtten, longYWeight);
+    const float rawVLength = length2(rawV);
+    const Vec2 v = cap_length(rawV, 1.0f);
+    const float vLen = length2(v);
+
+    const float e = std::clamp((edgeWidth - 10.0f) * 0.5f, -1.0f, 1.0f);
+    const float w = std::min(kBevelWidthMaxDip, kBevelWidthFactor * R * (1.0f + kBevelWidthEdgeGain * e));
+    const float u = std::clamp(1.0f - z / std::max(w, 0.001f), 0.0f, 1.0f);
+    const float pathRaw = std::min(kPathMaxDip, std::min(kPathRadiusFactor * R, pathCoef * w));
+    const float frostF = std::clamp((blur - 1.2f) / 8.8f, 0.0f, 1.0f);
+    const float ice = smoothstep(0.35f, 1.0f, frostF);
+
+    // Small corner radii (r < w) attenuate the bevel gradient and optical path only inside
+    // the corner zone (both local axes beyond halfSize - r); straight sides keep the calibrated
+    // control profile unchanged.
+    const float innerX = std::max(a.x - rDip, 0.0f);
+    const float innerY = std::max(a.y - rDip, 0.0f);
+    const float qShapeX = std::fabs(x.x) - innerX;
+    const float qShapeY = std::fabs(x.y) - innerY;
+    const float cornerZone = smoothstep(0.0f, std::max(rDip, 0.001f), std::min(qShapeX, qShapeY));
+    const float smallRadius = 1.0f - smoothstep(0.0f, std::max(w, 0.001f), rDip);
+    const float cornerGuard = 1.0f - 0.45f * smallRadius * cornerZone;
+    const float effectivePath = pathRaw * cornerGuard;
+
+    const float vv = v.x * v.x + v.y * v.y;
+    const float bodyScale = 1.0f + kHoverSlopeGain * hover - kPressSlopeGain * press;
+    const float bevel = kBevelGain * u * u / std::max(kBevelDenomMin, 1.0f - kBevelDenomSlope * u * u);
+    const float bevelScale = (1.0f - kPressBevelGain * press) * gradWeight * cornerGuard;
+    const Vec2 slope{
+        kBodyGain * v.x * (1.0f - kBodyCubic * vv) * bodyScale + grad.x * bevel * bevelScale,
+        kBodyGain * v.y * (1.0f - kBodyCubic * vv) * bodyScale + grad.y * bevel * bevelScale,
+    };
+    const Vec3 normal = normalize3(Vec3{ slope.x, slope.y, 1.0f });
+    const Vec3 ray = refract_incident(Vec3{ 0.0f, 0.0f, -1.0f }, normal, 1.0f / kIor);
+
+    const float deltaScale = presence * refraction * (1.0f - kIceBevelReduction * ice) *
+        (1.0f - kPressDeltaGain * press) * effectivePath / std::max(-ray.z, 0.15f);
+    const Vec2 delta = cap_length(Vec2{ deltaScale * ray.x, deltaScale * ray.y }, kDeltaCapRadiusFactor * R);
+    const float deltaLen = length2(delta);
+
+    Vec2 parallax{
+        finite_clamp(in.parallaxDipX, -1e4f, 1e4f, 0.0f),
+        finite_clamp(in.parallaxDipY, -1e4f, 1e4f, 0.0f),
+    };
+    if (refraction <= 0.0f) {
+        parallax = Vec2{};
+    }
+    const Vec2 uvShift{ delta.x + parallax.x, delta.y + parallax.y };
+
+    const float fog = smoothstep(0.25f, 1.0f, frostF);
+    const float ring = smoothstep(0.20f, 0.78f, u);
+    const float blurFactor = appearance_detail::lerpf(
+        kBlurCenterBase + kBlurCenterFog * fog,
+        kBlurRingBase + kBlurRingFog * fog,
+        ring);
+    const float blurPx = std::clamp(presence * blur * dpi * blurFactor, 0.0f, kBlurMaxPx);
+
+    float s = std::min(kSplitMaxPx, kSplitDispersionScale * dispersion) * smoothstep(0.15f, 0.83f, u);
+    s *= (1.0f - kSplitIceReduction * ice) * (1.0f - kSplitPressGain * press) *
+         smoothstep(0.15f, 0.90f, deltaLen * dpi) *
+         smoothstep(3.0f, 8.0f, w * dpi) * presence;
+    float splitPx = s * smoothstep(0.06f, 0.12f, s);
+    const bool rgbEnabled = in.allowRgb && in.hasBlurSrv &&
+        (!in.crossfadeActive || in.bothSourcesHavePyramid);
+    if (!rgbEnabled || !std::isfinite(splitPx)) {
+        splitPx = 0.0f;
+    }
+
+    Vec2 dir{ 0.0f, 0.0f };
+    if (deltaLen > 1e-6f) {
+        dir = Vec2{ delta.x / deltaLen, delta.y / deltaLen };
+    }
+    const float halfOffsetDip = 0.5f * splitPx / dpi;
+    const Vec2 rShift{ uvShift.x - dir.x * halfOffsetDip, uvShift.y - dir.y * halfOffsetDip };
+    const Vec2 bShift{ uvShift.x + dir.x * halfOffsetDip, uvShift.y + dir.y * halfOffsetDip };
+
+    out.radiusDip = R;
+    out.depthDip = z;
+    out.bevelWidthDip = w;
+    out.pathDip = pathRaw;
+    out.effectivePathDip = effectivePath;
+    out.u = u;
+    out.frostF = frostF;
+    out.ice = ice;
+    out.cornerAttenuation = cornerGuard;
+    out.rawV = rawV;
+    out.rawVLength = rawVLength;
+    out.v = v;
+    out.vLength = vLen;
+    out.grad = grad;
+    out.slope = slope;
+    out.normal = normal;
+    out.deltaDip = delta;
+    out.deltaLengthDip = deltaLen;
+    out.parallaxDip = parallax;
+    out.uvShiftDip = uvShift;
+    out.blurPx = blurPx;
+    out.splitPx = splitPx;
+    out.rgbEnabled = rgbEnabled;
+    out.rSampleShiftDip = rShift;
+    out.gSampleShiftDip = uvShift;
+    out.bSampleShiftDip = bShift;
+    return out;
+}
+
+inline float sd_squircle_l2(const Vec2& p, const Vec2& innerHalf, float radius, float expN, Vec2& outNrm) noexcept {
+    const float sx = (p.x >= 0.0f) ? 1.0f : -1.0f;
+    const float sy = (p.y >= 0.0f) ? 1.0f : -1.0f;
+    const float qx = std::fabs(p.x) - innerHalf.x;
+    const float qy = std::fabs(p.y) - innerHalf.y;
+    float dist = 0.0f;
+    if (qx > 0.0f && qy > 0.0f) {
+        if (expN > 2.05f) {
+            const float n = std::clamp(expN, 2.0f, 16.0f);
+            const float qsx = std::max(qx, 1e-5f);
+            const float qsy = std::max(qy, 1e-5f);
+            const float qn1x = std::pow(qsx, n - 1.0f);
+            const float qn1y = std::pow(qsy, n - 1.0f);
+            const float f = std::pow(std::max(qn1x * qsx + qn1y * qsy, 1e-5f), 1.0f / n);
+            const float fpow = std::pow(std::max(f, 1e-4f), 1.0f - n);
+            const float grx = qn1x * fpow;
+            const float gry = qn1y * fpow;
+            const float gl = std::max(std::hypot(grx, gry), 1e-4f);
+            outNrm = Vec2{ sx * (grx / gl), sy * (gry / gl) };
+            const float raw = f - radius;
+            dist = (std::fabs(raw) < 0.5f * radius) ? (raw / gl) : raw;
+        } else {
+            const float l = std::hypot(qx, qy);
+            outNrm = Vec2{ sx * (qx / std::max(l, 1e-4f)), sy * (qy / std::max(l, 1e-4f)) };
+            dist = l - radius;
+        }
+    } else {
+        outNrm = (qx > qy) ? Vec2{ sx, 0.0f } : Vec2{ 0.0f, sy };
+        dist = std::max(qx, qy) - radius;
+    }
+    return dist;
+}
+
+inline Shape sdf_shape(const Shape& s) noexcept {
+    Shape out = s;
+    out.widthPx = std::isfinite(s.widthPx) ? std::max(s.widthPx, 1.0f) : 48.0f;
+    out.heightPx = std::isfinite(s.heightPx) ? std::max(s.heightPx, 1.0f) : 48.0f;
+    out.centerX = std::isfinite(s.centerX) ? s.centerX : 0.0f;
+    out.centerY = std::isfinite(s.centerY) ? s.centerY : 0.0f;
+    return out;
+}
+
+inline float evaluate_shape_sdf(
+    const Shape& shape,
+    float px,
+    float py,
+    float& outLocalUvX,
+    float& outLocalUvY,
+    float& outCornerRadiusPx,
+    float& outSquircleExp,
+    Vec2& outNrm) noexcept {
+    const Shape s = sdf_shape(shape);
+    const float halfW = 0.5f * s.widthPx;
+    const float halfH = 0.5f * s.heightPx;
+    float radius = std::isfinite(s.cornerRadiusPx) ? s.cornerRadiusPx : 0.0f;
+    float expN = std::isfinite(s.squircleExp) ? std::clamp(s.squircleExp, 2.0f, 16.0f) : 2.0f;
+    if (s.kind == ShapeKind::Circle || s.kind == ShapeKind::Capsule) {
+        radius = std::min(halfW, halfH);
+        expN = 2.0f;
+    }
+    radius = std::clamp(radius, 0.0f, std::min(halfW, halfH));
+    const Vec2 inner{ halfW - radius, halfH - radius };
+    const Vec2 p{ px - s.centerX, py - s.centerY };
+    outCornerRadiusPx = radius;
+    outSquircleExp = expN;
+    outLocalUvX = std::clamp((px - (s.centerX - halfW)) / s.widthPx, 0.0f, 1.0f);
+    outLocalUvY = std::clamp((py - (s.centerY - halfH)) / s.heightPx, 0.0f, 1.0f);
+    return sd_squircle_l2(p, inner, radius, expN, outNrm);
+}
+
+} // namespace detail
+
+inline LensSample evaluate_lens(const LensInput& in) noexcept {
+    return detail::evaluate_lens_with_path_factor(in, kPathBevelFactor);
+}
+
+inline LensSample evaluate_straight_side(const StraightSideInput& in, float pathFactor = kPathBevelFactor) noexcept {
+    const float R = std::isfinite(in.radiusDip) ? std::max(in.radiusDip, 0.5f) : 19.0f;
+    const float dpi = std::isfinite(in.dpi) ? std::max(in.dpi, 0.5f) : 1.0f;
+    const float qc = std::isfinite(in.q) ? std::clamp(in.q, -1.0f, 1.0f) : 0.0f;
+    const float side = (qc >= 0.0f) ? 1.0f : -1.0f;
+    const float qAbs = std::fabs(qc);
+
+    LensInput li{};
+    li.dPx = -(R * (1.0f - qAbs)) * dpi;
+    li.gradX = side;
+    li.gradY = 0.0f;
+    li.gradWeight = 1.0f;
+    li.localUvX = 0.5f + 0.5f * qc;
+    li.localUvY = 0.5f;
+    li.rectSizePxX = 2.0f * R * dpi;
+    li.rectSizePxY = 2.0f * R * dpi;
+    li.minSidePx = 2.0f * R * dpi;
+    li.cornerRadiusPx = R * dpi;
+    li.edgeWidth = in.edgeWidth;
+    li.refraction = in.refraction;
+    li.dispersion = in.dispersion;
+    li.blur = in.blur;
+    li.dpiScale = dpi;
+    li.hover = in.hover;
+    li.press = in.press;
+    li.presence = in.presence;
+    li.parallaxDipX = in.parallaxDipX;
+    li.parallaxDipY = in.parallaxDipY;
+    li.hasBlurSrv = in.hasBlurSrv;
+    li.allowRgb = in.allowRgb;
+    li.bothSourcesHavePyramid = in.bothSourcesHavePyramid;
+    li.crossfadeActive = in.crossfadeActive;
+    return detail::evaluate_lens_with_path_factor(li, pathFactor);
+}
+
+inline LensSample evaluate_straight_side(
+    const GlassMaterialParams& material,
+    float q,
+    float radiusDip = 19.0f,
+    float dpi = 1.0f) noexcept {
+    StraightSideInput in{};
+    in.radiusDip = radiusDip;
+    in.q = q;
+    in.dpi = dpi;
+    in.edgeWidth = material.edgeWidth;
+    in.refraction = material.refraction;
+    in.dispersion = material.dispersion;
+    in.blur = material.blur;
+    return evaluate_straight_side(in);
+}
+
+inline StraightSideMonotonicityResult evaluate_straight_side_monotonicity(
+    float pathFactor = kPathBevelFactor) noexcept {
+    const float radii[] = { 6.0f, 8.0f, 12.0f, 16.0f, 19.0f, 22.0f, 24.0f, 32.0f, 48.0f, 60.0f };
+    const float dpis[] = { 1.0f, 1.25f, 1.5f, 2.0f };
+    const float edges[] = { -1.0f, 0.0f, 1.0f };
+    const float hovers[] = { 0.0f, 1.0f };
+    const float presses[] = { 0.0f, 1.0f };
+
+    StraightSideMonotonicityResult out{};
+    out.samplesPerSection = 1001u;
+    for (float R : radii) {
+        for (float dpi : dpis) {
+            for (float e : edges) {
+                for (float H : hovers) {
+                    for (float P : presses) {
+                        ++out.sectionsEvaluated;
+                        float prev[3] = { 0.0f, 0.0f, 0.0f };
+                        bool hasPrev = false;
+                        for (int i = 0; i <= 1000; ++i) {
+                            StraightSideInput in{};
+                            in.radiusDip = R;
+                            in.q = static_cast<float>(i) * 0.001f;
+                            in.dpi = dpi;
+                            in.edgeWidth = 10.0f + 2.0f * e;
+                            in.refraction = 1.0f;
+                            in.dispersion = 0.55f;
+                            in.blur = 1.2f;
+                            in.hover = H;
+                            in.press = P;
+                            in.presence = 1.0f;
+                            const LensSample s = evaluate_straight_side(in, pathFactor);
+                            const float d = s.deltaLengthDip;
+                            const float half = 0.5f * s.splitPx / dpi;
+                            const float cur[3] = { d, d - half, d + half };
+                            if (hasPrev) {
+                                const float denom = R * 0.001f;
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    const float der = (cur[ch] - prev[ch]) / denom;
+                                    if (der > out.maxDerivative) {
+                                        out.maxDerivative = der;
+                                        out.argRadiusDip = R;
+                                        out.argDpi = dpi;
+                                        out.argEdgeScale = e;
+                                        out.argHover = H;
+                                        out.argPress = P;
+                                        out.argQ = in.q;
+                                        out.argChannel = static_cast<uint32_t>(ch);
+                                    }
+                                    if (ch == 0 && der > out.maxDeltaDerivative) out.maxDeltaDerivative = der;
+                                    if (ch == 1 && der > out.maxRDerivative) out.maxRDerivative = der;
+                                    if (ch == 2 && der > out.maxBDerivative) out.maxBDerivative = der;
+                                }
+                            }
+                            prev[0] = cur[0];
+                            prev[1] = cur[1];
+                            prev[2] = cur[2];
+                            hasPrev = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+inline SceneHit evaluate_scene(
+    const Shape* shapes,
+    uint32_t count,
+    float px,
+    float py,
+    float smoothK = 0.0f,
+    float cullLimitPx = 1e6f) noexcept {
+    SceneHit hit{};
+    if (!shapes || count == 0u || !std::isfinite(px) || !std::isfinite(py)) {
+        return hit;
+    }
+    const uint32_t n = std::min(count, 64u);
+    const float k = std::isfinite(smoothK) ? std::max(smoothK, 0.0f) : 0.0f;
+    const float cull = std::isfinite(cullLimitPx) ? cullLimitPx : 1e6f;
+
+    struct Acc {
+        bool has = false;
+        float d = 1e6f;
+        Vec2 nrm{ 0.0f, -1.0f };
+        float gradWeight = 1.0f;
+        float localUvX = 0.5f;
+        float localUvY = 0.5f;
+        float rectSizePxX = 48.0f;
+        float rectSizePxY = 48.0f;
+        float minSidePx = 48.0f;
+        float cornerRadiusPx = 0.0f;
+        float squircleExp = 2.0f;
+        float groupId = 0.0f;
+        uint32_t flags = 0u;
+        float hover = 0.0f;
+        float press = 0.0f;
+        float presence = 1.0f;
+        float h = 1.0f;
+    };
+    Acc cur{};
+    bool hasBest = false;
+
+    const auto flush = [&]() {
+        if (!cur.has) {
+            return;
+        }
+        if (!hasBest || cur.d < hit.dPx) {
+            hit.valid = true;
+            hit.dPx = cur.d;
+            hit.grad = cur.nrm;
+            hit.gradWeight = cur.gradWeight;
+            hit.localUvX = cur.localUvX;
+            hit.localUvY = cur.localUvY;
+            hit.rectSizePxX = cur.rectSizePxX;
+            hit.rectSizePxY = cur.rectSizePxY;
+            hit.minSidePx = cur.minSidePx;
+            hit.cornerRadiusPx = cur.cornerRadiusPx;
+            hit.squircleExp = cur.squircleExp;
+            hit.groupId = cur.groupId;
+            hit.flags = cur.flags;
+            hit.hover = cur.hover;
+            hit.press = cur.press;
+            hit.presence = cur.presence;
+            hit.h = cur.h;
+            hasBest = true;
+        }
+    };
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        const Shape& sh = shapes[i];
+        const Shape s = detail::sdf_shape(sh);
+        if (cull < 1e5f) {
+            const float qx = std::fabs(px - s.centerX) - 0.5f * s.widthPx;
+            const float qy = std::fabs(py - s.centerY) - 0.5f * s.heightPx;
+            if (std::max(qx, qy) > cull) {
+                continue;
+            }
+        }
+        float localUvX = 0.5f;
+        float localUvY = 0.5f;
+        float cornerRadiusPx = 0.0f;
+        float squircleExp = 2.0f;
+        Vec2 nrm{ 0.0f, -1.0f };
+        const float d = detail::evaluate_shape_sdf(s, px, py, localUvX, localUvY, cornerRadiusPx, squircleExp, nrm);
+        const float hover = appearance_detail::finite_clamp01(sh.hover);
+        const float press = appearance_detail::finite_clamp01(sh.press);
+        const float presence = appearance_detail::finite_clamp01(sh.presence, 1.0f);
+
+        const auto init_acc = [&](Acc& a) {
+            a.has = true;
+            a.d = d;
+            a.nrm = nrm;
+            a.gradWeight = 1.0f;
+            a.localUvX = localUvX;
+            a.localUvY = localUvY;
+            a.rectSizePxX = s.widthPx;
+            a.rectSizePxY = s.heightPx;
+            a.minSidePx = std::min(s.widthPx, s.heightPx);
+            a.cornerRadiusPx = cornerRadiusPx;
+            a.squircleExp = squircleExp;
+            a.groupId = sh.groupId;
+            a.flags = sh.flags;
+            a.hover = hover;
+            a.press = press;
+            a.presence = presence;
+            a.h = 1.0f;
+        };
+
+        if (!cur.has) {
+            init_acc(cur);
+        } else if (std::fabs(sh.groupId - cur.groupId) < 0.25f) {
+            const bool curElement = (cur.flags & kShapeFlagElement) != 0u;
+            const bool newElement = (sh.flags & kShapeFlagElement) != 0u;
+            const float effK = (curElement || newElement) ? 0.0f : k;
+            const float prevD = cur.d;
+            const bool useNewFlags = d < prevD;
+            float h = 1.0f;
+            if (effK <= 0.001f) {
+                h = (prevD <= d) ? 1.0f : 0.0f;
+                cur.d = std::min(prevD, d);
+            } else {
+                h = std::clamp(0.5f + 0.5f * (d - prevD) / effK, 0.0f, 1.0f);
+                cur.d = appearance_detail::lerpf(d, prevD, h) - effK * h * (1.0f - h);
+            }
+            const auto mix = [h](float newValue, float oldValue) noexcept {
+                return appearance_detail::lerpf(newValue, oldValue, h);
+            };
+            cur.localUvX = mix(localUvX, cur.localUvX);
+            cur.localUvY = mix(localUvY, cur.localUvY);
+            cur.rectSizePxX = mix(s.widthPx, cur.rectSizePxX);
+            cur.rectSizePxY = mix(s.heightPx, cur.rectSizePxY);
+            cur.minSidePx = mix(std::min(s.widthPx, s.heightPx), cur.minSidePx);
+            cur.cornerRadiusPx = mix(cornerRadiusPx, cur.cornerRadiusPx);
+            cur.squircleExp = mix(squircleExp, cur.squircleExp);
+            cur.hover = mix(hover, cur.hover);
+            cur.press = mix(press, cur.press);
+            cur.presence = mix(presence, cur.presence);
+            const Vec2 mixN{ mix(nrm.x, cur.nrm.x), mix(nrm.y, cur.nrm.y) };
+            const float mixLen = detail::length2(mixN);
+            cur.gradWeight = detail::smoothstep(0.02f, 0.45f, mixLen);
+            if (mixLen > 1e-4f) {
+                cur.nrm = Vec2{ mixN.x / mixLen, mixN.y / mixLen };
+            }
+            if (useNewFlags) {
+                cur.flags = sh.flags;
+            }
+            cur.h = h;
+        } else {
+            flush();
+            cur = Acc{};
+            init_acc(cur);
+        }
+    }
+    flush();
+    return hit;
+}
+
+inline LensInput lens_input_from_scene(
+    const SceneHit& hit,
+    float edgeWidth,
+    float refraction,
+    float dispersion,
+    float blur,
+    float dpiScale,
+    bool hasBlurSrv = true,
+    bool allowRgb = true,
+    bool bothSourcesHavePyramid = true,
+    bool crossfadeActive = false) noexcept {
+    LensInput in{};
+    in.dPx = hit.dPx;
+    in.gradX = hit.grad.x;
+    in.gradY = hit.grad.y;
+    in.gradWeight = hit.gradWeight;
+    in.localUvX = hit.localUvX;
+    in.localUvY = hit.localUvY;
+    in.rectSizePxX = hit.rectSizePxX;
+    in.rectSizePxY = hit.rectSizePxY;
+    in.minSidePx = hit.minSidePx;
+    in.cornerRadiusPx = hit.cornerRadiusPx;
+    in.edgeWidth = edgeWidth;
+    in.refraction = refraction;
+    in.dispersion = dispersion;
+    in.blur = blur;
+    in.dpiScale = dpiScale;
+    in.hover = hit.hover;
+    in.press = hit.press;
+    in.presence = hit.presence;
+    in.hasBlurSrv = hasBlurSrv;
+    in.allowRgb = allowRgb;
+    in.bothSourcesHavePyramid = bothSourcesHavePyramid;
+    in.crossfadeActive = crossfadeActive;
+    return in;
+}
+
+} // namespace liquid_optics
 
 } // namespace roundly

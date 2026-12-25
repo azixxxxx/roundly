@@ -43,12 +43,125 @@ function Invoke-Captured {
     return [pscustomobject]@{ ExitCode = $code; Output = $text }
 }
 
+function ConvertTo-FinitePositiveDouble {
+    param([string]$Text, [string]$MetricName, [string]$Kind)
+    $value = 0.0
+    if (-not [double]::TryParse($Text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value) -or
+        [double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -le 0.0) {
+        throw ("Invalid required optics metric: {0} ({1}={2})" -f $MetricName, $Kind, $Text)
+    }
+    return $value
+}
+
+function Get-GpuSceneMetric {
+    param([string[]]$Lines, [string]$SceneName, [string]$MetricKey, [int]$MinSamples)
+    $escaped = [regex]::Escape($SceneName)
+    $line = ($Lines | Where-Object { $_ -match ("(^|\s)" + $escaped + ":.*avgGpuMs=") } | Select-Object -First 1)
+    if (-not $line) {
+        throw "Missing required optics metric: $MetricKey ($SceneName)"
+    }
+    $pattern = $escaped + ':.*samples=(\d+),\s*frames=(\d+),\s*avgGpuMs=([-0-9.eE+]+),\s*p95=([-0-9.eE+]+),\s*median=([-0-9.eE+]+),\s*min=([-0-9.eE+]+),\s*max=([-0-9.eE+]+)'
+    if ($line -notmatch $pattern) {
+        throw "Missing required optics metric: $MetricKey ($SceneName format mismatch)"
+    }
+    $samplesCount = [int]$Matches[1]
+    $frames = [int]$Matches[2]
+    if ($samplesCount -lt $MinSamples) {
+        throw ("Invalid required optics metric: {0} (samples={1} < {2})" -f $MetricKey, $samplesCount, $MinSamples)
+    }
+    $avg = ConvertTo-FinitePositiveDouble -Text $Matches[3] -MetricName $MetricKey -Kind 'avgGpuMs'
+    $p95 = ConvertTo-FinitePositiveDouble -Text $Matches[4] -MetricName $MetricKey -Kind 'p95'
+    $median = ConvertTo-FinitePositiveDouble -Text $Matches[5] -MetricName $MetricKey -Kind 'median'
+    $min = ConvertTo-FinitePositiveDouble -Text $Matches[6] -MetricName $MetricKey -Kind 'min'
+    $max = ConvertTo-FinitePositiveDouble -Text $Matches[7] -MetricName $MetricKey -Kind 'max'
+    if ($p95 -lt $median -or $max -lt $p95 -or $min -gt $median) {
+        throw "Invalid required optics metric: $MetricKey (inconsistent order statistics)"
+    }
+    $rawLine = ($Lines | Where-Object { $_ -match ("^\[SAMPLES\] " + $escaped + ":\s*(.+)$") } | Select-Object -First 1)
+    if (-not $rawLine -or $rawLine -notmatch ("^\[SAMPLES\] " + $escaped + ":\s*(.+)$")) {
+        throw "Missing required optics sample: $MetricKey ($SceneName)"
+    }
+    $rawTokens = @($Matches[1] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    if ($rawTokens.Count -ne $samplesCount) {
+        throw ("Invalid required optics sample: {0} (raw={1} != samples={2})" -f $MetricKey, $rawTokens.Count, $samplesCount)
+    }
+    $samples = @()
+    foreach ($tok in $rawTokens) {
+        $samples += ConvertTo-FinitePositiveDouble -Text $tok -MetricName $MetricKey -Kind 'sample'
+    }
+    return [ordered]@{
+        name = $SceneName
+        samples = $samplesCount
+        frames = $frames
+        avgGpuMs = $avg
+        p95Ms = $p95
+        medianMs = $median
+        minMs = $min
+        maxMs = $max
+        samplesMs = $samples
+    }
+}
+
+function Get-StripBudgetMetric {
+    param([string[]]$Lines, [string]$LineName, [string]$MetricKey, [bool]$ExpectDownscaled)
+    $line = ($Lines | Where-Object { $_ -match ("(^|\s)" + [regex]::Escape($LineName) + ":.*sharpBytes=") } | Select-Object -First 1)
+    if (-not $line) {
+        throw "Missing required optics metric: $MetricKey ($LineName)"
+    }
+    $pattern = [regex]::Escape($LineName) + ':\s*sharpBytes=(\d+),\s*blurredBytes=(\d+),\s*micaBytes=(\d+),\s*totalBytes=(\d+),\s*budgetBytes=(\d+),\s*requestedBytes=(\d+),\s*tex=(\d+)x(\d+),\s*margin=(\d+),\s*downscaled=(\d+)'
+    if ($line -notmatch $pattern) {
+        throw "Missing required optics metric: $MetricKey ($LineName format mismatch)"
+    }
+    $sharp = [uint64]$Matches[1]
+    $blur = [uint64]$Matches[2]
+    $mica = [uint64]$Matches[3]
+    $total = [uint64]$Matches[4]
+    $budget = [uint64]$Matches[5]
+    $requested = [uint64]$Matches[6]
+    $texW = [uint32]$Matches[7]
+    $texH = [uint32]$Matches[8]
+    $margin = [int]$Matches[9]
+    $downscaled = [int]$Matches[10]
+    if ($budget -ne 4194304 -or $sharp -eq 0 -or $sharp -gt $budget -or $blur -eq 0 -or $mica -eq 0) {
+        throw "Invalid required optics metric: $MetricKey (byte budget values)"
+    }
+    if ($total -ne ($sharp + $blur + $mica) -or $requested -le $budget) {
+        throw "Invalid required optics metric: $MetricKey (total/requested accounting)"
+    }
+    if ((($texW * $texH) * 4) -ne $sharp) {
+        throw "Invalid required optics metric: $MetricKey (texture dimensions do not match sharpBytes)"
+    }
+    if ($ExpectDownscaled -and $downscaled -ne 1) {
+        throw "Invalid required optics metric: $MetricKey (expected downscaled=1)"
+    }
+    if (-not $ExpectDownscaled -and $downscaled -ne 0) {
+        throw "Invalid required optics metric: $MetricKey (expected downscaled=0)"
+    }
+    if ($margin -lt 32 -or $margin -gt 48) {
+        throw "Invalid required optics metric: $MetricKey (margin=$margin outside 32..48)"
+    }
+    return [ordered]@{
+        sharpBytes = $sharp
+        blurredBytes = $blur
+        micaBytes = $mica
+        totalBytes = $total
+        budgetBytes = $budget
+        requestedBytes = $requested
+        texWidth = $texW
+        texHeight = $texH
+        margin = $margin
+        downscaled = $downscaled
+    }
+}
+
 $result = [ordered]@{
     timestampUtc = [DateTime]::UtcNow.ToString('o')
     arch = $Arch
     contracts = $null
     render = $null
     metrics = [ordered]@{}
+    scenes = [ordered]@{}
+    stripBudget = [ordered]@{}
     imageProfile = $null
     ok = $true
 }
@@ -67,22 +180,39 @@ if (-not $SkipTests) {
     if ($r.ExitCode -ne 0) { $result.ok = $false }
     $lines = $r.Output -split "`r?`n"
 
-    $m24 = ($lines | Where-Object { $_ -match 'Benchmark24Sdf2880x96:.*avgGpuMs=([0-9.]+),\s*p95=([0-9.]+)' } | Select-Object -First 1)
-    if ($m24 -and $m24 -match 'avgGpuMs=([0-9.]+),\s*p95=([0-9.]+)') {
-        $result.metrics['bench24AvgMs'] = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
-        $result.metrics['bench24P95Ms'] = [double]::Parse($Matches[2], [System.Globalization.CultureInfo]::InvariantCulture)
-        if ($result.metrics['bench24AvgMs'] -ge 2.0 -or $result.metrics['bench24P95Ms'] -gt 1.2) { $result.ok = $false }
+    $requiredScenes = @(
+        @{ Name = 'Benchmark24Sdf2880x96'; Key = 'bench24'; MinSamples = 60 },
+        @{ Name = 'Benchmark64Sdf3840x96'; Key = 'bench64'; MinSamples = 30 },
+        @{ Name = 'BenchmarkCrossfade2880x96'; Key = 'crossfade'; MinSamples = 30 },
+        @{ Name = 'OpticsFrost0_2880x96'; Key = 'opticsFrost0'; MinSamples = 60 },
+        @{ Name = 'OpticsFrost35_2880x96'; Key = 'opticsFrost35'; MinSamples = 60 },
+        @{ Name = 'OpticsFrost100_2880x96'; Key = 'opticsFrost100'; MinSamples = 60 },
+        @{ Name = 'OpticsHoverPress_2880x96'; Key = 'opticsHoverPress'; MinSamples = 60 },
+        @{ Name = 'OpticsMorph_2880x96'; Key = 'opticsMorph'; MinSamples = 60 },
+        @{ Name = 'OpticsTwoPyramids_2880x96'; Key = 'opticsTwoPyramids'; MinSamples = 60 },
+        @{ Name = 'OpticsNoBlur_2880x96'; Key = 'opticsNoBlur'; MinSamples = 60 },
+        @{ Name = 'OpticsMoving64_3840x96'; Key = 'opticsMoving64'; MinSamples = 60 }
+    )
+    foreach ($scene in $requiredScenes) {
+        $sceneMetric = Get-GpuSceneMetric -Lines $lines -SceneName $scene.Name -MetricKey $scene.Key -MinSamples $scene.MinSamples
+        $result.scenes[$scene.Key] = $sceneMetric
+        $result.metrics[($scene.Key + 'AvgMs')] = $sceneMetric.avgGpuMs
+        $result.metrics[($scene.Key + 'P95Ms')] = $sceneMetric.p95Ms
+        $result.metrics[($scene.Key + 'MedianMs')] = $sceneMetric.medianMs
     }
-    $m64 = ($lines | Where-Object { $_ -match 'Benchmark64Sdf3840x96:.*avgGpuMs=([0-9.]+),\s*p95=([0-9.]+)' } | Select-Object -First 1)
-    if ($m64 -and $m64 -match 'avgGpuMs=([0-9.]+),\s*p95=([0-9.]+)') {
-        $result.metrics['bench64AvgMs'] = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
-        $result.metrics['bench64P95Ms'] = [double]::Parse($Matches[2], [System.Globalization.CultureInfo]::InvariantCulture)
-    }
-    $mcf = ($lines | Where-Object { $_ -match 'BenchmarkCrossfade2880x96:.*avgGpuMs=([0-9.]+),\s*p95=([0-9.]+)' } | Select-Object -First 1)
-    if ($mcf -and $mcf -match 'avgGpuMs=([0-9.]+),\s*p95=([0-9.]+)') {
-        $result.metrics['crossfadeAvgMs'] = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
-        $result.metrics['crossfadeP95Ms'] = [double]::Parse($Matches[2], [System.Globalization.CultureInfo]::InvariantCulture)
-    }
+    if ($result.metrics['bench24AvgMs'] -ge 2.0 -or $result.metrics['bench24P95Ms'] -gt 1.2) { $result.ok = $false }
+
+    $strip8k = Get-StripBudgetMetric -Lines $lines -LineName 'StripBudget8K' -MetricKey 'strip8k' -ExpectDownscaled $false
+    $stripDown = Get-StripBudgetMetric -Lines $lines -LineName 'StripBudgetDownscale' -MetricKey 'stripDownscale' -ExpectDownscaled $true
+    $result.stripBudget['strip8k'] = $strip8k
+    $result.stripBudget['stripDownscale'] = $stripDown
+    $result.metrics['strip8kSharpBytes'] = $strip8k.sharpBytes
+    $result.metrics['strip8kBlurredBytes'] = $strip8k.blurredBytes
+    $result.metrics['strip8kMicaBytes'] = $strip8k.micaBytes
+    $result.metrics['strip8kTotalBytes'] = $strip8k.totalBytes
+    $result.metrics['stripDownscaleSharpBytes'] = $stripDown.sharpBytes
+    $result.metrics['stripDownscaleTotalBytes'] = $stripDown.totalBytes
+
     $liquidLines = @($lines | Where-Object { $_ -match 'Liquid\((\d+)% neutral\) center=\((\d+),(\d+),(\d+),a=(\d+)\) luma=([0-9.]+) rimTop=([0-9.]+)' })
     $liquidMetrics = @()
     foreach ($ln in $liquidLines) {
@@ -96,32 +226,23 @@ if (-not $SkipTests) {
         }
     }
     $result.metrics['liquidNeutral'] = $liquidMetrics
-    $bench3 = ($lines | Where-Object { $_ -match 'bench3=([0-9.]+)\s*ms' } | Select-Object -First 1)
-    if ($bench3 -and $bench3 -match 'bench3=([0-9.]+)\s*ms') {
-        $result.metrics['bench3Ms'] = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
+    $bench3 = ($lines | Where-Object { $_ -match 'bench3=([-0-9.eE+]+)\s*ms' } | Select-Object -First 1)
+    if (-not $bench3 -or $bench3 -notmatch 'bench3=([-0-9.eE+]+)\s*ms') {
+        throw "Missing required optics metric: bench3Ms"
     }
-    $requiredMetrics = @(
-        'bench24AvgMs', 'bench24P95Ms',
-        'bench64AvgMs', 'bench64P95Ms',
-        'crossfadeAvgMs', 'crossfadeP95Ms',
-        'bench3Ms'
-    )
-    $missingMetrics = @($requiredMetrics | Where-Object { -not $result.metrics.Contains($_) })
-    if ($missingMetrics.Count -gt 0) {
-        $result.ok = $false
-        $result['missingMetrics'] = $missingMetrics
-        throw "Missing required optics metrics: $($missingMetrics -join ', ')"
-    }
+    $result.metrics['bench3Ms'] = ConvertTo-FinitePositiveDouble -Text $Matches[1] -MetricName 'bench3Ms' -Kind 'bench3'
+
     foreach ($requiredFrost in 0, 50, 100) {
         if (@($liquidMetrics | Where-Object { $_.frost -eq $requiredFrost }).Count -eq 0) {
             $result.ok = $false
             throw "Missing required optics metric: Liquid($requiredFrost% neutral)"
         }
     }
-    Write-Host ("render: exit={0} bench24={1}/{2}ms bench64={3}/{4}ms crossfade={5}/{6}ms" -f `
+    Write-Host ("render: exit={0} bench24={1}/{2}ms bench64={3}/{4}ms crossfade={5}/{6}ms scenes={7} strip8k={8}B" -f `
         $r.ExitCode, $result.metrics['bench24AvgMs'], $result.metrics['bench24P95Ms'], `
         $result.metrics['bench64AvgMs'], $result.metrics['bench64P95Ms'], `
-        $result.metrics['crossfadeAvgMs'], $result.metrics['crossfadeP95Ms'])
+        $result.metrics['crossfadeAvgMs'], $result.metrics['crossfadeP95Ms'], `
+        $result.scenes.Count, $result.metrics['strip8kSharpBytes'])
 }
 
 if (Test-Path $renderBin) {

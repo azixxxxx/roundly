@@ -61,7 +61,7 @@
 #include <mutex>
 
 #ifndef ROUNDLY_VERSION_STR
-#define ROUNDLY_VERSION_STR "1.2.0.0"
+#define ROUNDLY_VERSION_STR "1.3.0.0"
 #endif
 #include <optional>
 #include <string>
@@ -85,21 +85,48 @@ constexpr uint8_t kTraceFlagHrgnRejected = 1u << 1;
 constexpr uint8_t kTraceFlagHrgnApplyFailed = 1u << 2;
 constexpr uint64_t kSyntheticHandleBit = (1ULL << 63);
 
-uint64_t tap_qpc_now() noexcept {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return static_cast<uint64_t>(li.QuadPart);
+std::string format_shape_rect_diag(const RoundlyShapeRect& rect) noexcept {
+    char buffer[96]{};
+    std::snprintf(buffer, sizeof(buffer), "[%.1f,%.1f %.1fx%.1f]",
+        rect.x, rect.y, rect.w, rect.h);
+    return buffer;
 }
 
-uint64_t tap_qpc_frequency() noexcept {
-    static const uint64_t freq = []() -> uint64_t {
-        LARGE_INTEGER li{};
-        if (QueryPerformanceFrequency(&li) && li.QuadPart > 0) {
-            return static_cast<uint64_t>(li.QuadPart);
-        }
-        return kMotionQpcHzDefault;
-    }();
-    return freq;
+std::string format_layout_frame_diag(const RoundlyLayoutFrame& frame) noexcept {
+    std::string out = "n=" + std::to_string(frame.shapeCount);
+    const uint32_t count = (std::min)(frame.shapeCount, static_cast<uint32_t>(kMaxShapes));
+    for (uint32_t i = 0; i < count; ++i) {
+        out += " ";
+        out += format_shape_rect_diag(frame.shapes[i]);
+    }
+    return out;
+}
+
+std::string format_motion_plan_diag(
+    const RoundlyMotionPlanHeader& header,
+    const RoundlyMotionPlanRecord* records) noexcept {
+    std::string out;
+    if (records == nullptr) return out;
+    for (uint32_t i = 0; i < header.count && i < kMotionMaxPlanRecords; ++i) {
+        if (i != 0u) out += ";";
+        out += std::to_string(records[i].token) + ":" +
+            format_shape_rect_diag(records[i].from) + "->" +
+            format_shape_rect_diag(records[i].to);
+    }
+    return out;
+}
+
+std::string format_rgn_rects_diag(const std::vector<RECT>& rects) noexcept {
+    std::string out;
+    for (size_t i = 0; i < rects.size(); ++i) {
+        if (i != 0u) out += ";";
+        char buffer[64]{};
+        std::snprintf(buffer, sizeof(buffer), "[%ld,%ld %ldx%ld]",
+            rects[i].left, rects[i].top,
+            rects[i].right - rects[i].left, rects[i].bottom - rects[i].top);
+        out += buffer;
+    }
+    return out;
 }
 
 uint64_t next_anim_transition_id() noexcept {
@@ -245,6 +272,26 @@ uint8_t float_to_byte(float v) noexcept {
 TaskbarEdge detect_taskbar_edge(HWND hwnd) noexcept {
     if (!hwnd) return TaskbarEdge::Bottom;
 
+    RECT rc{};
+    const bool haveRect = GetWindowRect(hwnd, &rc) != FALSE;
+    if (haveRect) {
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            const LONG w = rc.right - rc.left;
+            const LONG h = rc.bottom - rc.top;
+            if (h > w) {
+                const LONG distLeft = std::abs(rc.left - mi.rcMonitor.left);
+                const LONG distRight = std::abs(mi.rcMonitor.right - rc.right);
+                return (distLeft <= distRight) ? TaskbarEdge::Left : TaskbarEdge::Right;
+            }
+            const LONG distTop = std::abs(rc.top - mi.rcMonitor.top);
+            const LONG distBottom = std::abs(mi.rcMonitor.bottom - rc.bottom);
+            return (distTop <= distBottom) ? TaskbarEdge::Top : TaskbarEdge::Bottom;
+        }
+    }
+
     wchar_t cls[64]{};
     GetClassNameW(hwnd, cls, 64);
     if (wcscmp(cls, L"Shell_TrayWnd") == 0) {
@@ -262,25 +309,10 @@ TaskbarEdge detect_taskbar_edge(HWND hwnd) noexcept {
         }
     }
 
-    RECT rc{};
-    if (!GetWindowRect(hwnd, &rc)) return TaskbarEdge::Bottom;
-    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (mon && GetMonitorInfoW(mon, &mi)) {
-        const LONG w = rc.right - rc.left;
-        const LONG h = rc.bottom - rc.top;
-        if (h > w) {
-            const LONG distLeft = std::abs(rc.left - mi.rcMonitor.left);
-            const LONG distRight = std::abs(mi.rcMonitor.right - rc.right);
-            return (distLeft <= distRight) ? TaskbarEdge::Left : TaskbarEdge::Right;
-        }
-        const LONG distTop = std::abs(rc.top - mi.rcMonitor.top);
-        const LONG distBottom = std::abs(mi.rcMonitor.bottom - rc.bottom);
-        return (distTop <= distBottom) ? TaskbarEdge::Top : TaskbarEdge::Bottom;
+    if (haveRect) {
+        return ((rc.bottom - rc.top) > (rc.right - rc.left)) ? TaskbarEdge::Left : TaskbarEdge::Bottom;
     }
-
-    return ((rc.bottom - rc.top) > (rc.right - rc.left)) ? TaskbarEdge::Left : TaskbarEdge::Bottom;
+    return TaskbarEdge::Bottom;
 }
 
 bool detect_auto_hide_active() noexcept {
@@ -332,6 +364,7 @@ public:
         m_config.enabled = 0; // Stay passive until daemon sends active config
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_sendEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        m_surfaceDrainEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
 
     ~RoundlyTapSite() {
@@ -343,6 +376,10 @@ public:
         if (m_sendEvent) {
             CloseHandle(m_sendEvent);
             m_sendEvent = nullptr;
+        }
+        if (m_surfaceDrainEvent) {
+            CloseHandle(m_surfaceDrainEvent);
+            m_surfaceDrainEvent = nullptr;
         }
         g_dllRefCount.fetch_sub(1, std::memory_order_relaxed);
     }
@@ -464,7 +501,11 @@ public:
                 m_pointerMailbox.reset();
                 m_pointerMonitors.clear();
                 m_pendingMotionPlans.clear();
-                m_pendingSurfaceStates.clear();
+                m_retryMotionPlans.clear();
+                m_surfaceStateQueue.clear();
+                m_surfaceDrainMode.store(false, std::memory_order_release);
+                m_surfaceStatesInFlight = 0u;
+                if (m_retryMotionPlans.empty()) m_motionRetryAfterTick = 0u;
                 m_pendingLayoutFrames.clear();
                 m_lastSentLayoutsByMonitor.clear();
                 m_retryLayoutsByMonitor.clear();
@@ -484,8 +525,14 @@ public:
                 m_motionSamplers.clear();
                 m_sourceSwitchByMonitor.clear();
                 m_readySurfaceByMonitor.clear();
+                m_surfaceBindingByMonitor.clear();
+                m_surfaceStateByTransitionId.clear();
+                m_activeSurfaceStateByMonitor.clear();
+                m_lastMotionLayoutByMonitor.clear();
                 m_motionPlanState.new_epoch();
             }
+            m_staticSurfacePlanGate.reset();
+            m_motionLogLimiter.reset();
             m_lastMotionSigByMonitor.clear();
             m_motionPlanResync.store(false, std::memory_order_release);
             m_needResyncLiveObjects.store(false, std::memory_order_release);
@@ -495,6 +542,7 @@ public:
             if (m_sendEvent) ResetEvent(m_sendEvent);
             m_shutdownDone.store(false, std::memory_order_release);
             m_finalReleaseQueued.store(false, std::memory_order_release);
+            m_detachInProgress.store(false, std::memory_order_release);
             m_unadvised.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> tlock(m_timerMutex);
@@ -795,6 +843,7 @@ public:
                     m_compactController.on_root_removed(h, m_rollback);
                     m_animGeometry.invalidate_root(h);
                     m_rgnDedup.restore_hwnd(removedRootHwnd);
+                    m_dockedRegionGuard.forget(removedRootHwnd);
                 } else if (removedRootHwndCleanup != 0 && wasTracked) {
                     m_compactController.notify_structural_change(removedRootHwndCleanup);
                 }
@@ -907,6 +956,7 @@ private:
                 }
             }
             m_rgnDedup.restore_all();
+            m_dockedRegionGuard.reset();
         } catch (...) {
         }
     }
@@ -914,6 +964,7 @@ private:
     void restore_all_window_rgns() noexcept {
         try {
             m_rgnDedup.restore_all();
+            m_dockedRegionGuard.reset();
         } catch (...) {
         }
     }
@@ -1022,8 +1073,17 @@ private:
             }
         }
         m_pendingSurfacesByMonitor.clear();
+        m_pendingSurfaceBindingSerialByMonitor.clear();
         m_boundSurfacesByMonitor.clear();
         m_lastAcceptedSurfaceHandleByMonitor.clear();
+        {
+            std::lock_guard<std::mutex> motionLock(m_motionMutex);
+            m_surfaceBindingByMonitor.clear();
+            m_readySurfaceByMonitor.clear();
+            m_sourceSwitchByMonitor.clear();
+            m_surfaceStateByTransitionId.clear();
+            m_activeSurfaceStateByMonitor.clear();
+        }
     }
 
     winrt::com_ptr<IXamlDiagnostics> local_diag() noexcept {
@@ -1050,13 +1110,22 @@ private:
         return true;
     }
 
-    void perform_ui_teardown_on_current_thread() noexcept {
+    void perform_ui_teardown_on_current_thread(bool drainSurfaceStates = false) noexcept {
         flush_transition_trace_log();
+        m_lastHrgnKeyByHwnd.clear();
+        // Detach/reset must drop every tree's surface reference before Released is
+        // queued. Otherwise the sender can free a surface while a tree still uses it.
+        cleanup_all_persistent_trees();
         release_all_motion_and_clear(true);
+        const DWORD drainWaitMs = tap_surface_drain_wait_ms(
+            drainSurfaceStates, daemon_process_available());
+        if (drainWaitMs != 0u) {
+            begin_surface_state_drain();
+            wait_surface_state_drain(drainWaitMs);
+        }
         m_compactController.reset_all(m_rollback);
         reset_anim_sync_state();
         remove_all_subclasses_and_restore_rgn();
-        cleanup_all_persistent_trees();
         m_rollback.rollback_all();
         {
             std::lock_guard<std::mutex> lock(m_syntheticMutex);
@@ -1068,6 +1137,8 @@ private:
         m_lastStateLogByMonitor.clear();
         m_fitSettleByMonitor.clear();
         m_lastFitcheckByMonitor.clear();
+        m_staticSurfacePlanGate.reset();
+        m_motionLogLimiter.reset();
         {
             std::lock_guard<std::mutex> alock(m_appearanceMutex);
             m_appearanceCache.clear_all();
@@ -1080,8 +1151,10 @@ private:
             m_retryLayoutsByMonitor.clear();
             m_pendingLayoutFrames.clear();
             m_lastSentLayoutsByMonitor.clear();
-            m_pendingSurfaceStates.clear();
+            m_surfaceStateQueue.clear();
             m_pendingMotionPlans.clear();
+            m_retryMotionPlans.clear();
+            m_motionRetryAfterTick = 0u;
             m_traceMetaByMonitor.clear();
             m_pointerMailbox.reset();
             m_pointerMonitors.clear();
@@ -1160,6 +1233,12 @@ private:
         }
     }
 
+    void queue_motion_log(const std::string& line, uint32_t monitorKey = 0u) noexcept {
+        if (m_motionLogLimiter.allow(monitorKey, GetTickCount64())) {
+            queue_tap_log(line);
+        }
+    }
+
     bool motion_plan_enabled() noexcept {
         std::lock_guard<std::mutex> lock(m_outboundMutex);
         return m_motionChannel.can_send_plan();
@@ -1171,17 +1250,22 @@ private:
     }
 
     void queue_motion_plan(const RoundlyMotionPlanHeader& header,
-                           const std::vector<RoundlyMotionPlanRecord>& records) noexcept {
+                           const std::vector<RoundlyMotionPlanRecord>& records,
+                           bool prepareSurface) noexcept {
         try {
-            const std::vector<uint8_t> bytes = motion_encode_plan(
+            std::vector<uint8_t> bytes = motion_encode_plan(
                 header, records.empty() ? nullptr : records.data());
             if (bytes.empty()) return;
             std::lock_guard<std::mutex> lock(m_outboundMutex);
             if (!m_motionChannel.can_send_plan()) return;
             PendingMotionPlan pending{};
             pending.header = header;
-            pending.bytes = bytes;
+            pending.records = records;
+            pending.bytes = std::move(bytes);
+            pending.prepareSurface = prepareSurface;
             m_pendingMotionPlans[header.monitorKey] = std::move(pending);
+            m_retryMotionPlans.erase(header.monitorKey);
+            m_surfaceStateQueue.erase_prepare_except(header.monitorKey, header.transitionId);
             if (m_sendEvent) SetEvent(m_sendEvent);
         } catch (...) {
         }
@@ -1192,87 +1276,151 @@ private:
             if (!is_valid_surface_state(st)) return;
             std::lock_guard<std::mutex> lock(m_outboundMutex);
             if (!m_motionChannel.can_send_surface()) return;
-            m_pendingSurfaceStates[st.monitorKey] = st;
+            m_surfaceStateQueue.queue(st);
+            if (m_surfaceDrainMode.load(std::memory_order_acquire) && m_surfaceDrainEvent) {
+                ResetEvent(m_surfaceDrainEvent);
+            }
             if (m_sendEvent) SetEvent(m_sendEvent);
         } catch (...) {
         }
     }
 
-    // Completes the motion surface lifecycle once a submitted plan has settled:
-    // clears the local sampler and queues one SurfaceState Released so render drops its
-    // plan and daemon releases the in-use surface guard. No periodic timer remains after settle.
+    bool daemon_process_available() noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(m_daemonMutex);
+            if (m_daemonPid == 0u) return false;
+            if (m_daemonHandle && WaitForSingleObject(m_daemonHandle, 0u) == WAIT_OBJECT_0) return false;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // Requires m_outboundMutex. The event stays reset while Released records are
+    // queued, retried or already owned by the outbound thread.
+    void signal_surface_drain_if_idle_locked() noexcept {
+        if (m_surfaceDrainMode.load(std::memory_order_acquire) &&
+            m_surfaceStateQueue.pending_empty() && m_surfaceStateQueue.retry_empty() &&
+            m_surfaceStatesInFlight == 0u && m_surfaceDrainEvent) {
+            SetEvent(m_surfaceDrainEvent);
+        }
+    }
+
+    void begin_surface_state_drain() noexcept {
+        if (!m_surfaceDrainEvent) return;
+        ResetEvent(m_surfaceDrainEvent);
+        try {
+            {
+                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                m_surfaceDrainMode.store(true, std::memory_order_release);
+                m_pendingMotionPlans.clear();
+                m_retryMotionPlans.clear();
+                m_motionRetryAfterTick = 0u;
+                m_surfaceStateQueue.erase_all_prepares();
+                m_surfaceStateQueue.promote_retries();
+                signal_surface_drain_if_idle_locked();
+            }
+            if (m_sendEvent) SetEvent(m_sendEvent);
+        } catch (...) {
+        }
+    }
+
+    void wait_surface_state_drain(DWORD timeoutMs) noexcept {
+        if (m_surfaceDrainEvent) WaitForSingleObject(m_surfaceDrainEvent, timeoutMs);
+    }
+
+    // Completes local plan sampling and advances source blending. The external surface
+    // stays owned until it is actually replaced or removed; settling geometry alone must
+    // not release a surface that is still visible. No periodic timer remains after settle.
     void release_finished_motion_plans() noexcept {
         try {
             const uint64_t nowQpc = tap_qpc_now();
             std::vector<uint32_t> finished;
             bool anyActive = false;
+            bool sourceActive = false;
+            auto monitor_needs_ui_tick = [&](uint32_t mon) noexcept {
+                bool foundSlot = false;
+                for (const auto& [h, slot] : m_persistentTrees) {
+                    (void)h;
+                    if (slot.monitorKey != mon) continue;
+                    foundSlot = true;
+                    if (slot.tree.blend_active() ||
+                        slot.tree.source_switch_phase() == SourceSwitchPhase::Preparing ||
+                        !slot.tree.external_visible()) {
+                        return true;
+                    }
+                }
+                return !foundSlot;
+            };
             {
                 std::lock_guard<std::mutex> lock(m_motionMutex);
                 for (auto& [mon, smp] : m_motionSamplers) {
                     if (!smp.has_plan()) continue;
                     if (smp.active(nowQpc)) {
-                        anyActive = true;
+                        if (monitor_needs_ui_tick(mon)) {
+                            anyActive = true;
+                        }
                     } else {
                         finished.push_back(mon);
                     }
                 }
+                for (auto& [mon, sw] : m_sourceSwitchByMonitor) {
+                    if (source_switch_sample(sw.source, nowQpc, tap_qpc_frequency()).active &&
+                        monitor_needs_ui_tick(mon)) {
+                        anyActive = true;
+                        sourceActive = true;
+                    }
+                }
             }
             for (uint32_t mon : finished) {
-                queue_released_for_monitor(mon);
                 std::lock_guard<std::mutex> lock(m_motionMutex);
                 auto it = m_motionSamplers.find(mon);
                 if (it != m_motionSamplers.end() && it->second.has_plan() && !it->second.active(nowQpc)) {
                     it->second.clear();
-                    m_sourceSwitchByMonitor.erase(mon);
                 }
             }
-            if (anyActive) {
-                schedule_layout_refresh(kMotionAppearDurationMs + 48u);
+            if (sourceActive) {
+                schedule_layout_refresh(16);
+            } else if (anyActive) {
+                schedule_layout_refresh(8);
             }
         } catch (...) {
         }
-    }
-
-    void queue_released_for_monitor(uint32_t monitorKey) noexcept {
-        RoundlySurfaceStatePayload released{};
-        bool have = false;
-        {
-            std::lock_guard<std::mutex> lock(m_motionMutex);
-            auto it = m_readySurfaceByMonitor.find(monitorKey);
-            if (it != m_readySurfaceByMonitor.end()) {
-                released = it->second;
-                released.state = static_cast<uint32_t>(SurfaceStateKind::Released);
-                m_readySurfaceByMonitor.erase(it);
-                have = true;
-            }
-        }
-        if (have) queue_surface_state(released);
     }
 
     void clear_local_motion_state() noexcept {
         std::lock_guard<std::mutex> lock(m_motionMutex);
         m_motionSamplers.clear();
         m_sourceSwitchByMonitor.clear();
+        m_readySurfaceByMonitor.clear();
+        m_surfaceStateByTransitionId.clear();
+        m_activeSurfaceStateByMonitor.clear();
+        m_lastMotionLayoutByMonitor.clear();
+        m_staticSurfacePlanGate.reset();
     }
 
     void release_all_motion_and_clear(bool resetEpoch) noexcept {
         std::vector<RoundlySurfaceStatePayload> toRelease;
         {
             std::lock_guard<std::mutex> lock(m_motionMutex);
-            for (auto& [mon, ready] : m_readySurfaceByMonitor) {
-                (void)mon;
-                RoundlySurfaceStatePayload released = ready;
+            for (const auto& [tid, state] : m_surfaceStateByTransitionId) {
+                (void)tid;
+                RoundlySurfaceStatePayload released = state;
                 released.state = static_cast<uint32_t>(SurfaceStateKind::Released);
                 toRelease.push_back(released);
             }
             m_readySurfaceByMonitor.clear();
+            m_activeSurfaceStateByMonitor.clear();
+            m_surfaceStateByTransitionId.clear();
             m_motionSamplers.clear();
             m_sourceSwitchByMonitor.clear();
+            m_lastMotionLayoutByMonitor.clear();
         }
         for (const auto& st : toRelease) {
             queue_surface_state(st);
         }
         m_lastMotionSigByMonitor.clear();
+        m_staticSurfacePlanGate.reset();
         if (resetEpoch) {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             m_motionPlanState.new_epoch();
@@ -1311,22 +1459,107 @@ private:
         }
     }
 
+    bool surface_handoff_pending(uint32_t monitorKey) noexcept {
+        bool hasBoundSurface = false;
+        {
+            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+            if (m_pendingSurfacesByMonitor.find(monitorKey) != m_pendingSurfacesByMonitor.end()) {
+                return true;
+            }
+            auto bound = m_boundSurfacesByMonitor.find(monitorKey);
+            hasBoundSurface = (bound != m_boundSurfacesByMonitor.end() && bound->second);
+        }
+        std::lock_guard<std::mutex> lock(m_motionMutex);
+        auto source = m_sourceSwitchByMonitor.find(monitorKey);
+        if (source != m_sourceSwitchByMonitor.end() &&
+            source->second.source.phase == SourceSwitchPhase::Preparing &&
+            source->second.source.generation == m_motionPlanState.generation_for(monitorKey)) {
+            return true;
+        }
+        if (hasBoundSurface) return false;
+        auto ready = m_readySurfaceByMonitor.find(monitorKey);
+        if (ready == m_readySurfaceByMonitor.end() || source == m_sourceSwitchByMonitor.end()) {
+            return false;
+        }
+        const auto& st = ready->second.state;
+        const auto& sw = source->second.source;
+        const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
+        const bool bindingReady = bindingIt != m_surfaceBindingByMonitor.end() &&
+            tap_ready_binding_usable(bindingIt->second, ready->second,
+                m_motionPlanState.epoch(), sw.phase == SourceSwitchPhase::Failed);
+        return bindingReady && st.transitionId == sw.transitionId && st.epoch == sw.epoch &&
+            st.generation == sw.generation &&
+            st.generation == m_motionPlanState.generation_for(monitorKey) &&
+            (sw.phase == SourceSwitchPhase::Ready ||
+             sw.phase == SourceSwitchPhase::Blending ||
+             sw.phase == SourceSwitchPhase::Settled);
+    }
+
+    std::vector<TapMotionElement> build_ready_motion_elements(
+        uint64_t rootH,
+        const std::vector<MeasuredElement>& elements,
+        const std::unordered_set<uint64_t>& readyTokens) {
+        std::vector<TapMotionElement> readyElements;
+        readyElements.reserve(elements.size());
+        for (const auto& me : elements) {
+            if (me.handle == 0) continue;
+            const auto* rec = m_animGeometry.find(rootH, me.handle);
+            if (!rec || !rec->present || readyTokens.find(rec->token) == readyTokens.end()) continue;
+            const uint32_t role = motion_role_for_element_kind(me.kind);
+            if (role == 0u || role >= static_cast<uint32_t>(MotionRole::Count)) continue;
+            const anim_sync::RectF to{ me.x, me.y, me.w, me.h };
+            if (!motion_rect_valid_for_plan(to)) continue;
+            TapMotionElement element{};
+            element.token = rec->token;
+            element.role = role;
+            element.to = to;
+            readyElements.push_back(element);
+        }
+        return readyElements;
+    }
+
+    bool clear_departed_external_source_ui(uint32_t monitorKey) noexcept {
+        try {
+            for (const auto& [handle, slot] : m_persistentTrees) {
+                (void)handle;
+                if (slot.monitorKey != monitorKey) continue;
+                if (slot.tree.active_source() == T1SourceKind::External ||
+                    slot.tree.external_visible() || slot.tree.blend_active() ||
+                    slot.tree.source_switch_active()) {
+                    return false;
+                }
+            }
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            m_readySurfaceByMonitor.erase(monitorKey);
+            auto sourceIt = m_sourceSwitchByMonitor.find(monitorKey);
+            if (sourceIt != m_sourceSwitchByMonitor.end()) {
+                sourceIt->second.depart_to_t1();
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     void maybe_emit_motion_plan(
         uint32_t monitorKey,
         uint64_t rootH,
-        float bgOriginX,
-        float bgOriginY,
         uint64_t animTid,
         bool animNewTransition,
         const RoundlyLayoutFrame& layoutFrame,
         const std::vector<MeasuredElement>& elements,
-        uint64_t animNowMs) noexcept {
+        const std::unordered_set<uint64_t>& readyTokens,
+        bool docked,
+        bool surfaceRequested,
+        bool prepareSurface) noexcept {
         try {
             if (m_motionPlanResync.exchange(false, std::memory_order_acq_rel)) {
                 m_lastMotionSigByMonitor.clear();
+                m_lastMotionLayoutByMonitor.clear();
             }
             if (!motion_plan_enabled()) {
                 m_lastMotionSigByMonitor.erase(monitorKey);
+                m_lastMotionLayoutByMonitor.erase(monitorKey);
                 bool requestRetry = false;
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
@@ -1338,70 +1571,26 @@ private:
                 if (requestRetry && m_sendEvent) SetEvent(m_sendEvent);
                 return;
             }
-            std::vector<TapMotionElement> candidates;
-            candidates.reserve(elements.size() + 8);
-            auto find_shape_style = [&](const anim_sync::RectF& r, float& outRadius, float& outExp) {
-                outRadius = std::min(r.w, r.h) * 0.25f;
-                outExp = 2.0f;
-                float bestOverlap = 0.0f;
-                for (uint32_t i = 0; i < layoutFrame.shapeCount; ++i) {
-                    const auto& sh = layoutFrame.shapes[i];
-                    const float x0 = std::max(r.x, sh.x);
-                    const float y0 = std::max(r.y, sh.y);
-                    const float x1 = std::min(r.x + r.w, sh.x + sh.w);
-                    const float y1 = std::min(r.y + r.h, sh.y + sh.h);
-                    if (x1 <= x0 || y1 <= y0) continue;
-                    const float overlap = (x1 - x0) * (y1 - y0);
-                    if (overlap > bestOverlap) {
-                        bestOverlap = overlap;
-                        outRadius = sh.cornerRadius;
-                        outExp = sh.squircleExp;
-                    }
-                }
-            };
-            for (const auto& me : elements) {
-                if (me.handle == 0) continue;
-                const auto* rec = m_animGeometry.find(rootH, me.handle);
-                if (!rec || !rec->present) continue;
-                const uint32_t role = motion_role_for_element_kind(me.kind);
-                if (role == 0u || role >= static_cast<uint32_t>(MotionRole::Count)) continue;
-                const anim_sync::RectF to{ me.x, me.y, me.w, me.h };
-                if (!motion_rect_valid_for_plan(to)) continue;
-                anim_sync::RectF from{ rec->previous.x - bgOriginX, rec->previous.y - bgOriginY,
-                                       rec->previous.w, rec->previous.h };
-                const bool hasFrom = rec->hasPrevious && motion_rect_valid_for_plan(from);
-                TapMotionElement el{};
-                el.token = rec->token;
-                el.role = role;
-                el.to = to;
-                el.from = hasFrom ? from : to;
-                el.hasFrom = hasFrom;
-                el.action = hasFrom ? MotionAction::Move : MotionAction::Appear;
-                find_shape_style(to, el.cornerRadius, el.squircleExp);
-                candidates.push_back(el);
+            if (!surfaceRequested) {
+                clear_departed_external_source_ui(monitorKey);
             }
-            const auto outlines = m_animGeometry.removal_outlines(animNowMs);
-            for (const auto& o : outlines) {
-                if (o.rootH != rootH) continue;
-                const auto* rec = m_animGeometry.find_by_token(o.token);
-                uint32_t role = 0u;
-                if (rec) {
-                    role = motion_role_for_element_kind(static_cast<TaskbarElementKind>(rec->role));
-                }
-                if (role == 0u || role >= static_cast<uint32_t>(MotionRole::Count)) continue;
-                const anim_sync::RectF to{ o.rect.x - bgOriginX, o.rect.y - bgOriginY, o.rect.w, o.rect.h };
-                if (!motion_rect_valid_for_plan(to)) continue;
-                TapMotionElement el{};
-                el.token = o.token;
-                el.role = role;
-                el.to = to;
-                el.from = to;
-                el.hasFrom = false;
-                el.action = MotionAction::Remove;
-                find_shape_style(to, el.cornerRadius, el.squircleExp);
-                candidates.push_back(el);
+            if (surfaceRequested && surface_handoff_pending(monitorKey)) {
+                return;
             }
-            const std::vector<RoundlyMotionPlanRecord> records = build_tap_motion_plan_records(candidates);
+            const std::vector<TapMotionElement> readyElements = build_ready_motion_elements(
+                rootH, elements, readyTokens);
+            const TapLayoutSnapshot current = make_tap_layout_snapshot(
+                layoutFrame, readyElements, monitorKey, docked);
+            auto previousIt = m_lastMotionLayoutByMonitor.find(monitorKey);
+            const TapLayoutSnapshot* previous = (previousIt == m_lastMotionLayoutByMonitor.end())
+                ? nullptr : &previousIt->second;
+            if (!tap_should_emit_layout_motion_plan(previous, current, animNewTransition)) {
+                return;
+            }
+            const bool staticExternalGeometry = surfaceRequested && prepareSurface;
+            const std::vector<RoundlyMotionPlanRecord> records = build_tap_layout_motion_records(
+                previous, current, monitorKey, staticExternalGeometry);
+            m_lastMotionLayoutByMonitor[monitorKey] = current;
             if (records.empty()) return;
             const uint64_t sig = motion_plan_records_signature(records);
             auto lastSigIt = m_lastMotionSigByMonitor.find(monitorKey);
@@ -1426,13 +1615,100 @@ private:
                     monitorKey, transitionId, kMotionAppearDurationMs, startQpc, records, header, built);
                 if (builtOk) {
                     m_motionSamplers[monitorKey].submit(
-                        header, built.data(), startQpc, tap_qpc_frequency());
+                        header, built.data(), startQpc, tap_qpc_frequency(), true, true);
+                    if (prepareSurface) {
+                        const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
+                        const uint64_t serial = bindingIt != m_surfaceBindingByMonitor.end()
+                            ? bindingIt->second.serial() : 0u;
+                        auto activeIt = m_activeSurfaceStateByMonitor.find(monitorKey);
+                        auto readyIt = m_readySurfaceByMonitor.find(monitorKey);
+                        if (readyIt != m_readySurfaceByMonitor.end()) {
+                            const bool sameEpochAndBinding =
+                                readyIt->second.state.epoch == header.epoch &&
+                                readyIt->second.bindingSerial == serial;
+                            const bool matchesActive =
+                                activeIt != m_activeSurfaceStateByMonitor.end() &&
+                                activeIt->second.transitionId == readyIt->second.state.transitionId;
+                            if (!sameEpochAndBinding && !matchesActive) {
+                                m_readySurfaceByMonitor.erase(readyIt);
+                            }
+                        }
+                        m_sourceSwitchByMonitor[monitorKey].begin_external(
+                            monitorKey, header.epoch, header.generation, header.transitionId,
+                            startQpc, serial);
+                    } else {
+                        m_sourceSwitchByMonitor.erase(monitorKey);
+                        if (!surfaceRequested) {
+                            m_readySurfaceByMonitor.erase(monitorKey);
+                        }
+                    }
                 }
             }
             if (!builtOk) return;
             m_lastMotionSigByMonitor[monitorKey] = sig;
-            queue_motion_plan(header, built);
+            queue_motion_plan(header, built, prepareSurface);
             schedule_layout_refresh(kMotionAppearDurationMs + 48u);
+        } catch (...) {
+        }
+    }
+
+    void maybe_emit_static_surface_plan(
+        uint32_t monitorKey,
+        const RoundlyLayoutFrame& layoutFrame) noexcept {
+        try {
+            if (!motion_plan_enabled() || !motion_surface_enabled() ||
+                monitorKey == 0u || layoutFrame.shapeCount == 0u) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                const auto it = m_sourceSwitchByMonitor.find(monitorKey);
+                if (it != m_sourceSwitchByMonitor.end() && it->second.blocks_static_plan()) {
+                    return;
+                }
+            }
+            const auto records = build_tap_static_surface_records(layoutFrame, monitorKey);
+            if (records.empty()) return;
+            const uint64_t layoutSignature = motion_plan_records_signature(records);
+            const uint64_t transitionId = next_anim_transition_id();
+            const uint64_t startQpc = tap_qpc_now();
+            RoundlyMotionPlanHeader header{};
+            std::vector<RoundlyMotionPlanRecord> built;
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                const auto it = m_sourceSwitchByMonitor.find(monitorKey);
+                if (it != m_sourceSwitchByMonitor.end() && it->second.blocks_static_plan()) {
+                    return;
+                }
+                auto ready = m_readySurfaceByMonitor.find(monitorKey);
+                const bool readyPending = ready != m_readySurfaceByMonitor.end() &&
+                    ready->second.state.generation == m_motionPlanState.generation_for(monitorKey);
+                if (!m_staticSurfacePlanGate.should_attempt(
+                        monitorKey, layoutSignature, GetTickCount64(), readyPending)) {
+                    return;
+                }
+                if (!m_motionPlanState.build_plan(
+                        monitorKey, transitionId, kTapStaticSurfacePlanDurationMs,
+                        startQpc, records, header, built)) {
+                    return;
+                }
+                m_motionSamplers[monitorKey].submit(
+                    header, built.data(), startQpc, tap_qpc_frequency(), true, true);
+                const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
+                const uint64_t serial = bindingIt != m_surfaceBindingByMonitor.end()
+                    ? bindingIt->second.serial() : 0u;
+                m_sourceSwitchByMonitor[monitorKey].begin_external(
+                    monitorKey, header.epoch, header.generation, header.transitionId,
+                    startQpc, serial);
+            }
+            queue_motion_plan(header, built, true);
+            queue_motion_log("[MOTION] Static surface plan mon=" + std::to_string(monitorKey) +
+                " epoch=" + std::to_string(header.epoch) +
+                " gen=" + std::to_string(header.generation) +
+                " tid=" + std::to_string(header.transitionId) +
+                " shapes=" + std::to_string(header.count), monitorKey);
+            schedule_layout_refresh(kTapStaticSurfacePlanDurationMs +
+                roundly::kMotionSourcePrepareTimeoutMs + 48u);
         } catch (...) {
         }
     }
@@ -1466,7 +1742,8 @@ private:
 
     static void CALLBACK daemon_exit_wait_cb(PVOID lpParameter, BOOLEAN /*timerOrWaitFired*/) noexcept {
         auto* self = static_cast<RoundlyTapSite*>(lpParameter);
-        if (!self || self->m_stopping.load(std::memory_order_acquire)) {
+        if (!self || self->m_stopping.load(std::memory_order_acquire) ||
+            self->m_detachInProgress.load(std::memory_order_acquire)) {
             return;
         }
         {
@@ -1645,25 +1922,58 @@ private:
 
     void bind_pending_external_surfaces(const wuc::Compositor& compositor) noexcept {
         try {
-            std::unordered_map<uint32_t, HANDLE> toBind;
+            std::unordered_map<uint32_t, std::pair<HANDLE, uint64_t>> toBind;
             {
                 std::lock_guard<std::mutex> lock(m_surfaceMutex);
                 if (m_pendingSurfacesByMonitor.empty()) return;
-                toBind.swap(m_pendingSurfacesByMonitor);
+                for (const auto& [monKey, handle] : m_pendingSurfacesByMonitor) {
+                    const auto serialIt = m_pendingSurfaceBindingSerialByMonitor.find(monKey);
+                    toBind.emplace(monKey, std::make_pair(handle,
+                        serialIt != m_pendingSurfaceBindingSerialByMonitor.end() ? serialIt->second : 0u));
+                }
+                m_pendingSurfacesByMonitor.clear();
+                m_pendingSurfaceBindingSerialByMonitor.clear();
             }
 
             auto interop = compositor.try_as<ABI::Windows::UI::Composition::ICompositorInterop>();
-            for (auto& [monKey, hToBind] : toBind) {
+            for (auto& [monKey, pending] : toBind) {
+                HANDLE hToBind = pending.first;
+                const uint64_t bindingSerial = pending.second;
                 if (!hToBind) continue;
+                bool bound = false;
                 if (interop) {
                     wuc::ICompositionSurface surf{ nullptr };
                     HRESULT hr = interop->CreateCompositionSurfaceForHandle(
                         hToBind,
                         reinterpret_cast<ABI::Windows::UI::Composition::ICompositionSurface**>(winrt::put_abi(surf)));
                     if (SUCCEEDED(hr) && surf) {
-                        std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                        m_boundSurfacesByMonitor.insert_or_assign(monKey, surf);
+                        {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            m_boundSurfacesByMonitor.insert_or_assign(monKey, surf);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(m_motionMutex);
+                            auto& binding = m_surfaceBindingByMonitor[monKey];
+                            bound = binding.bind(bindingSerial);
+                            if (!bound) m_readySurfaceByMonitor.erase(monKey);
+                        }
+                        if (bound) {
+                            queue_motion_log("[MOTION] Surface bound mon=" + std::to_string(monKey), monKey);
+                        }
+                    } else {
+                        char hrBuf[16]{};
+                        std::snprintf(hrBuf, sizeof(hrBuf), "%08X", static_cast<unsigned>(hr));
+                        queue_motion_log("[MOTION] Surface bind failed mon=" + std::to_string(monKey) +
+                            " hr=0x" + hrBuf, monKey);
                     }
+                }
+                if (!bound) {
+                    std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                    m_boundSurfacesByMonitor.erase(monKey);
+                    std::lock_guard<std::mutex> mlock(m_motionMutex);
+                    auto bindingIt = m_surfaceBindingByMonitor.find(monKey);
+                    if (bindingIt != m_surfaceBindingByMonitor.end()) bindingIt->second.invalidate();
+                    m_readySurfaceByMonitor.erase(monKey);
                 }
                 CloseHandle(hToBind);
             }
@@ -1689,17 +1999,255 @@ private:
         return nullptr;
     }
 
+    std::optional<TapReadyBinding> get_usable_ready_surface_ui(
+        uint32_t monitorKey, bool externalRequested) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            if (!externalRequested) return std::nullopt;
+            auto readyIt = m_readySurfaceByMonitor.find(monitorKey);
+            auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
+            auto sourceIt = m_sourceSwitchByMonitor.find(monitorKey);
+            if (readyIt == m_readySurfaceByMonitor.end() ||
+                bindingIt == m_surfaceBindingByMonitor.end() ||
+                (sourceIt != m_sourceSwitchByMonitor.end() &&
+                 sourceIt->second.target == T1SourceKind::InProcess)) {
+                return std::nullopt;
+            }
+            const bool failed = sourceIt != m_sourceSwitchByMonitor.end() &&
+                sourceIt->second.source.phase == SourceSwitchPhase::Failed;
+            const bool epochMatches = sourceIt == m_sourceSwitchByMonitor.end() ||
+                sourceIt->second.source.epoch == m_motionPlanState.epoch();
+            if (!epochMatches || !tap_ready_binding_usable(bindingIt->second, readyIt->second,
+                    m_motionPlanState.epoch(), failed)) {
+                return std::nullopt;
+            }
+            return readyIt->second;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    void queue_surface_release_ui(uint32_t monitorKey, uint64_t transitionId) noexcept {
+        if (transitionId == 0u) return;
+        std::optional<RoundlySurfaceStatePayload> state;
+        {
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            auto it = m_surfaceStateByTransitionId.find(transitionId);
+            if (it == m_surfaceStateByTransitionId.end()) return;
+            state = it->second;
+            if (state->monitorKey != monitorKey) return;
+            m_surfaceStateByTransitionId.erase(it);
+            auto readyIt = m_readySurfaceByMonitor.find(monitorKey);
+            if (readyIt != m_readySurfaceByMonitor.end() &&
+                readyIt->second.state.transitionId == transitionId) {
+                m_readySurfaceByMonitor.erase(readyIt);
+            }
+        }
+        state->state = static_cast<uint32_t>(SurfaceStateKind::Released);
+        queue_surface_state(*state);
+    }
+
+    void release_completed_tree_surfaces_ui(uint32_t monitorKey) noexcept {
+        std::unordered_set<uint64_t> queued;
+        for (auto& [handle, slot] : m_persistentTrees) {
+            (void)handle;
+            if (slot.monitorKey != monitorKey) continue;
+            while (const uint64_t tid = slot.tree.take_pending_release_transition_id()) {
+                if (queued.insert(tid).second) queue_surface_release_ui(monitorKey, tid);
+                slot.tree.notify_surface_released(tid);
+            }
+        }
+    }
+
+    void sync_persistent_tree_source_ui(
+        auto& slot,
+        uint32_t monitorKey,
+        bool externalRequested,
+        const wuc::ICompositionSurface& externalSurface,
+        uint64_t nowQpc) noexcept {
+        try {
+            if (!externalRequested) {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                m_readySurfaceByMonitor.erase(monitorKey);
+                auto sourceIt = m_sourceSwitchByMonitor.find(monitorKey);
+                if (sourceIt != m_sourceSwitchByMonitor.end()) {
+                    sourceIt->second.target = T1SourceKind::InProcess;
+                }
+            }
+            std::optional<TapSourceSwitchState> source;
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                auto sourceIt = m_sourceSwitchByMonitor.find(monitorKey);
+                if (sourceIt != m_sourceSwitchByMonitor.end()) source = sourceIt->second;
+            }
+            const auto ready = get_usable_ready_surface_ui(monitorKey, externalRequested);
+            const bool externalAvailable = externalRequested && externalSurface != nullptr;
+            const bool treeSwitching = slot.tree.source_switch_active();
+            if (externalAvailable && ready) {
+                const auto& state = ready->state;
+                const bool settledExternal = slot.tree.active_source() == T1SourceKind::External &&
+                    slot.tree.external_visible() && !treeSwitching && !slot.tree.blend_active();
+                if (settledExternal) {
+                    if (slot.tree.active_external_transition_id() != state.transitionId) {
+                        const uint64_t previousTid = slot.tree.active_external_transition_id();
+                        if (!slot.tree.accept_external_generation(state.epoch, state.generation,
+                                state.transitionId, externalSurface, nowQpc)) {
+                            const uint64_t beginQpc = source ? source->source.prepareStartQpc : nowQpc;
+                            if (slot.tree.begin_source_switch(monitorKey, state.epoch, state.generation,
+                                    state.transitionId, beginQpc, T1SourceKind::External)) {
+                                slot.tree.notify_source_ready(state.epoch, state.generation,
+                                    state.transitionId, source ? source->source.readyQpc : nowQpc, true);
+                            }
+                        } else {
+                            {
+                                std::lock_guard<std::mutex> lock(m_motionMutex);
+                                auto swIt = m_sourceSwitchByMonitor.find(monitorKey);
+                                if (swIt != m_sourceSwitchByMonitor.end() &&
+                                    swIt->second.target == T1SourceKind::External &&
+                                    swIt->second.source.transitionId == state.transitionId) {
+                                    swIt->second.source.phase = SourceSwitchPhase::Settled;
+                                }
+                            }
+                            if (previousTid != 0u && previousTid != state.transitionId) {
+                                queue_surface_release_ui(monitorKey, previousTid);
+                            }
+                        }
+                    }
+                } else {
+                    const auto action = tap_external_ready_sync_action(
+                        treeSwitching, slot.tree.pending_source(),
+                        slot.tree.source_switch_transition_id(), state.transitionId,
+                        slot.tree.source_switch_phase());
+                    if (action == TapExternalReadySyncAction::NotifyReady) {
+                        slot.tree.notify_source_ready(state.epoch, state.generation,
+                            state.transitionId, source ? source->source.readyQpc : nowQpc, true);
+                    } else if (action == TapExternalReadySyncAction::BeginExternal) {
+                        const uint64_t beginQpc = source ? source->source.prepareStartQpc : nowQpc;
+                        if (slot.tree.begin_source_switch(monitorKey, state.epoch, state.generation,
+                                state.transitionId, beginQpc, T1SourceKind::External)) {
+                            slot.tree.notify_source_ready(state.epoch, state.generation,
+                                state.transitionId, source ? source->source.readyQpc : nowQpc, true);
+                        }
+                    }
+                }
+            } else if (externalAvailable && source && source->target == T1SourceKind::External &&
+                       source->source.phase != SourceSwitchPhase::Failed &&
+                       source->source.phase != SourceSwitchPhase::Idle &&
+                       source->source.phase != SourceSwitchPhase::Settled) {
+                bool keepExistingExternal = false;
+                if (slot.tree.active_source() == T1SourceKind::External && slot.tree.external_visible()) {
+                    uint64_t currentSerial = 0u;
+                    uint32_t currentEpoch = 0u;
+                    {
+                        std::lock_guard<std::mutex> lock(m_motionMutex);
+                        const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
+                        if (bindingIt != m_surfaceBindingByMonitor.end()) {
+                            currentSerial = bindingIt->second.serial();
+                        }
+                        currentEpoch = m_motionPlanState.epoch();
+                    }
+                    keepExistingExternal =
+                        (source->source.phase == SourceSwitchPhase::Preparing) &&
+                        (currentSerial != 0u && currentSerial == source->bindingSerial) &&
+                        (source->source.epoch == currentEpoch);
+                    if (!keepExistingExternal) {
+                        slot.tree.notify_source_failed(slot.tree.active_external_transition_id());
+                    }
+                }
+                if (!keepExistingExternal &&
+                    (!treeSwitching || slot.tree.pending_source() != T1SourceKind::External ||
+                     slot.tree.source_switch_transition_id() != source->source.transitionId)) {
+                    slot.tree.begin_source_switch(monitorKey, source->source.epoch, source->source.generation,
+                        source->source.transitionId, source->source.prepareStartQpc, T1SourceKind::External);
+                }
+            } else if (externalAvailable && source && source->source.phase == SourceSwitchPhase::Failed) {
+                slot.tree.notify_source_failed(source->source.transitionId);
+            } else if (externalAvailable && slot.tree.active_source() == T1SourceKind::External &&
+                       slot.tree.external_visible()) {
+                // No usable Ready for the current binding: never keep showing the old handle.
+                slot.tree.notify_source_failed(slot.tree.active_external_transition_id());
+            } else if (!externalAvailable) {
+                if (slot.tree.active_source() == T1SourceKind::External ||
+                    (treeSwitching && slot.tree.pending_source() == T1SourceKind::External)) {
+                    if (!treeSwitching || slot.tree.pending_source() != T1SourceKind::InProcess) {
+                        uint32_t epoch = 1u;
+                        uint32_t generation = 1u;
+                        {
+                            std::lock_guard<std::mutex> lock(m_motionMutex);
+                            epoch = m_motionPlanState.epoch();
+                            const uint32_t current = m_motionPlanState.generation_for(monitorKey);
+                            generation = current != 0u ? current : 1u;
+                        }
+                        const uint64_t tid = next_anim_transition_id();
+                        if (slot.tree.begin_source_switch(monitorKey, epoch, generation, tid, nowQpc,
+                                T1SourceKind::InProcess)) {
+                            slot.tree.notify_source_ready(epoch, generation, tid, nowQpc, true);
+                        }
+                    }
+                } else if (source && source->target == T1SourceKind::External &&
+                           (source->source.phase == SourceSwitchPhase::Preparing ||
+                            source->source.phase == SourceSwitchPhase::Ready ||
+                            source->source.phase == SourceSwitchPhase::Blending)) {
+                    slot.tree.notify_source_failed(source->source.transitionId);
+                }
+            }
+            if (!externalRequested) {
+                clear_departed_external_source_ui(monitorKey);
+            }
+        } catch (...) {
+        }
+    }
+
+    void update_active_surface_state_ui(uint32_t monitorKey) noexcept {
+        try {
+            std::optional<RoundlySurfaceStatePayload> active;
+            for (const auto& [handle, slot] : m_persistentTrees) {
+                (void)handle;
+                if (slot.monitorKey != monitorKey) continue;
+                const uint64_t tid = slot.tree.active_external_transition_id();
+                if (tid == 0u) continue;
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                auto it = m_surfaceStateByTransitionId.find(tid);
+                if (it != m_surfaceStateByTransitionId.end()) active = it->second;
+            }
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            if (active) m_activeSurfaceStateByMonitor[monitorKey] = *active;
+            else m_activeSurfaceStateByMonitor.erase(monitorKey);
+        } catch (...) {
+        }
+    }
+
     void cleanup_persistent_tree_for_handle(uint64_t h) noexcept {
         try {
             auto it = m_persistentTrees.find(h);
             if (it != m_persistentTrees.end()) {
-                if (it->second.monitorKey != 0u) {
-                    queue_pointer_event(it->second.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                const uint32_t monitorKey = it->second.monitorKey;
+                std::vector<uint64_t> releaseIds;
+                if (monitorKey != 0u) {
+                    queue_pointer_event(monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                }
+                if (const uint64_t activeTid = it->second.tree.active_external_transition_id()) {
+                    it->second.tree.notify_source_failed(activeTid);
+                }
+                while (const uint64_t tid = it->second.tree.take_pending_release_transition_id()) {
+                    releaseIds.push_back(tid);
                 }
                 it->second.tree.reset_interaction(false);
                 it->second.detach_hover_events();
                 it->second.tree.reset();
                 m_persistentTrees.erase(it);
+                for (uint64_t tid : releaseIds) {
+                    bool stillInUse = false;
+                    for (const auto& [otherHandle, other] : m_persistentTrees) {
+                        (void)otherHandle;
+                        if (other.monitorKey == monitorKey &&
+                            other.tree.active_external_transition_id() == tid) {
+                            stillInUse = true;
+                            break;
+                        }
+                    }
+                    if (!stillInUse) queue_surface_release_ui(monitorKey, tid);
+                }
             }
             for (auto& [k, slot] : m_persistentTrees) {
                 (void)k;
@@ -1721,16 +2269,28 @@ private:
 
     void cleanup_all_persistent_trees() noexcept {
         try {
+            std::vector<std::pair<uint32_t, uint64_t>> releases;
+            std::unordered_set<uint64_t> seenReleaseIds;
             for (auto& [k, slot] : m_persistentTrees) {
                 (void)k;
                 if (slot.monitorKey != 0u) {
                     queue_pointer_event(slot.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                }
+                if (const uint64_t activeTid = slot.tree.active_external_transition_id()) {
+                    slot.tree.notify_source_failed(activeTid);
+                }
+                while (const uint64_t tid = slot.tree.take_pending_release_transition_id()) {
+                    if (seenReleaseIds.insert(tid).second) releases.emplace_back(slot.monitorKey, tid);
                 }
                 slot.tree.reset_interaction(false);
                 slot.detach_hover_events();
                 slot.tree.reset();
             }
             m_persistentTrees.clear();
+            // Queue only after every tree has dropped its brush/surface reference.
+            for (const auto& [monitorKey, tid] : releases) {
+                queue_surface_release_ui(monitorKey, tid);
+            }
         } catch (...) {
         }
     }
@@ -1738,10 +2298,13 @@ private:
     void apply_reset_on_ui_thread() noexcept {
         try {
             flush_transition_trace_log();
+            m_lastHrgnKeyByHwnd.clear();
+            // Same ordering as Detach: reset drops the tree's surface reference first,
+            // then Released becomes eligible for the normal outbound sender.
+            cleanup_all_persistent_trees();
             release_all_motion_and_clear(true);
             m_compactController.reset_all(m_rollback);
             reset_anim_sync_state();
-            cleanup_all_persistent_trees();
             m_rollback.rollback_all();
             for (const auto& [sh, obj] : m_syntheticObjects) {
                 (void)obj;
@@ -2357,6 +2920,13 @@ private:
                     }
                 }
 
+                const TapBackgroundGeometry resolvedBg = tap_background_geometry_for_mode(
+                    mode, winW, winH, bgWidthPx, bgHeightPx, bgOriginX, bgOriginY);
+                bgWidthPx = resolvedBg.widthPx;
+                bgHeightPx = resolvedBg.heightPx;
+                bgOriginX = resolvedBg.originX;
+                bgOriginY = resolvedBg.originY;
+
                 // 3. Measure live XAML elements relative to BackgroundControl / TaskbarFrame in tbHwnd px
                 POINT pt{};
                 const bool hasCursor = (GetCursorPos(&pt) != FALSE);
@@ -2858,6 +3428,7 @@ private:
                 cdReq.hasNativeOverflow = hasNativeOverflow;
                 cdReq.compactRequested = compactRequested;
                 cdReq.hasUnarrangedElement = hasUnarrangedElement;
+                cdReq.deferTransforms = true;
                 cdReq.treeGeneration = treeGen;
                 cdReq.configRevision = configRev;
                 cdReq.config = &cfg;
@@ -2881,9 +3452,6 @@ private:
 
                 CompactDockEvalResult cdRes{};
                 m_compactController.evaluate_and_apply(cdReq, m_rollback, cdRes);
-                if (cdRes.needStabilizationCheck) {
-                    schedule_layout_refresh(24);
-                }
 
                 // Stream A (anim-sync): stable target, previous/current/target geometry
                 // per root/HWND/instance/generation, reveal decisions and local trace.
@@ -2930,7 +3498,9 @@ private:
                 bool animAnyValidContent = false;
                 uint32_t animNewSeen = 0;
                 std::unordered_set<uint64_t> animLiveTokens;
+                std::unordered_set<uint64_t> animReadyTokens;
                 animLiveTokens.reserve(animInputs.size());
+                animReadyTokens.reserve(animInputs.size());
                 for (const auto& fi : animInputs) {
                     const auto* rec = m_animGeometry.find(rootH, fi.handle);
                     if (!rec) continue;
@@ -2944,11 +3514,13 @@ private:
                     rin.validContentBox = fi.validContentBox;
                     rin.glyph = fi.glyphVisible ? anim_sync::GlyphVisibility::Visible
                         : (fi.glyphUnknown ? anim_sync::GlyphVisibility::Unknown : anim_sync::GlyphVisibility::Hidden);
+                    rin.glyphAlreadyVisible = fi.glyphVisible && !rec->newInstance;
                     rin.animationSuppressed = !animEnabled;
                     rin.removing = false;
                     rin.staggerIndex = animNewSeen;
                     rin.nowMs = animNowMs;
                     const auto rdec = tracker.evaluate(rin);
+                    if (rdec.glyphReady) animReadyTokens.insert(rec->token);
                     if (rec->newInstance && animNewSeen < 64u) ++animNewSeen;
                     if (rdec.mode == anim_sync::BackingMode::NeutralCommon) animNeutralBacking = true;
                     if (rdec.hitTestActive && !fi.glyphVisible) {
@@ -2963,17 +3535,6 @@ private:
                         ++itR;
                     }
                 }
-                anim_sync::FirstFrameInput ffin{};
-                ffin.structuralTransition = animNewTransition;
-                ffin.validContentBox = animAnyValidContent;
-                ffin.glyphVisible = animAnyGlyphVisible;
-                ffin.glyphUnknown = animAnyGlyphUnknown;
-                ffin.neutralCommonBacking = animNeutralBacking;
-                ffin.emptyActiveCircle = animEmptyActiveCircle;
-                ffin.emptyActiveCircleViolation = animEmptyActiveCircleViolation;
-                const auto animFirstFrame = anim_sync::evaluate_first_frame_entry(ffin);
-                const bool animFirstFrameOk = animFirstFrame.passed;
-
                 // Shift post-solver coordinates into BackgroundControl-local frame for layout & T1/T2
                 bgCalcInput.compactDockActive = cdRes.active;
                 bgCalcInput.elements.clear();
@@ -2993,101 +3554,303 @@ private:
                 }
 
                 const RoundlyLayoutFrame layoutFrame = RgnCalculator::compute_layout_frame(bgCalcInput);
-                roundly::transition_trace().record(
-                    roundly::TransitionStage::GeometryCommitted,
-                    monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
-                    static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
-                maybe_emit_motion_plan(
-                    monitorKey, rootH, bgOriginX, bgOriginY, animTid, animNewTransition,
-                    layoutFrame, bgCalcInput.elements, animNowMs);
-
-                // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication
-                if (tbHwnd && IsWindow(tbHwnd)) {
-                    LayoutCalcInput winCalcInput = bgCalcInput;
-                    winCalcInput.widthPx = (std::max)(1u, winW);
-                    winCalcInput.heightPx = (std::max)(1u, winH);
-                    if (hasCursor) {
-                        winCalcInput.cursorX = cursorWinX;
-                        winCalcInput.cursorY = cursorWinY;
+                bool animDockedContinuityViolation = false;
+                if (mode == LayoutMode::Docked) {
+                    std::vector<anim_sync::RectF> dockedRects;
+                    dockedRects.reserve(layoutFrame.shapeCount);
+                    for (uint32_t i = 0; i < layoutFrame.shapeCount; ++i) {
+                        const auto& s = layoutFrame.shapes[i];
+                        dockedRects.push_back(anim_sync::RectF{ s.x, s.y, s.w, s.h });
                     }
-                    winCalcInput.elements = winElements;
-
-                    RoundlyLayoutFrame winLayoutFrame = layoutFrame;
-                    winLayoutFrame.widthPx = winCalcInput.widthPx;
-                    winLayoutFrame.heightPx = winCalcInput.heightPx;
-                    for (uint32_t i = 0; i < winLayoutFrame.shapeCount; ++i) {
-                        winLayoutFrame.shapes[i].x += bgOriginX;
-                        winLayoutFrame.shapes[i].y += bgOriginY;
+                    animDockedContinuityViolation = !anim_sync::docked_layout_continuous(
+                        dockedRects.data(), dockedRects.size(),
+                        static_cast<float>(layoutFrame.widthPx),
+                        static_cast<float>(layoutFrame.heightPx));
+                    if (animDockedContinuityViolation) {
+                        queue_tap_log("[FITCHECK] mon=" + std::to_string(monitorKey) +
+                            " m=Docked n=" + std::to_string(layoutFrame.shapeCount) +
+                            " viol=1 ff=1 diag=docked_continuity");
                     }
-
-                    RgnResult rgn = RgnCalculator::compute_window_rgn(winCalcInput, winLayoutFrame);
-                    // Stream A HRGN guard: never accept a region that expands past
-                    // allowed visual bounds (compensation must not widen hit areas).
-                    const bool rgnAllowed = RgnCalculator::rgn_within_allowed_bounds(rgn, winCalcInput, winLayoutFrame);
-                    RgnResult fallbackRgn;
-                    if (!rgnAllowed) {
-                        // Fail closed with a region made only from committed shapes.
-                        // This keeps the new picture and hit-test paired even when the
-                        // normal bleed/Fitts candidate is rejected.
-                        fallbackRgn.useCustomRgn = true;
-                        fallbackRgn.hrgn = CreateRectRgn(0, 0, 0, 0);
-                        auto add_safe_rect = [&](const RECT& rawRc) {
-                            RECT rc{
-                                std::clamp<LONG>(rawRc.left, 0, static_cast<LONG>(winW)),
-                                std::clamp<LONG>(rawRc.top, 0, static_cast<LONG>(winH)),
-                                std::clamp<LONG>(rawRc.right, 0, static_cast<LONG>(winW)),
-                                std::clamp<LONG>(rawRc.bottom, 0, static_cast<LONG>(winH))
-                            };
-                            if (rc.right <= rc.left || rc.bottom <= rc.top || !fallbackRgn.hrgn) return;
-                            if (HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom)) {
-                                CombineRgn(fallbackRgn.hrgn, fallbackRgn.hrgn, piece, RGN_OR);
-                                DeleteObject(piece);
-                                fallbackRgn.rgnRects.push_back(rc);
-                            }
-                        };
-                        for (uint32_t i = 0; i < winLayoutFrame.shapeCount; ++i) {
-                            const auto& s = winLayoutFrame.shapes[i];
-                            add_safe_rect(RECT{
-                                static_cast<int>(std::floor(s.x)), static_cast<int>(std::floor(s.y)),
-                                static_cast<int>(std::ceil(s.x + s.w)), static_cast<int>(std::ceil(s.y + s.h))
-                            });
-                        }
-                        for (const auto& el : winCalcInput.elements) {
-                            if (el.kind == TaskbarElementKind::ShowDesktop && el.visible && el.w > 0.5f && el.h > 0.5f) {
-                                add_safe_rect(RECT{
-                                    static_cast<int>(std::floor(el.x)), static_cast<int>(std::floor(el.y)),
-                                    static_cast<int>(std::ceil(el.x + el.w)), static_cast<int>(std::ceil(el.y + el.h))
-                                });
-                            }
-                        }
-                        if (!m_loggedRgnGuard.exchange(true, std::memory_order_acq_rel)) {
-                            queue_tap_log("[ANIM] HRGN guard rejected candidate; applied shape-only fallback");
-                        }
-                    }
-                    RgnResult& selectedRgn = rgnAllowed ? rgn : fallbackRgn;
-                    const size_t selectedRgnRects = selectedRgn.rgnRects.size();
-                    const bool rgnApplied = m_rgnDedup.apply_rgn(tbHwnd, selectedRgn);
-                    uint8_t rgnTraceFlags = roundly::kTraceFlagLocal;
-                    if (!rgnAllowed) rgnTraceFlags |= kTraceFlagHrgnRejected;
-                    if (!rgnApplied) {
-                        rgnTraceFlags |= kTraceFlagHrgnApplyFailed;
-                        schedule_layout_refresh(20);
-                    }
-                    roundly::transition_trace().record(
-                        roundly::TransitionStage::HrgnApplied,
-                        monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
-                        static_cast<float>(rgnApplied ? selectedRgnRects : 0u), rgnTraceFlags);
                 }
-
-                // 5. Bind pending external surfaces FIRST, then attach Composition backdrop visual
-                wuc::ICompositionSurface extSurface{ nullptr };
+                if (mode == LayoutMode::Docked && animNewTransition) {
+                    char dockedDiag[224]{};
+                    std::snprintf(dockedDiag, sizeof(dockedDiag),
+                        "[DOCKED] mon=%u win=%ux%u bg=%.0fx%.0f dpi=%.2f frame=%ux%u shapes=%u origin=%.0f,%.0f",
+                        monitorKey, winW, winH, bgWidthPx, bgHeightPx, dpiScale,
+                        layoutFrame.widthPx, layoutFrame.heightPx, layoutFrame.shapeCount,
+                        bgOriginX, bgOriginY);
+                    queue_tap_log(dockedDiag);
+                }
+                anim_sync::FirstFrameInput ffin{};
+                ffin.structuralTransition = animNewTransition;
+                ffin.validContentBox = animAnyValidContent;
+                ffin.glyphVisible = animAnyGlyphVisible;
+                ffin.glyphUnknown = animAnyGlyphUnknown;
+                ffin.neutralCommonBacking = animNeutralBacking;
+                ffin.emptyActiveCircle = animEmptyActiveCircle;
+                ffin.emptyActiveCircleViolation = animEmptyActiveCircleViolation;
+                ffin.dockedContinuityViolation = animDockedContinuityViolation;
+                auto animFirstFrame = anim_sync::evaluate_first_frame_entry(ffin);
                 const GlassMaterialParams& effMaterial = optApp ? optApp->material : cfg.baseMaterial;
                 const auto prefTier = static_cast<RenderTier>(effMaterial.preferredTier);
                 const auto appReqTier = optApp ? static_cast<RenderTier>(optApp->effectiveTier) : prefTier;
+                const bool externalTierRequested = !rootEffectsDisabled &&
+                    (optApp.has_value()
+                        ? (appReqTier == RenderTier::T2_BakedExact ||
+                           appReqTier == RenderTier::T3_LiveExact ||
+                           (appReqTier == RenderTier::Auto &&
+                            (prefTier == RenderTier::Auto ||
+                             prefTier == RenderTier::T2_BakedExact ||
+                             prefTier == RenderTier::T3_LiveExact)))
+                        : (prefTier == RenderTier::Auto ||
+                           prefTier == RenderTier::T2_BakedExact ||
+                           prefTier == RenderTier::T3_LiveExact));
+                const bool prepareSurface = externalTierRequested &&
+                    get_bound_surface_for_monitor(monitorKey, isPrimary) != nullptr;
+                const auto lastValidIt = m_lastValidLayoutByMonitor.find(monitorKey);
+                const RoundlyLayoutFrame* fallbackFrame = lastValidIt == m_lastValidLayoutByMonitor.end()
+                    ? nullptr : &lastValidIt->second;
+                const bool unchangedFromCommitted =
+                    fallbackFrame != nullptr && tap_layout_frames_equal(layoutFrame, *fallbackFrame);
+                if (prepareSurface && !unchangedFromCommitted) {
+                    const auto coverageReadyElements = build_ready_motion_elements(
+                        rootH, bgCalcInput.elements, animReadyTokens);
+                    const auto coverageSnapshot = make_tap_layout_snapshot(
+                        layoutFrame, coverageReadyElements, monitorKey, mode == LayoutMode::Docked);
+                    const auto previousCoverageIt = m_lastMotionLayoutByMonitor.find(monitorKey);
+                    const TapLayoutSnapshot* previousCoverage = previousCoverageIt == m_lastMotionLayoutByMonitor.end()
+                        ? nullptr : &previousCoverageIt->second;
+                    const auto coverageRecords = build_tap_layout_motion_records(
+                        previousCoverage, coverageSnapshot, monitorKey, true);
+                    const bool tokenlessShapes = tap_layout_snapshot_has_tokenless_shape(coverageSnapshot);
+                    const auto protectedBoxes = tap_collect_protected_boxes(bgCalcInput.elements, &layoutFrame);
+                    const bool coverageOk = !tokenlessShapes &&
+                        tap_motion_plan_covers_protected_boxes(
+                            coverageRecords, kMotionAppearDurationMs, layoutFrame,
+                            protectedBoxes, anim_sync::fitcheck_tolerance_px(1.5f, dpiScale));
+                    if (!coverageOk) {
+                        animFirstFrame.passed = false;
+                        std::string coverageDiag = "protected_span_outside_actual_plan";
+                        const float coverageTol = anim_sync::fitcheck_tolerance_px(1.5f, dpiScale);
+                        for (const auto& box : protectedBoxes) {
+                            const auto* sh = tap_best_shape_for_protected_box(
+                                layoutFrame.shapes,
+                                (std::min)(layoutFrame.shapeCount, static_cast<uint32_t>(kMaxShapes)), box);
+                            if (sh == nullptr) {
+                                char buf[160]{};
+                                std::snprintf(buf, sizeof(buf), " box=[%.0f,%.0f %.0fx%.0f] shape=none",
+                                    box.x, box.y, box.w, box.h);
+                                coverageDiag += buf;
+                                break;
+                            }
+                            if (!anim_sync::fitcheck_box_within_shape(
+                                    box, anim_sync::RectF{ sh->x, sh->y, sh->w, sh->h },
+                                    coverageTol, 1.0f)) {
+                                char buf[192]{};
+                                std::snprintf(buf, sizeof(buf), " box=[%.0f,%.0f %.0fx%.0f] shape=[%.0f,%.0f %.0fx%.0f]",
+                                    box.x, box.y, box.w, box.h, sh->x, sh->y, sh->w, sh->h);
+                                coverageDiag += buf;
+                                break;
+                            }
+                        }
+                        queue_motion_log("[FITCHECK] mon=" + std::to_string(monitorKey) +
+                            " cov=1 token0=" + std::to_string(tokenlessShapes ? 1 : 0) +
+                            " rec=" + std::to_string(coverageRecords.size()) +
+                            " boxes=" + std::to_string(protectedBoxes.size()) +
+                            " shapes=" + std::to_string(coverageSnapshot.shapes.size()) +
+                            " diag=" + coverageDiag, monitorKey);
+                    }
+                }
+                const bool animFirstFrameOk = animFirstFrame.passed;
+                TapLayoutCommitInput commitInput{};
+                commitInput.hasUnarrangedElement = hasUnarrangedElement;
+                commitInput.animFirstFrameOk = animFirstFrameOk;
+                commitInput.needStabilizationCheck = cdRes.needStabilizationCheck;
+                commitInput.allVisibleBoxesValid = tap_visible_elements_have_valid_boxes(bgCalcInput.elements);
+                auto& layoutCommitGate = m_layoutCommitGates[monitorKey];
+                const auto gateCheckpoint = layoutCommitGate.checkpoint();
+                TapLayoutCommitDecision layoutCommit = layoutCommitGate.observe(
+                    layoutFrame, commitInput, fallbackFrame);
+                if (layoutCommit.accepted) {
+                    CompactDockEvalResult cdCommit{};
+                    const bool transformsApplied = m_compactController.apply_pending_transforms(
+                        cdReq, m_rollback, cdCommit);
+                    cdRes.transformsWritten = cdCommit.transformsWritten;
+                    cdRes.transformsPending = false;
+                    cdRes.transformCommitFailed = cdCommit.transformCommitFailed;
+                    cdRes.active = cdCommit.active;
+                    cdRes.inFallback = cdCommit.inFallback;
+                    cdRes.fallbackReason = cdCommit.fallbackReason;
+                    cdRes.showDesktopCounterShifted = cdCommit.showDesktopCounterShifted;
+                    cdRes.appliedAppsOffsetPx = cdCommit.appliedAppsOffsetPx;
+                    cdRes.appliedTrayOffsetPx = cdCommit.appliedTrayOffsetPx;
+                    cdRes.appliedStartRelOffsetPx = cdCommit.appliedStartRelOffsetPx;
+                    cdRes.appliedShowDesktopOffsetPx = cdCommit.appliedShowDesktopOffsetPx;
+                    cdRes.appliedClockRelOffsetPx = cdCommit.appliedClockRelOffsetPx;
+                    if (!transformsApplied) {
+                        cdRes.diagNote = cdCommit.diagNote;
+                    }
+                    if (!transformsApplied) {
+                        // The gate accepted the target, but the native batch rolled back.
+                        // Restore the previous committed frame and count this as a bounded rejection.
+                        layoutCommitGate.restore(gateCheckpoint);
+                        TapLayoutCommitInput failedCommit = commitInput;
+                        failedCommit.needStabilizationCheck = true;
+                        layoutCommit = layoutCommitGate.observe(
+                            layoutFrame, failedCommit, fallbackFrame);
+                    }
+                }
+                if (!layoutCommit.accepted) {
+                    m_compactController.discard_pending_transforms(rootH);
+                    queue_motion_log("[LAYOUT] mon=" + std::to_string(monitorKey) +
+                        " commit=0 reason=" + (layoutCommit.rejectReason != nullptr
+                            ? layoutCommit.rejectReason : "unknown") +
+                        " rejects=" + std::to_string(layoutCommit.consecutiveRejects) +
+                        " stop=" + std::to_string(layoutCommit.stopRefresh ? 1 : 0) +
+                        " fallback=" + std::to_string(layoutCommit.usedFallback ? 1 : 0) +
+                        " transformCommitFailed=" + std::to_string(cdRes.transformCommitFailed ? 1 : 0) +
+                        " inFallback=" + std::to_string(cdRes.inFallback ? 1 : 0) +
+                        " fallbackReason=" + compact_fallback_reason_name(cdRes.fallbackReason) +
+                        " unarr=" + std::to_string(hasUnarrangedElement ? 1 : 0) +
+                        " ff=" + std::to_string(animFirstFrameOk ? 1 : 0) +
+                        " stabil=" + std::to_string(cdRes.needStabilizationCheck ? 1 : 0) +
+                        " frame=" + format_layout_frame_diag(layoutFrame), monitorKey);
+                    if (layoutCommit.usedFallback && fallbackFrame != nullptr) {
+                        queue_motion_log("[LAYOUT] mon=" + std::to_string(monitorKey) +
+                            " fallback_frame=" + format_layout_frame_diag(*fallbackFrame), monitorKey);
+                    }
+                    if (!layoutCommit.stopRefresh) {
+                        schedule_layout_refresh(layoutCommit.refreshDelayMs);
+                    }
+                } else {
+                    if (layoutCommit.changed) {
+                        m_lastValidLayoutByMonitor[monitorKey] = layoutFrame;
+                        queue_motion_log("[LAYOUT] mon=" + std::to_string(monitorKey) +
+                            " commit=1 frame=" + format_layout_frame_diag(layoutFrame), monitorKey);
+                    }
+                    roundly::transition_trace().record(
+                        roundly::TransitionStage::GeometryCommitted,
+                        monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                        static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
+                    maybe_emit_motion_plan(
+                        monitorKey, rootH, animTid, animNewTransition,
+                        layoutFrame, bgCalcInput.elements, animReadyTokens, mode == LayoutMode::Docked,
+                        externalTierRequested, prepareSurface);
+                }
+
+                wuc::ICompositionSurface extSurface{ nullptr };
                 bool useExternalSurface = false;
                 bool nativeMicaActive = false;
 
-                if (bgControl) {
+                // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication
+                if (layoutCommit.accepted && tbHwnd && IsWindow(tbHwnd)) {
+                    const LastAppliedHrgnKey hrgnKey{ static_cast<uint32_t>(mode), winW, winH };
+                    const auto prevHrgnIt = m_lastHrgnKeyByHwnd.find(tbHwnd);
+                    const bool needHrgnRecompute =
+                        layoutCommit.changed ||
+                        !m_rgnDedup.has_applied(tbHwnd) ||
+                        prevHrgnIt == m_lastHrgnKeyByHwnd.end() ||
+                        prevHrgnIt->second.mode != hrgnKey.mode ||
+                        prevHrgnIt->second.winW != hrgnKey.winW ||
+                        prevHrgnIt->second.winH != hrgnKey.winH;
+                    if (needHrgnRecompute) {
+                        bool rgnApplied = false;
+                        bool rgnDidChange = false;
+                        size_t selectedRgnRects = 0u;
+                        std::string rgnDiag;
+                        uint8_t rgnTraceFlags = roundly::kTraceFlagLocal;
+                        if (mode == LayoutMode::Docked) {
+                            rgnApplied = m_dockedRegionGuard.apply(m_rgnDedup, tbHwnd, true);
+                            rgnDidChange = rgnApplied && (prevHrgnIt == m_lastHrgnKeyByHwnd.end() || prevHrgnIt->second.mode != hrgnKey.mode);
+                        } else {
+                            m_dockedRegionGuard.apply(m_rgnDedup, tbHwnd, false);
+                            LayoutCalcInput winCalcInput = bgCalcInput;
+                            winCalcInput.widthPx = (std::max)(1u, winW);
+                            winCalcInput.heightPx = (std::max)(1u, winH);
+                            if (hasCursor) {
+                                winCalcInput.cursorX = cursorWinX;
+                                winCalcInput.cursorY = cursorWinY;
+                            }
+                            winCalcInput.elements = winElements;
+
+                            RoundlyLayoutFrame winLayoutFrame = layoutFrame;
+                            winLayoutFrame.widthPx = winCalcInput.widthPx;
+                            winLayoutFrame.heightPx = winCalcInput.heightPx;
+                            for (uint32_t i = 0; i < winLayoutFrame.shapeCount; ++i) {
+                                winLayoutFrame.shapes[i].x += bgOriginX;
+                                winLayoutFrame.shapes[i].y += bgOriginY;
+                            }
+
+                            RgnResult rgn = RgnCalculator::compute_window_rgn(winCalcInput, winLayoutFrame);
+                            // Stream A HRGN guard: never accept a region that expands past
+                            // allowed visual bounds (compensation must not widen hit areas).
+                            const bool rgnAllowed = RgnCalculator::rgn_within_allowed_bounds(rgn, winCalcInput, winLayoutFrame);
+                            RgnResult fallbackRgn;
+                            if (!rgnAllowed) {
+                                // Fail closed with a region made only from committed shapes.
+                                // This keeps the new picture and hit-test paired even when the
+                                // normal bleed/Fitts candidate is rejected.
+                                fallbackRgn.useCustomRgn = true;
+                                fallbackRgn.hrgn = CreateRectRgn(0, 0, 0, 0);
+                                auto add_safe_rect = [&](const RECT& rawRc) {
+                                    RECT rc{
+                                        std::clamp<LONG>(rawRc.left, 0, static_cast<LONG>(winW)),
+                                        std::clamp<LONG>(rawRc.top, 0, static_cast<LONG>(winH)),
+                                        std::clamp<LONG>(rawRc.right, 0, static_cast<LONG>(winW)),
+                                        std::clamp<LONG>(rawRc.bottom, 0, static_cast<LONG>(winH))
+                                    };
+                                    if (rc.right <= rc.left || rc.bottom <= rc.top || !fallbackRgn.hrgn) return;
+                                    if (HRGN piece = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom)) {
+                                        CombineRgn(fallbackRgn.hrgn, fallbackRgn.hrgn, piece, RGN_OR);
+                                        DeleteObject(piece);
+                                        fallbackRgn.rgnRects.push_back(rc);
+                                    }
+                                };
+                                for (uint32_t i = 0; i < winLayoutFrame.shapeCount; ++i) {
+                                    const auto& s = winLayoutFrame.shapes[i];
+                                    add_safe_rect(RECT{
+                                        static_cast<int>(std::floor(s.x)), static_cast<int>(std::floor(s.y)),
+                                        static_cast<int>(std::ceil(s.x + s.w)), static_cast<int>(std::ceil(s.y + s.h))
+                                    });
+                                }
+                                for (const auto& el : winCalcInput.elements) {
+                                    if (el.kind == TaskbarElementKind::ShowDesktop && el.visible && el.w > 0.5f && el.h > 0.5f) {
+                                        add_safe_rect(RECT{
+                                            static_cast<int>(std::floor(el.x)), static_cast<int>(std::floor(el.y)),
+                                            static_cast<int>(std::ceil(el.x + el.w)), static_cast<int>(std::ceil(el.y + el.h))
+                                        });
+                                    }
+                                }
+                                if (!m_loggedRgnGuard.exchange(true, std::memory_order_acq_rel)) {
+                                    queue_tap_log("[ANIM] HRGN guard rejected candidate; applied shape-only fallback");
+                                }
+                            }
+                            RgnResult& selectedRgn = rgnAllowed ? rgn : fallbackRgn;
+                            selectedRgnRects = selectedRgn.rgnRects.size();
+                            rgnDiag = format_rgn_rects_diag(selectedRgn.rgnRects);
+                            rgnApplied = m_rgnDedup.apply_rgn(tbHwnd, selectedRgn, &rgnDidChange);
+                            if (!rgnAllowed) rgnTraceFlags |= kTraceFlagHrgnRejected;
+                        }
+                        if (!rgnApplied) {
+                            rgnTraceFlags |= kTraceFlagHrgnApplyFailed;
+                            schedule_layout_refresh(20);
+                        } else {
+                            m_lastHrgnKeyByHwnd[tbHwnd] = hrgnKey;
+                        }
+                        if (rgnDidChange || !rgnApplied) {
+                            roundly::transition_trace().record(
+                                roundly::TransitionStage::HrgnApplied,
+                                monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                                static_cast<float>(rgnApplied ? selectedRgnRects : 0u), rgnTraceFlags);
+                            queue_motion_log("[LAYOUT] mon=" + std::to_string(monitorKey) +
+                                " hrgn=" + std::to_string(rgnApplied ? 1 : 0) +
+                                " rects=" + rgnDiag, monitorKey);
+                        }
+                    }
+                }
+
+                // 5. Bind pending external surfaces FIRST, then attach Composition backdrop visual
+                if (layoutCommit.accepted && bgControl) {
                     auto elemVis = wux::Hosting::ElementCompositionPreview::GetElementVisual(bgControl);
                     auto compositor = elemVis.Compositor();
                     bind_pending_external_surfaces(compositor);
@@ -3107,6 +3870,14 @@ private:
                     } else {
                         useExternalSurface = (extSurface != nullptr) &&
                             (prefTier == RenderTier::Auto || prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact);
+                    }
+
+                    const bool externalRequested = useExternalSurface;
+                    std::optional<TapReadyBinding> readySurface =
+                        get_usable_ready_surface_ui(monitorKey, externalRequested);
+                    if (useExternalSurface && !readySurface.has_value()) useExternalSurface = false;
+                    if (externalRequested && extSurface != nullptr && !readySurface.has_value()) {
+                        maybe_emit_static_surface_plan(monitorKey, layoutFrame);
                     }
 
                     const float widthDips = bgWidthPx / dpiScale;
@@ -3212,52 +3983,129 @@ private:
                             effMaterial.specularIntensity > 0.01f &&
                             !batterySaverActive;
 
+                        if (slot.monitorKey != monitorKey) {
+                            slot.localPointerState.reset();
+                            slot.localTargets.clear();
+                        }
                         slot.lastSpecular = effMaterial.specularIntensity;
                         slot.lastAnimEnabled = animEnabled;
                         slot.hoverEligible = hoverEligible;
                         slot.monitorKey = monitorKey;
                         slot.dpiScale = dpiScale;
+                        slot.bgOriginX = bgOriginX;
+                        slot.bgOriginY = bgOriginY;
 
                         vp.rimDarkening = effMaterial.rimDarkening;
                         vp.specularIntensity = effMaterial.specularIntensity;
                         vp.fresnel = effMaterial.fresnel;
                         vp.lightDirX = effMaterial.lightDirX;
                         vp.lightDirY = effMaterial.lightDirY;
-                        vp.clipEnabled = (!clipRects.empty() && mode != LayoutMode::Docked);
-                        vp.disableShadow = !anyCanBleed;
-                        vp.clipRects = std::move(clipRects);
-                        vp.animationsEnabled = animEnabled;
-                        vp.hoverEligible = hoverEligible;
                         vp.isDocked = (mode == LayoutMode::Docked);
                         vp.blurDips = effMaterial.blur;
+                        vp.animationsEnabled = animEnabled;
+                        vp.hoverEligible = hoverEligible;
                         vp.motionClipTransition = false;
-                        TapVisualMotion tapVm{};
+
+                        const uint64_t frameNowQpc = tap_qpc_now();
+                        MotionSample motionSample{};
+                        bool hasMotionSample = false;
                         bool tapMotionActive = false;
                         {
                             std::lock_guard<std::mutex> mlock(m_motionMutex);
                             auto smpIt = m_motionSamplers.find(monitorKey);
                             if (smpIt != m_motionSamplers.end() && smpIt->second.has_plan()) {
-                                const uint64_t nowQpc = tap_qpc_now();
-                                const MotionSample sample = smpIt->second.sample(nowQpc);
-                                tapMotionActive = smpIt->second.active(nowQpc);
-                                if (!useExternalSurface) {
-                                    tapVm = motion_sample_to_t1_visual(sample);
-                                }
+                                motionSample = smpIt->second.sample(frameNowQpc);
+                                hasMotionSample = true;
+                                tapMotionActive = smpIt->second.active(frameNowQpc);
                             }
                         }
+
+                        const std::vector<TapMotionElement> localReadyElements = build_ready_motion_elements(
+                            rootH, bgCalcInput.elements, animReadyTokens);
+                        const TapLayoutSnapshot localLayout = make_tap_layout_snapshot(
+                            layoutFrame, localReadyElements, monitorKey, mode == LayoutMode::Docked);
+                        std::vector<TapLayoutShape> visualLayoutShapes = localLayout.shapes;
+                        const bool keepT1RemovalOutlines = !useExternalSurface && animEnabled &&
+                            !batterySaverActive && !isOpaqueFlag;
+                        if (keepT1RemovalOutlines) {
+                            visualLayoutShapes = tap_t1_visual_shapes_with_removals(localLayout, motionSample);
+                        }
+                        if (visualLayoutShapes.size() != clipRects.size()) {
+                            clipRects.clear();
+                            clipRects.reserve(visualLayoutShapes.size());
+                            anyCanBleed = false;
+                            for (const auto& shape : visualLayoutShapes) {
+                                if ((shape.shape.flags & roundly::kShapeFlagNoBleed) == 0u) {
+                                    anyCanBleed = true;
+                                }
+                                clipRects.push_back(SquircleRect{
+                                    shape.shape.x / dpiScale,
+                                    shape.shape.y / dpiScale,
+                                    shape.shape.w / dpiScale,
+                                    shape.shape.h / dpiScale,
+                                    shape.shape.cornerRadius / dpiScale,
+                                    shape.shape.squircleExp
+                                });
+                            }
+                        }
+                        vp.clipEnabled = (!clipRects.empty() && mode != LayoutMode::Docked);
+                        vp.disableShadow = !anyCanBleed;
+                        vp.clipRects = std::move(clipRects);
+                        slot.localTargets.clear();
+                        slot.localTargets.reserve(localLayout.shapes.size());
+                        for (const auto& shape : localLayout.shapes) {
+                            const bool ready = shape.token != 0u &&
+                                (tap_layout_token_is_group(shape.token) ||
+                                 animReadyTokens.find(shape.token) != animReadyTokens.end());
+                            MotionLocalTarget target = tap_local_target_for_shape(
+                                shape, motionSample, ready);
+                            if (motion_hit_shape_is_target(target)) {
+                                slot.localTargets.push_back(target);
+                            }
+                        }
+                        const bool localInteractionAllowed = !useExternalSurface && hoverEligible &&
+                            animEnabled && !batterySaverActive && !isOpaqueFlag;
+                        slot.localPointerState.set_qpc_frequency(tap_qpc_frequency());
+                        slot.localPointerState.set_motion_allowed(localInteractionAllowed, frameNowQpc);
+                        MotionLocalSample localInteraction{};
+                        bool localInteractionActive = false;
+                        if (localInteractionAllowed) {
+                            localInteraction = slot.localPointerState.sample(frameNowQpc,
+                                slot.localTargets.data(), slot.localTargets.size());
+                            localInteractionActive = localInteraction.active;
+                        }
+
                         if (!useExternalSurface) {
-                            vp.motionOffsetX = tapVm.offsetX;
-                            vp.motionOffsetY = tapVm.offsetY;
-                            vp.motionScale = tapVm.scale;
-                            vp.motionOpacity = tapVm.opacity;
-                            vp.motionClipTransition = tapMotionActive;
+                            const bool localApplied = apply_motion_sample_to_t1_local_states(
+                                vp, motionSample, visualLayoutShapes, animReadyTokens, localInteraction);
+                            if (!localApplied) {
+                                const TapVisualMotion tapVm = hasMotionSample
+                                    ? motion_sample_to_t1_visual(motionSample)
+                                    : TapVisualMotion{};
+                                vp.motionOffsetX = tapVm.offsetX;
+                                vp.motionOffsetY = tapVm.offsetY;
+                                vp.motionScale = tapVm.scale;
+                                vp.motionOpacity = tapVm.opacity;
+                                vp.motionClipTransition = tapMotionActive;
+                            }
                         }
                         if (!animEnabled || batterySaverActive || isOpaqueFlag) {
                             slot.tree.reset_interaction(animEnabled);
                         }
 
-                        slot.tree.update(vp);
-                        if (tapMotionActive && !useExternalSurface) {
+                        vp.externalSurfacePending = externalRequested && extSurface != nullptr && !useExternalSurface;
+                        sync_persistent_tree_source_ui(slot, monitorKey, externalRequested, extSurface, frameNowQpc);
+                        vp.nowQpc = frameNowQpc;
+                        slot.tree.update(vp, frameNowQpc);
+                        if (!externalRequested) clear_departed_external_source_ui(monitorKey);
+                        release_completed_tree_surfaces_ui(monitorKey);
+                        update_active_surface_state_ui(monitorKey);
+                        if (slot.tree.blend_active()) {
+                            schedule_layout_refresh(8);
+                        } else if (slot.tree.source_switch_phase() == SourceSwitchPhase::Preparing) {
+                            schedule_layout_refresh(16);
+                        }
+                        if ((tapMotionActive || localInteractionActive) && !useExternalSurface) {
                             schedule_layout_refresh(8);
                         }
                         nativeMicaActive = slot.tree.native_mica_active();
@@ -3273,7 +4121,7 @@ private:
                             applied.analysis.monitorKey = (optApp->analysis.monitorKey != 0u) ? optApp->analysis.monitorKey : monitorKey;
                             applied.flags |= kAppearanceApplied;
                             applied.flags &= ~(kAppearanceNativeMica | kAppearanceSurfaceReady);
-                            if (extSurface != nullptr) {
+                            if (useExternalSurface) {
                                 applied.flags |= kAppearanceSurfaceReady;
                             }
                             if (isOpaqueFlag || matKind == MaterialKind::Clear || isSolid) {
@@ -3293,7 +4141,24 @@ private:
                                         applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::WallpaperBrushUnavailable);
                                     }
                                 } else if (appReqTier == RenderTier::T2_BakedExact || appReqTier == RenderTier::T3_LiveExact) {
-                                    applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+                                    // A transition waiting for Ready is not a lost surface: reporting
+                                    // SurfaceUnavailable here makes the daemon drop surfaceTransferred and
+                                    // churn handles on every layout change. Only report a truly missing or
+                                    // failed surface so the daemon can run its bounded transfer retry.
+                                    bool switchFailed = false;
+                                    {
+                                        std::lock_guard<std::mutex> mlock(m_motionMutex);
+                                        const auto swIt = m_sourceSwitchByMonitor.find(monitorKey);
+                                        if (swIt != m_sourceSwitchByMonitor.end() &&
+                                            swIt->second.source.phase == SourceSwitchPhase::Failed) {
+                                            switchFailed = true;
+                                        }
+                                    }
+                                    if (extSurface == nullptr || switchFailed) {
+                                        applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+                                    } else {
+                                        applied.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::None);
+                                    }
                                 }
                             }
                             queue_applied_appearance_if_changed(applied);
@@ -3303,7 +4168,7 @@ private:
                         if (slot.hoverHostHandle != frameHandle) {
                             slot.detach_hover_events();
                         }
-                        if (!slot.enteredToken.value) {
+                        if (!slot.enteredHandler) {
                             wux::UIElement hostUi = taskbarFrame.try_as<wux::UIElement>();
                             if (hostUi) {
                                 slot.hoverHost = winrt::make_weak(hostUi);
@@ -3321,123 +4186,195 @@ private:
                                     slot.usingFallbackPointer = true;
                                 }
 
-                                auto pointer_px = [](const PersistentTreeSlot& st, wf::IInspectable const& sender, const wux::Input::PointerRoutedEventArgs& args, float& outX, float& outY) {
-                                    outX = 0.0f;
-                                    outY = 0.0f;
+                                struct PointerSample {
+                                    uint32_t id = 0u;
+                                    bool primary = false;
+                                    bool right = false;
+                                    bool middle = false;
+                                    float xPx = 0.0f;
+                                    float yPx = 0.0f;
+                                    float xDip = 0.0f;
+                                    float yDip = 0.0f;
+                                };
+                                auto read_pointer = [hostUi](const PersistentTreeSlot& st,
+                                    const wux::Input::PointerRoutedEventArgs& args, PointerSample& out) {
                                     try {
-                                        if (auto rel = sender.try_as<wux::UIElement>()) {
-                                            const auto pt = args.GetCurrentPoint(rel).Position();
-                                            outX = static_cast<float>(pt.X) * st.dpiScale;
-                                            outY = static_cast<float>(pt.Y) * st.dpiScale;
-                                        }
+                                        const auto point = args.GetCurrentPoint(hostUi);
+                                        const auto position = point.Position();
+                                        const auto properties = point.Properties();
+                                        out.id = point.PointerId();
+                                        out.primary = properties.IsPrimary();
+                                        out.right = properties.IsRightButtonPressed();
+                                        out.middle = properties.IsMiddleButtonPressed();
+                                        return tap_pointer_to_background_px(
+                                            static_cast<float>(position.X), static_cast<float>(position.Y),
+                                            st.bgOriginX, st.bgOriginY, st.dpiScale, out.xPx, out.yPx) &&
+                                            tap_pointer_to_background_dip(
+                                            static_cast<float>(position.X), static_cast<float>(position.Y),
+                                            st.bgOriginX, st.bgOriginY, st.dpiScale, out.xDip, out.yDip);
                                     } catch (...) {
+                                        return false;
                                     }
                                 };
-                                slot.enteredToken = hostUi.PointerEntered(wux::Input::PointerEventHandler(
-                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                auto update_fallback = [](PersistentTreeSlot& st, const PointerSample& pointer) {
+                                    if (st.usingFallbackPointer && st.pointerPropSet) {
+                                        st.pointerPropSet.InsertVector3(L"Position",
+                                            wfn::float3{ pointer.xDip, pointer.yDip, 0.0f });
+                                    }
+                                };
+                                auto cancel_pointer = [this, bgHandle](PersistentTreeSlot& st) {
+                                    st.pointerState.on_cancel();
+                                    update_local_pointer_phase(st, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                                    st.isHovered = false;
+                                    st.tree.reset_interaction(st.lastAnimEnabled);
+                                    st.tree.set_hover_active(false, st.pointerPropSet, 0.0f, st.lastAnimEnabled);
+                                    queue_pointer_event(st.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
+                                };
+
+                                slot.enteredHandler = wux::Input::PointerEventHandler(
+                                    [this, bgHandle, read_pointer, update_fallback, cancel_pointer](
+                                        wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const& args) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
-                                        s.isHovered = true;
-                                        float xPx = 0.0f, yPx = 0.0f;
-                                        pointer_px(s, sender, args, xPx, yPx);
-                                        if (s.usingFallbackPointer && s.pointerPropSet) {
-                                            if (auto rel = sender.try_as<wux::UIElement>()) {
-                                                auto pt = args.GetCurrentPoint(rel).Position();
-                                                s.pointerPropSet.InsertVector3(L"Position", wfn::float3{ static_cast<float>(pt.X), static_cast<float>(pt.Y), 0.0f });
-                                            }
+                                        PointerSample pointer{};
+                                        if (!read_pointer(s, args, pointer)) {
+                                            cancel_pointer(s);
+                                            return;
                                         }
+                                        if (!s.pointerState.on_enter(pointer.id, pointer.primary)) return;
+                                        update_local_pointer_phase(s, MotionPointerPhase::Move, pointer.xPx, pointer.yPx);
+                                        s.isHovered = true;
+                                        update_fallback(s, pointer);
                                         if (s.hoverEligible) {
                                             s.tree.set_hover_active(true, s.pointerPropSet, s.lastSpecular, s.lastAnimEnabled);
                                         }
-                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Move, xPx, yPx);
-                                    }));
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Move, pointer.xPx, pointer.yPx);
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerEnteredEvent(),
+                                    winrt::box_value(slot.enteredHandler), true);
 
-                                slot.exitedToken = hostUi.PointerExited(wux::Input::PointerEventHandler(
+                                slot.exitedHandler = wux::Input::PointerEventHandler(
                                     [this, bgHandle](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
+                                        s.pointerState.on_leave();
+                                        update_local_pointer_phase(s, MotionPointerPhase::Leave, 0.0f, 0.0f);
                                         s.isHovered = false;
-                                        if (s.hoverEligible) {
-                                            s.tree.set_press_active(false, s.lastAnimEnabled);
-                                        }
+                                        s.tree.set_press_active(false, s.lastAnimEnabled);
                                         s.tree.set_hover_active(false, s.pointerPropSet, 0.0f, s.lastAnimEnabled);
                                         queue_pointer_event(s.monitorKey, MotionPointerPhase::Leave, 0.0f, 0.0f);
-                                    }));
-                                slot.canceledToken = hostUi.PointerCanceled(wux::Input::PointerEventHandler(
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerExitedEvent(),
+                                    winrt::box_value(slot.exitedHandler), true);
+
+                                slot.canceledHandler = wux::Input::PointerEventHandler(
                                     [this, bgHandle](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
+                                        s.pointerState.on_cancel();
+                                        update_local_pointer_phase(s, MotionPointerPhase::Cancel, 0.0f, 0.0f);
                                         s.isHovered = false;
                                         s.tree.reset_interaction(s.lastAnimEnabled);
                                         queue_pointer_event(s.monitorKey, MotionPointerPhase::Cancel, 0.0f, 0.0f);
-                                    }));
-                                slot.pressedToken = hostUi.PointerPressed(wux::Input::PointerEventHandler(
-                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerCanceledEvent(),
+                                    winrt::box_value(slot.canceledHandler), true);
+
+                                slot.pressedHandler = wux::Input::PointerEventHandler(
+                                    [this, bgHandle, read_pointer, cancel_pointer](
+                                        wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const& args) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
-                                        float xPx = 0.0f, yPx = 0.0f;
-                                        pointer_px(s, sender, args, xPx, yPx);
+                                        PointerSample pointer{};
+                                        if (!read_pointer(s, args, pointer)) {
+                                            cancel_pointer(s);
+                                            return;
+                                        }
+                                        if (!s.pointerState.on_press(pointer.id, pointer.primary,
+                                                pointer.right, pointer.middle)) {
+                                            return;
+                                        }
+                                        update_local_pointer_phase(s, MotionPointerPhase::Down, pointer.xPx, pointer.yPx);
+                                        s.isHovered = true;
                                         if (s.hoverEligible) {
                                             s.tree.set_press_active(true, s.lastAnimEnabled);
                                         }
-                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Down, xPx, yPx);
-                                    }));
-                                slot.releasedToken = hostUi.PointerReleased(wux::Input::PointerEventHandler(
-                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Down, pointer.xPx, pointer.yPx);
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerPressedEvent(),
+                                    winrt::box_value(slot.pressedHandler), true);
+
+                                slot.releasedHandler = wux::Input::PointerEventHandler(
+                                    [this, bgHandle, read_pointer, cancel_pointer](
+                                        wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const& args) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
-                                        float xPx = 0.0f, yPx = 0.0f;
-                                        pointer_px(s, sender, args, xPx, yPx);
-                                        if (s.hoverEligible) {
-                                            s.tree.set_press_active(false, s.lastAnimEnabled);
+                                        PointerSample pointer{};
+                                        if (!read_pointer(s, args, pointer)) {
+                                            cancel_pointer(s);
+                                            return;
                                         }
-                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Up, xPx, yPx);
-                                    }));
-                                slot.captureLostToken = hostUi.PointerCaptureLost(wux::Input::PointerEventHandler(
+                                        if (!s.pointerState.on_release(pointer.id)) return;
+                                        update_local_pointer_phase(s, MotionPointerPhase::Up, pointer.xPx, pointer.yPx);
+                                        s.tree.set_press_active(false, s.lastAnimEnabled);
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Up, pointer.xPx, pointer.yPx);
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerReleasedEvent(),
+                                    winrt::box_value(slot.releasedHandler), true);
+
+                                slot.captureLostHandler = wux::Input::PointerEventHandler(
                                     [this, bgHandle](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
+                                        if (s.pointerState.active_pointer_id() == 0u) return;
+                                        s.pointerState.on_capture_lost();
+                                        update_local_pointer_phase(s, MotionPointerPhase::CaptureLost, 0.0f, 0.0f);
                                         s.isHovered = false;
                                         s.tree.reset_interaction(s.lastAnimEnabled);
                                         queue_pointer_event(s.monitorKey, MotionPointerPhase::CaptureLost, 0.0f, 0.0f);
-                                    }));
-                                slot.movedToken = hostUi.PointerMoved(wux::Input::PointerEventHandler(
-                                    [this, bgHandle, pointer_px](wf::IInspectable const& sender, wux::Input::PointerRoutedEventArgs const& args) {
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerCaptureLostEvent(),
+                                    winrt::box_value(slot.captureLostHandler), true);
+
+                                slot.movedHandler = wux::Input::PointerEventHandler(
+                                    [this, bgHandle, read_pointer, update_fallback, cancel_pointer](
+                                        wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const& args) {
                                         if (m_stopping.load(std::memory_order_acquire)) return;
                                         auto it = m_persistentTrees.find(bgHandle);
                                         if (it == m_persistentTrees.end()) return;
                                         PersistentTreeSlot& s = it->second;
-                                        float xPx = 0.0f, yPx = 0.0f;
-                                        pointer_px(s, sender, args, xPx, yPx);
-                                        if (s.usingFallbackPointer && s.isHovered && s.hoverEligible && s.pointerPropSet) {
-                                            if (auto rel = sender.try_as<wux::UIElement>()) {
-                                                auto pt = args.GetCurrentPoint(rel).Position();
-                                                s.pointerPropSet.InsertVector3(L"Position", wfn::float3{ static_cast<float>(pt.X), static_cast<float>(pt.Y), 0.0f });
-                                            }
+                                        PointerSample pointer{};
+                                        if (!read_pointer(s, args, pointer)) {
+                                            cancel_pointer(s);
+                                            return;
                                         }
-                                        if (s.isHovered) {
-                                            queue_pointer_event(s.monitorKey, MotionPointerPhase::Move, xPx, yPx);
-                                        }
-                                    }));
+                                        if (!s.pointerState.on_move(pointer.id, pointer.primary)) return;
+                                        update_local_pointer_phase(s, MotionPointerPhase::Move, pointer.xPx, pointer.yPx);
+                                        s.isHovered = true;
+                                        update_fallback(s, pointer);
+                                        queue_pointer_event(s.monitorKey, MotionPointerPhase::Move, pointer.xPx, pointer.yPx);
+                                    });
+                                hostUi.AddHandler(wux::UIElement::PointerMovedEvent(),
+                                    winrt::box_value(slot.movedHandler), true);
                             }
                         }
                     }
                 }
 
                 // Log active render tier / external surface / Compact Dock offsets on state transitions
-                {
+                if (layoutCommit.accepted) {
                     const RenderTier effectiveShowTier = optApp ? appReqTier : prefTier;
                     const char* tierName = "T1";
                     if (rootEffectsDisabled) tierName = "Disabled";
@@ -4295,7 +5232,7 @@ private:
 
                 // [FITCHECK] lightweight geometry, VSM border, real 2 DIP clearance & circle containment check
                 // Emit only once XAML Arrange & implicit transitions have settled after property writes.
-                if (mode != LayoutMode::Docked) {
+                if (layoutCommit.accepted && mode != LayoutMode::Docked) {
                     std::string boxSig;
                     boxSig.reserve(1024);
                     append_fit_elements_sig(boxSig, bgCalcInput.elements, TaskbarElementKind::ShowDesktop);
@@ -4322,7 +5259,7 @@ private:
                     settleIn.firstFrameOk = animFirstFrameOk;
                     const FitSettleDecision settleDec = evaluate_fitcheck_settle(fitSettle, settleIn);
                     if (settleDec.needRefresh && !cdRes.needStabilizationCheck) {
-                        schedule_layout_refresh(settleDec.refreshDelayMs);
+                        schedule_layout_refresh((std::max)(static_cast<DWORD>(settleDec.refreshDelayMs), static_cast<DWORD>(200u)));
                     }
                     const bool readyForFitcheck = settleDec.readyForFitcheck;
                     if (readyForFitcheck) {
@@ -4364,8 +5301,9 @@ private:
                             const float scx = s.x + s.w * 0.5f;
                             const float scy = s.y + s.h * 0.5f;
                             const float d2 = (cx - scx) * (cx - scx) + (cy - scy) * (cy - scy);
-                            if (cx >= s.x - 4.0f && cx <= s.x + s.w + 4.0f &&
-                                cy >= s.y - 4.0f && cy <= s.y + s.h + 4.0f) {
+                            const float searchTolPx = anim_sync::fitcheck_tolerance_px(4.0f, dpiScale);
+                            if (cx >= s.x - searchTolPx && cx <= s.x + s.w + searchTolPx &&
+                                cy >= s.y - searchTolPx && cy <= s.y + s.h + searchTolPx) {
                                 if (d2 < bestDist) {
                                     bestDist = d2;
                                     best = &s;
@@ -4381,18 +5319,20 @@ private:
                         }
                         if (me.chrome.valid()) {
                             if (const auto* sh = find_shape_for_box(me.chrome)) {
-                                if (me.chrome.x < sh->x - 1.5f || me.chrome.y < sh->y - 1.5f ||
-                                    me.chrome.x + me.chrome.w > sh->x + sh->w + 1.5f ||
-                                    me.chrome.y + me.chrome.h > sh->y + sh->h + 1.5f) {
+                                if (!anim_sync::fitcheck_box_within_shape(
+                                        anim_sync::RectF{ me.chrome.x, me.chrome.y, me.chrome.w, me.chrome.h },
+                                        anim_sync::RectF{ sh->x, sh->y, sh->w, sh->h },
+                                        1.5f, dpiScale)) {
                                     record_viol("ch", static_cast<int>(me.kind), me.chrome, Box{ sh->x, sh->y, sh->w, sh->h });
                                 }
                             }
                         }
                         if (me.content.valid()) {
                             if (const auto* sh = find_shape_for_box(me.content)) {
-                                if (me.content.x < sh->x - 1.0f || me.content.y < sh->y - 1.0f ||
-                                    me.content.x + me.content.w > sh->x + sh->w + 1.0f ||
-                                    me.content.y + me.content.h > sh->y + sh->h + 1.0f) {
+                                if (!anim_sync::fitcheck_box_within_shape(
+                                        anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h },
+                                        anim_sync::RectF{ sh->x, sh->y, sh->w, sh->h },
+                                        1.0f, dpiScale)) {
                                     record_viol("cnt", static_cast<int>(me.kind), me.content, Box{ sh->x, sh->y, sh->w, sh->h });
                                 }
                             }
@@ -4409,16 +5349,18 @@ private:
 
                         if (const auto* sh = find_shape_for_box(pb)) {
                             const Box sb{ sh->x, sh->y, sh->w, sh->h };
-                            if (pb.x < sh->x - 1.0f || pb.y < sh->y - 1.0f ||
-                                pb.x + pb.w > sh->x + sh->w + 1.0f ||
-                                pb.y + pb.h > sh->y + sh->h + 1.0f) {
+                            const float tolPx = anim_sync::fitcheck_tolerance_px(1.0f, dpiScale);
+                            if (!anim_sync::fitcheck_box_within_shape(
+                                    anim_sync::RectF{ pb.x, pb.y, pb.w, pb.h },
+                                    anim_sync::RectF{ sh->x, sh->y, sh->w, sh->h },
+                                    1.0f, dpiScale)) {
                                 record_viol("pip", -1, pb, sb);
                             } else if (sh->squircleExp <= 2.01f &&
-                                       std::fabs(sh->w - sh->h) <= 2.0f &&
-                                       std::fabs(sh->cornerRadius - (std::min)(sh->w, sh->h) * 0.5f) <= 2.0f) {
+                                       std::fabs(sh->w - sh->h) <= anim_sync::fitcheck_tolerance_px(2.0f, dpiScale) &&
+                                       std::fabs(sh->cornerRadius - (std::min)(sh->w, sh->h) * 0.5f) <= anim_sync::fitcheck_tolerance_px(2.0f, dpiScale)) {
                                 const float cx = sh->x + sh->w * 0.5f;
                                 const float cy = sh->y + sh->h * 0.5f;
-                                const float rCircle = (std::min)(sh->w, sh->h) * 0.5f + 1.0f;
+                                const float rCircle = (std::min)(sh->w, sh->h) * 0.5f + tolPx;
                                 const float corners[4][2] = {
                                     { pb.x, pb.y },
                                     { pb.x + pb.w, pb.y },
@@ -4498,41 +5440,43 @@ private:
                         queue_tap_log(line);
                     }
                     }
-                } else {
+                } else if (layoutCommit.accepted) {
                     m_lastFitcheckByMonitor.erase(monitorKey);
                     m_fitSettleByMonitor.erase(monitorKey);
                 }
 
                 // 8. Queue updated RoundlyLayoutFrame per monitorKey if changed
-                bool changed = false;
-                {
-                    std::lock_guard<std::mutex> lock(m_outboundMutex);
-                    auto lastIt = m_lastSentLayoutsByMonitor.find(layoutFrame.monitorIndex);
-                    if (lastIt == m_lastSentLayoutsByMonitor.end() ||
-                        std::memcmp(&lastIt->second, &layoutFrame, sizeof(RoundlyLayoutFrame)) != 0) {
-                        bool replaced = false;
-                        for (auto& queued : m_pendingLayoutFrames) {
-                            if (queued.monitorIndex == layoutFrame.monitorIndex) {
-                                queued = layoutFrame;
-                                replaced = true;
-                                break;
+                if (layoutCommit.accepted) {
+                    bool changed = false;
+                    {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        auto lastIt = m_lastSentLayoutsByMonitor.find(layoutFrame.monitorIndex);
+                        if (lastIt == m_lastSentLayoutsByMonitor.end() ||
+                            std::memcmp(&lastIt->second, &layoutFrame, sizeof(RoundlyLayoutFrame)) != 0) {
+                            bool replaced = false;
+                            for (auto& queued : m_pendingLayoutFrames) {
+                                if (queued.monitorIndex == layoutFrame.monitorIndex) {
+                                    queued = layoutFrame;
+                                    replaced = true;
+                                    break;
+                                }
                             }
+                            if (!replaced) {
+                                if (m_pendingLayoutFrames.size() >= 16) m_pendingLayoutFrames.pop_front();
+                                m_pendingLayoutFrames.push_back(layoutFrame);
+                            }
+                            m_retryLayoutsByMonitor.erase(layoutFrame.monitorIndex);
+                            m_traceMetaByMonitor[layoutFrame.monitorIndex] = TraceMeta{ animTid, static_cast<uint32_t>(treeGen) };
+                            changed = true;
                         }
-                        if (!replaced) {
-                            if (m_pendingLayoutFrames.size() >= 16) m_pendingLayoutFrames.pop_front();
-                            m_pendingLayoutFrames.push_back(layoutFrame);
-                        }
-                        m_retryLayoutsByMonitor.erase(layoutFrame.monitorIndex);
-                        m_traceMetaByMonitor[layoutFrame.monitorIndex] = TraceMeta{ animTid, static_cast<uint32_t>(treeGen) };
-                        changed = true;
                     }
-                }
-                if (changed) {
-                    roundly::transition_trace().record(
-                        roundly::TransitionStage::LayoutQueued,
-                        monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
-                        static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
-                    if (m_sendEvent) SetEvent(m_sendEvent);
+                    if (changed) {
+                        roundly::transition_trace().record(
+                            roundly::TransitionStage::LayoutQueued,
+                            monitorKey, static_cast<uint32_t>(treeGen), animTid, tap_qpc_now(),
+                            static_cast<float>(layoutFrame.shapeCount), roundly::kTraceFlagLocal);
+                        if (m_sendEvent) SetEvent(m_sendEvent);
+                    }
                 }
             }
 
@@ -4781,7 +5725,7 @@ private:
                 bool negotiateCaps = false;
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
-                    if (m_needMotionCaps) {
+                    if (m_needMotionCaps && !m_surfaceDrainMode.load(std::memory_order_acquire)) {
                         if (daemonPid == 0) {
                             // Daemon PID not known yet; keep request pending without per-frame retries.
                         } else if (m_motionChannel.begin_negotiation()) {
@@ -4793,6 +5737,7 @@ private:
                     }
                 }
                 if (negotiateCaps) {
+                    queue_motion_log("[MOTION] Caps request daemonPid=" + std::to_string(daemonPid));
                     std::vector<uint8_t> capsPayload;
                     const TapSendOutcome outcome = send_one_daemon_request(
                         pipeName, RoundlyIpcMsgType::MotionCaps, nullptr, 0, nullptr, &capsPayload);
@@ -4803,15 +5748,21 @@ private:
                         validCaps = is_valid_motion_caps_payload(caps);
                     }
                     bool failed = false;
+                    uint32_t capsAttempts = 0u;
+                    bool capsEnabled = false;
                     {
                         std::lock_guard<std::mutex> lock(m_outboundMutex);
                         m_motionChannel.on_caps_response(
                             outcome != TapSendOutcome::TransportError, validCaps, caps);
                         failed = !m_motionChannel.enabled();
+                        capsAttempts = m_motionChannel.attempts();
+                        capsEnabled = m_motionChannel.enabled();
                         m_motionPlanResync.store(true, std::memory_order_release);
                         if (failed) {
                             m_pendingMotionPlans.clear();
-                            m_pendingSurfaceStates.clear();
+                            m_retryMotionPlans.clear();
+                            m_surfaceStateQueue.clear();
+                            m_motionRetryAfterTick = 0u;
                             m_pointerMailbox.reset();
                             m_pointerMonitors.clear();
                         }
@@ -4819,6 +5770,55 @@ private:
                     if (failed) {
                         clear_local_motion_state();
                     }
+                    queue_motion_log("[MOTION] Caps response outcome=" +
+                        std::string(outcome == TapSendOutcome::Ack ? "ack" :
+                            outcome == TapSendOutcome::Rejected ? "rejected" : "transport") +
+                        " flags=" + std::to_string(caps.flags) +
+                        " attempts=" + std::to_string(capsAttempts) +
+                        " enabled=" + std::to_string(capsEnabled ? 1 : 0));
+                }
+
+                if (m_surfaceDrainMode.load(std::memory_order_acquire)) {
+                    std::vector<PendingSurfaceState> releases;
+                    bool transportFailed = false;
+                    {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        m_surfaceStateQueue.erase_all_prepares();
+                        m_surfaceStateQueue.promote_retries();
+                        releases = m_surfaceStateQueue.drain_pending();
+                        m_surfaceStatesInFlight += releases.size();
+                    }
+                    for (const auto& pendingState : releases) {
+                        const auto& st = pendingState.payload;
+                        if (st.state != static_cast<uint32_t>(SurfaceStateKind::Released)) continue;
+                        const auto outcome = send_one_daemon_request(
+                            pipeName, RoundlyIpcMsgType::SurfaceState, &st, sizeof(st));
+                        if (outcome == TapSendOutcome::TransportError) {
+                            transportFailed = true;
+                            break;
+                        }
+                        // Rejected Released is benign: the daemon already retired it.
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(m_outboundMutex);
+                        m_surfaceStatesInFlight = releases.size() > m_surfaceStatesInFlight
+                            ? 0u : m_surfaceStatesInFlight - releases.size();
+                        if (transportFailed) m_surfaceStateQueue.clear();
+                        signal_surface_drain_if_idle_locked();
+                    }
+                    if (transportFailed) {
+                        // The daemon disappeared during Detach. Do not spin or wait for
+                        // an unavailable process; the UI-side bounded wait will finish.
+                        const HANDLE waits[2] = { m_stopEvent, m_sendEvent };
+                        WaitForMultipleObjects(2, waits, FALSE, 50u);
+                    } else if (WaitForSingleObject(m_surfaceDrainEvent, 0u) == WAIT_OBJECT_0) {
+                        const HANDLE waits[2] = { m_stopEvent, m_sendEvent };
+                        WaitForMultipleObjects(2, waits, FALSE, 25u);
+                    } else {
+                        const HANDLE waits[3] = { m_stopEvent, m_surfaceDrainEvent, m_sendEvent };
+                        WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+                    }
+                    continue;
                 }
 
                 bool sendHb = false;
@@ -4827,12 +5827,29 @@ private:
                 std::optional<RoundlyRoleHealthPayload> toSendHealth;
                 std::vector<std::string> logChunks;
                 std::vector<PendingMotionPlan> toSendPlans;
-                std::vector<RoundlySurfaceStatePayload> toSendSurfaceStates;
+                std::vector<PendingSurfaceState> toSendSurfaceStates;
                 std::vector<RoundlyMotionPointerPayload> toSendPointers;
+                bool rearmPointerWake = false;
                 DWORD waitTimeoutMs = INFINITE;
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
                     const ULONGLONG now = GetTickCount64();
+                    if (m_retryMotionPlans.empty() && m_surfaceStateQueue.retry_empty()) {
+                        m_motionRetryAfterTick = 0u;
+                    } else if (now >= m_motionRetryAfterTick) {
+                        for (auto& [mon, plan] : m_retryMotionPlans) {
+                            (void)mon;
+                            m_pendingMotionPlans[mon] = std::move(plan);
+                        }
+                        m_retryMotionPlans.clear();
+                        m_surfaceStateQueue.promote_retries();
+                        m_motionRetryAfterTick = 0u;
+                    } else {
+                        const ULONGLONG remaining = m_motionRetryAfterTick - now;
+                        DWORD motionWait = remaining > 800ull ? 800u : static_cast<DWORD>(remaining);
+                        if (motionWait < 1u) motionWait = 1u;
+                        if (motionWait < waitTimeoutMs) waitTimeoutMs = motionWait;
+                    }
                     if (!m_retryLayoutsByMonitor.empty() || !m_retryAppliedsByMonitor.empty()) {
                         if (now >= m_outboundRetryAfterTick) {
                             for (const auto& [mon, frame] : m_retryLayoutsByMonitor) {
@@ -4887,22 +5904,20 @@ private:
                     }
                     m_pendingMotionPlans.clear();
                     if (m_motionChannel.can_send_surface()) {
-                        for (const auto& [mon, st] : m_pendingSurfaceStates) {
-                            (void)mon;
-                            toSendSurfaceStates.push_back(st);
-                        }
+                        toSendSurfaceStates = m_surfaceStateQueue.drain_pending();
+                        m_surfaceStatesInFlight += toSendSurfaceStates.size();
                     }
-                    m_pendingSurfaceStates.clear();
                     if (m_motionChannel.can_send_pointer()) {
                         for (auto it = m_pointerMonitors.begin(); it != m_pointerMonitors.end();) {
-                            RoundlyMotionPointerPayload ptr{};
-                            if (m_pointerMailbox.take_latest(*it, ptr)) {
-                                toSendPointers.push_back(ptr);
-                            }
-                            if (!m_pointerMailbox.has_pending(*it)) {
-                                it = m_pointerMonitors.erase(it);
-                            } else {
+                            RoundlyMotionPointerPayload batch[TapPointerFifo::kDrainBatch]{};
+                            const size_t count = m_pointerMailbox.take_batch(
+                                *it, batch, TapPointerFifo::kDrainBatch);
+                            for (size_t i = 0; i < count; ++i) toSendPointers.push_back(batch[i]);
+                            if (m_pointerMailbox.has_pending(*it)) {
+                                rearmPointerWake = true;
                                 ++it;
+                            } else {
+                                it = m_pointerMonitors.erase(it);
                             }
                         }
                     } else {
@@ -4925,6 +5940,7 @@ private:
                         m_logQueue.clear();
                     }
                 }
+                if (rearmPointerWake && m_sendEvent) SetEvent(m_sendEvent);
 
                 if (!sendHb && toSendLayouts.empty() && toSendApplied.empty() && !toSendHealth.has_value() &&
                     logChunks.empty() && toSendPlans.empty() && toSendSurfaceStates.empty() && toSendPointers.empty()) {
@@ -4933,14 +5949,15 @@ private:
                     continue;
                 }
 
-                if (sendHb) {
+                if (sendHb && !m_surfaceDrainMode.load(std::memory_order_acquire)) {
                     uint32_t pid = GetCurrentProcessId();
                     send_one_daemon_request(pipeName, RoundlyIpcMsgType::TapHeartbeat, &pid, sizeof(pid));
                 }
-                if (toSendHealth.has_value()) {
+                if (toSendHealth.has_value() && !m_surfaceDrainMode.load(std::memory_order_acquire)) {
                     send_one_daemon_request(pipeName, RoundlyIpcMsgType::RoleHealth, &(*toSendHealth), sizeof(RoundlyRoleHealthPayload));
                 }
                 for (const auto& ap : toSendApplied) {
+                    if (m_surfaceDrainMode.load(std::memory_order_acquire)) break;
                     const auto outcome = send_one_daemon_request(pipeName, RoundlyIpcMsgType::SetMonitorAppearance, &ap, sizeof(RoundlyMonitorAppearancePayload));
                     if (outcome == TapSendOutcome::TransportError) {
                         std::lock_guard<std::mutex> lock(m_outboundMutex);
@@ -4949,6 +5966,7 @@ private:
                     }
                 }
                 for (const auto& frame : toSendLayouts) {
+                    if (m_surfaceDrainMode.load(std::memory_order_acquire)) break;
                     const auto outcome = send_one_daemon_request(pipeName, RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(RoundlyLayoutFrame));
                     if (outcome == TapSendOutcome::Ack) {
                         TraceMeta tm{};
@@ -4975,19 +5993,57 @@ private:
                     }
                 }
 
-                bool motionFailed = false;
+                bool motionProtocolFailed = false;
+                bool motionTransportFailed = false;
+                const auto motionOutcomeName = [](TapSendOutcome outcome) {
+                    if (outcome == TapSendOutcome::Ack) return "ack";
+                    if (outcome == TapSendOutcome::Rejected) return "rejected";
+                    return "transport";
+                };
                 for (const auto& plan : toSendPlans) {
-                    if (motionFailed) break;
+                    if (motionProtocolFailed || motionTransportFailed ||
+                        m_surfaceDrainMode.load(std::memory_order_acquire)) {
+                        break;
+                    }
                     const auto outcome = send_one_daemon_request(
                         pipeName,
                         RoundlyIpcMsgType::MotionPlan,
                         plan.bytes.data(),
                         static_cast<uint32_t>(plan.bytes.size()));
-                    if (outcome != TapSendOutcome::Ack) {
-                        motionFailed = true;
+                    queue_motion_log("[MOTION] Plan send mon=" + std::to_string(plan.header.monitorKey) +
+                        " epoch=" + std::to_string(plan.header.epoch) +
+                        " gen=" + std::to_string(plan.header.generation) +
+                        " tid=" + std::to_string(plan.header.transitionId) +
+                        " outcome=" + motionOutcomeName(outcome) +
+                        " reject=" + std::to_string(plan.rejectAttempts) +
+                        " geometry=" + format_motion_plan_diag(plan.header, plan.records.data()),
+                        plan.header.monitorKey);
+                    if (outcome == TapSendOutcome::Rejected) {
+                        const uint32_t attempts = plan.rejectAttempts + 1u;
+                        if (tap_motion_retry_allowed(attempts)) {
+                            PendingMotionPlan retry = plan;
+                            retry.rejectAttempts = attempts;
+                            const ULONGLONG retryAt = GetTickCount64() +
+                                tap_motion_reject_retry_delay_ms(plan.rejectAttempts);
+                            {
+                                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                                m_retryMotionPlans[plan.header.monitorKey] = std::move(retry);
+                                if (m_motionRetryAfterTick == 0u || retryAt < m_motionRetryAfterTick) {
+                                    m_motionRetryAfterTick = retryAt;
+                                }
+                            }
+                            continue;
+                        }
+                        // A rejected plan is local to that plan. It must not disable
+                        // the channel or prevent pending Released records from sending.
+                        motionProtocolFailed = true;
                         break;
                     }
-                    if (motion_surface_enabled()) {
+                    if (outcome != TapSendOutcome::Ack) {
+                        motionTransportFailed = true;
+                        break;
+                    }
+                    if (plan.prepareSurface && motion_surface_enabled()) {
                         RoundlySurfaceStatePayload prepare{};
                         prepare.monitorKey = plan.header.monitorKey;
                         prepare.epoch = plan.header.epoch;
@@ -4996,50 +6052,109 @@ private:
                         prepare.transitionId = plan.header.transitionId;
                         const auto prepOutcome = send_one_daemon_request(
                             pipeName, RoundlyIpcMsgType::SurfaceState, &prepare, sizeof(prepare));
-                        if (prepOutcome != TapSendOutcome::Ack) {
-                            motionFailed = true;
+                        queue_motion_log("[MOTION] Prepare send mon=" + std::to_string(prepare.monitorKey) +
+                            " tid=" + std::to_string(prepare.transitionId) +
+                            " outcome=" + motionOutcomeName(prepOutcome), prepare.monitorKey);
+                        if (prepOutcome == TapSendOutcome::Rejected) {
+                            const ULONGLONG retryAt = GetTickCount64() +
+                                tap_motion_reject_retry_delay_ms(0u);
+                            {
+                                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                                m_surfaceStateQueue.retry(PendingSurfaceState{ prepare, 1u }, 1u);
+                                if (m_motionRetryAfterTick == 0u || retryAt < m_motionRetryAfterTick) {
+                                    m_motionRetryAfterTick = retryAt;
+                                }
+                            }
+                        } else if (prepOutcome != TapSendOutcome::Ack) {
+                            motionTransportFailed = true;
                             break;
                         }
                     }
                 }
-                for (const auto& st : toSendSurfaceStates) {
-                    if (motionFailed) break;
+                size_t nextSurfaceToRestore = 0u;
+                for (; nextSurfaceToRestore < toSendSurfaceStates.size(); ++nextSurfaceToRestore) {
+                    if (motionTransportFailed) break;
+                    const auto& pendingState = toSendSurfaceStates[nextSurfaceToRestore];
+                    const auto& st = pendingState.payload;
+                    if (m_surfaceDrainMode.load(std::memory_order_acquire) &&
+                        st.state != static_cast<uint32_t>(SurfaceStateKind::Released)) {
+                        continue;
+                    }
                     const auto outcome = send_one_daemon_request(
                         pipeName, RoundlyIpcMsgType::SurfaceState, &st, sizeof(st));
-                    if (outcome == TapSendOutcome::TransportError) {
-                        motionFailed = true;
-                        break;
-                    }
-                    // Rejected Released for an already-finished transition is benign; other states are not.
-                    if (outcome != TapSendOutcome::Ack &&
+                    if (outcome == TapSendOutcome::Rejected &&
                         st.state != static_cast<uint32_t>(SurfaceStateKind::Released)) {
-                        motionFailed = true;
+                        const uint32_t attempts = pendingState.rejectAttempts + 1u;
+                        if (tap_motion_retry_allowed(attempts)) {
+                            const ULONGLONG retryAt = GetTickCount64() +
+                                tap_motion_reject_retry_delay_ms(pendingState.rejectAttempts);
+                            {
+                                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                                m_surfaceStateQueue.retry(pendingState, attempts);
+                                if (m_motionRetryAfterTick == 0u || retryAt < m_motionRetryAfterTick) {
+                                    m_motionRetryAfterTick = retryAt;
+                                }
+                            }
+                            continue;
+                        }
+                        motionProtocolFailed = true;
+                        continue;
+                    }
+                    if (outcome == TapSendOutcome::TransportError) {
+                        motionTransportFailed = true;
                         break;
                     }
+                    // Rejected Released for an already-finished transition is benign.
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_outboundMutex);
+                    m_surfaceStatesInFlight = toSendSurfaceStates.size() > m_surfaceStatesInFlight
+                        ? 0u : m_surfaceStatesInFlight - toSendSurfaceStates.size();
+                    if (!motionTransportFailed) signal_surface_drain_if_idle_locked();
                 }
                 for (const auto& ptr : toSendPointers) {
-                    if (motionFailed) break;
+                    if (motionTransportFailed || m_surfaceDrainMode.load(std::memory_order_acquire)) break;
                     const auto outcome = send_one_daemon_request(
                         pipeName, RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr));
+                    if (outcome == TapSendOutcome::Rejected) {
+                        // StalePress and other per-pointer protocol rejections are
+                        // expected during layout changes; the transport remains usable.
+                        queue_motion_log("[MOTION] Pointer send outcome=rejected");
+                        continue;
+                    }
                     if (outcome != TapSendOutcome::Ack) {
-                        motionFailed = true;
+                        motionTransportFailed = true;
                         break;
                     }
                 }
-                if (motionFailed) {
+                if (motionTransportFailed) {
                     {
                         std::lock_guard<std::mutex> lock(m_outboundMutex);
                         m_motionChannel.on_send_failure();
                         m_motionPlanResync.store(true, std::memory_order_release);
                         m_pendingMotionPlans.clear();
-                        m_pendingSurfaceStates.clear();
+                        m_retryMotionPlans.clear();
+                        m_motionRetryAfterTick = 0u;
                         m_pointerMailbox.reset();
                         m_pointerMonitors.clear();
+                        if (m_surfaceDrainMode.load(std::memory_order_acquire)) {
+                            m_surfaceStateQueue.clear();
+                            if (m_surfaceDrainEvent) SetEvent(m_surfaceDrainEvent);
+                        } else {
+                            m_surfaceStateQueue.restore_released(
+                                toSendSurfaceStates, nextSurfaceToRestore);
+                        }
+                        signal_surface_drain_if_idle_locked();
                     }
                     clear_local_motion_state();
+                } else if (motionProtocolFailed) {
+                    // Keep the negotiated channel and every Released record. A later
+                    // UI refresh may rebuild the rejected plan with a fresh generation.
+                    m_motionPlanResync.store(true, std::memory_order_release);
                 }
 
                 for (const auto& logBatch : logChunks) {
+                    if (m_surfaceDrainMode.load(std::memory_order_acquire)) break;
                     if (!logBatch.empty() && logBatch.size() <= kMaxLogBatchPayloadBytes) {
                         send_one_daemon_request(
                             pipeName,
@@ -5099,8 +6214,11 @@ private:
 
                 case RoundlyIpcMsgType::SurfaceState: {
                     bool ok = false;
-                    bool releaseAfterFailed = false;
-                    RoundlySurfaceStatePayload releasedAfterFailed{};
+                    bool refreshAfterSurfaceState = false;
+                    bool notifyTreeFailed = false;
+                    bool notifyTreeReleased = false;
+                    uint32_t surfaceEventMonitor = 0u;
+                    uint64_t surfaceEventTransition = 0u;
                     if (is_authorized_daemon_pid(clientPid) &&
                         payload.size() == sizeof(RoundlySurfaceStatePayload)) {
                         RoundlySurfaceStatePayload st{};
@@ -5110,69 +6228,119 @@ private:
                             ok = true;
                             if (kind == SurfaceStateKind::Ready) {
                                 bool acceptedReady = false;
+                                const uint64_t readyQpc = tap_qpc_now();
                                 {
                                     std::lock_guard<std::mutex> lock(m_motionMutex);
-                                    const uint64_t lastTid = m_motionPlanState.last_transition_for(st.monitorKey);
-                                    if (lastTid == 0ull || lastTid == st.transitionId) {
-                                        auto& sw = m_sourceSwitchByMonitor[st.monitorKey];
-                                        if (sw.transitionId != st.transitionId ||
-                                            sw.phase == SourceSwitchPhase::Idle ||
-                                            sw.phase == SourceSwitchPhase::Failed) {
-                                            source_switch_begin(sw, st.monitorKey, st.epoch, st.generation,
-                                                st.transitionId, tap_qpc_now());
-                                        }
-                                        if (source_switch_on_ready(sw, st.epoch, st.generation,
-                                                st.transitionId, true, tap_qpc_now())) {
-                                            RoundlySurfaceStatePayload ready = st;
-                                            m_readySurfaceByMonitor[st.monitorKey] = ready;
-                                            acceptedReady = true;
-                                        }
+                                    auto sit = m_sourceSwitchByMonitor.find(st.monitorKey);
+                                    auto bindingIt = m_surfaceBindingByMonitor.find(st.monitorKey);
+                                    TapReadyBinding ready{};
+                                    if (sit != m_sourceSwitchByMonitor.end() &&
+                                        bindingIt != m_surfaceBindingByMonitor.end() &&
+                                        sit->second.bindingSerial != 0u &&
+                                        tap_accept_surface_ready(bindingIt->second, ready,
+                                            sit->second.source, sit->second.bindingSerial, st,
+                                            readyQpc, tap_qpc_frequency())) {
+                                        m_readySurfaceByMonitor[st.monitorKey] = ready;
+                                        m_surfaceStateByTransitionId[st.transitionId] = st;
+                                        m_staticSurfacePlanGate.note_ready(st.monitorKey);
+                                        acceptedReady = true;
                                     }
                                 }
                                 roundly::transition_trace().record(
                                     roundly::TransitionStage::SurfaceReady,
-                                    st.monitorKey, st.generation, st.transitionId, tap_qpc_now(),
+                                    st.monitorKey, st.generation, st.transitionId, readyQpc,
                                     acceptedReady ? 1.0f : 0.0f, roundly::kTraceFlagLocal);
+                                queue_motion_log("[MOTION] Ready recv mon=" + std::to_string(st.monitorKey) +
+                                    " epoch=" + std::to_string(st.epoch) +
+                                    " gen=" + std::to_string(st.generation) +
+                                    " tid=" + std::to_string(st.transitionId) +
+                                    " accepted=" + std::to_string(acceptedReady ? 1 : 0), st.monitorKey);
+                                refreshAfterSurfaceState = acceptedReady;
                             } else if (kind == SurfaceStateKind::Failed) {
+                                bool matched = false;
                                 {
                                     std::lock_guard<std::mutex> lock(m_motionMutex);
                                     auto sit = m_sourceSwitchByMonitor.find(st.monitorKey);
-                                    if (sit != m_sourceSwitchByMonitor.end()) {
-                                        source_switch_on_failed(sit->second, st.transitionId);
+                                    if (sit != m_sourceSwitchByMonitor.end() &&
+                                        sit->second.source.transitionId == st.transitionId &&
+                                        sit->second.source.epoch == st.epoch &&
+                                        sit->second.source.generation == st.generation) {
+                                        matched = sit->second.fail(st.transitionId);
                                     }
                                     auto rit = m_readySurfaceByMonitor.find(st.monitorKey);
                                     if (rit != m_readySurfaceByMonitor.end() &&
-                                        rit->second.transitionId == st.transitionId) {
-                                        releasedAfterFailed = rit->second;
-                                        releasedAfterFailed.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+                                        tap_ready_matches_state(rit->second, st)) {
                                         m_readySurfaceByMonitor.erase(rit);
-                                        releaseAfterFailed = true;
+                                        matched = true;
                                     }
-                                    m_motionSamplers.erase(st.monitorKey);
+                                    auto ait = m_activeSurfaceStateByMonitor.find(st.monitorKey);
+                                    if (ait != m_activeSurfaceStateByMonitor.end() &&
+                                        ait->second.transitionId == st.transitionId &&
+                                        ait->second.epoch == st.epoch &&
+                                        ait->second.generation == st.generation) {
+                                        m_activeSurfaceStateByMonitor.erase(ait);
+                                        matched = true;
+                                    }
+                                    if (matched) m_motionSamplers.erase(st.monitorKey);
                                 }
+                                refreshAfterSurfaceState = matched;
+                                notifyTreeFailed = matched;
+                                surfaceEventMonitor = st.monitorKey;
+                                surfaceEventTransition = st.transitionId;
+                                queue_motion_log("[MOTION] Failed recv mon=" + std::to_string(st.monitorKey) +
+                                    " tid=" + std::to_string(st.transitionId) +
+                                    " matched=" + std::to_string(matched ? 1 : 0), st.monitorKey);
                             } else if (kind == SurfaceStateKind::Released) {
-                                std::lock_guard<std::mutex> lock(m_motionMutex);
-                                auto rit = m_readySurfaceByMonitor.find(st.monitorKey);
-                                if (rit != m_readySurfaceByMonitor.end() &&
-                                    rit->second.transitionId == st.transitionId) {
-                                    m_readySurfaceByMonitor.erase(rit);
+                                bool matched = false;
+                                {
+                                    std::lock_guard<std::mutex> lock(m_motionMutex);
+                                    auto rit = m_readySurfaceByMonitor.find(st.monitorKey);
+                                    if (rit != m_readySurfaceByMonitor.end() &&
+                                        tap_ready_matches_state(rit->second, st)) {
+                                        m_readySurfaceByMonitor.erase(rit);
+                                        matched = true;
+                                    }
+                                    auto ait = m_activeSurfaceStateByMonitor.find(st.monitorKey);
+                                    if (ait != m_activeSurfaceStateByMonitor.end() &&
+                                        ait->second.transitionId == st.transitionId &&
+                                        ait->second.epoch == st.epoch &&
+                                        ait->second.generation == st.generation) {
+                                        m_activeSurfaceStateByMonitor.erase(ait);
+                                        matched = true;
+                                    }
+                                    auto sit = m_sourceSwitchByMonitor.find(st.monitorKey);
+                                    if (sit != m_sourceSwitchByMonitor.end() &&
+                                        sit->second.source.transitionId == st.transitionId &&
+                                        sit->second.source.epoch == st.epoch &&
+                                        sit->second.source.generation == st.generation) {
+                                        m_sourceSwitchByMonitor.erase(sit);
+                                        auto smp = m_motionSamplers.find(st.monitorKey);
+                                        if (smp != m_motionSamplers.end()) smp->second.clear();
+                                        matched = true;
+                                    }
+                                    m_surfaceStateByTransitionId.erase(st.transitionId);
                                 }
-                                auto sit = m_sourceSwitchByMonitor.find(st.monitorKey);
-                                if (sit != m_sourceSwitchByMonitor.end() &&
-                                    sit->second.transitionId == st.transitionId) {
-                                    m_sourceSwitchByMonitor.erase(sit);
-                                }
-                                auto smp = m_motionSamplers.find(st.monitorKey);
-                                if (smp != m_motionSamplers.end()) {
-                                    smp->second.clear();
-                                }
+                                m_staticSurfacePlanGate.reset(st.monitorKey);
+                                refreshAfterSurfaceState = true;
+                                notifyTreeReleased = true;
+                                surfaceEventMonitor = st.monitorKey;
+                                surfaceEventTransition = st.transitionId;
                             }
                         }
                     }
                     ov_send_msg(pipe, ok ? RoundlyIpcMsgType::Ack : RoundlyIpcMsgType::Error,
                         nullptr, 0, m_stopEvent, ioEvent);
-                    if (releaseAfterFailed) {
-                        queue_surface_state(releasedAfterFailed);
+                    if (refreshAfterSurfaceState) {
+                        dispatch_to_ui([this, notifyTreeFailed, notifyTreeReleased,
+                            surfaceEventMonitor, surfaceEventTransition]() {
+                            for (auto& [handle, slot] : m_persistentTrees) {
+                                (void)handle;
+                                if (slot.monitorKey != surfaceEventMonitor) continue;
+                                if (notifyTreeFailed) slot.tree.notify_source_failed(surfaceEventTransition);
+                                if (notifyTreeReleased) slot.tree.notify_surface_released(surfaceEventTransition);
+                            }
+                            apply_current_config_on_ui_thread();
+                        });
                     }
                     break;
                 }
@@ -5193,7 +6361,19 @@ private:
                         }
                         if (currentDaemonPid != clientPid) {
                             start_daemon_watcher(clientPid);
+                            {
+                                std::lock_guard<std::mutex> olock(m_outboundMutex);
+                                m_pendingLayoutFrames.clear();
+                                m_lastSentLayoutsByMonitor.clear();
+                                m_retryLayoutsByMonitor.clear();
+                                m_pendingAppliedAppearances.clear();
+                                m_lastQueuedAppliedByMonitor.clear();
+                                m_retryAppliedsByMonitor.clear();
+                                m_outboundRetryAfterTick = 0;
+                            }
+                            m_motionPlanResync.store(true, std::memory_order_release);
                             queue_tap_log("Hello reattached daemon pid=" + std::to_string(clientPid));
+                            schedule_layout_refresh(20);
                         }
                     }
                     RoundlyTapHelloPayload hello{};
@@ -5213,12 +6393,14 @@ private:
                         std::lock_guard<std::mutex> lock(m_configMutex);
                         m_config.enabled = 0;
                     }
-                    clear_daemon_watcher();
+                    m_detachInProgress.store(true, std::memory_order_release);
                     auto uiDone = std::shared_ptr<void>(
                         CreateEventW(nullptr, TRUE, FALSE, nullptr),
                         [](HANDLE h) noexcept { if (h) CloseHandle(h); });
                     const bool queued = dispatch_to_ui([this, uiDone]() {
-                        perform_ui_teardown_on_current_thread();
+                        // The daemon is still authorized here. If it is alive, teardown
+                        // drains Released after all trees drop their surface references.
+                        perform_ui_teardown_on_current_thread(true);
                         winrt::com_ptr<IVisualTreeService3> localVts;
                         {
                             std::lock_guard<std::mutex> lock(m_comMutex);
@@ -5232,18 +6414,15 @@ private:
                         }
                         if (uiDone) SetEvent(uiDone.get());
                     }, true);
+                    bool detached = false;
                     if (queued && uiDone && m_stopEvent) {
                         const HANDLE waits[2] = { uiDone.get(), m_stopEvent };
                         const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
-                        if (wr == WAIT_OBJECT_0 + 1) {
-                            ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
-                            break;
-                        }
-                        if (wr != WAIT_OBJECT_0) {
-                            ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
-                            break;
-                        }
-                    } else if (!queued || !uiDone) {
+                        detached = wr == WAIT_OBJECT_0;
+                    }
+                    clear_daemon_watcher();
+                    m_detachInProgress.store(false, std::memory_order_release);
+                    if (!detached) {
                         ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
                         break;
                     }
@@ -5382,6 +6561,8 @@ private:
                         const bool handleValid = samePending || alreadyAccepted ||
                             (sizeOk && GetHandleInformation(candidate, &handleFlags) != FALSE);
                         if (sizeOk && handleValid) {
+                            queue_motion_log("[MOTION] Surface transfer recv mon=" + std::to_string(stp.monitorIndex),
+                                stp.monitorIndex);
                             if (samePending || alreadyAccepted) {
                                 ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
                                 return;
@@ -5394,6 +6575,19 @@ private:
                                 }
                                 m_pendingSurfacesByMonitor.insert_or_assign(stp.monitorIndex, candidate);
                                 m_lastAcceptedSurfaceHandleByMonitor[stp.monitorIndex] = stp.surfaceHandleValue;
+                                uint64_t bindingSerial = 0u;
+                                {
+                                    std::lock_guard<std::mutex> mlock(m_motionMutex);
+                                    auto& binding = m_surfaceBindingByMonitor[stp.monitorIndex];
+                                    bindingSerial = binding.begin_transfer(stp.surfaceHandleValue);
+                                    m_readySurfaceByMonitor.erase(stp.monitorIndex);
+                                    auto expectedIt = m_sourceSwitchByMonitor.find(stp.monitorIndex);
+                                    if (expectedIt != m_sourceSwitchByMonitor.end() &&
+                                        expectedIt->second.bindingSerial != bindingSerial) {
+                                        m_sourceSwitchByMonitor.erase(expectedIt);
+                                    }
+                                }
+                                m_pendingSurfaceBindingSerialByMonitor[stp.monitorIndex] = bindingSerial;
                             }
                             dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
@@ -5417,6 +6611,7 @@ private:
                                 reinterpret_cast<uint64_t>(it->second) == stp.surfaceHandleValue) {
                                 if (it->second) CloseHandle(it->second);
                                 m_pendingSurfacesByMonitor.erase(it);
+                                m_pendingSurfaceBindingSerialByMonitor.erase(stp.monitorIndex);
                                 m_lastAcceptedSurfaceHandleByMonitor.erase(stp.monitorIndex);
                                 matchedPending = true;
                                 ownedAndReleased = true;
@@ -5428,9 +6623,22 @@ private:
                                     ownedAndReleased = true;
                                 }
                             }
+                            if (ownedAndReleased) m_boundSurfacesByMonitor.erase(stp.monitorIndex);
                         }
                         if (matchedPending || ownedAndReleased) {
+                            {
+                                std::lock_guard<std::mutex> lock(m_motionMutex);
+                                auto bindingIt = m_surfaceBindingByMonitor.find(stp.monitorIndex);
+                                if (bindingIt != m_surfaceBindingByMonitor.end() &&
+                                    (bindingIt->second.handle_value() == stp.surfaceHandleValue ||
+                                     bindingIt->second.pending())) {
+                                    bindingIt->second.invalidate();
+                                }
+                                m_readySurfaceByMonitor.erase(stp.monitorIndex);
+                                m_sourceSwitchByMonitor.erase(stp.monitorIndex);
+                            }
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                            dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                         } else {
                             ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
                         }
@@ -5498,6 +6706,7 @@ private:
     std::atomic<bool> m_shutdownDone{ false };
     std::atomic<bool> m_unadvised{ false };
     std::atomic<bool> m_finalReleaseQueued{ false };
+    std::atomic<bool> m_detachInProgress{ false };
     std::atomic<DWORD> m_uiThreadId{ 0 };
 
     std::mutex m_comMutex;
@@ -5555,6 +6764,7 @@ private:
     XamlPropertyRollbackBackend m_xamlBackend;
     PropertyRollbackJournal m_rollback;
     HwndRgnDeduplicator m_rgnDedup;
+    TapDockedRegionGuard m_dockedRegionGuard;
     CompactDockController m_compactController;
 
     // Stream A (anim-sync): per-root/HWND/instance/generation geometry store,
@@ -5617,6 +6827,8 @@ private:
             m_animRevealByToken.clear();
             m_animTransitionKeyByMonitor.clear();
             m_animTransitionIdByMonitor.clear();
+            m_layoutCommitGates.clear();
+            m_lastValidLayoutByMonitor.clear();
             {
                 std::lock_guard<std::mutex> olock(m_outboundMutex);
                 m_traceMetaByMonitor.clear();
@@ -5635,49 +6847,90 @@ private:
         float lastSpecular = 0.0f;
         uint32_t monitorKey = 0;
         float dpiScale = 1.0f;
+        float bgOriginX = 0.0f;
+        float bgOriginY = 0.0f;
         uint64_t hoverHostHandle = 0;
         wuc::CompositionPropertySet pointerPropSet{ nullptr };
         winrt::weak_ref<wux::UIElement> hoverHost;
-        winrt::event_token enteredToken{};
-        winrt::event_token exitedToken{};
-        winrt::event_token canceledToken{};
-        winrt::event_token movedToken{};
-        winrt::event_token pressedToken{};
-        winrt::event_token releasedToken{};
-        winrt::event_token captureLostToken{};
+        TapPointerState pointerState;
+        MotionLocalPointerState localPointerState;
+        std::vector<MotionLocalTarget> localTargets;
+        wux::Input::PointerEventHandler enteredHandler{};
+        wux::Input::PointerEventHandler exitedHandler{};
+        wux::Input::PointerEventHandler canceledHandler{};
+        wux::Input::PointerEventHandler movedHandler{};
+        wux::Input::PointerEventHandler pressedHandler{};
+        wux::Input::PointerEventHandler releasedHandler{};
+        wux::Input::PointerEventHandler captureLostHandler{};
 
         void detach_hover_events() noexcept {
             try {
                 if (auto el = hoverHost.get()) {
-                    if (enteredToken.value != 0) el.PointerEntered(enteredToken);
-                    if (exitedToken.value != 0) el.PointerExited(exitedToken);
-                    if (canceledToken.value != 0) el.PointerCanceled(canceledToken);
-                    if (movedToken.value != 0) el.PointerMoved(movedToken);
-                    if (pressedToken.value != 0) el.PointerPressed(pressedToken);
-                    if (releasedToken.value != 0) el.PointerReleased(releasedToken);
-                    if (captureLostToken.value != 0) el.PointerCaptureLost(captureLostToken);
+                    if (enteredHandler) el.RemoveHandler(wux::UIElement::PointerEnteredEvent(), winrt::box_value(enteredHandler));
+                    if (exitedHandler) el.RemoveHandler(wux::UIElement::PointerExitedEvent(), winrt::box_value(exitedHandler));
+                    if (canceledHandler) el.RemoveHandler(wux::UIElement::PointerCanceledEvent(), winrt::box_value(canceledHandler));
+                    if (movedHandler) el.RemoveHandler(wux::UIElement::PointerMovedEvent(), winrt::box_value(movedHandler));
+                    if (pressedHandler) el.RemoveHandler(wux::UIElement::PointerPressedEvent(), winrt::box_value(pressedHandler));
+                    if (releasedHandler) el.RemoveHandler(wux::UIElement::PointerReleasedEvent(), winrt::box_value(releasedHandler));
+                    if (captureLostHandler) el.RemoveHandler(wux::UIElement::PointerCaptureLostEvent(), winrt::box_value(captureLostHandler));
                 }
             } catch (...) {
             }
-            enteredToken = {};
-            exitedToken = {};
-            canceledToken = {};
-            movedToken = {};
-            pressedToken = {};
-            releasedToken = {};
-            captureLostToken = {};
+            enteredHandler = {};
+            exitedHandler = {};
+            canceledHandler = {};
+            movedHandler = {};
+            pressedHandler = {};
+            releasedHandler = {};
+            captureLostHandler = {};
             hoverHost = nullptr;
             pointerPropSet = nullptr;
             usingFallbackPointer = false;
+            pointerState.reset();
+            localPointerState.reset();
+            localTargets.clear();
+            isHovered = false;
         }
     };
     std::unordered_map<uint64_t, PersistentTreeSlot> m_persistentTrees;
+
+    struct LastAppliedHrgnKey {
+        uint32_t mode = 0u;
+        uint32_t winW = 0u;
+        uint32_t winH = 0u;
+    };
+    std::unordered_map<HWND, LastAppliedHrgnKey> m_lastHrgnKeyByHwnd;
+
+    void update_local_pointer_phase(
+        PersistentTreeSlot& slot,
+        MotionPointerPhase phase,
+        float xPx,
+        float yPx) noexcept {
+        try {
+            if (!slot.hoverEligible || slot.tree.external_visible()) return;
+            const uint64_t nowQpc = tap_qpc_now();
+            const bool handled = tap_update_local_pointer_phase(
+                slot.localPointerState,
+                slot.hoverEligible,
+                slot.lastAnimEnabled,
+                phase,
+                xPx,
+                yPx,
+                nowQpc,
+                tap_qpc_frequency(),
+                slot.localTargets.data(),
+                slot.localTargets.size());
+            if (handled) schedule_layout_refresh(8);
+        } catch (...) {
+        }
+    }
 
     std::mutex m_configMutex;
     RoundlyConfigSnapshot m_config{};
 
     std::mutex m_surfaceMutex;
     std::unordered_map<uint32_t, HANDLE> m_pendingSurfacesByMonitor;
+    std::unordered_map<uint32_t, uint64_t> m_pendingSurfaceBindingSerialByMonitor;
     std::unordered_map<uint32_t, wuc::ICompositionSurface> m_boundSurfacesByMonitor;
     std::unordered_map<uint32_t, uint64_t> m_lastAcceptedSurfaceHandleByMonitor;
 
@@ -5709,24 +6962,40 @@ private:
     char m_lastReportedProfileId[32]{};
     std::deque<std::string> m_logQueue;
 
-    // v1.2 D motion channel (TAP -> daemon). Plan state/samplers are UI-thread owned;
+    // v1.3 S3 motion channel (TAP -> daemon). Plan state/samplers are UI-thread owned;
     // outbound queues are guarded by m_outboundMutex, shared sampler/source state by m_motionMutex.
     std::mutex m_motionMutex;
     TapMotionPlanState m_motionPlanState{ 1u };
     std::unordered_map<uint32_t, MotionSampler> m_motionSamplers;
-    std::unordered_map<uint32_t, SourceSwitchState> m_sourceSwitchByMonitor;
-    std::unordered_map<uint32_t, RoundlySurfaceStatePayload> m_readySurfaceByMonitor;
+    std::unordered_map<uint32_t, TapSourceSwitchState> m_sourceSwitchByMonitor;
+    std::unordered_map<uint32_t, TapSurfaceBindingState> m_surfaceBindingByMonitor;
+    std::unordered_map<uint32_t, TapReadyBinding> m_readySurfaceByMonitor;
+    std::unordered_map<uint64_t, RoundlySurfaceStatePayload> m_surfaceStateByTransitionId;
+    std::unordered_map<uint32_t, RoundlySurfaceStatePayload> m_activeSurfaceStateByMonitor;
+    std::unordered_map<uint32_t, TapLayoutSnapshot> m_lastMotionLayoutByMonitor;
+    std::unordered_map<uint32_t, TapLayoutCommitGate> m_layoutCommitGates;
+    std::unordered_map<uint32_t, RoundlyLayoutFrame> m_lastValidLayoutByMonitor;
     std::unordered_map<uint32_t, uint64_t> m_lastMotionSigByMonitor;
+    TapStaticSurfacePlanGate m_staticSurfacePlanGate;
+    TapMotionLogLimiter m_motionLogLimiter;
     TapMotionChannel m_motionChannel;
     bool m_needMotionCaps = false;
     std::atomic<bool> m_motionPlanResync{ false };
     struct PendingMotionPlan {
         RoundlyMotionPlanHeader header{};
+        std::vector<RoundlyMotionPlanRecord> records;
         std::vector<uint8_t> bytes;
+        uint32_t rejectAttempts = 0u;
+        bool prepareSurface = false;
     };
+    using PendingSurfaceState = TapSurfaceStateQueue::PendingState;
     std::unordered_map<uint32_t, PendingMotionPlan> m_pendingMotionPlans;
-    std::unordered_map<uint32_t, RoundlySurfaceStatePayload> m_pendingSurfaceStates;
-    MotionPointerMailbox m_pointerMailbox;
+    std::unordered_map<uint32_t, PendingMotionPlan> m_retryMotionPlans;
+    TapSurfaceStateQueue m_surfaceStateQueue;
+    ULONGLONG m_motionRetryAfterTick = 0u;
+    std::atomic<bool> m_surfaceDrainMode{ false };
+    size_t m_surfaceStatesInFlight = 0u;
+    TapPointerFifo m_pointerMailbox;
     std::unordered_set<uint32_t> m_pointerMonitors;
 
     std::mutex m_daemonMutex;
@@ -5736,6 +7005,7 @@ private:
 
     HANDLE m_stopEvent = nullptr;
     HANDLE m_sendEvent = nullptr;
+    HANDLE m_surfaceDrainEvent = nullptr;
     std::thread m_inboundServerThread;
     std::thread m_outboundThread;
 };

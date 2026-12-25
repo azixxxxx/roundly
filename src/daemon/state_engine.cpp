@@ -230,6 +230,33 @@ bool motion_near_eq(float a, float b, float eps = 1e-4f) noexcept {
     return std::fabs(a - b) <= eps;
 }
 
+bool motion_surface_was_released(const MotionMonitorState& st, uint64_t transitionId) noexcept {
+    if (transitionId == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < st.releasedTransitionCount; ++i) {
+        if (st.releasedTransitionIds[i] == transitionId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void motion_record_surface_release(MotionMonitorState& st, uint64_t transitionId) noexcept {
+    if (motion_surface_was_released(st, transitionId)) {
+        return;
+    }
+    if (st.releasedTransitionCount < static_cast<uint32_t>(st.releasedTransitionIds.size())) {
+        st.releasedTransitionIds[st.releasedTransitionCount++] = transitionId;
+    } else {
+        for (size_t i = 1u; i < st.releasedTransitionIds.size(); ++i) {
+            st.releasedTransitionIds[i - 1u] = st.releasedTransitionIds[i];
+        }
+        st.releasedTransitionIds.back() = transitionId;
+    }
+    st.releasedTransitionId = transitionId;
+}
+
 bool element_style_equal(const ElementStyleParams& a, const ElementStyleParams& b) noexcept {
     return a.shape == b.shape &&
            motion_near_eq(a.cornerRadius, b.cornerRadius) &&
@@ -317,26 +344,22 @@ StateMotionPlan plan_state_motion(
     StateMotionPlan out{};
     out.fromState = previous.state;
     out.toState = next.state;
-    out.motionAllowed = should_enable_motion_effects(
-        systemAnimationsEnabled, nextSignals.batterySaver, nextSignals.highContrast) &&
-        !nextSignals.fullscreenApp;
-    out.stopDecorations = nextSignals.fullscreenApp ||
-                          nextSignals.batterySaver ||
-                          nextSignals.highContrast ||
-                          !systemAnimationsEnabled;
     out.styleChanged = !effective_configs_style_equal(previous, next);
-    out.useSpring = false;
-    if (!out.styleChanged || !out.motionAllowed || out.stopDecorations) {
-        out.durationMs = 0u;
-        return out;
-    }
-    if (next.state == DynamicStateId::StartOpen || next.state == DynamicStateId::SearchOpen) {
-        out.durationMs = 140u; // 120-160 ms light/tone change
-    } else if (next.state == DynamicStateId::MaximizedWindow) {
-        out.durationMs = 200u; // 180-220 ms full-width expansion, no spring
-    } else {
-        out.durationMs = 160u;
-    }
+    const MotionStateTransitionPolicy policy = motion_state_transition_policy(
+        previous.state,
+        next.state,
+        out.styleChanged,
+        systemAnimationsEnabled,
+        nextSignals.batterySaver,
+        nextSignals.highContrast,
+        nextSignals.fullscreenApp,
+        nextSignals.transparencyEnabled);
+    out.motionAllowed = policy.motionAllowed;
+    out.stopDecorations = policy.stopDecorations;
+    out.useSpring = policy.useSpring;
+    out.useSmoothstep = policy.useSmoothstep;
+    out.delayMs = 0u;
+    out.durationMs = policy.durationMs;
     return out;
 }
 
@@ -350,6 +373,7 @@ void MotionRouter::reset_connection() noexcept {
     tapCaps_ = MotionPeerCapsState{};
     renderCaps_ = MotionPeerCapsState{};
     for (auto& [key, st] : monitors_) {
+        (void)key;
         st.epoch = 0u;
         st.generation = 0u;
         st.lastTransitionId = 0u;
@@ -357,7 +381,15 @@ void MotionRouter::reset_connection() noexcept {
         st.hasPreparedSurface = false;
         st.preparedTransitionId = 0u;
         st.surfaceReady = false;
-        // Keep surfaceInUse / readyTransitionId / releasedTransitionId until Released arrives.
+        st.prepareQpc = 0u;
+        st.hasPointer = false;
+        st.pointerEpoch = 0u;
+        st.pointerGeneration = 0u;
+        st.lastPointerQpc = 0u;
+        st.pressActive = false;
+        st.pressEpoch = 0u;
+        st.pressGeneration = 0u;
+        // Keep surfaceInUse / readyTransitionId / release history / retired surface until Released arrives.
     }
 }
 
@@ -464,18 +496,19 @@ MotionRouteDecision MotionRouter::route_plan(
         out.reason = MotionRejectReason::Invalid;
         return out;
     }
-    const uint64_t deadline = motion_plan_deadline_qpc(header, qpcHz);
+    const uint64_t deadline = motion_plan_deadline_with_records_qpc(header, records, header.count, qpcHz);
     if (nowQpc >= deadline) {
         out.reason = MotionRejectReason::Expired;
         out.staticFallback = true;
         return out;
     }
     MotionMonitorState& st = monitors_[header.monitorKey];
-    if (st.epoch != 0u && header.epoch < st.epoch) {
+    const uint32_t knownEpoch = (st.epoch != 0u) ? st.epoch : (st.hasPointer ? st.pointerEpoch : 0u);
+    if (knownEpoch != 0u && header.epoch < knownEpoch) {
         out.reason = MotionRejectReason::StaleEpoch;
         return out;
     }
-    if (header.epoch == st.epoch) {
+    if (st.epoch != 0u && header.epoch == st.epoch) {
         if (st.lastTransitionId != 0u && header.transitionId == st.lastTransitionId) {
             out.reason = MotionRejectReason::DuplicateTransition;
             return out;
@@ -484,28 +517,58 @@ MotionRouteDecision MotionRouter::route_plan(
             out.reason = MotionRejectReason::StaleGeneration;
             return out;
         }
-    } else {
-        // New epoch: reset plan progression but keep in-use surface guard.
+    } else if (knownEpoch != 0u && header.epoch > knownEpoch) {
+        // New epoch: reset plan progression and pointer/press tracking; keep active surface identity.
         st.epoch = header.epoch;
         st.generation = 0u;
         st.lastTransitionId = 0u;
         st.hasPlan = false;
         st.hasPreparedSurface = false;
         st.preparedTransitionId = 0u;
+        st.prepareQpc = 0u;
         st.surfaceReady = false;
         st.surfaceReleased = false;
         st.releasedTransitionId = 0u;
+        st.releasedTransitionIds = {};
+        st.releasedTransitionCount = 0u;
+        st.hasPointer = false;
+        st.pointerEpoch = 0u;
+        st.pointerGeneration = 0u;
+        st.lastPointerQpc = 0u;
+        st.pressActive = false;
+        st.pressEpoch = 0u;
+        st.pressGeneration = 0u;
+    } else {
+        // First plan for this monitor (possibly after an initial static-layout pointer pair).
+        st.epoch = header.epoch;
+        if (st.hasPointer && st.pointerEpoch != header.epoch) {
+            st.hasPointer = false;
+            st.pointerEpoch = 0u;
+            st.pointerGeneration = 0u;
+            st.lastPointerQpc = 0u;
+            st.pressActive = false;
+        }
     }
     if (st.lastTransitionId != 0u && header.transitionId == st.lastTransitionId) {
         out.reason = MotionRejectReason::DuplicateTransition;
         return out;
     }
+    if (st.hasPointer && st.pointerEpoch == header.epoch && st.pointerGeneration > header.generation) {
+        // Future-generation pointer was never allowed to modify this surface; reset the pair.
+        st.hasPointer = false;
+        st.pointerGeneration = 0u;
+        st.lastPointerQpc = 0u;
+    }
     st.generation = header.generation;
     st.lastTransitionId = header.transitionId;
     st.hasPlan = true;
+    if (st.pressActive && (st.pressEpoch != header.epoch || st.pressGeneration != header.generation)) {
+        st.pressActive = false; // target/generation changed: reset press; old Up is rejected
+    }
     if (st.readyTransitionId != header.transitionId) {
         st.hasPreparedSurface = false;
         st.preparedTransitionId = 0u;
+        st.prepareQpc = 0u;
         st.surfaceReady = false;
     }
     out.accepted = true;
@@ -526,18 +589,65 @@ MotionRouteDecision MotionRouter::route_pointer(const RoundlyMotionPointerPayloa
         return out;
     }
     MotionMonitorState& st = monitors_[pointer.monitorKey];
-    if (st.epoch == 0u) {
-        st.epoch = pointer.epoch;
-        st.generation = pointer.generation;
-    } else if (pointer.epoch < st.epoch) {
+    const uint32_t knownEpoch = (st.epoch != 0u) ? st.epoch : (st.hasPointer ? st.pointerEpoch : 0u);
+    if (knownEpoch != 0u && pointer.epoch < knownEpoch) {
         out.reason = MotionRejectReason::StaleEpoch;
         return out;
-    } else if (pointer.epoch == st.epoch && pointer.generation < st.generation) {
+    }
+    if (pointer.epoch > knownEpoch) {
+        // Initial valid pair on a static layout (no plan yet) is allowed; a future epoch is
+        // never applied to the old surface and must be confirmed by a plan.
+        if (!(knownEpoch == 0u && !st.hasPlan && !st.hasPointer)) {
+            out.reason = MotionRejectReason::FutureEpoch;
+            return out;
+        }
+    }
+    if (st.hasPointer && pointer.epoch == st.pointerEpoch && pointer.generation < st.pointerGeneration) {
         out.reason = MotionRejectReason::StaleGeneration;
         return out;
-    } else if (pointer.epoch > st.epoch) {
-        out.reason = MotionRejectReason::StaleEpoch;
+    }
+    if (st.hasPlan) {
+        if (pointer.epoch != st.epoch) {
+            out.reason = MotionRejectReason::FutureEpoch;
+            return out;
+        }
+        if (pointer.generation < st.generation) {
+            out.reason = MotionRejectReason::StaleGeneration;
+            return out;
+        }
+        if (pointer.generation > st.generation) {
+            out.reason = MotionRejectReason::FutureGeneration;
+            return out;
+        }
+    }
+    if (st.hasPointer && pointer.qpc < st.lastPointerQpc) {
+        out.reason = MotionRejectReason::StaleQpc;
         return out;
+    }
+    const MotionPointerPhase phase = static_cast<MotionPointerPhase>(pointer.phase);
+    if (phase == MotionPointerPhase::Up) {
+        if (!st.pressActive) {
+            out.reason = MotionRejectReason::StalePress;
+            return out;
+        }
+        if (st.pressEpoch != pointer.epoch || st.pressGeneration != pointer.generation) {
+            out.reason = MotionRejectReason::StalePress; // old Up never applies to a new target
+            return out;
+        }
+    }
+    st.hasPointer = true;
+    st.pointerEpoch = pointer.epoch;
+    st.pointerGeneration = pointer.generation;
+    st.lastPointerQpc = pointer.qpc;
+    if (phase == MotionPointerPhase::Down) {
+        st.pressActive = true;
+        st.pressEpoch = pointer.epoch;
+        st.pressGeneration = pointer.generation;
+    } else if (phase == MotionPointerPhase::Up ||
+               phase == MotionPointerPhase::Leave ||
+               phase == MotionPointerPhase::Cancel ||
+               phase == MotionPointerPhase::CaptureLost) {
+        st.pressActive = false;
     }
     out.accepted = true;
     out.forward = true;
@@ -548,7 +658,8 @@ bool MotionRouter::note_surface_prepare(
     uint32_t monitorKey,
     uint32_t epoch,
     uint32_t generation,
-    uint64_t transitionId) noexcept {
+    uint64_t transitionId,
+    uint64_t nowQpc) noexcept {
     if (monitorKey == 0u || epoch == 0u || generation == 0u || transitionId == 0u) {
         return false;
     }
@@ -561,20 +672,56 @@ bool MotionRouter::note_surface_prepare(
         st.lastTransitionId != transitionId) {
         return false;
     }
+    if (motion_surface_was_released(st, transitionId)) {
+        return false;
+    }
     st.hasPreparedSurface = true;
     st.preparedTransitionId = transitionId;
+    st.prepareQpc = nowQpc;
     st.surfaceReady = false;
     st.surfaceReleased = false;
     return true;
 }
 
-MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStatePayload& state) noexcept {
+bool MotionRouter::expire_prepared_surface(
+    uint32_t monitorKey,
+    uint64_t nowQpc,
+    uint64_t qpcHz) noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return false;
+    }
+    MotionMonitorState& st = it->second;
+    if (!st.hasPreparedSurface || st.prepareQpc == 0u) {
+        return false;
+    }
+    const uint64_t timeoutQpc = motion_ms_to_qpc(kMotionSourcePrepareTimeoutMs, qpcHz);
+    if (nowQpc > st.prepareQpc && (nowQpc - st.prepareQpc) >= timeoutQpc) {
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        st.prepareQpc = 0u;
+        st.surfaceReady = false;
+        return true;
+    }
+    return false;
+}
+
+MotionRouteDecision MotionRouter::route_surface_state(
+    const RoundlySurfaceStatePayload& state,
+    uint64_t nowQpc,
+    uint64_t qpcHz) noexcept {
     MotionRouteDecision out{};
     if (!is_valid_surface_state(state)) {
         out.reason = MotionRejectReason::Invalid;
         return out;
     }
-    if (!can_forward_surface_state()) {
+    const SurfaceStateKind kind = static_cast<SurfaceStateKind>(state.state);
+    // Prepare/Released are forwarded to render; Ready/Failed are forwarded to TAP.
+    // Require caps only from the peer that must actually handle the message, so a
+    // transient render delivery timeout cannot swallow a Ready that TAP needs.
+    const bool needsRenderCaps = (kind == SurfaceStateKind::Prepare || kind == SurfaceStateKind::Released);
+    if (!caps_allow(tapCaps_, kMotionCapsFlagSurface) ||
+        (needsRenderCaps && !caps_allow(renderCaps_, kMotionCapsFlagSurface))) {
         out.reason = MotionRejectReason::NoCaps;
         out.staticFallback = true;
         return out;
@@ -585,9 +732,18 @@ MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStateP
         return out;
     }
     MotionMonitorState& st = it->second;
-    const SurfaceStateKind kind = static_cast<SurfaceStateKind>(state.state);
     if (kind == SurfaceStateKind::Prepare) {
-        if (!note_surface_prepare(state.monitorKey, state.epoch, state.generation, state.transitionId)) {
+        if (!motion_surface_was_released(st, state.transitionId) &&
+            ((st.hasPreparedSurface && st.preparedTransitionId == state.transitionId) ||
+             (st.surfaceReady && st.readyTransitionId == state.transitionId))) {
+            // Duplicate Prepare is acknowledged but not forwarded. Re-arming an already
+            // ready transition would clear surfaceReady in the router while the worker
+            // correctly refuses to emit a second Ready.
+            out.accepted = true;
+            out.forward = false;
+            return out;
+        }
+        if (!note_surface_prepare(state.monitorKey, state.epoch, state.generation, state.transitionId, nowQpc)) {
             out.reason = MotionRejectReason::StaleReady;
             return out;
         }
@@ -596,8 +752,14 @@ MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStateP
         return out;
     }
     if (kind == SurfaceStateKind::Ready) {
+        // Duplicate Ready must stay idempotent even after the prepare timeout window:
+        // a late retry of an already accepted Ready must not expire the active surface.
         if (state.transitionId == st.readyTransitionId && st.surfaceReady) {
             out.reason = MotionRejectReason::DuplicateReady;
+            return out;
+        }
+        if (nowQpc != 0u && expire_prepared_surface(state.monitorKey, nowQpc, qpcHz)) {
+            out.reason = MotionRejectReason::PrepareTimeout;
             return out;
         }
         if (!st.hasPreparedSurface) {
@@ -609,14 +771,25 @@ MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStateP
             return out;
         }
         if (st.epoch != state.epoch || st.generation != state.generation ||
-            st.lastTransitionId != state.transitionId || st.surfaceReleased) {
+            st.lastTransitionId != state.transitionId ||
+            motion_surface_was_released(st, state.transitionId)) {
             out.reason = MotionRejectReason::StaleReady;
             return out;
+        }
+        if (st.readyTransitionId != 0u && st.readyTransitionId != state.transitionId &&
+            !motion_surface_was_released(st, st.readyTransitionId)) {
+            // Previous active surface is superseded; it stays releasable via Released without
+            // freeing the just-shown surface.
+            st.hasRetiredSurface = true;
+            st.retiredTransitionId = st.readyTransitionId;
         }
         st.surfaceReady = true;
         st.readyTransitionId = state.transitionId;
         st.surfaceInUse = true;
         st.surfaceReleased = false;
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        st.prepareQpc = 0u;
         out.accepted = true;
         out.forward = true;
         return out;
@@ -625,6 +798,7 @@ MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStateP
         if (st.hasPreparedSurface && st.preparedTransitionId == state.transitionId) {
             st.hasPreparedSurface = false;
             st.preparedTransitionId = 0u;
+            st.prepareQpc = 0u;
             st.surfaceReady = false;
             out.accepted = true;
             out.forward = true;
@@ -641,22 +815,52 @@ MotionRouteDecision MotionRouter::route_surface_state(const RoundlySurfaceStateP
         return out;
     }
     if (kind == SurfaceStateKind::Released) {
-        if (!st.surfaceInUse) {
-            out.reason = MotionRejectReason::SurfaceNotInUse;
+        if (motion_surface_was_released(st, state.transitionId)) {
+            // Released is idempotent. A duplicate must not be forwarded or mutate the
+            // release state of a newer active/prepared surface.
+            out.accepted = true;
+            out.forward = false;
             return out;
         }
-        if (state.transitionId != st.readyTransitionId && state.transitionId != st.preparedTransitionId) {
-            out.reason = MotionRejectReason::StaleReady;
+        if (st.hasRetiredSurface && state.transitionId == st.retiredTransitionId) {
+            // Old superseded surface is released after its last use; the new surface stays in use.
+            // The render worker already switched its active transition id to the new surface, so a
+            // forwarded stale release would be refused (Error) and poison render caps. This is
+            // daemon-state cleanup only and must not mark the current surface released.
+            st.hasRetiredSurface = false;
+            st.retiredTransitionId = 0u;
+            motion_record_surface_release(st, state.transitionId);
+            out.accepted = true;
+            out.forward = false;
             return out;
         }
-        st.surfaceInUse = false;
-        st.surfaceReady = false;
-        st.surfaceReleased = true;
-        st.releasedTransitionId = state.transitionId;
-        st.hasPreparedSurface = false;
-        st.preparedTransitionId = 0u;
-        out.accepted = true;
-        out.forward = true;
+        if (st.surfaceInUse && state.transitionId == st.readyTransitionId) {
+            // Releasing active B while C is preparing ends B only. C remains prepared and can
+            // become Ready; B stays releasable through the per-transition release history.
+            st.surfaceInUse = false;
+            st.surfaceReady = false;
+            st.surfaceReleased = true;
+            motion_record_surface_release(st, state.transitionId);
+            if (st.hasPreparedSurface && st.preparedTransitionId == state.transitionId) {
+                st.hasPreparedSurface = false;
+                st.preparedTransitionId = 0u;
+                st.prepareQpc = 0u;
+            }
+            out.accepted = true;
+            out.forward = true;
+            return out;
+        }
+        if (st.hasPreparedSurface && state.transitionId == st.preparedTransitionId) {
+            st.hasPreparedSurface = false;
+            st.preparedTransitionId = 0u;
+            st.prepareQpc = 0u;
+            st.surfaceReleased = true;
+            motion_record_surface_release(st, state.transitionId);
+            out.accepted = true;
+            out.forward = true;
+            return out;
+        }
+        out.reason = st.surfaceInUse ? MotionRejectReason::StaleReady : MotionRejectReason::SurfaceNotInUse;
         return out;
     }
     out.reason = MotionRejectReason::Invalid;
@@ -669,7 +873,10 @@ bool MotionRouter::can_release_surface(uint32_t monitorKey, uint64_t transitionI
         return false;
     }
     const MotionMonitorState& st = it->second;
-    return st.surfaceReleased && st.releasedTransitionId == transitionId && !st.surfaceInUse;
+    if (!motion_surface_was_released(st, transitionId)) {
+        return false;
+    }
+    return !(st.surfaceInUse && st.readyTransitionId == transitionId);
 }
 
 bool MotionRouter::has_monitor(uint32_t monitorKey) const noexcept {
@@ -743,10 +950,14 @@ StateSignals collect_signals_impl(
     bool batterySaverActive,
     bool refreshEnvironment,
     bool cachedLiveWallpaper,
-    const ShellThemeSignals& cachedTheme) noexcept {
+    const ShellThemeSignals& cachedTheme,
+    TaskbarEdge cachedTaskbarEdge,
+    bool hasCachedTaskbarEdge) noexcept {
     StateSignals s{};
     s.batterySaver = batterySaverActive;
-    s.taskbarEdge = query_taskbar_edge();
+    s.taskbarEdge = (refreshEnvironment || !hasCachedTaskbarEdge)
+        ? query_taskbar_edge()
+        : cachedTaskbarEdge;
     s.liveWallpaperDetected = refreshEnvironment ? detect_live_wallpaper() : cachedLiveWallpaper;
     const ShellThemeSignals theme = refreshEnvironment ? query_shell_theme_signals() : cachedTheme;
     s.systemUsesLightTheme = theme.systemUsesLightTheme;
@@ -790,7 +1001,7 @@ StateSignals collect_signals_impl(
 } // namespace
 
 StateSignals collect_current_state_signals(bool batterySaverActive) noexcept {
-    return collect_signals_impl(batterySaverActive, true, false, ShellThemeSignals{});
+    return collect_signals_impl(batterySaverActive, true, false, ShellThemeSignals{}, TaskbarEdge::Bottom, false);
 }
 
 EventDrivenStateMonitor* EventDrivenStateMonitor::activeInstance_ = nullptr;
@@ -873,6 +1084,10 @@ void EventDrivenStateMonitor::stop() {
     shellHookRegistered_ = false;
     shellHookMsg_ = 0;
 
+    if (hostHwnd_) {
+        KillTimer(hostHwnd_, kStateEvalDebounceTimerId);
+    }
+
     if (powerNotify_) {
         UnregisterPowerSettingNotification(powerNotify_);
         powerNotify_ = nullptr;
@@ -886,10 +1101,28 @@ void EventDrivenStateMonitor::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         initialized_ = false;
+        debounceTimerActive_ = false;
+        pendingRefreshEnv_ = false;
+        hasCachedTaskbarEdge_ = false;
     }
 }
 
 bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_TIMER && wParam == kStateEvalDebounceTimerId) {
+        if (hostHwnd_) {
+            KillTimer(hostHwnd_, kStateEvalDebounceTimerId);
+        }
+        bool refreshEnv = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            debounceTimerActive_ = false;
+            refreshEnv = pendingRefreshEnv_;
+            pendingRefreshEnv_ = false;
+        }
+        evaluate_and_notify(false, refreshEnv);
+        return true;
+    }
+
     if (shellHookMsg_ != 0 && msg == shellHookMsg_) {
         const WORD shellEvent = LOWORD(wParam);
         const bool isWindowLifecycle =
@@ -903,9 +1136,16 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
 #endif
             ;
         if (isWindowLifecycle) {
-            const bool refreshLiveWallpaper =
-                (shellEvent == HSHELL_WINDOWCREATED || shellEvent == HSHELL_WINDOWDESTROYED);
-            evaluate_and_notify(false, refreshLiveWallpaper);
+#ifdef HSHELL_MONITORCHANGED
+            if (shellEvent == HSHELL_MONITORCHANGED) {
+                evaluate_and_notify(false, true);
+                return true;
+            }
+#endif
+            const bool wantEnvRefresh =
+                (shellEvent == HSHELL_WINDOWCREATED || shellEvent == HSHELL_WINDOWDESTROYED) &&
+                should_refresh_env_on_window_event(GetTickCount64());
+            schedule_debounced_eval(wantEnvRefresh);
         }
         return true;
     }
@@ -1004,32 +1244,91 @@ void CALLBACK EventDrivenStateMonitor::win_event_proc(
     }
 }
 
+bool EventDrivenStateMonitor::should_refresh_env_on_window_event(uint64_t nowTick) const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lastEnvRefreshTick_ == 0ull || nowTick < lastEnvRefreshTick_) {
+        return true;
+    }
+    return (nowTick - lastEnvRefreshTick_) >= kEnvRefreshThrottleMs;
+}
+
+bool EventDrivenStateMonitor::has_cached_taskbar_edge() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return hasCachedTaskbarEdge_;
+}
+
+TaskbarEdge EventDrivenStateMonitor::cached_taskbar_edge() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cachedTaskbarEdge_;
+}
+
+void EventDrivenStateMonitor::set_cached_taskbar_edge_for_test(TaskbarEdge edge, uint64_t lastEnvRefreshTick) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cachedTaskbarEdge_ = edge;
+    hasCachedTaskbarEdge_ = true;
+    lastEnvRefreshTick_ = lastEnvRefreshTick;
+}
+
 void EventDrivenStateMonitor::on_win_event(DWORD /*event*/, HWND /*hwnd*/, LONG /*idObject*/, LONG /*idChild*/) {
-    evaluate_and_notify(false, false);
+    schedule_debounced_eval(false);
+}
+
+void EventDrivenStateMonitor::schedule_debounced_eval(bool refreshEnvironment) {
+    if (!hostHwnd_ || !IsWindow(hostHwnd_)) {
+        evaluate_and_notify(false, refreshEnvironment);
+        return;
+    }
+    bool needSetTimer = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pendingRefreshEnv_ = pendingRefreshEnv_ || refreshEnvironment;
+        if (!debounceTimerActive_) {
+            debounceTimerActive_ = true;
+            needSetTimer = true;
+        }
+    }
+    if (needSetTimer && SetTimer(hostHwnd_, kStateEvalDebounceTimerId, kStateEvalDebounceMs, nullptr) == 0) {
+        bool refreshEnv = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            debounceTimerActive_ = false;
+            refreshEnv = pendingRefreshEnv_;
+            pendingRefreshEnv_ = false;
+        }
+        evaluate_and_notify(false, refreshEnv);
+    }
 }
 
 void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refreshEnvironment) {
     bool batterySaver = false;
     bool cachedLive = false;
     ShellThemeSignals cachedTheme{};
+    TaskbarEdge cachedEdge = TaskbarEdge::Bottom;
+    bool hasCachedEdge = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         batterySaver = batterySaver_;
         cachedLive = cachedLiveWallpaper_;
         cachedTheme = cachedTheme_;
+        cachedEdge = cachedTaskbarEdge_;
+        hasCachedEdge = hasCachedTaskbarEdge_;
     }
 
-    StateSignals nextSignals = collect_signals_impl(batterySaver, refreshEnvironment, cachedLive, cachedTheme);
+    StateSignals nextSignals = collect_signals_impl(
+        batterySaver, refreshEnvironment, cachedLive, cachedTheme, cachedEdge, hasCachedEdge);
     DynamicStateId nextState = resolve_dynamic_state(nextSignals);
 
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        cachedTaskbarEdge_ = nextSignals.taskbarEdge;
+        hasCachedTaskbarEdge_ = true;
         if (refreshEnvironment) {
             cachedLiveWallpaper_ = nextSignals.liveWallpaperDetected;
             cachedTheme_.systemUsesLightTheme = nextSignals.systemUsesLightTheme;
             cachedTheme_.transparencyEnabled = nextSignals.transparencyEnabled;
             cachedTheme_.highContrast = nextSignals.highContrast;
+            lastEnvRefreshTick_ = GetTickCount64();
         }
         if (!initialized_ || forceNotify || nextSignals != lastSignals_ || nextState != lastState_) {
             lastSignals_ = nextSignals;
@@ -1373,6 +1672,7 @@ uint32_t DaemonDispatchQueue::item_key(const DispatchItem& item) noexcept {
         case DispatchKind::PushMonitorAppearance:
         case DispatchKind::RemoveMonitorAppearance:
         case DispatchKind::RequestAndForwardSurface:
+        case DispatchKind::ForwardMotionPointer:
             return item.monitorKey;
         case DispatchKind::PushConfig:
         case DispatchKind::PushSelectorProfile:
@@ -1405,12 +1705,24 @@ bool DaemonDispatchQueue::pop_front(DispatchItem& out) {
 
 void DaemonDispatchQueue::enqueue(const DispatchItem& item, uint32_t* evictedWakeMonitor) {
     if (evictedWakeMonitor) *evictedWakeMonitor = 0;
+    if (item.kind == DispatchKind::ForwardMotionPointer) {
+        // One wake per monitor is enough: the drain loop re-arms when a remainder stays pending.
+        for (const auto& existing : items_) {
+            if (existing.kind == DispatchKind::ForwardMotionPointer &&
+                existing.monitorKey == item.monitorKey) {
+                return;
+            }
+        }
+    }
     if (is_replaceable(item.kind)) {
         const uint32_t key = item_key(item);
         for (auto it = items_.begin(); it != items_.end(); ++it) {
             if (it->kind == item.kind && item_key(*it) == key) {
-                items_.erase(it);
-                break;
+                // Coalesce in place. Erase + push_back moved SyncMonitorAnalysis and
+                // PushMonitorAppearance behind every newly arrived Ready, which could
+                // starve surface transfer indefinitely during a motion burst.
+                *it = item;
+                return;
             }
         }
     }

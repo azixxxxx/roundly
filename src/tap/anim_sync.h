@@ -102,6 +102,7 @@ struct RevealInput {
     bool isNew = false;
     bool validContentBox = false;
     GlyphVisibility glyph = GlyphVisibility::Unknown;
+    bool glyphAlreadyVisible = false;
     bool animationSuppressed = false; // initial bind, DPI change, reorder, wake
     bool removing = false;
     uint32_t staggerIndex = 0;
@@ -114,7 +115,9 @@ struct RevealDecision {
     bool hitTestActive = false;
     bool timedOut = false;
     float opacity = 0.0f;
+    float coverage = 0.0f;
     float scale = 1.0f;
+    bool glyphReady = false;
 };
 
 class RevealTracker {
@@ -130,6 +133,7 @@ public:
             if (!m_removing) {
                 m_removing = true;
                 m_removeStartMs = in.nowMs;
+                m_resumeFromRemoval = true;
             }
             out.reserveSpace = false;
             out.hitTestActive = false;
@@ -137,10 +141,12 @@ public:
             if (elapsed <= kRemovalOutlineMs) {
                 out.mode = BackingMode::RemovalOutline;
                 out.opacity = clamp01(1.0f - static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
+                out.coverage = out.opacity;
                 out.scale = 1.0f;
             } else {
                 out.mode = BackingMode::Hidden;
                 out.opacity = 0.0f;
+                out.coverage = 0.0f;
                 out.timedOut = true;
             }
             return out;
@@ -156,17 +162,23 @@ public:
             if (in.validContentBox && in.glyph == GlyphVisibility::Visible) {
                 out.mode = BackingMode::Element;
                 out.opacity = 1.0f;
+                out.coverage = 1.0f;
                 out.scale = 1.0f;
                 out.hitTestActive = true;
+                out.glyphReady = true;
+                m_lastOpacity = out.opacity;
+                m_lastScale = out.scale;
             } else {
                 out.mode = BackingMode::Hidden;
                 out.opacity = 0.0f;
+                out.coverage = 0.0f;
                 out.hitTestActive = false;
             }
+            m_resumeFromRemoval = false;
             return out;
         }
 
-        const uint64_t stagger = in.isNew
+        const uint64_t stagger = (in.isNew && !in.glyphAlreadyVisible)
             ? std::min<uint64_t>(kStaggerMaxMs, static_cast<uint64_t>(in.staggerIndex) * kStaggerStepMs)
             : 0ull;
         const uint64_t elapsedSinceFirst = (in.nowMs >= m_firstSeenMs) ? (in.nowMs - m_firstSeenMs) : 0ull;
@@ -188,11 +200,21 @@ public:
             }
             const uint64_t elapsed = (in.nowMs >= m_revealStartMs) ? (in.nowMs - m_revealStartMs) : 0ull;
             const float p = clamp01(static_cast<float>(elapsed) / static_cast<float>(kRevealDurationMs));
-            const float eased = ease_out_cubic(p);
+            float eased = ease_out_cubic(p);
+            float revealScale = kRevealStartScale + (1.0f - kRevealStartScale) * eased;
+            if (m_resumeFromRemoval) {
+                eased = std::max(eased, m_lastOpacity);
+                revealScale = std::max(revealScale, m_lastScale);
+                m_resumeFromRemoval = false;
+            }
             out.mode = BackingMode::Element;
             out.opacity = clamp01(eased);
-            out.scale = kRevealStartScale + (1.0f - kRevealStartScale) * eased;
+            out.coverage = 1.0f;
+            out.scale = revealScale;
             out.hitTestActive = true;
+            out.glyphReady = true;
+            m_lastOpacity = out.opacity;
+            m_lastScale = out.scale;
             return out;
         }
 
@@ -209,6 +231,7 @@ public:
             if (neutralElapsed <= kNeutralBackingMaxMs) {
                 out.mode = BackingMode::NeutralCommon;
                 out.opacity = 1.0f;
+                out.coverage = 1.0f;
                 out.scale = 1.0f;
                 out.hitTestActive = false;
                 return out;
@@ -236,7 +259,10 @@ private:
     bool m_revealStarted = false;
     uint64_t m_revealStartMs = 0;
     bool m_removing = false;
+    bool m_resumeFromRemoval = false;
     uint64_t m_removeStartMs = 0;
+    float m_lastOpacity = 0.0f;
+    float m_lastScale = 1.0f;
 };
 
 // First-frame entry verification (supplements FITCHECK after settle).
@@ -248,6 +274,7 @@ struct FirstFrameInput {
     bool neutralCommonBacking = false;
     bool emptyActiveCircle = false; // active hit-test backing without glyph
     bool emptyActiveCircleViolation = false; // per-token violation, never masked by a visible neighbor
+    bool dockedContinuityViolation = false;
 };
 
 struct FirstFrameDecision {
@@ -257,6 +284,42 @@ struct FirstFrameDecision {
     bool neutralFallbackUsed = false;
 };
 
+inline bool docked_layout_continuous(
+    const RectF* rects,
+    size_t count,
+    float widthPx,
+    float heightPx,
+    float tolerancePx = 0.5f) noexcept {
+    if (rects == nullptr || count != 1u || !std::isfinite(widthPx) || !std::isfinite(heightPx) ||
+        widthPx <= 0.0f || heightPx <= 0.0f) {
+        return false;
+    }
+    const RectF& r = rects[0];
+    return r.valid() && std::fabs(r.x) <= tolerancePx && std::fabs(r.y) <= tolerancePx &&
+        std::fabs(r.w - widthPx) <= tolerancePx && std::fabs(r.h - heightPx) <= tolerancePx;
+}
+
+// FITCHECK thresholds are authored in DIPs. Convert them at the comparison site so
+// 100%, 150% and 200% DPI keep the same geometric contract instead of turning a
+// 1 DIP native inset into a false violation at 200%.
+inline float fitcheck_tolerance_px(float toleranceDips, float dpiScale) noexcept {
+    if (!std::isfinite(toleranceDips) || !std::isfinite(dpiScale)) return 0.0f;
+    return std::max(0.0f, toleranceDips) * std::clamp(dpiScale, 0.5f, 8.0f);
+}
+
+inline bool fitcheck_box_within_shape(
+    const RectF& box,
+    const RectF& shape,
+    float toleranceDips,
+    float dpiScale) noexcept {
+    if (!box.valid() || !shape.valid()) return false;
+    const float tolerancePx = fitcheck_tolerance_px(toleranceDips, dpiScale);
+    return box.x >= shape.x - tolerancePx &&
+           box.y >= shape.y - tolerancePx &&
+           box.x + box.w <= shape.x + shape.w + tolerancePx &&
+           box.y + box.h <= shape.y + shape.h + tolerancePx;
+}
+
 inline FirstFrameDecision evaluate_first_frame_entry(const FirstFrameInput& in) noexcept {
     FirstFrameDecision out{};
     out.checkRequired = in.structuralTransition;
@@ -265,7 +328,8 @@ inline FirstFrameDecision evaluate_first_frame_entry(const FirstFrameInput& in) 
     }
     out.neutralFallbackUsed = !in.glyphVisible && in.glyphUnknown && in.neutralCommonBacking;
     out.emptyActiveCircleViolation = in.emptyActiveCircleViolation ||
-        (in.emptyActiveCircle && !in.glyphVisible && !in.neutralCommonBacking);
+        (in.emptyActiveCircle && !in.glyphVisible && !in.neutralCommonBacking) ||
+        in.dockedContinuityViolation;
     out.passed = !out.emptyActiveCircleViolation;
     return out;
 }

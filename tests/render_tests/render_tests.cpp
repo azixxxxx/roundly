@@ -7,6 +7,14 @@
 #include "glass_renderer.h"
 #include "wallpaper_baker.h"
 #include "motion_scheduler.h"
+// Windows SDK headers define the legacy `near` macro that collides with S2 case locals.
+#ifdef near
+#undef near
+#endif
+#include "worker_motion_cases.h"
+#if __has_include("optics_vectors.h")
+#include "optics_vectors.h"
+#endif
 
 #include <Unknwn.h>
 #include <Windows.h>
@@ -14,6 +22,7 @@
 #include <dxgi.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +30,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -47,6 +57,25 @@ bool near_eq(float a, float b, float eps = 1e-4f) {
             return false;          \
         }                          \
     } while (0)
+
+void print_gpu_samples_raw(const char* sceneName, const std::vector<double>& rawSamples) {
+    std::string line = "[SAMPLES] ";
+    line += sceneName;
+    line += ": ";
+    char buf[64]{};
+    for (size_t i = 0; i < rawSamples.size(); ++i) {
+        if (i != 0) line += ',';
+        std::snprintf(buf, sizeof(buf), "%.4f", rawSamples[i]);
+        line += buf;
+    }
+    std::printf("%s\n", line.c_str());
+}
+
+double compute_median_sorted(const std::vector<double>& sorted) {
+    if (sorted.empty()) return 0.0;
+    const size_t n = sorted.size();
+    return (n % 2u == 1u) ? sorted[n / 2u] : 0.5 * (sorted[n / 2u - 1u] + sorted[n / 2u]);
+}
 
 // Mock COM objects for both WinUI 3 and UWP ISwapChainPanelNative IIDs
 MIDL_INTERFACE("63AAD0B8-7C24-40FF-85A8-640D944CC325")
@@ -491,6 +520,8 @@ bool test_shader_and_all_materials() {
             // Also verify non-adaptive dark Liquid center stays inside the same target luma band
             CHECK(kName, measure_center_and_rim(roundly::MaterialId::LiquidGlass, bnd.frost, false, false,
                 r, g, b, a, rimL, ctrL), "measure Liquid default failed");
+            std::printf("[INFO] %s: #000000 Liquid(%u%% default) center=(%u,%u,%u,a=%u) luma=%.1f rimTop=%.1f\n",
+                kName, bnd.frost, r, g, b, a, ctrL, rimL);
             CHECK(kName, ctrL >= bnd.lo && ctrL <= bnd.hi,
                 "#000000 Liquid Glass default center brightness outside target band (16-24 / 32-46 / 52-68)");
         }
@@ -797,15 +828,18 @@ bool test_benchmark_24_sdf_2880x96() {
     }
 
     CHECK(kName, gpuSamples.size() >= 60, "Too few valid GPU timestamp samples");
+    const std::vector<double> rawSamples = gpuSamples;
     std::sort(gpuSamples.begin(), gpuSamples.end());
     const double avgMs = std::accumulate(gpuSamples.begin(), gpuSamples.end(), 0.0) / static_cast<double>(gpuSamples.size());
     const double minMs = gpuSamples.front();
     const double maxMs = gpuSamples.back();
+    const double medianMs = compute_median_sorted(gpuSamples);
     const double p95Ms = gpuSamples[std::min<size_t>(gpuSamples.size() - 1, (gpuSamples.size() * 95) / 100)];
 
     std::printf(
-        "[INFO] %s: adapter=\"%ls\", samples=%zu, avgGpuMs=%.4f, p95=%.4f, min=%.4f, max=%.4f\n",
-        kName, renderer.AdapterName().c_str(), gpuSamples.size(), avgMs, p95Ms, minMs, maxMs);
+        "[INFO] %s: adapter=\"%ls\", samples=%zu, frames=%d, avgGpuMs=%.4f, p95=%.4f, median=%.4f, min=%.4f, max=%.4f\n",
+        kName, renderer.AdapterName().c_str(), gpuSamples.size(), kWarmup + kMeasured, avgMs, p95Ms, medianMs, minMs, maxMs);
+    print_gpu_samples_raw(kName, rawSamples);
 
     if (g_allowWarp && isSoftware) {
         CHECK(kName, avgMs > 0.0, "avgGpuMs must be positive in --allow-warp software mode");
@@ -850,11 +884,14 @@ bool test_benchmark_64_sdf_3840x96() {
     renderer.FlushGpuQueries(trailing);
     for (double ms : trailing) if (ms > 0.0) samples.push_back(ms);
     CHECK(kName, samples.size() >= 30, "Too few 64-SDF GPU timestamp samples");
+    const std::vector<double> rawSamples = samples;
     std::sort(samples.begin(), samples.end());
     const double avgMs = std::accumulate(samples.begin(), samples.end(), 0.0) / static_cast<double>(samples.size());
+    const double medianMs = compute_median_sorted(samples);
     const double p95Ms = samples[std::min<size_t>(samples.size() - 1, (samples.size() * 95) / 100)];
-    std::printf("[INFO] %s: adapter=\"%ls\", samples=%zu, avgGpuMs=%.4f, p95=%.4f, min=%.4f, max=%.4f\n",
-        kName, renderer.AdapterName().c_str(), samples.size(), avgMs, p95Ms, samples.front(), samples.back());
+    std::printf("[INFO] %s: adapter=\"%ls\", samples=%zu, frames=68, avgGpuMs=%.4f, p95=%.4f, median=%.4f, min=%.4f, max=%.4f\n",
+        kName, renderer.AdapterName().c_str(), samples.size(), avgMs, p95Ms, medianMs, samples.front(), samples.back());
+    print_gpu_samples_raw(kName, rawSamples);
     if (g_allowWarp && isSoftware) {
         CHECK(kName, avgMs > 0.0, "64-SDF avgGpuMs must be positive in WARP");
     } else {
@@ -903,11 +940,14 @@ bool test_benchmark_crossfade_2880x96() {
     renderer.FlushGpuQueries(trailing);
     for (double ms : trailing) if (ms > 0.0) samples.push_back(ms);
     CHECK(kName, samples.size() >= 30, "Too few crossfade GPU timestamp samples");
+    const std::vector<double> rawSamples = samples;
     std::sort(samples.begin(), samples.end());
     const double avgMs = std::accumulate(samples.begin(), samples.end(), 0.0) / static_cast<double>(samples.size());
+    const double medianMs = compute_median_sorted(samples);
     const double p95Ms = samples[std::min<size_t>(samples.size() - 1, (samples.size() * 95) / 100)];
-    std::printf("[INFO] %s: adapter=\"%ls\", samples=%zu, avgGpuMs=%.4f, p95=%.4f, min=%.4f, max=%.4f\n",
-        kName, renderer.AdapterName().c_str(), samples.size(), avgMs, p95Ms, samples.front(), samples.back());
+    std::printf("[INFO] %s: adapter=\"%ls\", samples=%zu, frames=68, avgGpuMs=%.4f, p95=%.4f, median=%.4f, min=%.4f, max=%.4f\n",
+        kName, renderer.AdapterName().c_str(), samples.size(), avgMs, p95Ms, medianMs, samples.front(), samples.back());
+    print_gpu_samples_raw(kName, rawSamples);
     if (g_allowWarp && isSoftware) {
         CHECK(kName, avgMs > 0.0, "Crossfade avgGpuMs must be positive in WARP");
     } else {
@@ -3106,6 +3146,51 @@ struct Fix5TestWorker {
     }
 };
 
+struct ScopedTestWallpaper {
+    std::wstring path;
+    ~ScopedTestWallpaper() {
+        if (!path.empty()) DeleteFileW(path.c_str());
+    }
+};
+
+bool create_scoped_test_wallpaper(ScopedTestWallpaper& wallpaper) {
+    constexpr uint32_t width = 64u;
+    constexpr uint32_t height = 16u;
+    wchar_t tempPath[MAX_PATH]{};
+    const DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
+    if (tempLength == 0u || tempLength >= MAX_PATH) return false;
+    wallpaper.path = std::wstring(tempPath) + L"roundly_r13_wallpaper_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) + L".bmp";
+
+    BITMAPFILEHEADER file{};
+    file.bfType = 0x4D42u;
+    file.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    file.bfSize = file.bfOffBits + width * height * 4u;
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(BITMAPINFOHEADER);
+    info.biWidth = static_cast<LONG>(width);
+    info.biHeight = -static_cast<LONG>(height);
+    info.biPlanes = 1u;
+    info.biBitCount = 32u;
+    info.biSizeImage = width * height * 4u;
+    std::vector<uint8_t> pixels(width * height * 4u);
+    for (uint32_t y = 0u; y < height; ++y) {
+        for (uint32_t x = 0u; x < width; ++x) {
+            const size_t offset = (static_cast<size_t>(y) * width + x) * 4u;
+            pixels[offset + 0u] = static_cast<uint8_t>(40u + x * 2u);
+            pixels[offset + 1u] = static_cast<uint8_t>(80u + y * 6u);
+            pixels[offset + 2u] = static_cast<uint8_t>(160u - x);
+            pixels[offset + 3u] = 0u;
+        }
+    }
+    std::ofstream out(wallpaper.path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    out.write(reinterpret_cast<const char*>(&info), sizeof(info));
+    out.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    return out.good();
+}
+
 bool test_v12_fix5_core_contracts() {
     using namespace roundly::render;
     const char* kName = "V12Fix5CoreContracts";
@@ -3803,8 +3888,19 @@ bool test_v12_fix5_worker_flows() {
         const ULONGLONG tReload = GetTickCount64();
         Sleep(320);
         const ULONGLONG tPing2 = GetTickCount64();
-        CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::Ping) && w.Recv(hdr, payload) &&
-                     hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        const bool reloadPingSent = w.Send(roundly::RoundlyIpcMsgType::Ping);
+        const DWORD reloadPingSendError = GetLastError();
+        const bool reloadPingReceived = reloadPingSent && w.Recv(hdr, payload);
+        const DWORD reloadPingRecvError = GetLastError();
+        if (!reloadPingReceived || hdr.type != static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack)) {
+            std::fprintf(stderr, "[INFO] %s reloadPing sent=%d recv=%d sendErr=%lu recvErr=%lu type=%u afterMs=%llu sleepMs=%llu\n",
+                kName, reloadPingSent ? 1 : 0, reloadPingReceived ? 1 : 0,
+                static_cast<unsigned long>(reloadPingSendError),
+                static_cast<unsigned long>(reloadPingRecvError), hdr.type,
+                static_cast<unsigned long long>(GetTickCount64() - tReload),
+                static_cast<unsigned long long>(tPing2 - tReload));
+        }
+        CHECK(kName, reloadPingReceived && hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
             "Ping during delayed reload failed");
         CHECK(kName, GetTickCount64() - tPing2 < 250u, "Ping must be served during delayed reload decode");
         uint64_t genAfter = 0;
@@ -3956,7 +4052,7 @@ public:
         thread.join();
     }
 
-    bool WaitForState(uint32_t state, uint32_t transitionId, uint32_t timeoutMs) {
+    bool WaitForState(uint32_t state, uint64_t transitionId, uint32_t timeoutMs) {
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
         while (GetTickCount64() < deadline) {
             {
@@ -3970,9 +4066,69 @@ public:
         return false;
     }
 
+    bool WaitForAnalysisGen(uint64_t minGeneration, uint32_t timeoutMs) {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for (const auto& event : events) {
+                    if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged) &&
+                        event.generation >= minGeneration) {
+                        return true;
+                    }
+                }
+            }
+            Sleep(10);
+        }
+        return false;
+    }
+
+    bool HasState(uint32_t state, uint64_t transitionId) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto& st : states) {
+            if (st.state == state && st.transitionId == transitionId) return true;
+        }
+        return false;
+    }
+
+    bool FindState(uint32_t state, uint64_t transitionId, ULONGLONG& outTick) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto& event : events) {
+            if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::SurfaceState) &&
+                event.state == state && event.transitionId == transitionId) {
+                outTick = event.tick;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ReadyFollowsAnalysis(uint64_t transitionId, uint64_t minGeneration) {
+        std::lock_guard<std::mutex> lock(mtx);
+        uint64_t generation = 0u;
+        for (const auto& event : events) {
+            if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged)) {
+                generation = std::max(generation, event.generation);
+            } else if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::SurfaceState) &&
+                       event.state == static_cast<uint32_t>(roundly::SurfaceStateKind::Ready) &&
+                       event.transitionId == transitionId) {
+                return generation >= minGeneration;
+            }
+        }
+        return false;
+    }
+
     std::wstring name;
 
 private:
+    struct ObservedEvent {
+        uint32_t type = 0u;
+        uint64_t generation = 0u;
+        uint32_t state = 0u;
+        uint64_t transitionId = 0u;
+        ULONGLONG tick = 0u;
+    };
+
     void Loop() {
         while (!stop.load()) {
             HANDLE p = CreateNamedPipeW(
@@ -3999,6 +4155,7 @@ private:
             roundly::RoundlyIpcHeader hdr{};
             std::vector<uint8_t> payload;
             if (roundly::ipc_recv_message(p, hdr, payload)) {
+                const ULONGLONG eventTick = GetTickCount64();
                 if (hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::SurfaceState) &&
                     payload.size() == sizeof(roundly::RoundlySurfaceStatePayload)) {
                     roundly::RoundlySurfaceStatePayload st{};
@@ -4006,7 +4163,14 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(mtx);
                         states.push_back(st);
+                        events.push_back({ hdr.type, 0u, st.state, st.transitionId, eventTick });
                     }
+                } else if (hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged) &&
+                           payload.size() == sizeof(roundly::RoundlyWallpaperAnalysisChangedPayload)) {
+                    roundly::RoundlyWallpaperAnalysisChangedPayload analysis{};
+                    std::memcpy(&analysis, payload.data(), sizeof(analysis));
+                    std::lock_guard<std::mutex> lock(mtx);
+                    events.push_back({ hdr.type, analysis.generation, 0u, 0u, eventTick });
                 }
                 roundly::ipc_send_message(p, roundly::RoundlyIpcMsgType::Ack, nullptr, 0);
             }
@@ -4019,6 +4183,7 @@ private:
     std::thread thread;
     std::mutex mtx;
     std::vector<roundly::RoundlySurfaceStatePayload> states;
+    std::vector<ObservedEvent> events;
 };
 
 bool test_v12_motion_settle_releases_plan() {
@@ -4062,14 +4227,20 @@ bool test_v12_motion_render_contracts() {
     const char* kName = "V12MotionRenderContracts";
     static_assert(sizeof(GlassParamsGpu) == 288, "GlassParamsGpu must be 288 B with motionOptics");
 
-    // C4 motionOptics defaults and external WUC glint exclusivity.
+    // C4/v1.3 motionOptics defaults and external WUC glint exclusivity: the owner flag only
+    // controls w (shader glint), continuous x/y/z (hover/press/parallax) stay intact.
     {
         GlassRenderer r;
         CHECK(kName, SUCCEEDED(r.InitializeOffscreen(320u, 96u, false)), "Motion optics renderer init failed");
         for (int i = 0; i < 4; ++i) CHECK(kName, r.MotionOptics()[i] == 0.0f, "Default motionOptics must be zero");
         r.SetExternalGlintActive(true);
         r.SetMotionPointer(true, false);
-        for (int i = 0; i < 4; ++i) CHECK(kName, r.MotionOptics()[i] == 0.0f, "External WUC glint must keep motionOptics zero");
+        CHECK(kName, near_eq(r.MotionOptics()[0], 1.0f) && near_eq(r.MotionOptics()[1], 0.0f),
+            "External WUC glint must preserve hover=1 press=0");
+        CHECK(kName, r.MotionOptics()[2] >= 0.4f && r.MotionOptics()[2] <= 0.8f,
+            "External WUC glint must preserve hover parallax in 0.4-0.8 DIP");
+        CHECK(kName, near_eq(r.MotionOptics()[3], 0.0f),
+            "External WUC glint must zero only shader glint w");
         r.SetExternalGlintActive(false);
         r.SetMotionPointer(true, false);
         CHECK(kName, near_eq(r.MotionOptics()[0], 1.0f) && near_eq(r.MotionOptics()[1], 0.0f),
@@ -4079,10 +4250,22 @@ bool test_v12_motion_render_contracts() {
         CHECK(kName, near_eq(r.MotionOptics()[3], 1.0f), "Shader glint must be enabled without external WUC glint");
         r.SetMotionPointer(true, true);
         CHECK(kName, near_eq(r.MotionOptics()[1], 1.0f), "Press motionOptics must report press=1");
+        r.SetExternalGlintActive(true);
+        CHECK(kName, near_eq(r.MotionOptics()[0], 1.0f) && near_eq(r.MotionOptics()[1], 1.0f) &&
+                     r.MotionOptics()[2] >= 0.4f && near_eq(r.MotionOptics()[3], 0.0f),
+            "Switching glint owner must preserve continuous x/y/z and change only w");
+        r.SetExternalGlintActive(false);
+        CHECK(kName, near_eq(r.MotionOptics()[0], 1.0f) && near_eq(r.MotionOptics()[1], 1.0f) &&
+                     near_eq(r.MotionOptics()[3], 1.0f),
+            "Returning shader glint ownership must re-enable w without rounding x/y");
         r.SetMotionOptics(0.5f, 0.6f, 0.7f, true);
         CHECK(kName, near_eq(r.MotionOptics()[0], 0.5f) && near_eq(r.MotionOptics()[1], 0.6f) &&
                      near_eq(r.MotionOptics()[2], 0.7f) && near_eq(r.MotionOptics()[3], 1.0f),
             "Direct SetMotionOptics values must be uploaded as-is");
+        r.SetMotionOptics(0.0f, 0.0f, 0.0f, false);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(kName, r.MotionOptics()[i] == 0.0f, "Explicit motion clear must zero all motionOptics");
+        }
         CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Render with motionOptics failed");
         r.Shutdown();
     }
@@ -4094,8 +4277,11 @@ bool test_v12_motion_render_contracts() {
 
     FakeDaemonPipe fake;
     CHECK(kName, fake.Start(), "Fake daemon pipe start failed");
+    ScopedTestWallpaper wallpaper;
+    CHECK(kName, create_scoped_test_wallpaper(wallpaper), "Test wallpaper creation failed");
     Fix5TestWorker w;
-    const std::wstring extra = L"--tier t2 --monitor 0 --width 640 --height 48 --daemon-pipe \"" + fake.name + L"\"";
+    const std::wstring extra = L"--tier t2 --monitor 1 --width 640 --height 48 --test-wallpaper-path \"" +
+        wallpaper.path + L"\" --daemon-pipe \"" + fake.name + L"\"";
     CHECK(kName, w.Start(extra), "Motion worker start failed");
     roundly::RoundlyIpcHeader hdr{};
     std::vector<uint8_t> payload;
@@ -4197,10 +4383,12 @@ bool test_v12_motion_render_contracts() {
              static_cast<uint32_t>(roundly::MotionPointerPhase::CaptureLost),
              static_cast<uint32_t>(roundly::MotionPointerPhase::Leave) }) {
         ptr.phase = phase;
+        char pointerMsg[96]{};
+        std::snprintf(pointerMsg, sizeof(pointerMsg), "Valid MotionPointer phase %u must be accepted", phase);
         CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr)) &&
                      w.Recv(hdr, payload) &&
                      hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
-            "Valid MotionPointer phase must be accepted");
+            pointerMsg);
     }
     ptr.phase = static_cast<uint32_t>(roundly::MotionPointerPhase::None);
     CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::MotionPointer, &ptr, sizeof(ptr)) &&
@@ -4214,6 +4402,10 @@ bool test_v12_motion_render_contracts() {
                  w.Recv(hdr, payload) &&
                  hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
         "SurfaceState Released must be accepted and clear motion plan");
+    CHECK(kName, w.Send(roundly::RoundlyIpcMsgType::SurfaceState, &rel, sizeof(rel)) &&
+                 w.Recv(hdr, payload) &&
+                 hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::Ack),
+        "Superseded SurfaceState Released must be an idempotent Ack, not Error");
 
     CloseHandle(w.pipe);
     w.pipe = INVALID_HANDLE_VALUE;
@@ -4221,6 +4413,1296 @@ bool test_v12_motion_render_contracts() {
     WaitForSingleObject(w.pi.hProcess, 2000);
     fake.Stop();
     std::printf("[PASS] %s (288 B motionOptics, WUC glint exclusivity, caps/plan/pointer/surface IPC, Ready after first frame)\n", kName);
+    return true;
+}
+
+bool test_v13_worker_readiness_gate() {
+    using namespace roundly;
+    const char* kName = "V13WorkerReadinessGate";
+    if (GetFileAttributesW(ROUNDLY_RENDER_EXE_PATH) == INVALID_FILE_ATTRIBUTES) {
+        std::printf("[SKIP] %s (render exe missing)\n", kName);
+        return true;
+    }
+
+    const auto makeFrame = [](uint32_t widthPx, float shapeX) {
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.monitorIndex = 0u;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame.dpi = 96u;
+        frame.widthPx = widthPx;
+        frame.heightPx = 48u;
+        frame.shapeCount = 1u;
+        frame.shapes[0] = { shapeX, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1u, 1u };
+        return frame;
+    };
+    const auto sendLayout = [&](Fix5TestWorker& worker, const RoundlyLayoutFrame& frame,
+                                RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload) {
+        return worker.Send(RoundlyIpcMsgType::LayoutUpdate, &frame, sizeof(frame)) &&
+               worker.Recv(hdr, payload) &&
+               hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+    };
+    const auto sendPlanAndPrepare = [&](Fix5TestWorker& worker, const RoundlyLayoutFrame& frame,
+                                        uint32_t transitionId, RoundlyIpcHeader& hdr,
+                                        std::vector<uint8_t>& payload) {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        RoundlyMotionPlanHeader plan{};
+        plan.monitorKey = 1u;
+        plan.epoch = 1u;
+        plan.generation = 1u;
+        plan.durationMs = 50u;
+        plan.count = 1u;
+        plan.transitionId = transitionId;
+        plan.startQpc = static_cast<uint64_t>(qpc.QuadPart);
+        RoundlyMotionPlanRecord record{};
+        record.token = 9u;
+        record.role = static_cast<uint32_t>(MotionRole::AppButton);
+        record.action = static_cast<uint32_t>(MotionAction::Move);
+        record.from = frame.shapes[0];
+        record.to = frame.shapes[0];
+        const auto bytes = motion_encode_plan(plan, &record);
+        if (!worker.Send(RoundlyIpcMsgType::MotionPlan, bytes.data(), static_cast<uint32_t>(bytes.size())) ||
+            !worker.Recv(hdr, payload) ||
+            hdr.type != static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+            return false;
+        }
+        RoundlySurfaceStatePayload prepare{};
+        prepare.monitorKey = 1u;
+        prepare.epoch = plan.epoch;
+        prepare.generation = plan.generation;
+        prepare.state = static_cast<uint32_t>(SurfaceStateKind::Prepare);
+        prepare.transitionId = plan.transitionId;
+        return worker.Send(RoundlyIpcMsgType::SurfaceState, &prepare, sizeof(prepare)) &&
+               worker.Recv(hdr, payload) &&
+               hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+    };
+    const auto workerArgs = [](const std::wstring& fakePipe, const std::wstring& wallpaperPath,
+                               const std::wstring& options) {
+        return L"--tier t2 --monitor 1 --width 640 --height 48 --test-defer-initial-prep --test-wallpaper-path \"" +
+               wallpaperPath + L"\" --daemon-pipe \"" + fakePipe + L"\" " + options;
+    };
+
+    // Cold start: the 200 ms wallpaper preparation must finish before Ready.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "200 ms fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "200 ms test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"--decode-delay-ms 200")),
+            "200 ms readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, frame, hdr, payload), "200 ms readiness LayoutUpdate failed");
+        CHECK(kName, sendPlanAndPrepare(worker, frame, 601u, hdr, payload),
+            "200 ms readiness Plan/Prepare failed");
+        CHECK(kName, !fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 601u, 80u),
+            "Ready arrived before the 200 ms wallpaper preparation completed");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 601u, 1500u),
+            "200 ms wallpaper preparation did not produce Ready");
+        CHECK(kName, fake.ReadyFollowsAnalysis(601u, 2u),
+            "Ready was not preceded by the applied wallpaper analysis generation");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 601u),
+            "200 ms readiness path also emitted Failed");
+    }
+
+    // Warm resize with no Prepare pending: crossfade completion must still bind the new source.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "warm-resize fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "warm-resize test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"")),
+            "warm-resize readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto oldFrame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, oldFrame, hdr, payload), "warm-resize initial LayoutUpdate failed");
+        CHECK(kName, fake.WaitForAnalysisGen(2u, 2000u), "warm-resize initial preparation did not complete");
+        Sleep(350u);
+        const auto newFrame = makeFrame(800u, 140.0f);
+        CHECK(kName, sendLayout(worker, newFrame, hdr, payload), "warm-resize LayoutUpdate failed");
+        CHECK(kName, fake.WaitForAnalysisGen(3u, 2000u), "warm-resize preparation did not complete");
+        Sleep(350u);
+        CHECK(kName, sendPlanAndPrepare(worker, newFrame, 606u, hdr, payload),
+            "warm-resize Plan/Prepare failed");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 606u, 1500u),
+            "Prepare after warm resize did not produce Ready");
+        CHECK(kName, fake.ReadyFollowsAnalysis(606u, 3u),
+            "warm-resize Ready was not preceded by the applied wallpaper generation");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 606u),
+            "Prepare after warm resize incorrectly emitted Failed");
+    }
+
+    // Cold start: a 600 ms preparation exceeds the 500 ms Prepare deadline.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "timeout fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "600 ms test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"--decode-delay-ms 600")),
+            "600 ms readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, frame, hdr, payload), "600 ms readiness LayoutUpdate failed");
+        CHECK(kName, sendPlanAndPrepare(worker, frame, 602u, hdr, payload),
+            "600 ms readiness Plan/Prepare failed");
+        const ULONGLONG prepareTick = GetTickCount64();
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Failed), 602u, 1500u),
+            "600 ms wallpaper preparation did not fail at the Prepare deadline");
+        ULONGLONG failedTick = 0u;
+        CHECK(kName, fake.FindState(static_cast<uint32_t>(SurfaceStateKind::Failed), 602u, failedTick) &&
+                     failedTick >= prepareTick + 450u,
+            "Failed arrived before the 500 ms Prepare deadline");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 602u),
+            "600 ms wallpaper preparation emitted Ready before timing out");
+        Sleep(250u);
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 602u),
+            "late wallpaper completion emitted Ready after Failed");
+    }
+
+    // A ready backdrop is not enough: the first frame also needs a non-empty valid layout.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "no-layout fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "no-layout test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"")), "no-layout readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendPlanAndPrepare(worker, frame, 603u, hdr, payload),
+            "no-layout readiness Plan/Prepare failed");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Failed), 603u, 1500u),
+            "missing layout did not fail readiness");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 603u),
+            "missing layout emitted Ready");
+    }
+
+    // Resize while Prepare is waiting invalidates the old geometry and keeps the same transition.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "resize fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "resize test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"--decode-delay-ms 200")),
+            "resize readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto oldFrame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, oldFrame, hdr, payload), "resize initial LayoutUpdate failed");
+        CHECK(kName, sendPlanAndPrepare(worker, oldFrame, 604u, hdr, payload),
+            "resize readiness Plan/Prepare failed");
+        // The stale 200 ms job would finish about 160 ms after this early resize; the
+        // replacement finishes about 200 ms after it. Check past the stale completion while
+        // keeping the replacement well inside the 500 ms Prepare deadline.
+        Sleep(40u);
+        const auto newFrame = makeFrame(800u, 140.0f);
+        const bool resizeOk = sendLayout(worker, newFrame, hdr, payload);
+        if (!resizeOk) {
+            std::fprintf(stderr, "[INFO] %s resize response type=%u payload=%zu\n",
+                kName, hdr.type, payload.size());
+        }
+        CHECK(kName, resizeOk, "resize during Prepare failed");
+        CHECK(kName, !fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 604u, 180u),
+            "resize during Prepare emitted Ready for stale geometry");
+        const bool resizeReady = fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 604u, 1500u);
+        if (!resizeReady) {
+            std::fprintf(stderr, "[INFO] %s resizeReady=0 failed=%d ready=%d\n", kName,
+                fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 604u) ? 1 : 0,
+                fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 604u) ? 1 : 0);
+        }
+        CHECK(kName, resizeReady,
+            "resize during Prepare did not complete on the new geometry");
+        CHECK(kName, fake.ReadyFollowsAnalysis(604u, 2u),
+            "resize Ready was not preceded by the new wallpaper preparation");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 604u),
+            "resize during Prepare incorrectly emitted Failed");
+    }
+
+    // The 500 ms budget is checked after Present returns. A 560 ms Present must fail even
+    // though the worker tick that started RenderFrame was still before the deadline.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "slow-present fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "slow-present test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"--test-ready-present-delay-ms 560")),
+            "slow-present readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, frame, hdr, payload), "slow-present LayoutUpdate failed");
+        CHECK(kName, fake.WaitForAnalysisGen(2u, 2000u), "slow-present initial preparation did not complete");
+        Sleep(350u);
+        const ULONGLONG prepareTick = GetTickCount64();
+        CHECK(kName, sendPlanAndPrepare(worker, frame, 607u, hdr, payload),
+            "slow-present Plan/Prepare failed");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Failed), 607u, 1500u),
+            "slow Present did not fail readiness after the 500 ms deadline");
+        ULONGLONG failedTick = 0u;
+        CHECK(kName, fake.FindState(static_cast<uint32_t>(SurfaceStateKind::Failed), 607u, failedTick) &&
+                     failedTick >= prepareTick + 450u,
+            "slow Present failed before the post-Present deadline check");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 607u),
+            "slow Present emitted Ready using the pre-RenderFrame timestamp");
+    }
+
+    // A failed first Present is terminal for this transition and never emits Ready.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "present-failure fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "present-failure test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"--test-ready-present-failure")),
+            "present-failure readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, frame, hdr, payload), "present-failure LayoutUpdate failed");
+        CHECK(kName, sendPlanAndPrepare(worker, frame, 605u, hdr, payload),
+            "present-failure Plan/Prepare failed");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Failed), 605u, 1500u),
+            "failed first Present did not fail readiness");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 605u),
+            "failed first Present emitted Ready");
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::Ping) && worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "worker did not remain responsive after a non-device-lost Present failure");
+    }
+
+    std::printf("[PASS] %s (200/600 ms cold prep, warm resize, missing layout, resize during Prepare, slow/failed Present)\n", kName);
+    return true;
+}
+
+bool test_v13_s4_gpu_data_control_examples() {
+    using namespace roundly;
+    using namespace roundly::render;
+    const char* kName = "V13S4GpuDataControlExamples";
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeOffscreen(512u, 96u, false)), "S4 control renderer init failed");
+    BakedWallpaper wp{};
+    CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 512u, 96u, wp)),
+        "S4 control synthetic backdrop failed");
+    r.SetCustomBackdrop(wp.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, wp.backgroundColor, false,
+                        wp.blurredSrv.get(), wp.micaSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+    r.SetMaterial(roundly::make_liquid_glass_material(35u));
+    r.SetExternalGlintActive(false);
+    r.SetMotionOptics(1.0f, 1.0f, 0.0f, true);
+    r.SetDpi(96u);
+
+    RoundlyShapeRect shapeA{ 60.0f, 16.0f, 120.0f, 64.0f, 20.0f, 2.0f, 2u, 0xFFFFFFFFu }; // group 2 (source index 0)
+    RoundlyShapeRect shapeB{ 300.0f, 16.0f, 120.0f, 64.0f, 20.0f, 2.0f, 1u, 0xFFFFFFFFu }; // group 1 (source index 1)
+    RoundlyShapeRect unsorted[2] = { shapeA, shapeB };
+    RoundlyShapeRect sorted[2] = { shapeB, shapeA };
+    ShapeVisualState stateAPressed{ 1.0f, 1.0f, 1.0f };
+    ShapeVisualState stateIdle{ 1.0f, 0.0f, 0.0f };
+    ShapeVisualState unsortedStates[2] = { stateAPressed, stateIdle };
+    ShapeVisualState sortedStates[2] = { stateIdle, stateAPressed };
+    ShapeVisualState swappedStates[2] = { stateIdle, stateAPressed };
+
+    auto render_pixels = [&](const RoundlyShapeRect* shapes, const ShapeVisualState* states,
+                             float cursorX, float cursorY, std::vector<uint32_t>& out) -> bool {
+        r.SetCursor(cursorX, cursorY);
+        r.SetShapes(shapes, 2u, states);
+        if (FAILED(r.RenderFrame(nullptr, false))) return false;
+        uint32_t rw = 0, rh = 0;
+        return SUCCEEDED(r.ReadbackPixels(out, rw, rh)) && rw == 512u && rh == 96u;
+    };
+
+    std::vector<uint32_t> unsortedPx, sortedPx, swappedPx, baselinePx;
+    CHECK(kName, render_pixels(unsorted, unsortedStates, 120.0f, 48.0f, unsortedPx),
+        "Unsorted group render failed");
+    CHECK(kName, render_pixels(sorted, sortedStates, 120.0f, 48.0f, sortedPx),
+        "Sorted group render failed");
+    CHECK(kName, render_pixels(unsorted, swappedStates, 120.0f, 48.0f, swappedPx),
+        "Swapped weights render failed");
+    ShapeVisualState idleStates[2] = { stateIdle, stateIdle };
+    CHECK(kName, render_pixels(unsorted, idleStates, 120.0f, 48.0f, baselinePx),
+        "Baseline idle render failed");
+    CHECK(kName, unsortedPx == sortedPx,
+        "Reordering groups with different weights must keep visual-state association");
+    CHECK(kName, unsortedPx != baselinePx,
+        "Pressed shape A must render differently from the idle baseline");
+    CHECK(kName, unsortedPx != swappedPx,
+        "Swapping weights between reordered groups must change the visible result");
+    const size_t aCenter = static_cast<size_t>(48u) * 512u + 120u;
+    CHECK(kName, unsortedPx[aCenter] != baselinePx[aCenter],
+        "Pressed shape A center pixel must change with local press weight");
+
+    // Maximum wire flag bits must be masked to the low byte and ignored beyond bits 0..5.
+    RoundlyShapeRect maxFlags[2] = { shapeA, shapeB };
+    maxFlags[0].flags = 0xFFFFFFFFu;
+    maxFlags[1].flags = 0xFFFFFFFFu;
+    RoundlyShapeRect lowFlags[2] = { shapeA, shapeB };
+    lowFlags[0].flags = 0x3Fu;
+    lowFlags[1].flags = 0x3Fu;
+    std::vector<uint32_t> maxFlagsPx, lowFlagsPx;
+    CHECK(kName, render_pixels(maxFlags, unsortedStates, 120.0f, 48.0f, maxFlagsPx),
+        "Max flags render failed");
+    CHECK(kName, render_pixels(lowFlags, unsortedStates, 120.0f, 48.0f, lowFlagsPx),
+        "Low flags render failed");
+    CHECK(kName, maxFlagsPx == lowFlagsPx,
+        "Wire high bits (0xFFFFFFFF) must not alter the packed GPU flag result vs 0x3F");
+    r.Shutdown();
+    std::printf("[PASS] %s (group reorder weight mapping, max wire bits masking)\n", kName);
+    return true;
+}
+
+// ============================================================================
+// v1.3 D4: diagnostic float readback runner for S1 PSDiagnosticOpticsMain
+// ============================================================================
+using namespace roundly::render;
+
+struct DiagFloat4 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 0.0f;
+};
+
+struct DiagTargets {
+    static constexpr uint32_t kCount = 5u;
+    std::array<std::vector<DiagFloat4>, kCount> planes;
+};
+
+class OpticsDiagnosticHarness {
+public:
+    bool Initialize() {
+        const D3D_DRIVER_TYPE types[] = { D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP };
+        D3D_FEATURE_LEVEL level{};
+        HRESULT hr = E_FAIL;
+        for (D3D_DRIVER_TYPE type : types) {
+            hr = D3D11CreateDevice(nullptr, type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                   device_.put(), &level, context_.put());
+            if (SUCCEEDED(hr)) break;
+        }
+        if (FAILED(hr)) return false;
+
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(GlassParamsGpu);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device_->CreateBuffer(&bd, nullptr, cb_.put()))) return false;
+
+        D3D11_BUFFER_DESC sbd{};
+        sbd.ByteWidth = sizeof(GlassShapeGpu) * 64u;
+        sbd.Usage = D3D11_USAGE_DYNAMIC;
+        sbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        sbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        sbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        sbd.StructureByteStride = sizeof(GlassShapeGpu);
+        if (FAILED(device_->CreateBuffer(&sbd, nullptr, shapes_.put()))) return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC svd{};
+        svd.Format = DXGI_FORMAT_UNKNOWN;
+        svd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        svd.Buffer.FirstElement = 0u;
+        svd.Buffer.NumElements = 64u;
+        if (FAILED(device_->CreateShaderResourceView(shapes_.get(), &svd, shapesSrv_.put()))) return false;
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device_->CreateSamplerState(&sd, sampler_.put()))) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 256u;
+        td.Height = 128u;
+        td.MipLevels = 1u;
+        td.ArraySize = 1u;
+        td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.SampleDesc.Count = 1u;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<DiagFloat4> pixels(256u * 128u, DiagFloat4{ 0.5f, 0.5f, 0.5f, 1.0f });
+        D3D11_SUBRESOURCE_DATA data{};
+        data.pSysMem = pixels.data();
+        data.SysMemPitch = 256u * sizeof(DiagFloat4);
+        winrt::com_ptr<ID3D11Texture2D> dummyTex;
+        if (FAILED(device_->CreateTexture2D(&td, &data, dummyTex.put()))) return false;
+        if (FAILED(device_->CreateShaderResourceView(dummyTex.get(), nullptr, dummy_.put()))) return false;
+
+        const std::filesystem::path hlslPath =
+            std::filesystem::path(ROUNDLY_SOURCE_DIR) / L"src" / L"render" / L"shaders" / L"roundly_glass.hlsl";
+        winrt::com_ptr<ID3DBlob> vsBlob, psBlob, errBlob;
+        hr = D3DCompileFromFile(hlslPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
+                                0, vsBlob.put(), errBlob.put());
+        if (FAILED(hr)) return false;
+        hr = D3DCompileFromFile(hlslPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                "PSDiagnosticOpticsMain", "ps_5_0",
+                                D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
+                                0, psBlob.put(), errBlob.put());
+        if (FAILED(hr)) return false;
+        if (FAILED(device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, vs_.put()))) {
+            return false;
+        }
+        if (FAILED(device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps_.put()))) {
+            return false;
+        }
+        return true;
+    }
+
+    bool Render(const GlassParamsGpu& params, const std::vector<GlassShapeGpu>& shapes, DiagTargets& out) {
+        constexpr uint32_t kW = 256u;
+        constexpr uint32_t kH = 128u;
+        std::array<winrt::com_ptr<ID3D11Texture2D>, DiagTargets::kCount> targets;
+        std::array<winrt::com_ptr<ID3D11RenderTargetView>, DiagTargets::kCount> rtvs;
+        std::array<ID3D11RenderTargetView*, DiagTargets::kCount> rtvPtrs{};
+        for (uint32_t i = 0; i < DiagTargets::kCount; ++i) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kW;
+            td.Height = kH;
+            td.MipLevels = 1u;
+            td.ArraySize = 1u;
+            td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, targets[i].put()))) return false;
+            if (FAILED(device_->CreateRenderTargetView(targets[i].get(), nullptr, rtvs[i].put()))) return false;
+            rtvPtrs[i] = rtvs[i].get();
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(cb_.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, &params, sizeof(params));
+        context_->Unmap(cb_.get(), 0);
+
+        std::array<GlassShapeGpu, 64u> padded{};
+        const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(shapes.size()), 64u);
+        for (uint32_t i = 0; i < count; ++i) padded[i] = shapes[i];
+        if (FAILED(context_->Map(shapes_.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, padded.data(), sizeof(padded));
+        context_->Unmap(shapes_.get(), 0);
+
+        ID3D11Buffer* cbs[] = { cb_.get() };
+        context_->VSSetConstantBuffers(0, 1, cbs);
+        context_->PSSetConstantBuffers(0, 1, cbs);
+        context_->VSSetShader(vs_.get(), nullptr, 0);
+        context_->PSSetShader(ps_.get(), nullptr, 0);
+        ID3D11ShaderResourceView* shapeSrvs[] = { shapesSrv_.get() };
+        context_->VSSetShaderResources(0, 1, shapeSrvs);
+        context_->PSSetShaderResources(0, 1, shapeSrvs);
+        ID3D11ShaderResourceView* srvs[] = {
+            dummy_.get(), dummy_.get(), dummy_.get(), dummy_.get(), dummy_.get(), dummy_.get()
+        };
+        context_->PSSetShaderResources(1, 6, srvs);
+        ID3D11SamplerState* samplers[] = { sampler_.get() };
+        context_->PSSetSamplers(0, 1, samplers);
+        context_->IASetInputLayout(nullptr);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context_->OMSetRenderTargets(DiagTargets::kCount, rtvPtrs.data(), nullptr);
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f };
+        context_->RSSetViewports(1, &vp);
+        const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t i = 0; i < DiagTargets::kCount; ++i) {
+            context_->ClearRenderTargetView(rtvPtrs[i], clear);
+        }
+        context_->Draw(3, 0);
+        ID3D11RenderTargetView* nullTargets[DiagTargets::kCount]{};
+        context_->OMSetRenderTargets(DiagTargets::kCount, nullTargets, nullptr);
+
+        for (uint32_t i = 0; i < DiagTargets::kCount; ++i) {
+            D3D11_TEXTURE2D_DESC td{};
+            targets[i]->GetDesc(&td);
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            winrt::com_ptr<ID3D11Texture2D> staging;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, staging.put()))) return false;
+            context_->CopyResource(staging.get(), targets[i].get());
+            if (FAILED(context_->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+            out.planes[i].resize(static_cast<size_t>(kW) * kH);
+            const auto* src = static_cast<const uint8_t*>(mapped.pData);
+            for (uint32_t y = 0; y < kH; ++y) {
+                std::memcpy(out.planes[i].data() + static_cast<size_t>(y) * kW,
+                            src + static_cast<size_t>(y) * mapped.RowPitch,
+                            static_cast<size_t>(kW) * sizeof(DiagFloat4));
+            }
+            context_->Unmap(staging.get(), 0);
+        }
+        return true;
+    }
+
+private:
+    winrt::com_ptr<ID3D11Device> device_;
+    winrt::com_ptr<ID3D11DeviceContext> context_;
+    winrt::com_ptr<ID3D11Buffer> cb_;
+    winrt::com_ptr<ID3D11Buffer> shapes_;
+    winrt::com_ptr<ID3D11ShaderResourceView> shapesSrv_;
+    winrt::com_ptr<ID3D11SamplerState> sampler_;
+    winrt::com_ptr<ID3D11ShaderResourceView> dummy_;
+    winrt::com_ptr<ID3D11VertexShader> vs_;
+    winrt::com_ptr<ID3D11PixelShader> ps_;
+};
+
+void set_diag4(float* dst, float a, float b, float c, float d) noexcept {
+    dst[0] = a; dst[1] = b; dst[2] = c; dst[3] = d;
+}
+
+GlassParamsGpu make_diag_params(const roundly::GlassMaterialParams& mat) {
+    GlassParamsGpu p{};
+    p.viewportSize[0] = 256.0f;
+    p.viewportSize[1] = 128.0f;
+    p.cursorPos[0] = -1000.0f;
+    p.cursorPos[1] = -1000.0f;
+    p.shapeCount = 1;
+    p.materialKind = static_cast<int32_t>(mat.material);
+    p.refraction = mat.refraction;
+    p.edgeWidth = mat.edgeWidth;
+    p.dispersion = mat.dispersion;
+    p.blur = mat.blur;
+    p.saturation = mat.saturation;
+    p.smoothK = mat.smoothK;
+    set_diag4(p.tintColor, mat.tintR, mat.tintG, mat.tintB, mat.tintOpacity);
+    p.rimDarkening = mat.rimDarkening;
+    p.specularIntensity = mat.specularIntensity;
+    p.specularSharpness = mat.specularSharpness;
+    p.fresnel = mat.fresnel;
+    p.lightDir[0] = mat.lightDirX;
+    p.lightDir[1] = mat.lightDirY;
+    p.timeSec = 0.0f;
+    p.dpiScale = 1.0f;
+    set_diag4(p.backdropUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
+    set_diag4(p.backdropBgColor, 0.5f, 0.5f, 0.5f, 0.0f);
+    set_diag4(p.prevBackdropUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
+    set_diag4(p.crossfadeParams, 1.0f, 0.0f, 0.0f, 0.0f);
+    set_diag4(p.shadowParams, 8.0f, 4.0f, 0.2f, 1.0f);
+    set_diag4(p.resolvedTint, 0.15f, 0.19f, 0.23f, 0.1395f);
+    set_diag4(p.resolvedStroke, 1.0f, 1.0f, 1.0f, 0.5f);
+    set_diag4(p.materialOptics, 0.0f, 0.0f, 0.195f, 0.165f);
+    set_diag4(p.appearanceFlags, 0.0f, 0.0f, 0.0f, 0.0f);
+    set_diag4(p.micaUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
+    set_diag4(p.prevMicaUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
+    set_diag4(p.motionOptics, 0.0f, 0.0f, 0.0f, 1.0f);
+    return p;
+}
+
+GlassShapeGpu make_diag_pill() {
+    GlassShapeGpu s{};
+    s.rect[0] = 80.0f; s.rect[1] = 13.0f; s.rect[2] = 96.0f; s.rect[3] = 38.0f;
+    s.cornerRadius = 19.0f;
+    s.squircleExp = 2.0f;
+    s.groupId = 1.0f;
+    s.packedFlags = 1u;
+    s.center[0] = 128.0f; s.center[1] = 32.0f;
+    s.innerHalf[0] = 29.0f; s.innerHalf[1] = 0.0f;
+    s.invSize[0] = 1.0f / 96.0f; s.invSize[1] = 1.0f / 38.0f;
+    s.orbMask = 0.0f;
+    s.minSide = 38.0f;
+    return s;
+}
+
+GlassShapeGpu make_diag_circle(float cx, float cy, float r) {
+    GlassShapeGpu s{};
+    s.rect[0] = cx - r; s.rect[1] = cy - r; s.rect[2] = 2.0f * r; s.rect[3] = 2.0f * r;
+    s.cornerRadius = r;
+    s.squircleExp = 2.0f;
+    s.groupId = 1.0f;
+    s.packedFlags = 1u;
+    s.center[0] = cx; s.center[1] = cy;
+    s.innerHalf[0] = 0.0f; s.innerHalf[1] = 0.0f;
+    s.invSize[0] = 1.0f / (2.0f * r); s.invSize[1] = 1.0f / (2.0f * r);
+    s.orbMask = 1.0f;
+    s.minSide = 2.0f * r;
+    return s;
+}
+
+bool test_v13_gpu_optics_readback() {
+    const char* kName = "V13GpuOpticsReadback";
+    OpticsDiagnosticHarness h;
+    CHECK(kName, h.Initialize(), "Diagnostic float readback harness init/compile failed");
+    const GlassShapeGpu pill = make_diag_pill();
+    const roundly::liquid_optics::Shape cpuPill{ 128.0f, 32.0f, 96.0f, 38.0f, 19.0f, 2.0f, 1.0f,
+                                                 roundly::liquid_optics::kShapeFlagIsland,
+                                                 roundly::liquid_optics::ShapeKind::RoundedRect };
+    float maxDeltaErrDip = 0.0f;
+    float maxSplitErrPx = 0.0f;
+    float maxBlurErrPx = 0.0f;
+    float maxVectorErrDip = 0.0f;
+    uint32_t checkedSamples = 0u;
+
+    for (uint32_t frost : { 0u, 35u, 50u, 100u }) {
+        const roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(static_cast<uint8_t>(frost));
+        const GlassParamsGpu params = make_diag_params(mat);
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { pill }, out), "Diagnostic render failed");
+        for (float targetQ : { 0.25f, 0.50f, 0.75f, 0.90f }) {
+            const uint32_t x = 128u;
+            const uint32_t y = static_cast<uint32_t>(std::floor(32.0f - 19.0f * targetQ));
+            const size_t idx = static_cast<size_t>(y) * 256u + x;
+            const DiagFloat4 uvRg = out.planes[0][idx];
+            const DiagFloat4 uvBSplitBlur = out.planes[1][idx];
+            const float pixelUvX = (static_cast<float>(x) + 0.5f) / 256.0f;
+            const float pixelUvY = (static_cast<float>(y) + 0.5f) / 128.0f;
+            const auto hit = roundly::liquid_optics::evaluate_scene(
+                &cpuPill, 1u, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.0f, 100.0f);
+            CHECK(kName, hit.valid, "CPU scene reference did not hit pill");
+            const auto li = roundly::liquid_optics::lens_input_from_scene(
+                hit, mat.edgeWidth, mat.refraction, mat.dispersion, mat.blur, 1.0f, true, true, true, false);
+            const auto expected = roundly::liquid_optics::evaluate_lens(li);
+
+            const float gpuDxPx = (uvRg.z - pixelUvX) * 256.0f;
+            const float gpuDyPx = (uvRg.w - pixelUvY) * 128.0f;
+            const float expDxPx = expected.uvShiftDip.x;
+            const float expDyPx = expected.uvShiftDip.y;
+            const float deltaErr = std::max(std::fabs(gpuDxPx - expDxPx), std::fabs(gpuDyPx - expDyPx));
+            maxDeltaErrDip = std::max(maxDeltaErrDip, deltaErr);
+            const float tolDip = (targetQ >= 0.90f) ? 0.35f : 0.15f;
+            CHECK(kName, deltaErr <= tolDip, "V01 GPU UV displacement exceeds DIP tolerance");
+
+            // S1 published straight-side vectors: GPU must match them as well as D1 CPU.
+            for (const auto& vec : optics_vectors::kStraightSide) {
+                if (std::fabs(vec.frost - static_cast<float>(frost)) > 0.01f ||
+                    std::fabs(vec.q - targetQ) > 0.001f) {
+                    continue;
+                }
+                const float vecDeltaErr = std::max(std::fabs(gpuDxPx - vec.deltaX),
+                                                   std::fabs(gpuDyPx - vec.deltaY));
+                maxVectorErrDip = std::max(maxVectorErrDip, vecDeltaErr);
+                CHECK(kName, vecDeltaErr <= tolDip, "S1 optics vector delta mismatch on GPU");
+                CHECK(kName, std::fabs(uvBSplitBlur.z - vec.splitPx) <= 0.08f,
+                    "S1 optics vector splitPx mismatch on GPU");
+                CHECK(kName, std::fabs(uvBSplitBlur.w - vec.blurPx) <= 0.25f,
+                    "S1 optics vector blurPx mismatch on GPU");
+            }
+
+            const float splitFromUvs = std::hypot(
+                (uvBSplitBlur.x - uvRg.x) * 256.0f,
+                (uvBSplitBlur.y - uvRg.y) * 128.0f);
+            const float splitErr = std::max(std::fabs(uvBSplitBlur.z - expected.splitPx),
+                                            std::fabs(splitFromUvs - expected.splitPx));
+            maxSplitErrPx = std::max(maxSplitErrPx, splitErr);
+            CHECK(kName, splitErr <= 0.08f, "V02 GPU R..B split differs from CPU by more than 0.08 px");
+            CHECK(kName, uvBSplitBlur.z <= 0.85f + 1e-4f, "V02 GPU R..B split exceeds 0.85 px cap");
+            const float blurErr = std::fabs(uvBSplitBlur.w - expected.blurPx);
+            maxBlurErrPx = std::max(maxBlurErrPx, blurErr);
+            CHECK(kName, blurErr <= 0.25f, "V02 GPU blur radius differs from CPU reference");
+            ++checkedSamples;
+        }
+
+        // Center at rest: circle centered on the pixel center must have <= 0.05 DIP displacement.
+        if (frost == 35u || frost == 100u) {
+            const GlassShapeGpu circle = make_diag_circle(128.5f, 64.5f, 19.0f);
+            DiagTargets centerOut{};
+            CHECK(kName, h.Render(params, { circle }, centerOut), "Diagnostic center render failed");
+            const DiagFloat4 centerUv = centerOut.planes[0][static_cast<size_t>(64u) * 256u + 128u];
+            const float cx = centerUv.z - (128.5f / 256.0f);
+            const float cy = centerUv.w - (64.5f / 128.0f);
+            const float centerDip = std::hypot(cx * 256.0f, cy * 128.0f);
+            CHECK(kName, centerDip <= 0.05f, "V01 center at rest must have <= 0.05 DIP displacement");
+        }
+    }
+
+    // S1 Frost 49/50/51 curve vectors: GPU readback at the q=0.90 pixel row.
+    bool frostCurvePresetMismatch = false;
+    for (const auto& vec : optics_vectors::kFrostCurve) {
+        const roundly::GlassMaterialParams presetMat =
+            roundly::make_liquid_glass_material(static_cast<uint8_t>(vec.frost));
+        const float presetDiff = std::max(
+            std::max(std::fabs(presetMat.refraction - vec.refraction), std::fabs(presetMat.edgeWidth - vec.edgeWidth)),
+            std::max(std::fabs(presetMat.dispersion - vec.dispersion), std::fabs(presetMat.blur - vec.blur)));
+        if (presetDiff > 1e-3f) {
+            frostCurvePresetMismatch = true;
+            std::printf("[INFO] %s: S1 FrostCurve(%d) preset mismatch refr=%.6f/%.6f ew=%.6f/%.6f disp=%.6f/%.6f blur=%.6f/%.6f\n",
+                kName, vec.frost, presetMat.refraction, vec.refraction, presetMat.edgeWidth, vec.edgeWidth,
+                presetMat.dispersion, vec.dispersion, presetMat.blur, vec.blur);
+        }
+        // Check HLSL against the published vector inputs themselves, independent of preset curve drift.
+        roundly::GlassMaterialParams mat = presetMat;
+        mat.refraction = vec.refraction;
+        mat.edgeWidth = vec.edgeWidth;
+        mat.dispersion = vec.dispersion;
+        mat.blur = vec.blur;
+        const GlassParamsGpu params = make_diag_params(mat);
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { pill }, out), "Frost curve diagnostic render failed");
+        const uint32_t x = 128u;
+        const uint32_t y = static_cast<uint32_t>(std::floor(32.0f - 19.0f * 0.90f));
+        const size_t idx = static_cast<size_t>(y) * 256u + x;
+        const DiagFloat4 uvRg = out.planes[0][idx];
+        const DiagFloat4 uvB = out.planes[1][idx];
+        const float dyPx = (uvRg.w - (static_cast<float>(y) + 0.5f) / 128.0f) * 128.0f;
+        CHECK(kName, std::fabs(dyPx - vec.deltaY) <= 0.35f,
+            "S1 Frost curve deltaY mismatch on GPU");
+        CHECK(kName, std::fabs(uvB.z - vec.splitPx) <= 0.08f,
+            "S1 Frost curve splitPx mismatch on GPU");
+    }
+
+    // S1 packedFlags vectors (including max bits 0x80FE7F3F): HLSL unpack must match presence/hover/press.
+    for (const auto& vec : optics_vectors::kPackedFlags) {
+        const roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        GlassParamsGpu params = make_diag_params(mat);
+        const uint32_t x = 128u;
+        const uint32_t y = static_cast<uint32_t>(std::floor(32.0f - 19.0f * 0.90f));
+        params.cursorPos[0] = static_cast<float>(x) + 0.5f;
+        params.cursorPos[1] = static_cast<float>(y) + 0.5f;
+        params.motionOptics[0] = 1.0f;
+        params.motionOptics[1] = 1.0f;
+        params.motionOptics[2] = 0.0f;
+        params.motionOptics[3] = 1.0f;
+        GlassShapeGpu shape = pill;
+        shape.packedFlags = vec.packed;
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { shape }, out), "PackedFlags diagnostic render failed");
+        const size_t idx = static_cast<size_t>(y) * 256u + x;
+        const DiagFloat4 state = out.planes[2][idx];
+        if (vec.presence <= 0.001f) {
+            const DiagFloat4 uv = out.planes[0][idx];
+            CHECK(kName, state.y == 0.0f && uv.x == 0.0f && uv.y == 0.0f && uv.z == 0.0f && uv.w == 0.0f,
+                "PackedFlags presence=0 must exclude shape");
+            continue;
+        }
+        CHECK(kName, std::fabs(state.y - vec.presence) <= (1.0f / 255.0f) * 1.5f,
+            "PackedFlags presence byte decode mismatch");
+        roundly::liquid_optics::Shape cpuShape = cpuPill;
+        cpuShape.hover = vec.hover;
+        cpuShape.press = vec.press;
+        cpuShape.presence = vec.presence;
+        const auto hit = roundly::liquid_optics::evaluate_scene(
+            &cpuShape, 1u, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.0f, 100.0f);
+        const auto li = roundly::liquid_optics::lens_input_from_scene(
+            hit, mat.edgeWidth, mat.refraction, mat.dispersion, mat.blur, 1.0f, true, true, true, false);
+        const auto expected = roundly::liquid_optics::evaluate_lens(li);
+        const DiagFloat4 uvRg = out.planes[0][idx];
+        const float dyPx = (uvRg.w - (static_cast<float>(y) + 0.5f) / 128.0f) * 128.0f;
+        CHECK(kName, std::fabs(dyPx - expected.uvShiftDip.y) <= 0.20f,
+            "PackedFlags hover/press bytes must drive GPU lens weights");
+    }
+
+    // g = 0: zero displacement and zero split for every UV channel.
+    {
+        roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        mat.refraction = 0.0f;
+        const GlassParamsGpu params = make_diag_params(mat);
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { pill }, out), "Diagnostic g=0 render failed");
+        const uint32_t x = 128u, y = 18u;
+        const DiagFloat4 uvRg = out.planes[0][static_cast<size_t>(y) * 256u + x];
+        const DiagFloat4 uvB = out.planes[1][static_cast<size_t>(y) * 256u + x];
+        const float px = (static_cast<float>(x) + 0.5f) / 256.0f;
+        const float py = (static_cast<float>(y) + 0.5f) / 128.0f;
+        CHECK(kName, std::fabs(uvRg.x - px) <= 1e-6f && std::fabs(uvRg.y - py) <= 1e-6f &&
+                     std::fabs(uvRg.z - px) <= 1e-6f && std::fabs(uvRg.w - py) <= 1e-6f &&
+                     std::fabs(uvB.x - px) <= 1e-6f && std::fabs(uvB.y - py) <= 1e-6f &&
+                     uvB.z == 0.0f,
+            "V01/V02 g=0 must produce zero UV displacement and zero split");
+    }
+
+    // No blur SRV (shadowParams.w = 0): single-coordinate fallback, split must be 0.
+    {
+        roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        GlassParamsGpu params = make_diag_params(mat);
+        params.shadowParams[3] = 0.0f;
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { pill }, out), "Diagnostic no-pyramid render failed");
+        const uint32_t x = 128u, y = 14u;
+        const DiagFloat4 uvRg = out.planes[0][static_cast<size_t>(y) * 256u + x];
+        const DiagFloat4 uvB = out.planes[1][static_cast<size_t>(y) * 256u + x];
+        CHECK(kName, uvB.z == 0.0f && std::fabs(uvRg.x - uvRg.z) <= 1e-6f &&
+                     std::fabs(uvRg.y - uvRg.w) <= 1e-6f &&
+                     std::fabs(uvB.x - uvRg.z) <= 1e-6f && std::fabs(uvB.y - uvRg.w) <= 1e-6f,
+            "V02 no blur pyramid must disable RGB split and keep a single coordinate");
+    }
+
+    // Manual tintOpacity must not alter lens optics (S1/D1 parity).
+    {
+        roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        GlassParamsGpu a = make_diag_params(mat);
+        GlassParamsGpu b = a;
+        a.resolvedTint[3] = 0.0f;
+        b.resolvedTint[3] = 1.0f;
+        DiagTargets da{}, db{};
+        CHECK(kName, h.Render(a, { pill }, da) && h.Render(b, { pill }, db), "Diagnostic tint independence render failed");
+        bool same = true;
+        for (size_t i = 0; i < da.planes[0].size(); ++i) {
+            const auto& ua = da.planes[0][i];
+            const auto& ub = db.planes[0][i];
+            const auto& sa = da.planes[1][i];
+            const auto& sb = db.planes[1][i];
+            same = same && ua.x == ub.x && ua.y == ub.y && ua.z == ub.z && ua.w == ub.w &&
+                sa.z == sb.z && sa.w == sb.w;
+        }
+        CHECK(kName, same, "Manual tintOpacity must not change UV/split/blur optics");
+    }
+
+    // presence = 0 excludes the shape from coverage and diagnostics.
+    {
+        roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        const GlassParamsGpu params = make_diag_params(mat);
+        GlassShapeGpu hidden = pill;
+        hidden.packedFlags = 1u | (255u << 8u);
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { hidden }, out), "Diagnostic presence=0 render failed");
+        bool allZero = true;
+        for (uint32_t t = 0; t < DiagTargets::kCount; ++t) {
+            for (const auto& v : out.planes[t]) {
+                allZero = allZero && v.x == 0.0f && v.y == 0.0f && v.z == 0.0f && v.w == 0.0f;
+            }
+        }
+        CHECK(kName, allZero, "presence=0 must exclude shape from diagnostics/coverage");
+    }
+
+    // Non-Liquid kinds keep diagnostics zero.
+    {
+        roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        GlassParamsGpu params = make_diag_params(mat);
+        params.materialKind = 2; // Acrylic
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { pill }, out), "Diagnostic non-Liquid render failed");
+        const DiagFloat4 center = out.planes[0][static_cast<size_t>(32u) * 256u + 128u];
+        CHECK(kName, center.x == 0.0f && center.y == 0.0f && center.z == 0.0f && center.w == 0.0f,
+            "Non-Liquid material must not use Liquid diagnostic path");
+    }
+
+    std::printf("[INFO] GpuOpticsReadback: samples=%u, maxDeltaErrDip=%.4f, maxSplitErrPx=%.4f, maxBlurErrPx=%.4f, maxVectorErrDip=%.4f\n",
+        checkedSamples, maxDeltaErrDip, maxSplitErrPx, maxBlurErrPx, maxVectorErrDip);
+    CHECK(kName, !frostCurvePresetMismatch,
+        "S1 FrostCurve vectors must match eval_quad preset material (49/50/51)");
+    std::printf("[PASS] %s (float MRT UV readback, V01 geometry, V02 split/blur, S1 vectors, Frost curve, packedFlags max bits, g=0, no pyramid, tint independence, presence=0)\n", kName);
+    return true;
+}
+
+// ============================================================================
+// v1.3 D4: strip budget before allocation, UV/Fit/Tile, backgrounds, readback helpers
+// ============================================================================
+bool test_v13_wallpaper_strip_budget_and_uv() {
+    using namespace roundly::render;
+    const char* kName = "V13WallpaperStripBudgetAndUV";
+    constexpr uint64_t kBudget = 4ull * 1024ull * 1024ull;
+    CHECK(kName, WallpaperBaker::kStripBudgetBytes == kBudget, "Strip budget constant must be 4,194,304 B");
+    CHECK(kName, SUCCEEDED(WallpaperBaker::ValidateStripBudget(kBudget)), "Strip budget equal limit must pass");
+    CHECK(kName, WallpaperBaker::ValidateStripBudget(kBudget + 1ull) == E_OUTOFMEMORY,
+        "Strip budget above limit must fail with E_OUTOFMEMORY");
+    CHECK(kName, WallpaperBaker::ComputeBlurredPyramidBytes(3840u, 96u) == 489600ull,
+        "4K strip blur pyramid exact byte count mismatch");
+    CHECK(kName, WallpaperBaker::ComputeBlurredPyramidBytes(16u, 16u) == 340ull,
+        "16x16 blur pyramid exact byte count mismatch");
+
+    const RECT mon4k{ 0, 0, 3840, 2160 };
+    const auto p4k = WallpaperBaker::ComputeStripCropPlan(mon4k, roundly::TaskbarEdge::Bottom, 3840u, 96u, 48u);
+    CHECK(kName, !p4k.budgetLimited && !p4k.resolutionReduced && p4k.texelScale == 1.0f,
+        "4K nominal strip must not be budget-limited");
+    CHECK(kName, p4k.texWidth == 3840u && p4k.texHeight == 144u && p4k.vramBytes == 2211840ull,
+        "4K 3840x144 strip exact byte count mismatch (2,211,840 B)");
+    CHECK(kName, p4k.effectiveBlurMarginPx == 48u && p4k.stripWidthPx == 3840u && p4k.stripHeightPx == 144u,
+        "4K strip physical geometry mismatch");
+    CHECK(kName, near_eq(p4k.taskbarUvInStrip.u0, 0.0f) && near_eq(p4k.taskbarUvInStrip.u1, 1.0f) &&
+                 near_eq(p4k.taskbarUvInStrip.v0, 48.0f / 144.0f) && near_eq(p4k.taskbarUvInStrip.v1, 1.0f),
+        "4K bottom taskbar UV mismatch");
+
+    const RECT mon8k{ 0, 0, 7680, 4320 };
+    const auto p8k = WallpaperBaker::ComputeStripCropPlan(mon8k, roundly::TaskbarEdge::Bottom, 7680u, 96u, 48u);
+    CHECK(kName, p8k.budgetLimited && !p8k.resolutionReduced && p8k.texelScale == 1.0f,
+        "8K nominal over-budget strip must reduce margin first, keeping 1:1 texels");
+    CHECK(kName, p8k.texWidth == 7680u && p8k.texHeight == 136u && p8k.effectiveBlurMarginPx == 40u,
+        "8K 7680x144 nominal strip must fit budget as 7680x136 with 40 px margin");
+    CHECK(kName, p8k.vramBytes == 4177920ull && p8k.vramBytes <= kBudget,
+        "8K fitted strip exact byte count mismatch (4,177,920 B <= 4,194,304 B)");
+    CHECK(kName, p8k.stripRectInMonitor.left == 0 && p8k.stripRectInMonitor.right == 7680 &&
+                 p8k.stripRectInMonitor.top == 4320 - 136 && p8k.stripRectInMonitor.bottom == 4320,
+        "8K strip physical monitor rect mismatch");
+    CHECK(kName, near_eq(p8k.taskbarUvInStrip.v0, 40.0f / 136.0f) && near_eq(p8k.taskbarUvInStrip.v1, 1.0f),
+        "8K fitted taskbar UV must use physical strip fraction");
+
+    // 8K with tall taskbar: even minimum margin is over budget -> uniform resolution reduction + UV/LOD.
+    const auto pDown = WallpaperBaker::ComputeStripCropPlan(mon8k, roundly::TaskbarEdge::Bottom, 7680u, 200u, 48u);
+    CHECK(kName, pDown.budgetLimited && pDown.resolutionReduced && pDown.effectiveBlurMarginPx == 32u,
+        "8K tall taskbar must fall back to downscaled strip with minimum 32 px margin");
+    CHECK(kName, pDown.stripHeightPx == 232u && pDown.texWidth < 7680u && pDown.texHeight < 232u,
+        "8K downscaled strip dimensions mismatch");
+    CHECK(kName, pDown.vramBytes > 0ull && pDown.vramBytes <= kBudget && pDown.texelScale > 0.0f && pDown.texelScale < 1.0f,
+        "8K downscaled strip must stay within budget and report texel scale");
+    CHECK(kName, pDown.stripRectInMonitor.top == 4320 - 232 && pDown.stripRectInMonitor.bottom == 4320,
+        "8K downscaled strip must cover the same physical monitor rect");
+    const double downAspect = static_cast<double>(pDown.texWidth) / static_cast<double>(pDown.texHeight);
+    const double physAspect = 7680.0 / 232.0;
+    CHECK(kName, std::fabs(downAspect - physAspect) <= 0.02, "Downscaled strip aspect must preserve physical aspect");
+
+    const auto pSide = WallpaperBaker::ComputeStripCropPlan(mon8k, roundly::TaskbarEdge::Left, 200u, 4320u, 48u);
+    CHECK(kName, pSide.budgetLimited && !pSide.resolutionReduced && pSide.texWidth == 242u &&
+                 pSide.texHeight == 4320u && pSide.effectiveBlurMarginPx == 42u &&
+                 pSide.vramBytes == 242ull * 4320ull * 4ull && pSide.vramBytes <= kBudget,
+        "8K side strip must reduce margin to 42 px and fit exact budget");
+
+    // Negative monitor origin must not change dimensions/UV.
+    const RECT monNeg{ -7680, -100, 0, 4220 };
+    const auto pNeg = WallpaperBaker::ComputeStripCropPlan(monNeg, roundly::TaskbarEdge::Bottom, 7680u, 96u, 48u);
+    CHECK(kName, pNeg.texWidth == p8k.texWidth && pNeg.texHeight == p8k.texHeight &&
+                 pNeg.vramBytes == p8k.vramBytes &&
+                 near_eq(pNeg.taskbarUvInStrip.v0, p8k.taskbarUvInStrip.v0),
+        "Negative monitor origin must preserve strip plan dimensions and UV");
+
+    // Preview crop budget: extreme 4096x4096 preview must also be capped at 4 MiB; normal preview is not.
+    const auto pvExt = WallpaperBaker::ComputePreviewCropPlan(mon8k, roundly::TaskbarEdge::Bottom, 4096u, 4096u, 48u);
+    CHECK(kName, pvExt.budgetLimited && pvExt.resolutionReduced &&
+                 static_cast<uint64_t>(pvExt.texWidth) * pvExt.texHeight * 4ull <= kBudget,
+        "Extreme preview crop must be capped at 4 MiB");
+    const auto pvNorm = WallpaperBaker::ComputePreviewCropPlan(mon8k, roundly::TaskbarEdge::Bottom, 780u, 212u, 48u);
+    CHECK(kName, !pvNorm.budgetLimited && pvNorm.resolutionReduced == false &&
+                 static_cast<uint64_t>(pvNorm.texWidth) * pvNorm.texHeight * 4ull <= kBudget,
+        "Normal preview crop must remain unchanged and within budget");
+
+    // UV helpers across all 4 edges with negative origin (full-monitor wallpaper path).
+    {
+        BakedWallpaper full{};
+        full.monitorRect = monNeg;
+        full.monitorU0 = 0.0f; full.monitorV0 = 0.0f; full.monitorU1 = 1.0f; full.monitorV1 = 1.0f;
+        const float w = 7680.0f, h = 4320.0f;
+        const UvRect top = WallpaperBaker::ComputeStripUvRect(full, roundly::TaskbarEdge::Top, 7680u, 48u);
+        const UvRect bottom = WallpaperBaker::ComputeStripUvRect(full, roundly::TaskbarEdge::Bottom, 7680u, 48u);
+        const UvRect left = WallpaperBaker::ComputeStripUvRect(full, roundly::TaskbarEdge::Left, 48u, 4320u);
+        const UvRect right = WallpaperBaker::ComputeStripUvRect(full, roundly::TaskbarEdge::Right, 48u, 4320u);
+        CHECK(kName, near_eq(top.v0, 0.0f) && near_eq(top.v1, 48.0f / h) &&
+                     near_eq(bottom.v0, 1.0f - 48.0f / h) && near_eq(bottom.v1, 1.0f) &&
+                     near_eq(left.u0, 0.0f) && near_eq(left.u1, 48.0f / w) &&
+                     near_eq(right.u0, 1.0f - 48.0f / w) && near_eq(right.u1, 1.0f),
+            "ComputeStripUvRect fractions mismatch on negative-origin monitor");
+        const UvRect micaTop = WallpaperBaker::ComputeMicaUvRect(full, roundly::TaskbarEdge::Top, 7680u, 48u);
+        const UvRect micaBottom = WallpaperBaker::ComputeMicaUvRect(full, roundly::TaskbarEdge::Bottom, 7680u, 48u);
+        CHECK(kName, near_eq(micaTop.v1, 48.0f / h) && near_eq(micaBottom.v0, 1.0f - 48.0f / h),
+            "ComputeMicaUvRect fractions mismatch on negative-origin monitor");
+        // Pre-cropped strip path returns exact taskbar sub-rect stored in wallpaper.
+        full.isPreCroppedStrip = true;
+        full.stripUvInTexture = UvRect{ 0.1f, 0.2f, 0.9f, 0.8f };
+        const UvRect pre = WallpaperBaker::ComputeStripUvRect(full, roundly::TaskbarEdge::Left, 48u, 4320u);
+        CHECK(kName, near_eq(pre.u0, 0.1f) && near_eq(pre.v0, 0.2f) && near_eq(pre.u1, 0.9f) && near_eq(pre.v1, 0.8f),
+            "Pre-cropped strip must return stored taskbar UV");
+    }
+
+    // Decode 8K downscaled strip from a small source and verify budgets/UV/timings before upload.
+    wchar_t tempDir[MAX_PATH]{};
+    DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+    CHECK(kName, tempLen > 0 && tempLen < MAX_PATH, "GetTempPathW failed");
+    const std::wstring suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring gradWide = std::wstring(tempDir) + L"roundly_v13_grad_wide_" + suffix + L".bmp";
+    const std::wstring gradFit = std::wstring(tempDir) + L"roundly_v13_grad_fit_" + suffix + L".bmp";
+    struct Cleanup {
+        std::wstring a, b;
+        ~Cleanup() { DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); }
+    } cleanup{ gradWide, gradFit };
+    CHECK(kName, write_gradient_bmp24(gradWide, 640u, 360u), "write wide gradient BMP failed");
+    CHECK(kName, write_gradient_bmp24(gradFit, 320u, 180u), "write fit gradient BMP failed");
+
+    CpuBakedBackdrop cpu8k{};
+    CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                     gradWide, DWPOS_FILL, RGB(18, 22, 30), mon8k,
+                     roundly::TaskbarEdge::Bottom, 7680u, 200u, 48u, cpu8k)),
+        "8K downscaled strip decode failed");
+    CHECK(kName, cpu8k.valid && cpu8k.texWidth == pDown.texWidth && cpu8k.texHeight == pDown.texHeight &&
+                 cpu8k.timings.stripBudgetLimited && cpu8k.timings.stripResolutionReduced &&
+                 cpu8k.timings.stripVramBytes == pDown.vramBytes && cpu8k.timings.stripVramBytes <= kBudget,
+        "Decoded 8K strip must honor downscaled budget plan before allocation");
+    CHECK(kName, cpu8k.sharpPixels.size() == static_cast<size_t>(cpu8k.texWidth) * cpu8k.texHeight &&
+                 cpu8k.timings.blurredVramBytes == WallpaperBaker::ComputeBlurredPyramidBytes(cpu8k.texWidth, cpu8k.texHeight) &&
+                 cpu8k.timings.micaVramBytes == static_cast<uint64_t>(cpu8k.micaWidth) * cpu8k.micaHeight * 4ull &&
+                 cpu8k.timings.micaVramBytes <= 36864ull,
+        "8K strip pixels/pyramid/Mica byte accounting mismatch");
+    CHECK(kName, cpu8k.timings.scratchBytes <= WallpaperBaker::kScratchBudgetBytes &&
+                 cpu8k.timings.peakScratchBytes <= WallpaperBaker::kScratchBudgetBytes,
+        "8K strip scratch must stay within 64 MiB budget");
+
+    // Upload must reject over-budget CPU backdrop before any GPU allocation.
+    {
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(320u, 48u, false)), "Budget renderer init failed");
+        CpuBakedBackdrop over{};
+        over.valid = true;
+        over.texWidth = 7680u;
+        over.texHeight = 144u; // 4,423,680 B > 4 MiB
+        BakedWallpaper rejected{};
+        CHECK(kName, WallpaperBaker::UploadCpuBackdropToGpu(r.Device(), over, rejected) == E_OUTOFMEMORY,
+            "Over-budget strip upload must fail before allocation");
+        CpuBakedBackdrop bad{};
+        bad.valid = true;
+        bad.texWidth = 64u;
+        bad.texHeight = 64u; // missing pixels/mips
+        CHECK(kName, WallpaperBaker::UploadCpuBackdropToGpu(r.Device(), bad, rejected) == E_INVALIDARG,
+            "Incomplete strip upload must fail with E_INVALIDARG");
+        BakedWallpaper syn{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 4096u, 4096u, syn)),
+            "Synthetic fallback budget creation failed");
+        CHECK(kName, syn.vramBytes <= kBudget &&
+                     static_cast<uint64_t>(syn.textureWidth) * syn.textureHeight * 4ull <= kBudget,
+            "Synthetic fallback must respect 4 MiB strip budget");
+        r.Shutdown();
+    }
+
+    // Fit -> Tile switch on the same monitor rect: UV and background differ correctly.
+    {
+        const RECT monFit{ 0, 0, 640, 480 };
+        const COLORREF bg = RGB(200, 10, 240);
+        CpuBakedBackdrop fit{};
+        CpuBakedBackdrop tile{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         gradFit, DWPOS_FIT, bg, monFit, roundly::TaskbarEdge::Bottom, 640u, 48u, 48u, fit)),
+            "Fit strip decode failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+                         gradFit, DWPOS_TILE, bg, monFit, roundly::TaskbarEdge::Bottom, 640u, 48u, 48u, tile)),
+            "Tile strip decode failed");
+        CHECK(kName, fit.valid && tile.valid && fit.texWidth == 640u && fit.texHeight == 96u &&
+                     tile.texWidth == 640u && tile.texHeight == 96u,
+            "Fit/Tile strip dimensions mismatch");
+        CHECK(kName, near_eq(fit.monitorU0, 0.0f) && near_eq(fit.monitorU1, 1.0f) &&
+                     near_eq(fit.monitorV0, -1.0f / 6.0f) && near_eq(fit.monitorV1, 7.0f / 6.0f),
+            "Fit monitor UV mismatch");
+        CHECK(kName, near_eq(tile.monitorU0, 0.0f) && near_eq(tile.monitorU1, 2.0f) &&
+                     near_eq(tile.monitorV0, 0.0f) && near_eq(tile.monitorV1, 480.0f / 180.0f),
+            "Tile monitor UV mismatch");
+        const uint32_t bgBgra = (0xFFu << 24) | (200u << 16) | (10u << 8) | 240u;
+        const uint32_t fitBottom = fit.sharpPixels[static_cast<size_t>(fit.texHeight - 1u) * fit.texWidth + 320u];
+        const uint32_t tileBottom = tile.sharpPixels[static_cast<size_t>(tile.texHeight - 1u) * tile.texWidth + 320u];
+        CHECK(kName, fitBottom == bgBgra, "Fit letterbox bottom row must use desktop background color");
+        CHECK(kName, tileBottom != bgBgra, "Tile bottom row must repeat wallpaper instead of letterbox color");
+        CHECK(kName, near_eq(fit.stripUvInTexture.v0, 0.5f) && near_eq(fit.stripUvInTexture.v1, 1.0f),
+            "Fit strip taskbar UV mismatch");
+    }
+
+    const uint64_t micaBytes8k = 128ull * 72ull * 4ull;
+    const uint64_t blur8k = WallpaperBaker::ComputeBlurredPyramidBytes(p8k.texWidth, p8k.texHeight);
+    const uint64_t blurDown = WallpaperBaker::ComputeBlurredPyramidBytes(pDown.texWidth, pDown.texHeight);
+    const uint64_t requested8k = 7680ull * 144ull * 4ull;
+    std::printf("[INFO] StripBudget8K: sharpBytes=%llu, blurredBytes=%llu, micaBytes=%llu, totalBytes=%llu, budgetBytes=%llu, requestedBytes=%llu, tex=%ux%u, margin=%u, downscaled=%d\n",
+        static_cast<unsigned long long>(p8k.vramBytes),
+        static_cast<unsigned long long>(blur8k),
+        static_cast<unsigned long long>(micaBytes8k),
+        static_cast<unsigned long long>(p8k.vramBytes + blur8k + micaBytes8k),
+        static_cast<unsigned long long>(kBudget),
+        static_cast<unsigned long long>(requested8k),
+        p8k.texWidth, p8k.texHeight, p8k.effectiveBlurMarginPx, p8k.resolutionReduced ? 1 : 0);
+    std::printf("[INFO] StripBudgetDownscale: sharpBytes=%llu, blurredBytes=%llu, micaBytes=%llu, totalBytes=%llu, budgetBytes=%llu, requestedBytes=%llu, tex=%ux%u, margin=%u, downscaled=%d\n",
+        static_cast<unsigned long long>(pDown.vramBytes),
+        static_cast<unsigned long long>(blurDown),
+        static_cast<unsigned long long>(micaBytes8k),
+        static_cast<unsigned long long>(pDown.vramBytes + blurDown + micaBytes8k),
+        static_cast<unsigned long long>(kBudget),
+        static_cast<unsigned long long>(7680ull * 232ull * 4ull),
+        pDown.texWidth, pDown.texHeight, pDown.effectiveBlurMarginPx, pDown.resolutionReduced ? 1 : 0);
+
+    std::printf("[PASS] %s (4 MiB strip budget before allocation, margin reduction, 8K downscale+UV/LOD, negative-origin UV, Fit/Tile, synthetic cap, upload rejection)\n", kName);
+    return true;
+}
+
+// ============================================================================
+// v1.3 D4: G04 additional GPU scenes (standard 24/64/crossfade benchmarks unchanged)
+// ============================================================================
+bool test_v13_optics_scenes() {
+    using namespace roundly::render;
+    const char* kName = "V13OpticsScenes";
+    const auto makeShapes24 = []() {
+        std::vector<roundly::RoundlyShapeRect> shapes(24);
+        shapes[0] = { 24.0f, 8.0f, 260.0f, 80.0f, 40.0f, 2.0f, 1, 0 };
+        shapes[1] = { 720.0f, 8.0f, 1440.0f, 80.0f, 26.0f, 4.2f, 2, 0 };
+        shapes[2] = { 2460.0f, 8.0f, 396.0f, 80.0f, 40.0f, 2.0f, 3, 0 };
+        for (int i = 0; i < 21; ++i) {
+            shapes[3 + i] = { 750.0f + i * 66.0f, 16.0f, 56.0f, 64.0f,
+                              (i % 3 == 0) ? 28.0f : 18.0f, (i % 2 == 0) ? 4.2f : 2.0f, 2, (i == 7) ? 1u : 0u };
+        }
+        return shapes;
+    };
+    const auto makeShapes64 = []() {
+        std::vector<roundly::RoundlyShapeRect> shapes(64);
+        shapes[0] = { 24.0f, 8.0f, 220.0f, 80.0f, 36.0f, 2.0f, 1, 0 };
+        shapes[1] = { 3400.0f, 8.0f, 416.0f, 80.0f, 36.0f, 2.0f, 3, 0 };
+        for (int i = 0; i < 62; ++i) {
+            shapes[2 + i] = { 280.0f + i * 50.0f, 16.0f, 44.0f, 64.0f,
+                              (i & 1) ? 22.0f : 12.0f, (i % 2 == 0) ? 4.2f : 2.0f, 2, 2u };
+        }
+        return shapes;
+    };
+
+    auto runScene = [&](const char* sceneName, uint32_t width, uint32_t height,
+                        const std::function<bool(GlassRenderer&)>& setup,
+                        const std::function<bool(GlassRenderer&, int)>& frame) -> bool {
+        GlassRenderer r;
+        CHECK(sceneName, SUCCEEDED(r.InitializeComposition(width, height, false)), "Scene renderer init failed");
+        r.SetSyncGpuQueries(true);
+        CHECK(sceneName, setup(r), "Scene setup failed");
+        constexpr int kWarmup = 12;
+        constexpr int kMeasured = 120;
+        std::vector<double> samples;
+        samples.reserve(kMeasured);
+        for (int f = 0; f < kWarmup + kMeasured; ++f) {
+            CHECK(sceneName, frame(r, f), "Scene frame setup failed");
+            float gpuMs = 0.0f;
+            CHECK(sceneName, SUCCEEDED(r.RenderFrame(&gpuMs, true)), "Scene RenderFrame failed");
+            if (f >= kWarmup && std::isfinite(gpuMs) && gpuMs > 0.0f) {
+                samples.push_back(static_cast<double>(gpuMs));
+            }
+        }
+        std::vector<double> trailing;
+        r.FlushGpuQueries(trailing);
+        for (double ms : trailing) {
+            if (std::isfinite(ms) && ms > 0.0) samples.push_back(ms);
+        }
+        CHECK(sceneName, samples.size() >= 60, "Too few valid scene GPU timestamp samples");
+        const std::vector<double> rawSamples = samples;
+        std::sort(samples.begin(), samples.end());
+        const double avgMs = std::accumulate(samples.begin(), samples.end(), 0.0) / static_cast<double>(samples.size());
+        const double medianMs = compute_median_sorted(samples);
+        const double p95Ms = samples[std::min<size_t>(samples.size() - 1, (samples.size() * 95) / 100)];
+        std::printf("[INFO] %s: adapter=\"%ls\", samples=%zu, frames=%d, avgGpuMs=%.4f, p95=%.4f, median=%.4f, min=%.4f, max=%.4f\n",
+            sceneName, r.AdapterName().c_str(), samples.size(), kWarmup + kMeasured, avgMs, p95Ms, medianMs,
+            samples.front(), samples.back());
+        print_gpu_samples_raw(sceneName, rawSamples);
+        CHECK(sceneName, std::isfinite(avgMs) && avgMs > 0.0 && std::isfinite(p95Ms) && p95Ms > 0.0,
+            "Scene GPU timings must be finite and non-zero");
+        r.Shutdown();
+        return true;
+    };
+
+    auto setupSynthetic = [&](GlassRenderer& r, uint32_t w, uint32_t h, BakedWallpaper& wp) -> bool {
+        if (FAILED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), w, h, wp))) return false;
+        r.SetCustomBackdrop(wp.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, wp.backgroundColor, false,
+                            wp.blurredSrv.get(), wp.micaSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+        return true;
+    };
+
+    const auto shapes24 = makeShapes24();
+    const auto shapes64 = makeShapes64();
+    for (uint32_t frost : { 0u, 35u, 100u }) {
+        char sceneName[64]{};
+        std::snprintf(sceneName, sizeof(sceneName), "OpticsFrost%u_2880x96", frost);
+        BakedWallpaper wp{};
+        const bool sceneOk = runScene(sceneName, 2880u, 96u,
+            [&](GlassRenderer& r) {
+                if (!setupSynthetic(r, 1024u, 144u, wp)) return false;
+                r.SetShapes(shapes24.data(), static_cast<uint32_t>(shapes24.size()));
+                r.SetExternalGlintActive(false);
+                r.SetMaterial(roundly::make_liquid_glass_material(static_cast<uint8_t>(frost)));
+                return true;
+            },
+            [&](GlassRenderer& r, int f) {
+                r.SetCursor(900.0f + f * 6.0f, 48.0f);
+                return true;
+            });
+        CHECK(sceneName, sceneOk, "Frost scene failed");
+    }
+
+    {
+        BakedWallpaper wp{};
+        const bool sceneOk = runScene("OpticsHoverPress_2880x96", 2880u, 96u,
+            [&](GlassRenderer& r) {
+                if (!setupSynthetic(r, 1024u, 144u, wp)) return false;
+                std::vector<ShapeVisualState> states(24);
+                states[0].hover = 1.0f;
+                states[0].press = 1.0f;
+                states[1].hover = 0.75f;
+                r.SetShapes(shapes24.data(), static_cast<uint32_t>(shapes24.size()), states.data());
+                r.SetExternalGlintActive(false);
+                r.SetMotionOptics(1.0f, 1.0f, 0.8f, true);
+                r.SetMaterial(roundly::make_liquid_glass_material(35u));
+                return true;
+            },
+            [&](GlassRenderer& r, int f) {
+                r.SetCursor(900.0f + f * 6.0f, 48.0f);
+                return true;
+            });
+        CHECK(kName, sceneOk, "Hover+press scene failed");
+    }
+
+    {
+        BakedWallpaper wp{};
+        const bool sceneOk = runScene("OpticsMorph_2880x96", 2880u, 96u,
+            [&](GlassRenderer& r) {
+                if (!setupSynthetic(r, 1024u, 144u, wp)) return false;
+                r.SetExternalGlintActive(false);
+                r.SetMaterial(roundly::make_liquid_glass_material(35u));
+                return true;
+            },
+            [&](GlassRenderer& r, int f) {
+                const float t = 0.5f - 0.5f * std::cos(static_cast<float>(f) * 0.12f);
+                std::vector<roundly::RoundlyShapeRect> cur = shapes24;
+                for (auto& s : cur) {
+                    s.x += t * 12.0f;
+                    s.w = std::max(24.0f, s.w - t * 6.0f);
+                    s.cornerRadius = std::max(4.0f, s.cornerRadius - t * 2.0f);
+                }
+                r.SetShapes(cur.data(), static_cast<uint32_t>(cur.size()));
+                r.SetCursor(900.0f + f * 6.0f, 48.0f);
+                return true;
+            });
+        CHECK(kName, sceneOk, "Morph scene failed");
+    }
+
+    {
+        BakedWallpaper wpA{};
+        BakedWallpaper wpB{};
+        const bool sceneOk = runScene("OpticsTwoPyramids_2880x96", 2880u, 96u,
+            [&](GlassRenderer& r) {
+                if (FAILED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 1024u, 144u, wpA))) return false;
+                if (FAILED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 1024u, 144u, wpB))) return false;
+                r.SetCustomBackdrop(wpA.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, wpA.backgroundColor, false,
+                                    wpA.blurredSrv.get(), wpA.micaSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+                r.SetCrossfadeBackdrop(wpB.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, false, 0.45f,
+                                       wpB.blurredSrv.get(), wpB.micaSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+                r.SetShapes(shapes24.data(), static_cast<uint32_t>(shapes24.size()));
+                r.SetExternalGlintActive(false);
+                r.SetMaterial(roundly::make_liquid_glass_material(35u));
+                return true;
+            },
+            [&](GlassRenderer& r, int f) {
+                r.SetCursor(900.0f + f * 6.0f, 48.0f);
+                return true;
+            });
+        CHECK(kName, sceneOk, "Two pyramids scene failed");
+    }
+
+    {
+        BakedWallpaper wp{};
+        const bool sceneOk = runScene("OpticsNoBlur_2880x96", 2880u, 96u,
+            [&](GlassRenderer& r) {
+                if (FAILED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 1024u, 144u, wp))) return false;
+                r.SetCustomBackdrop(wp.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, wp.backgroundColor, false,
+                                    nullptr, wp.micaSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+                r.SetShapes(shapes24.data(), static_cast<uint32_t>(shapes24.size()));
+                r.SetExternalGlintActive(false);
+                r.SetMaterial(roundly::make_liquid_glass_material(35u));
+                return true;
+            },
+            [&](GlassRenderer& r, int f) {
+                r.SetCursor(900.0f + f * 6.0f, 48.0f);
+                return true;
+            });
+        CHECK(kName, sceneOk, "No-blur scene failed");
+    }
+
+    {
+        BakedWallpaper wp{};
+        const bool sceneOk = runScene("OpticsMoving64_3840x96", 3840u, 96u,
+            [&](GlassRenderer& r) {
+                if (!setupSynthetic(r, 1024u, 144u, wp)) return false;
+                r.SetExternalGlintActive(false);
+                r.SetMaterial(roundly::make_liquid_glass_material(50u));
+                return true;
+            },
+            [&](GlassRenderer& r, int f) {
+                std::vector<roundly::RoundlyShapeRect> cur = shapes64;
+                const float shift = static_cast<float>((f % 120) * 2 - 120) * 0.5f;
+                for (auto& s : cur) {
+                    s.x += shift;
+                }
+                r.SetShapes(cur.data(), static_cast<uint32_t>(cur.size()));
+                r.SetCursor(400.0f + f * 12.0f, 48.0f);
+                return true;
+            });
+        CHECK(kName, sceneOk, "Moving 64 scene failed");
+    }
+
+    std::printf("[PASS] %s (Frost 0/35/100, hover+press, morph, two pyramids, no blur, moving 64 shapes)\n", kName);
     return true;
 }
 
@@ -4254,6 +5736,17 @@ int main(int argc, char** argv) {
     test_v12_fix5_worker_flows();
     test_v12_motion_settle_releases_plan();
     test_v12_motion_render_contracts();
+    test_v13_worker_readiness_gate();
+    test_v13_s4_gpu_data_control_examples();
+    test_v13_gpu_optics_readback();
+    test_v13_wallpaper_strip_budget_and_uv();
+    test_v13_optics_scenes();
+    {
+        const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
+        if (workerMotionFailures > 0u) {
+            g_failures += static_cast<int>(workerMotionFailures);
+        }
+    }
 
     if (g_failures == 0) {
         std::printf("=== ALL RENDER TESTS PASSED ===\n");

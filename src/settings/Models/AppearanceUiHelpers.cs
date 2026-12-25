@@ -229,6 +229,12 @@ public static class AppearanceResolver
 {
     private const float TwoPi = 6.28318530717958647692f;
 
+    private static float FiniteClamp01(float value, float fallback = 0.0f)
+        => float.IsFinite(value) ? Math.Clamp(value, 0.0f, 1.0f) : fallback;
+
+    private static float FiniteOr(float value, float fallback)
+        => float.IsFinite(value) ? value : fallback;
+
     public static float SrgbToLinear(float c)
     {
         c = Math.Clamp(c, 0.0f, 1.0f);
@@ -434,10 +440,11 @@ public static class AppearanceResolver
             case MaterialKind.LiquidGlassIos27:
             default:
             {
-                float frostT = Math.Clamp((material.Blur - 1.2f) / 8.8f, 0f, 1f);
+                float frostT = FiniteClamp01((material.Blur - 1.2f) / 8.8f);
+                float manualTintOpacity = FiniteOr(material.TintOpacity, 0.0f);
                 baseTint = systemLight ? new SrgbColorF(0xE5 / 255f, 0xEF / 255f, 0xF7 / 255f) : new SrgbColorF(0x26 / 255f, 0x31 / 255f, 0x3B / 255f);
                 tintOpacity = Math.Clamp(
-                    material.TintOpacity > 0.001f ? material.TintOpacity : Lerp(0.08f, 0.38f, frostT),
+                    manualTintOpacity > 0.001f ? manualTintOpacity : Lerp(0.08f, 0.38f, frostT),
                     0.08f,
                     0.38f);
                 luminosityOpacity = Lerp(0.08f, 0.55f, frostT);
@@ -477,10 +484,10 @@ public static class AppearanceResolver
         {
             if (!adaptiveWallpaperColor)
             {
-                resTint = new SrgbColorF(Math.Clamp(material.TintR, 0f, 1f), Math.Clamp(material.TintG, 0f, 1f), Math.Clamp(material.TintB, 0f, 1f));
+                resTint = new SrgbColorF(FiniteClamp01(material.TintR), FiniteClamp01(material.TintG), FiniteClamp01(material.TintB));
             }
             // Adaptive wallpaper selection changes hue, never the user's manual opacity.
-            resTintOpacity = Math.Clamp(material.TintOpacity, 0f, 1f);
+            resTintOpacity = FiniteClamp01(material.TintOpacity);
         }
 
         if (adaptiveWallpaperColor && supportsAdaptive)
@@ -519,9 +526,9 @@ public static class AppearanceResolver
         {
             if ((analysis.Flags & WallpaperAnalysisFlags.HasLuma) != 0u)
             {
-                float p10 = Math.Clamp(analysis.StripLumaP10, 0f, 1f);
-                float p50 = Math.Clamp(analysis.StripLumaP50, 0f, 1f);
-                float p90 = Math.Clamp(analysis.StripLumaP90, 0f, 1f);
+                float p10 = FiniteClamp01(analysis.StripLumaP10);
+                float p50 = FiniteClamp01(analysis.StripLumaP50);
+                float p90 = FiniteClamp01(analysis.StripLumaP90);
                 float lo = Math.Min(p10, Math.Min(p50, p90));
                 float hi = Math.Max(p10, Math.Max(p50, p90));
                 float spread = hi - lo;

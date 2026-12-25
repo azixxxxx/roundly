@@ -11,6 +11,7 @@
 #include <dxgi1_3.h>
 #include <winrt/base.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,12 +29,18 @@ struct GpuResourceStats {
     uint32_t idleReleases = 0;
 };
 
+struct ShapeVisualState {
+    float presence = 1.0f;
+    float hover = 0.0f;
+    float press = 0.0f;
+};
+
 struct alignas(16) GlassShapeGpu {
     float rect[4];
     float cornerRadius;
     float squircleExp;
     float groupId;
-    float flags;
+    uint32_t packedFlags;
     float center[2];
     float innerHalf[2];
     float invSize[2];
@@ -41,6 +48,7 @@ struct alignas(16) GlassShapeGpu {
     float minSide;
 };
 static_assert(sizeof(GlassShapeGpu) == 64, "GlassShapeGpu size mismatch");
+static_assert(offsetof(GlassShapeGpu, packedFlags) == 28, "GlassShapeGpu::packedFlags offset mismatch");
 
 struct alignas(16) GlassParamsGpu {
     float viewportSize[2];
@@ -75,6 +83,7 @@ struct alignas(16) GlassParamsGpu {
     float motionOptics[4]; // v1.2 C4: hover, press, parallaxDip, shaderGlintEnabled (default 0,0,0,0 with external WUC glint)
 };
 static_assert(sizeof(GlassParamsGpu) == 288, "GlassParamsGpu size mismatch");
+static_assert(offsetof(GlassParamsGpu, motionOptics) == 272, "GlassParamsGpu::motionOptics offset mismatch");
 
 enum class RenderTargetMode : uint32_t {
     None = 0,
@@ -162,7 +171,16 @@ public:
     void SetCursor(float x, float y);
     void SetDpi(uint32_t dpi) noexcept;
     void SetShapes(const RoundlyShapeRect* shapes, uint32_t count);
+    // Optional parallel visual state. Indices always refer to the original shapes array.
+    void SetShapes(
+        const RoundlyShapeRect* shapes,
+        uint32_t count,
+        const ShapeVisualState* visualStates);
+    void UpdateShapeVisualStates(const ShapeVisualState* visualStates, uint32_t count);
     void SetLayoutFrame(const RoundlyLayoutFrame& frame);
+    // Explicit pointer input is newer than the cursor carried by a later LayoutUpdate.
+    void SetPointerPosition(float x, float y, bool valid = true) noexcept;
+    void ClearPointerPosition() noexcept;
     void SetPreviewEdge(TaskbarEdge edge);
     void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
     // Applies material/config semantics for worker pipelines without enabling Settings preview background/shapes.
@@ -175,6 +193,11 @@ public:
     void SetMotionPointer(bool hovered, bool pressed) noexcept;
     void SetExternalGlintActive(bool active) noexcept;
     const float* MotionOptics() const noexcept { return m_motionOptics; }
+
+    // Preview-only pointer sampler. QPC is supplied by render_core; no timer polls this state.
+    bool SetPreviewPointerPhase(uint32_t phase, float xPx, float yPx, uint64_t nowQpc) noexcept;
+    bool TickPreviewPointerMotion(uint64_t nowQpc) noexcept;
+    void ResetPreviewPointerMotion() noexcept;
 
     // Backdrop management
     HRESULT LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge);
@@ -258,6 +281,10 @@ public:
     const BakedWallpaper& CurrentWallpaper() const { return m_wallpaper; }
     const roundly::WallpaperAnalysis& CurrentWallpaperAnalysis() const noexcept { return m_wallpaper.analysis; }
     const roundly::ResolvedMaterialAppearance& ResolvedAppearance() const noexcept { return m_resolvedAppearance; }
+    const std::vector<GlassShapeGpu>& ShapesGpu() const noexcept { return m_shapesGpu; }
+    float ShapeMaxHover() const noexcept { return m_shapeMaxHover; }
+    float ShapeMaxPress() const noexcept { return m_shapeMaxPress; }
+    bool PointerPositionValid() const noexcept { return m_pointerPositionValid; }
 
     static bool IsDeviceLostHr(HRESULT hr) noexcept;
     bool IsDeviceLost() const noexcept { return m_deviceLost; }
@@ -306,6 +333,10 @@ private:
     void RecordIfDeviceLost(HRESULT hr) noexcept;
     void RecomputeLocalAppearance() noexcept;
     void RefreshPreviewUvRect() noexcept;
+    static uint32_t PackShapeFlags(uint32_t wireFlags, const ShapeVisualState& state) noexcept;
+    void ApplyShapeVisualStates() noexcept;
+    int HitTestShape(float xPx, float yPx) const noexcept;
+    void BeginPreviewValueTransition(size_t index, bool hover, float target, uint64_t nowQpc, uint32_t durationMs) noexcept;
     void mark_surface_counted() noexcept;
     void mark_backdrop_counted(bool active) noexcept;
     void release_tracked_stats() noexcept;
@@ -351,7 +382,12 @@ private:
     float m_crossfadeAlpha = 1.0f;
 
     GlassMaterialParams m_material = make_material_ios26();
+    std::vector<RoundlyShapeRect> m_shapesSource;
+    std::vector<uint32_t> m_shapeSourceIndices;
+    std::vector<ShapeVisualState> m_visualStates;
     std::vector<GlassShapeGpu> m_shapesGpu;
+    float m_shapeMaxHover = 0.0f;
+    float m_shapeMaxPress = 0.0f;
     bool m_shapesDirty = true;
     bool m_hasPreviewConfig = false;
     TaskbarEdge m_previewEdge = TaskbarEdge::Bottom;
@@ -366,6 +402,8 @@ private:
 
     float m_cursorX = 0.0f;
     float m_cursorY = 0.0f;
+    bool m_pointerPositionValid = false;
+    bool m_pointerPositionOverride = false;
     uint32_t m_dpi = 96u;
     uint64_t m_frameCounter = 0;
     uint64_t m_startTickMs = 0;
@@ -382,6 +420,20 @@ private:
     float m_motionHover = 0.0f;
     float m_motionPress = 0.0f;
     bool m_externalGlintActive = true;
+    bool m_suppressGpuTiming = false;
+
+    struct PreviewValueTransition {
+        float from = 0.0f;
+        float target = 0.0f;
+        uint64_t startQpc = 0u;
+        uint32_t durationMs = 0u;
+        bool active = false;
+    };
+    std::vector<PreviewValueTransition> m_previewHoverTransitions;
+    std::vector<PreviewValueTransition> m_previewPressTransitions;
+    int32_t m_previewHoverTarget = -1;
+    int32_t m_previewPressTarget = -1;
+    bool m_previewMotionDirty = false;
     bool m_statsPipelineCounted = false;
     bool m_statsSurfaceCounted = false;
     bool m_statsBackdropCounted = false;

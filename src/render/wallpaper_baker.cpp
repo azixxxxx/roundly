@@ -201,6 +201,29 @@ void compute_mica_dimensions(uint32_t monW, uint32_t monH, uint32_t& outW, uint3
     }
 }
 
+void clamp_dimensions_to_strip_budget(uint32_t& w, uint32_t& h) noexcept {
+    const uint64_t bytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (bytes <= WallpaperBaker::kStripBudgetBytes) {
+        return;
+    }
+    const double scale = std::sqrt(
+        static_cast<double>(WallpaperBaker::kStripBudgetBytes) / static_cast<double>(bytes));
+    uint32_t tw = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(static_cast<double>(w) * scale)));
+    uint32_t th = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(static_cast<double>(h) * scale)));
+    while (static_cast<uint64_t>(tw) * static_cast<uint64_t>(th) * 4ULL > WallpaperBaker::kStripBudgetBytes &&
+           (tw > 1u || th > 1u)) {
+        if (tw >= th && tw > 1u) {
+            --tw;
+        } else if (th > 1u) {
+            --th;
+        } else {
+            break;
+        }
+    }
+    w = tw;
+    h = th;
+}
+
 void build_1d_gaussian_kernel(float sigma, std::vector<float>& outWeights, int& outRadius) {
     if (sigma <= 0.25f) {
         outRadius = 0;
@@ -1322,35 +1345,131 @@ StripCropPlan WallpaperBaker::ComputeStripCropPlan(
     uint32_t blurMarginPx) {
     const uint32_t monW = static_cast<uint32_t>(std::max<LONG>(1, monRect.right - monRect.left));
     const uint32_t monH = static_cast<uint32_t>(std::max<LONG>(1, monRect.bottom - monRect.top));
+    const bool vertical = (edge == TaskbarEdge::Left || edge == TaskbarEdge::Right);
 
     StripCropPlan plan{};
-    if (edge == TaskbarEdge::Left || edge == TaskbarEdge::Right) {
-        const uint32_t tbW = std::clamp(taskbarWidthPx > 0 ? taskbarWidthPx : 48u, 1u, monW);
-        const uint32_t stripW = std::min(monW, tbW + blurMarginPx);
-        plan.texWidth = stripW;
-        plan.texHeight = monH;
-        if (edge == TaskbarEdge::Left) {
-            plan.stripRectInMonitor = RECT{ 0, 0, static_cast<LONG>(stripW), static_cast<LONG>(monH) };
-            plan.taskbarUvInStrip = UvRect{ 0.0f, 0.0f, static_cast<float>(tbW) / static_cast<float>(stripW), 1.0f };
+    plan.requestedBlurMarginPx = blurMarginPx;
+
+    uint32_t stripW = 0;
+    uint32_t stripH = 0;
+    RECT stripRect{};
+    UvRect taskbarUv{};
+    const auto buildGeometry = [&](uint32_t marginPx) {
+        if (vertical) {
+            const uint32_t tbW = std::clamp(taskbarWidthPx > 0 ? taskbarWidthPx : 48u, 1u, monW);
+            const uint64_t candidateW = static_cast<uint64_t>(tbW) + static_cast<uint64_t>(marginPx);
+            stripW = static_cast<uint32_t>(std::min<uint64_t>(monW, candidateW));
+            stripH = monH;
+            if (edge == TaskbarEdge::Left) {
+                stripRect = RECT{ 0, 0, static_cast<LONG>(stripW), static_cast<LONG>(stripH) };
+                taskbarUv = UvRect{ 0.0f, 0.0f, static_cast<float>(tbW) / static_cast<float>(stripW), 1.0f };
+            } else {
+                stripRect = RECT{ static_cast<LONG>(monW - stripW), 0, static_cast<LONG>(monW), static_cast<LONG>(stripH) };
+                taskbarUv = UvRect{ static_cast<float>(stripW - tbW) / static_cast<float>(stripW), 0.0f, 1.0f, 1.0f };
+            }
         } else {
-            plan.stripRectInMonitor = RECT{ static_cast<LONG>(monW - stripW), 0, static_cast<LONG>(monW), static_cast<LONG>(monH) };
-            plan.taskbarUvInStrip = UvRect{ static_cast<float>(stripW - tbW) / static_cast<float>(stripW), 0.0f, 1.0f, 1.0f };
+            const uint32_t tbH = std::clamp(taskbarHeightPx > 0 ? taskbarHeightPx : 48u, 1u, monH);
+            const uint64_t candidateH = static_cast<uint64_t>(tbH) + static_cast<uint64_t>(marginPx);
+            stripW = monW;
+            stripH = static_cast<uint32_t>(std::min<uint64_t>(monH, candidateH));
+            if (edge == TaskbarEdge::Top) {
+                stripRect = RECT{ 0, 0, static_cast<LONG>(stripW), static_cast<LONG>(stripH) };
+                taskbarUv = UvRect{ 0.0f, 0.0f, 1.0f, static_cast<float>(tbH) / static_cast<float>(stripH) };
+            } else {
+                stripRect = RECT{ 0, static_cast<LONG>(monH - stripH), static_cast<LONG>(stripW), static_cast<LONG>(monH) };
+                taskbarUv = UvRect{ 0.0f, static_cast<float>(stripH - tbH) / static_cast<float>(stripH), 1.0f, 1.0f };
+            }
         }
-    } else {
-        const uint32_t tbH = std::clamp(taskbarHeightPx > 0 ? taskbarHeightPx : 48u, 1u, monH);
-        const uint32_t stripH = std::min(monH, tbH + blurMarginPx);
-        plan.texWidth = monW;
-        plan.texHeight = stripH;
-        if (edge == TaskbarEdge::Top) {
-            plan.stripRectInMonitor = RECT{ 0, 0, static_cast<LONG>(monW), static_cast<LONG>(stripH) };
-            plan.taskbarUvInStrip = UvRect{ 0.0f, 0.0f, 1.0f, static_cast<float>(tbH) / static_cast<float>(stripH) };
-        } else {
-            plan.stripRectInMonitor = RECT{ 0, static_cast<LONG>(monH - stripH), static_cast<LONG>(monW), static_cast<LONG>(monH) };
-            plan.taskbarUvInStrip = UvRect{ 0.0f, static_cast<float>(stripH - tbH) / static_cast<float>(stripH), 1.0f, 1.0f };
+    };
+    const auto bytesFor = [](uint32_t w, uint32_t h) -> uint64_t {
+        return static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    };
+    const auto finishPlan = [&](uint32_t texW, uint32_t texH, uint32_t effectiveMargin, float texelScale, bool reduced) {
+        plan.stripRectInMonitor = stripRect;
+        plan.stripWidthPx = stripW;
+        plan.stripHeightPx = stripH;
+        plan.texWidth = texW;
+        plan.texHeight = texH;
+        plan.vramBytes = bytesFor(texW, texH);
+        plan.taskbarUvInStrip = taskbarUv;
+        plan.effectiveBlurMarginPx = effectiveMargin;
+        plan.texelScale = texelScale;
+        plan.resolutionReduced = reduced;
+    };
+
+    buildGeometry(blurMarginPx);
+    const uint64_t nominalBytes = bytesFor(stripW, stripH);
+    if (nominalBytes <= kStripBudgetBytes) {
+        finishPlan(stripW, stripH, blurMarginPx, 1.0f, false);
+        return plan;
+    }
+
+    plan.budgetLimited = true;
+
+    // Step 1: reduce the blur/UV margin (never below kMinStripBlurMarginPx) while keeping 1:1 texels.
+    const uint32_t minMargin = std::min(blurMarginPx, kMinStripBlurMarginPx);
+    const uint32_t tb = vertical
+        ? std::clamp(taskbarWidthPx > 0 ? taskbarWidthPx : 48u, 1u, monW)
+        : std::clamp(taskbarHeightPx > 0 ? taskbarHeightPx : 48u, 1u, monH);
+    const uint64_t maxMainExtent = kStripBudgetBytes /
+        (4ULL * static_cast<uint64_t>(std::max<uint32_t>(1u, vertical ? monH : monW)));
+    uint32_t marginCandidate = blurMarginPx;
+    if (maxMainExtent > static_cast<uint64_t>(tb)) {
+        const uint32_t maxExtent = static_cast<uint32_t>(std::min<uint64_t>(
+            maxMainExtent, static_cast<uint64_t>(vertical ? monW : monH)));
+        if (maxExtent > tb && maxExtent < static_cast<uint64_t>(tb) + blurMarginPx) {
+            marginCandidate = maxExtent - tb;
+        }
+    }
+    if (marginCandidate >= minMargin && marginCandidate < blurMarginPx) {
+        buildGeometry(marginCandidate);
+        if (bytesFor(stripW, stripH) <= kStripBudgetBytes) {
+            finishPlan(stripW, stripH, marginCandidate, 1.0f, false);
+            return plan;
         }
     }
 
-    plan.vramBytes = static_cast<uint64_t>(plan.texWidth) * static_cast<uint64_t>(plan.texHeight) * 4ULL;
+    // Step 2: use the minimum acceptable margin and, if still over budget, uniformly reduce resolution
+    // with UV/LOD recalculated from the same physical strip rectangle.
+    buildGeometry(minMargin);
+    if (bytesFor(stripW, stripH) <= kStripBudgetBytes) {
+        finishPlan(stripW, stripH, minMargin, 1.0f, false);
+        return plan;
+    }
+
+    const uint64_t physicalBytes = bytesFor(stripW, stripH);
+    const double scale = std::sqrt(
+        static_cast<double>(kStripBudgetBytes) / static_cast<double>(std::max<uint64_t>(1ULL, physicalBytes)));
+    // Keep the rounded height and derive the width from the physical aspect; step down only if
+    // the integer product still exceeds the byte budget.
+    uint32_t texH = static_cast<uint32_t>(std::clamp<double>(
+        static_cast<double>(std::llround(static_cast<double>(stripH) * scale)), 1.0,
+        static_cast<double>(kMaxStripTextureDim)));
+    uint32_t texW = static_cast<uint32_t>(std::clamp<double>(
+        std::floor(static_cast<double>(stripW) * static_cast<double>(texH) / static_cast<double>(stripH)),
+        1.0, static_cast<double>(kMaxStripTextureDim)));
+    while (bytesFor(texW, texH) > kStripBudgetBytes && (texW > 1u || texH > 1u)) {
+        if (texW >= texH) {
+            if (texW > 1u) {
+                --texW;
+            } else if (texH > 1u) {
+                --texH;
+            }
+        } else if (texH > 1u) {
+            --texH;
+            texW = static_cast<uint32_t>(std::clamp<double>(
+                std::floor(static_cast<double>(stripW) * static_cast<double>(texH) / static_cast<double>(stripH)),
+                1.0, static_cast<double>(kMaxStripTextureDim)));
+        } else if (texW > 1u) {
+            --texW;
+        } else {
+            break;
+        }
+    }
+    const float texelScale = std::min(
+        static_cast<float>(texW) / static_cast<float>(stripW),
+        static_cast<float>(texH) / static_cast<float>(stripH));
+    finishPlan(texW, texH, minMargin, texelScale, texW != stripW || texH != stripH);
     return plan;
 }
 
@@ -1547,6 +1666,27 @@ PreviewCropPlan WallpaperBaker::ComputePreviewCropPlan(
     plan.cropHeight = cropH;
     plan.texWidth = std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(static_cast<double>(texMonW) * texScale)));
     plan.texHeight = std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(static_cast<double>(texMonH) * texScale)));
+    const uint64_t previewBytes = static_cast<uint64_t>(plan.texWidth) * static_cast<uint64_t>(plan.texHeight) * 4ULL;
+    if (previewBytes > WallpaperBaker::kStripBudgetBytes) {
+        plan.budgetLimited = true;
+        const double shrink = std::sqrt(
+            static_cast<double>(WallpaperBaker::kStripBudgetBytes) / static_cast<double>(previewBytes));
+        uint32_t tw = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(static_cast<double>(plan.texWidth) * shrink)));
+        uint32_t th = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(static_cast<double>(plan.texHeight) * shrink)));
+        while (static_cast<uint64_t>(tw) * static_cast<uint64_t>(th) * 4ULL > WallpaperBaker::kStripBudgetBytes &&
+               (tw > 1u || th > 1u)) {
+            if (tw >= th && tw > 1u) {
+                --tw;
+            } else if (th > 1u) {
+                --th;
+            } else {
+                break;
+            }
+        }
+        plan.resolutionReduced = (tw != plan.texWidth || th != plan.texHeight);
+        plan.texWidth = tw;
+        plan.texHeight = th;
+    }
 
     const double invTexMonW = 1.0 / static_cast<double>(texMonW);
     const double invTexMonH = 1.0 / static_cast<double>(texMonH);
@@ -1570,36 +1710,36 @@ PreviewCropPlan WallpaperBaker::ComputePreviewCropPlan(
 
 namespace {
 
-uint32_t compute_mica_strip_coord_rect(
-    TaskbarEdge edge,
+roundly::BgraImageView make_strip_taskbar_view(
+    const UvRect& taskbarUv,
     uint32_t texWidth,
     uint32_t texHeight,
-    uint32_t taskbarWidthPx,
-    uint32_t taskbarHeightPx,
-    const std::vector<uint32_t>& stripPixels,
-    roundly::BgraImageView& outView) noexcept {
+    const std::vector<uint32_t>& stripPixels) noexcept {
+    roundly::BgraImageView outView{};
     if (stripPixels.empty() || texWidth == 0 || texHeight == 0) {
-        outView = {};
-        return 0;
+        return outView;
     }
-    const uint32_t strideBytes = texWidth * 4u;
-    if (edge == TaskbarEdge::Left || edge == TaskbarEdge::Right) {
-        const uint32_t tbW = std::clamp(taskbarWidthPx > 0 ? taskbarWidthPx : 48u, 1u, texWidth);
-        const uint32_t offsetX = (edge == TaskbarEdge::Right) ? (texWidth - tbW) : 0u;
-        outView.pixels = reinterpret_cast<const uint8_t*>(stripPixels.data() + offsetX);
-        outView.width = tbW;
-        outView.height = texHeight;
-        outView.strideBytes = strideBytes;
-        return tbW;
-    }
-    const uint32_t tbH = std::clamp(taskbarHeightPx > 0 ? taskbarHeightPx : 48u, 1u, texHeight);
-    const uint32_t offsetY = (edge == TaskbarEdge::Top) ? 0u : (texHeight - tbH);
+    const auto clampU = [](float v) noexcept { return std::clamp(v, 0.0f, 1.0f); };
+    const uint32_t x0 = std::min<uint32_t>(
+        texWidth - 1u,
+        static_cast<uint32_t>(std::lround(static_cast<double>(clampU(taskbarUv.u0)) * static_cast<double>(texWidth))));
+    const uint32_t y0 = std::min<uint32_t>(
+        texHeight - 1u,
+        static_cast<uint32_t>(std::lround(static_cast<double>(clampU(taskbarUv.v0)) * static_cast<double>(texHeight))));
+    const uint32_t x1 = std::clamp<uint32_t>(
+        static_cast<uint32_t>(std::lround(static_cast<double>(clampU(taskbarUv.u1)) * static_cast<double>(texWidth))),
+        x0 + 1u,
+        texWidth);
+    const uint32_t y1 = std::clamp<uint32_t>(
+        static_cast<uint32_t>(std::lround(static_cast<double>(clampU(taskbarUv.v1)) * static_cast<double>(texHeight))),
+        y0 + 1u,
+        texHeight);
     outView.pixels = reinterpret_cast<const uint8_t*>(
-        stripPixels.data() + static_cast<size_t>(offsetY) * texWidth);
-    outView.width = texWidth;
-    outView.height = tbH;
-    outView.strideBytes = strideBytes;
-    return tbH;
+        stripPixels.data() + static_cast<size_t>(y0) * texWidth + x0);
+    outView.width = x1 - x0;
+    outView.height = y1 - y0;
+    outView.strideBytes = texWidth * 4u;
+    return outView;
 }
 
 void build_solid_cpu_backdrop(
@@ -1663,8 +1803,9 @@ void build_synthetic_cpu_backdrop(
     const UvRect& stripUv,
     CpuBakedBackdrop& outCpu) {
     outCpu = {};
-    const uint32_t width = std::clamp(stripW, 64u, 4096u);
-    const uint32_t height = std::clamp(stripH, 64u, 4096u);
+    uint32_t width = std::clamp(stripW, 64u, 4096u);
+    uint32_t height = std::clamp(stripH, 64u, 4096u);
+    clamp_dimensions_to_strip_budget(width, height);
     const auto data = get_or_build_synthetic_backdrop(width, height);
     if (!data || data->pixels.empty()) return;
 
@@ -1728,6 +1869,13 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     const int monH = std::max<int>(1, static_cast<int>(monRect.bottom - monRect.top));
 
     const StripCropPlan plan = ComputeStripCropPlan(monRect, edge, taskbarWidthPx, taskbarHeightPx, blurMarginPx);
+    if (!lightweight) {
+        // Hard strip budget is enforced before any WIC decode or strip allocation.
+        if (plan.texWidth == 0 || plan.texHeight == 0 ||
+            FAILED(ValidateStripBudget(plan.vramBytes))) {
+            return E_OUTOFMEMORY;
+        }
+    }
     uint32_t micaW = 0, micaH = 0;
     compute_mica_dimensions(static_cast<uint32_t>(monW), static_cast<uint32_t>(monH), micaW, micaH);
 
@@ -1757,6 +1905,12 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     const float vSpan = monV1 - monV0;
     const float invMonW = 1.0f / static_cast<float>(monW);
     const float invMonH = 1.0f / static_cast<float>(monH);
+    const float stripPhysW = static_cast<float>(std::max<LONG>(
+        1, plan.stripRectInMonitor.right - plan.stripRectInMonitor.left));
+    const float stripPhysH = static_cast<float>(std::max<LONG>(
+        1, plan.stripRectInMonitor.bottom - plan.stripRectInMonitor.top));
+    const float texToMonX = stripPhysW / static_cast<float>(std::max<uint32_t>(1u, plan.texWidth));
+    const float texToMonY = stripPhysH / static_cast<float>(std::max<uint32_t>(1u, plan.texHeight));
     const bool isTile = (pos == DWPOS_TILE);
 
     // Overview dimensions for Mica / adaptive palette (max side 512).
@@ -1992,13 +2146,15 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             const float invRoiW = 1.0f / static_cast<float>(roiW);
             const float invRoiH = 1.0f / static_cast<float>(roiH);
             for (uint32_t py = 0; py < plan.texHeight; ++py) {
-                const float ny = (static_cast<float>(plan.stripRectInMonitor.top) + static_cast<float>(py) + 0.5f) * invMonH;
+                const float ny = (static_cast<float>(plan.stripRectInMonitor.top) +
+                                  (static_cast<float>(py) + 0.5f) * texToMonY) * invMonH;
                 const float v = std::clamp(monV0 + vSpan * ny, 0.0f, 1.0f);
                 const float srcY = v * static_cast<float>(origImgH);
                 const float rv = std::clamp((srcY - static_cast<float>(roiT)) * invRoiH, 0.0f, 1.0f);
                 uint32_t* dstRow = stripPixels.data() + static_cast<size_t>(py) * plan.texWidth;
                 for (uint32_t px = 0; px < plan.texWidth; ++px) {
-                    const float nx = (static_cast<float>(plan.stripRectInMonitor.left) + static_cast<float>(px) + 0.5f) * invMonW;
+                    const float nx = (static_cast<float>(plan.stripRectInMonitor.left) +
+                                      (static_cast<float>(px) + 0.5f) * texToMonX) * invMonW;
                     const float u = std::clamp(monU0 + uSpan * nx, 0.0f, 1.0f);
                     const float srcX = u * static_cast<float>(origImgW);
                     const float ru = std::clamp((srcX - static_cast<float>(roiL)) * invRoiW, 0.0f, 1.0f);
@@ -2022,7 +2178,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             }
             tResizeStart = qpc_now_ms();
             for (uint32_t py = 0; py < plan.texHeight; ++py) {
-                const float ny = (static_cast<float>(plan.stripRectInMonitor.top) + static_cast<float>(py) + 0.5f) * invMonH;
+                const float ny = (static_cast<float>(plan.stripRectInMonitor.top) +
+                                  (static_cast<float>(py) + 0.5f) * texToMonY) * invMonH;
                 float v = monV0 + vSpan * ny;
                 if (isTile) {
                     v = v - std::floor(v);
@@ -2034,7 +2191,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
                         dstRow[px] = bgBgra;
                         continue;
                     }
-                    const float nx = (static_cast<float>(plan.stripRectInMonitor.left) + static_cast<float>(px) + 0.5f) * invMonW;
+                    const float nx = (static_cast<float>(plan.stripRectInMonitor.left) +
+                                      (static_cast<float>(px) + 0.5f) * texToMonX) * invMonW;
                     float u = monU0 + uSpan * nx;
                     if (isTile) {
                         u = u - std::floor(u);
@@ -2063,8 +2221,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     };
     roundly::BgraImageView stripNoMarginView{};
     if (!lightweight) {
-        compute_mica_strip_coord_rect(
-            edge, plan.texWidth, plan.texHeight, taskbarWidthPx, taskbarHeightPx, stripPixels, stripNoMarginView);
+        stripNoMarginView = make_strip_taskbar_view(
+            plan.taskbarUvInStrip, plan.texWidth, plan.texHeight, stripPixels);
     } else {
         // Lightweight path: derive taskbar strip luma from overview region.
         float fx0 = 0.0f, fy0 = 0.0f, fx1 = 1.0f, fy1 = 1.0f;
@@ -2166,6 +2324,12 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     outCpu.timings.resizeMs = resizeMsAccum;
     outCpu.timings.analysisMs = analysisMs;
     outCpu.timings.blurMs = blurMs;
+    outCpu.timings.stripVramBytes = lightweight ? 0ULL : plan.vramBytes;
+    outCpu.timings.blurredVramBytes = lightweight ? 0ULL : ComputeBlurredPyramidBytes(plan.texWidth, plan.texHeight);
+    outCpu.timings.micaVramBytes = static_cast<uint64_t>(micaW) * static_cast<uint64_t>(micaH) * 4ULL;
+    outCpu.timings.stripBudgetLimited = plan.budgetLimited;
+    outCpu.timings.stripResolutionReduced = plan.resolutionReduced;
+    outCpu.timings.stripTexelScale = plan.texelScale;
     outCpu.timings.peakScratchBytes = std::max(peakScratchBytes, static_cast<uint64_t>(stripBytes));
     if (outCpu.timings.peakScratchBytes > kScratchBudgetBytes) {
         outCpu = {};
@@ -2445,8 +2609,25 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
     if (!device || !cpu.valid) {
         return E_INVALIDARG;
     }
-    if (!cpu.lightweight && (cpu.sharpPixels.empty() || cpu.texWidth == 0 || cpu.texHeight == 0)) {
-        return E_INVALIDARG;
+    if (!cpu.lightweight) {
+        if (cpu.texWidth == 0 || cpu.texHeight == 0) {
+            return E_INVALIDARG;
+        }
+        const uint64_t sharpBytes = static_cast<uint64_t>(cpu.texWidth) * static_cast<uint64_t>(cpu.texHeight) * 4ULL;
+        if (FAILED(ValidateStripBudget(sharpBytes))) {
+            return E_OUTOFMEMORY;
+        }
+        if (cpu.sharpPixels.empty() ||
+            cpu.sharpPixels.size() < static_cast<size_t>(cpu.texWidth) * static_cast<size_t>(cpu.texHeight)) {
+            return E_INVALIDARG;
+        }
+        const auto mipValid = [](const std::vector<uint32_t>& pixels, uint32_t w, uint32_t h) noexcept {
+            return w > 0u && h > 0u && pixels.size() >= static_cast<size_t>(w) * static_cast<size_t>(h);
+        };
+        if (!mipValid(cpu.mip0, cpu.bw0, cpu.bh0) || !mipValid(cpu.mip1, cpu.bw1, cpu.bh1) ||
+            !mipValid(cpu.mip2, cpu.bw2, cpu.bh2) || !mipValid(cpu.mip3, cpu.bw3, cpu.bh3)) {
+            return E_INVALIDARG;
+        }
     }
 
     BakedWallpaper wp{};
@@ -2668,6 +2849,7 @@ HRESULT WallpaperBaker::CreateSyntheticBackdrop(
     if (!device) return E_INVALIDARG;
     width = std::clamp(width, 64u, 4096u);
     height = std::clamp(height, 64u, 4096u);
+    clamp_dimensions_to_strip_budget(width, height);
 
     const std::shared_ptr<const SyntheticBackdropData> data = get_or_build_synthetic_backdrop(width, height);
     if (!data || data->pixels.empty()) return E_OUTOFMEMORY;
@@ -2890,6 +3072,37 @@ HRESULT WallpaperBaker::LoadForMonitor(
 
 HRESULT WallpaperBaker::ValidateScratchBudget(uint64_t bytes) noexcept {
     return (bytes <= kScratchBudgetBytes) ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT WallpaperBaker::ValidateStripBudget(uint64_t bytes) noexcept {
+    return (bytes <= kStripBudgetBytes) ? S_OK : E_OUTOFMEMORY;
+}
+
+bool WallpaperBaker::IsStripPlanWithinBudget(const StripCropPlan& plan) noexcept {
+    return plan.texWidth > 0u && plan.texHeight > 0u && plan.vramBytes > 0ULL &&
+        plan.vramBytes <= kStripBudgetBytes;
+}
+
+uint64_t WallpaperBaker::ComputeBlurredPyramidBytes(uint32_t width, uint32_t height) noexcept {
+    if (width < 2u || height < 2u) {
+        return 0ULL;
+    }
+    const uint32_t bw0 = std::max(8u, width / 2u);
+    const uint32_t bh0 = std::max(8u, height / 2u);
+    const uint32_t bw1 = std::max(4u, bw0 / 2u);
+    const uint32_t bh1 = std::max(4u, bh0 / 2u);
+    const uint32_t bw2 = std::max(2u, bw1 / 2u);
+    const uint32_t bh2 = std::max(2u, bh1 / 2u);
+    const uint32_t bw3 = std::max(1u, bw2 / 2u);
+    const uint32_t bh3 = std::max(1u, bh2 / 2u);
+    return (static_cast<uint64_t>(bw0) * bh0 +
+            static_cast<uint64_t>(bw1) * bh1 +
+            static_cast<uint64_t>(bw2) * bh2 +
+            static_cast<uint64_t>(bw3) * bh3) * 4ULL;
+}
+
+uint64_t WallpaperBaker::ComputeBackdropVramBytes(const BakedWallpaper& wp) noexcept {
+    return wp.vramBytes + wp.blurredVramBytes + wp.micaVramBytes;
 }
 
 uint64_t WallpaperBaker::EstimateDecodeScratchBytes(

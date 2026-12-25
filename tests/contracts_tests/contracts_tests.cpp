@@ -171,6 +171,116 @@ bool extract_json_bool_after(const std::string& text, size_t startPos, const cha
     return false;
 }
 
+bool extract_json_vec2_after(const std::string& text, size_t startPos, const char* key, float& outX, float& outY) {
+    const std::string pat = std::string("\"") + key + "\"";
+    const size_t kpos = text.find(pat, startPos);
+    if (kpos == std::string::npos) return false;
+    const size_t bracket = text.find('[', kpos + pat.size());
+    if (bracket == std::string::npos) return false;
+    const char* begin = text.c_str() + bracket + 1;
+    char* endPtr = nullptr;
+    const double x = std::strtod(begin, &endPtr);
+    if (endPtr == begin) return false;
+    const size_t comma = text.find(',', static_cast<size_t>(endPtr - text.c_str()));
+    if (comma == std::string::npos) return false;
+    const char* begin2 = text.c_str() + comma + 1;
+    const double y = std::strtod(begin2, &endPtr);
+    if (endPtr == begin2) return false;
+    outX = static_cast<float>(x);
+    outY = static_cast<float>(y);
+    return true;
+}
+
+bool extract_json_vec3_after(const std::string& text, size_t startPos, const char* key, float& outX, float& outY, float& outZ) {
+    const std::string pat = std::string("\"") + key + "\"";
+    const size_t kpos = text.find(pat, startPos);
+    if (kpos == std::string::npos) return false;
+    const size_t bracket = text.find('[', kpos + pat.size());
+    if (bracket == std::string::npos) return false;
+    const char* p = text.c_str() + bracket + 1;
+    char* endPtr = nullptr;
+    double vals[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 3; ++i) {
+        vals[i] = std::strtod(p, &endPtr);
+        if (endPtr == p) return false;
+        p = endPtr;
+        if (i < 2) {
+            while (*p && *p != ',') ++p;
+            if (*p == ',') ++p;
+        }
+    }
+    outX = static_cast<float>(vals[0]);
+    outY = static_cast<float>(vals[1]);
+    outZ = static_cast<float>(vals[2]);
+    return true;
+}
+
+std::vector<std::string> json_array_objects_after(const std::string& text, const char* arrayKey) {
+    std::vector<std::string> out;
+    const std::string pat = std::string("\"") + arrayKey + "\"";
+    const size_t kpos = text.find(pat);
+    if (kpos == std::string::npos) return out;
+    const size_t bracket = text.find('[', kpos + pat.size());
+    if (bracket == std::string::npos) return out;
+    int depth = 0;
+    bool inStr = false;
+    bool esc = false;
+    size_t objStart = std::string::npos;
+    for (size_t i = bracket + 1; i < text.size(); ++i) {
+        const char c = text[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '{') {
+            if (depth == 0) objStart = i;
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0 && objStart != std::string::npos) {
+                out.push_back(text.substr(objStart, i - objStart + 1));
+                objStart = std::string::npos;
+            }
+        } else if (c == ']' && depth == 0) {
+            break;
+        }
+    }
+    return out;
+}
+
+std::string json_object_for_id(const std::string& text, const std::string& id) {
+    const std::string pat = "\"id\": \"" + id + "\"";
+    const size_t idPos = text.find(pat);
+    if (idPos == std::string::npos) return {};
+    const size_t open = text.rfind('{', idPos);
+    if (open == std::string::npos) return {};
+    int depth = 0;
+    bool inStr = false;
+    bool esc = false;
+    for (size_t i = open; i < text.size(); ++i) {
+        const char c = text[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) {
+                return text.substr(open, i - open + 1);
+            }
+        }
+    }
+    return {};
+}
+
 std::vector<uint8_t> make_solid_bgra(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) {
     std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
     for (size_t i = 0; i < buf.size(); i += 4u) {
@@ -1336,13 +1446,27 @@ void test_glass_optics_contracts() {
     const float disp35 = compute_liquid_dispersion_px(f35.dispersion, 1.0f);
     CHECK(disp35 >= 0.25f && disp35 <= 0.45f);
     const LiquidMotionOptics mExternal = compute_liquid_motion_optics(1.0f, 0.0f, true);
-    CHECK(mExternal.hover == 0.0f && mExternal.press == 0.0f && mExternal.parallaxDip == 0.0f && mExternal.shaderGlintEnabled == 0.0f);
+    CHECK(near_eq(mExternal.hover, 1.0f) && near_eq(mExternal.press, 0.0f) &&
+          near_eq(mExternal.parallaxDip, 0.8f) && mExternal.shaderGlintEnabled == 0.0f);
     const LiquidMotionOptics mHover = compute_liquid_motion_optics(1.0f, 0.0f, false);
     CHECK(near_eq(mHover.hover, 1.0f) && mHover.parallaxDip >= 0.4f && mHover.parallaxDip <= 0.8f && near_eq(mHover.shaderGlintEnabled, 1.0f));
+    CHECK(near_eq(mHover.hover, mExternal.hover) && near_eq(mHover.press, mExternal.press) &&
+          near_eq(mHover.parallaxDip, mExternal.parallaxDip));
     const LiquidMotionOptics mHalf = compute_liquid_motion_optics(0.5f, 0.6f, false);
     CHECK(mHalf.parallaxDip >= 0.4f && mHalf.parallaxDip <= 0.8f && near_eq(mHalf.press, 0.6f));
     const LiquidMotionOptics mIdle = compute_liquid_motion_optics(0.0f, 0.0f, false);
     CHECK(near_eq(mIdle.parallaxDip, 0.0f));
+    const LiquidMotionOptics mExternalContinuous = compute_liquid_motion_optics(0.37f, 0.62f, true);
+    const LiquidMotionOptics mShaderContinuous = compute_liquid_motion_optics(0.37f, 0.62f, false);
+    CHECK(near_eq(mExternalContinuous.hover, 0.37f) && near_eq(mExternalContinuous.press, 0.62f));
+    CHECK(near_eq(mExternalContinuous.parallaxDip, mShaderContinuous.parallaxDip));
+    CHECK(near_eq(mExternalContinuous.shaderGlintEnabled, 0.0f) && near_eq(mShaderContinuous.shaderGlintEnabled, 1.0f));
+    const LiquidMotionOptics toggled = set_liquid_external_glint_active(mShaderContinuous, true);
+    CHECK(near_eq(toggled.hover, mShaderContinuous.hover) && near_eq(toggled.press, mShaderContinuous.press) &&
+          near_eq(toggled.parallaxDip, mShaderContinuous.parallaxDip) && near_eq(toggled.shaderGlintEnabled, 0.0f));
+    const LiquidMotionOptics resetOptics = reset_liquid_motion_optics();
+    CHECK(resetOptics.hover == 0.0f && resetOptics.press == 0.0f && resetOptics.parallaxDip == 0.0f &&
+          resetOptics.shaderGlintEnabled == 0.0f);
 
     // Old/custom configs: render-boundary normalization clamps to preset ranges without mutating IDs.
     const GlassMaterialParams legacy = normalize_liquid_render_optics(detail::make_legacy0_ios26());
@@ -1372,6 +1496,734 @@ void test_glass_optics_contracts() {
     CHECK((manualAdaptive.flags & kAppearanceAdaptive) != 0u);
 }
 
+void test_liquid_optics_and_parity(const std::string& profilesJson) {
+    using namespace liquid_optics;
+    CHECK_MSG(!profilesJson.empty(), "Liquid profiles fixture loaded");
+    const GlassMaterialParams f35 = make_liquid_glass_material(35u);
+    WallpaperAnalysis noLuma{};
+    WallpaperAnalysis lightLuma{};
+    lightLuma.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma;
+    lightLuma.stripLumaP10 = 0.75f;
+    lightLuma.stripLumaP50 = 0.90f;
+    lightLuma.stripLumaP90 = 1.00f;
+
+    // 1. Frost curve: all 101 levels C++ presets vs independent fixture + inverse + clamp.
+    const std::vector<std::string> curve = json_array_objects_after(profilesJson, "frostCurve");
+    CHECK(curve.size() == 101u);
+    for (size_t i = 0; i < curve.size() && i < 101u; ++i) {
+        const std::string& e = curve[i];
+        double lvl = -1.0, mk = -1.0, refr = 0.0, ew = 0.0, disp = 0.0, blur = 0.0, satv = 0.0;
+        double tint = 0.0, rim = 0.0, spec = 0.0, sharp = 0.0, fres = 0.0;
+        CHECK(extract_json_number_after(e, 0, "level", lvl));
+        CHECK(extract_json_number_after(e, 0, "materialKind", mk));
+        CHECK(extract_json_number_after(e, 0, "refraction", refr));
+        CHECK(extract_json_number_after(e, 0, "edgeWidth", ew));
+        CHECK(extract_json_number_after(e, 0, "dispersion", disp));
+        CHECK(extract_json_number_after(e, 0, "blur", blur));
+        CHECK(extract_json_number_after(e, 0, "saturation", satv));
+        CHECK(extract_json_number_after(e, 0, "tintOpacity", tint));
+        CHECK(extract_json_number_after(e, 0, "rimDarkening", rim));
+        CHECK(extract_json_number_after(e, 0, "specularIntensity", spec));
+        CHECK(extract_json_number_after(e, 0, "specularSharpness", sharp));
+        CHECK(extract_json_number_after(e, 0, "fresnel", fres));
+        CHECK(static_cast<int>(lvl) == static_cast<int>(i));
+        const GlassMaterialParams m = make_liquid_glass_material(static_cast<uint8_t>(i));
+        CHECK(m.material == static_cast<uint32_t>(mk));
+        CHECK(near_eq(m.refraction, static_cast<float>(refr), 3e-4f));
+        CHECK(near_eq(m.edgeWidth, static_cast<float>(ew), 3e-4f));
+        CHECK(near_eq(m.dispersion, static_cast<float>(disp), 3e-4f));
+        CHECK(near_eq(m.blur, static_cast<float>(blur), 3e-4f));
+        CHECK(near_eq(m.saturation, static_cast<float>(satv), 3e-4f));
+        CHECK(near_eq(m.tintOpacity, static_cast<float>(tint), 3e-4f));
+        CHECK(near_eq(m.rimDarkening, static_cast<float>(rim), 3e-4f));
+        CHECK(near_eq(m.specularIntensity, static_cast<float>(spec), 3e-4f));
+        CHECK(near_eq(m.specularSharpness, static_cast<float>(sharp), 3e-4f));
+        CHECK(near_eq(m.fresnel, static_cast<float>(fres), 3e-4f));
+        CHECK(m.preferredTier == static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(compute_liquid_frost_level(m.blur, m.tintOpacity) == i);
+        // Every Frost level produces finite, bounded optics at the edge (q=0.9).
+        StraightSideInput si{};
+        si.edgeWidth = m.edgeWidth;
+        si.refraction = m.refraction;
+        si.dispersion = m.dispersion;
+        si.blur = m.blur;
+        si.q = 0.9f;
+        const LensSample s = evaluate_straight_side(si);
+        CHECK(std::isfinite(s.deltaLengthDip) && s.deltaLengthDip >= 0.0f && s.deltaLengthDip <= 0.42f * 19.0f + 1e-3f);
+        CHECK(std::isfinite(s.splitPx) && s.splitPx >= 0.0f && s.splitPx <= kSplitMaxPx + 1e-4f);
+        CHECK(std::isfinite(s.blurPx) && s.blurPx >= 0.0f && s.blurPx <= kBlurMaxPx + 1e-4f);
+    }
+    const GlassMaterialParams over = make_liquid_glass_material(255u);
+    CHECK(over.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos27));
+    CHECK(near_eq(over.blur, 10.0f) && near_eq(over.refraction, 0.32f));
+    const GlassMaterialParams f49 = make_liquid_glass_material(49u);
+    const GlassMaterialParams f50 = make_liquid_glass_material(50u);
+    const GlassMaterialParams f51 = make_liquid_glass_material(51u);
+    CHECK(f49.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos26));
+    CHECK(f50.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos27));
+    CHECK(f51.material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos27));
+    CHECK(std::fabs(f50.blur - f49.blur) < 0.2f && std::fabs(f51.blur - f50.blur) < 0.2f);
+    CHECK(std::fabs(f50.tintOpacity - f49.tintOpacity) < 0.02f);
+
+    // 2. Reference profiles vs TASKS-v1.3.md 3.3 table and independent fixture.
+    const std::vector<std::string> frosts = json_array_objects_after(profilesJson, "frosts");
+    CHECK(frosts.size() == 4u);
+    const double tableW[4] = { 11.49, 10.63, 10.26, 9.03 };
+    const double tableT[4] = { 9.31, 8.72, 8.41, 7.40 };
+    const double tableDelta[4][4] = {
+        { 0.58, 1.19, 2.76, 4.44 },
+        { 0.44, 0.86, 1.99, 3.32 },
+        { 0.37, 0.71, 1.64, 2.78 },
+        { 0.08, 0.14, 0.30, 0.54 }
+    };
+    const double tableSplit[4] = { 0.85, 0.58, 0.46, 0.00 };
+    const double tableBlurC[4] = { 0.74, 2.03, 2.92, 10.00 };
+    const double tableBlurE[4] = { 0.25, 0.69, 1.12, 7.40 };
+    for (size_t i = 0; i < frosts.size() && i < 4u; ++i) {
+        const std::string& e = frosts[i];
+        double lvl = -1.0, mk = -1.0, refr = 0.0, ew = 0.0, disp = 0.0, blur = 0.0;
+        double wDip = 0.0, tDip = 0.0, q25 = 0.0, q50 = 0.0, q75 = 0.0, q90 = 0.0;
+        double split = 0.0, blurC = 0.0, blurE = 0.0, u90 = 0.0, ff = 0.0, ice = 0.0;
+        CHECK(extract_json_number_after(e, 0, "level", lvl));
+        CHECK(extract_json_number_after(e, 0, "materialKind", mk));
+        CHECK(extract_json_number_after(e, 0, "refraction", refr));
+        CHECK(extract_json_number_after(e, 0, "edgeWidth", ew));
+        CHECK(extract_json_number_after(e, 0, "dispersion", disp));
+        CHECK(extract_json_number_after(e, 0, "blur", blur));
+        CHECK(extract_json_number_after(e, 0, "wDip", wDip));
+        CHECK(extract_json_number_after(e, 0, "tDip", tDip));
+        CHECK(extract_json_number_after(e, 0, "q25", q25));
+        CHECK(extract_json_number_after(e, 0, "q50", q50));
+        CHECK(extract_json_number_after(e, 0, "q75", q75));
+        CHECK(extract_json_number_after(e, 0, "q90", q90));
+        CHECK(extract_json_number_after(e, 0, "splitPxAtQ90", split));
+        CHECK(extract_json_number_after(e, 0, "blurCenterPx", blurC));
+        CHECK(extract_json_number_after(e, 0, "blurEdgePx", blurE));
+        CHECK(extract_json_number_after(e, 0, "uAtQ90", u90));
+        CHECK(extract_json_number_after(e, 0, "frostF", ff));
+        CHECK(extract_json_number_after(e, 0, "ice", ice));
+        CHECK(near_eq(static_cast<float>(wDip), static_cast<float>(tableW[i]), 0.006f));
+        CHECK(near_eq(static_cast<float>(tDip), static_cast<float>(tableT[i]), 0.006f));
+        const float qs[4] = { 0.25f, 0.50f, 0.75f, 0.90f };
+        const double deltas[4] = { q25, q50, q75, q90 };
+        for (size_t k = 0; k < 4u; ++k) {
+            CHECK(near_eq(static_cast<float>(deltas[k]), static_cast<float>(tableDelta[i][k]), 0.006f));
+        }
+        CHECK(near_eq(static_cast<float>(split), static_cast<float>(tableSplit[i]), 0.006f));
+        CHECK(near_eq(static_cast<float>(blurC), static_cast<float>(tableBlurC[i]), 0.006f));
+        CHECK(near_eq(static_cast<float>(blurE), static_cast<float>(tableBlurE[i]), 0.006f));
+        const GlassMaterialParams m = make_liquid_glass_material(static_cast<uint8_t>(lvl));
+        CHECK(m.material == static_cast<uint32_t>(mk));
+        CHECK(near_eq(m.refraction, static_cast<float>(refr), 3e-4f));
+        CHECK(near_eq(m.edgeWidth, static_cast<float>(ew), 3e-4f));
+        CHECK(near_eq(m.dispersion, static_cast<float>(disp), 3e-4f));
+        CHECK(near_eq(m.blur, static_cast<float>(blur), 3e-4f));
+        for (size_t k = 0; k < 4u; ++k) {
+            StraightSideInput si{};
+            si.radiusDip = 19.0f;
+            si.q = qs[k];
+            si.dpi = 1.0f;
+            si.edgeWidth = m.edgeWidth;
+            si.refraction = m.refraction;
+            si.dispersion = m.dispersion;
+            si.blur = m.blur;
+            const LensSample s = evaluate_straight_side(si);
+            CHECK(near_eq(s.deltaLengthDip, static_cast<float>(deltas[k]), 1e-3f));
+            if (k == 3u) {
+                CHECK(near_eq(s.bevelWidthDip, static_cast<float>(wDip), 1e-3f));
+                CHECK(near_eq(s.pathDip, static_cast<float>(tDip), 1e-3f));
+                CHECK(near_eq(s.splitPx, static_cast<float>(split), 1e-3f));
+                CHECK(near_eq(s.u, static_cast<float>(u90), 1e-3f));
+                CHECK(near_eq(s.frostF, static_cast<float>(ff), 1e-3f));
+                CHECK(near_eq(s.ice, static_cast<float>(ice), 1e-3f));
+            }
+        }
+        StraightSideInput siCenter{};
+        siCenter.edgeWidth = m.edgeWidth; siCenter.refraction = m.refraction;
+        siCenter.dispersion = m.dispersion; siCenter.blur = m.blur; siCenter.q = 0.0f;
+        CHECK(near_eq(evaluate_straight_side(siCenter).blurPx, static_cast<float>(blurC), 1e-3f));
+        siCenter.q = 1.0f;
+        CHECK(near_eq(evaluate_straight_side(siCenter).blurPx, static_cast<float>(blurE), 1e-3f));
+    }
+
+    // 3. 480 sections (10 radii x 4 dpi x 3 e x 2 H x 2 P), 1001 q samples each.
+    const StraightSideMonotonicityResult monoCurrent = evaluate_straight_side_monotonicity(kPathBevelFactor);
+    const StraightSideMonotonicityResult monoLegacy = evaluate_straight_side_monotonicity(kPathBevelFactorLegacy);
+    CHECK(monoCurrent.sectionsEvaluated == 480u && monoCurrent.samplesPerSection == 1001u);
+    CHECK(monoLegacy.sectionsEvaluated == 480u && monoLegacy.samplesPerSection == 1001u);
+    CHECK(near_eq(monoCurrent.maxDerivative, 0.88955f, 2e-4f));
+    CHECK(near_eq(monoLegacy.maxDerivative, 0.97571f, 2e-4f));
+    CHECK(monoCurrent.maxDerivative < monoLegacy.maxDerivative);
+    CHECK(near_eq(monoCurrent.argRadiusDip, 22.0f) && near_eq(monoCurrent.argEdgeScale, 1.0f));
+    CHECK(near_eq(monoCurrent.argDpi, 1.0f) && near_eq(monoCurrent.argQ, 1.0f));
+    const size_t monoPos = profilesJson.find("\"monotonicity480\"");
+    CHECK(monoPos != std::string::npos);
+    double fixSections = 0.0, fixCurrent = 0.0, fixLegacy = 0.0;
+    CHECK(extract_json_number_after(profilesJson, monoPos, "sectionsEvaluated", fixSections));
+    CHECK(static_cast<int>(fixSections) == 480);
+    CHECK(extract_json_number_after(profilesJson, monoPos, "maxDerivative", fixCurrent));
+    const size_t firstMaxPos = profilesJson.find("\"maxDerivative\"", monoPos);
+    const size_t secondMaxPos = profilesJson.find("\"maxDerivative\"", firstMaxPos + 1u);
+    CHECK(firstMaxPos != std::string::npos && secondMaxPos != std::string::npos);
+    CHECK(extract_json_number_after(profilesJson, secondMaxPos, "maxDerivative", fixLegacy));
+    CHECK(near_eq(monoCurrent.maxDerivative, static_cast<float>(fixCurrent), 2e-4f));
+    CHECK(near_eq(monoLegacy.maxDerivative, static_cast<float>(fixLegacy), 2e-4f));
+
+    // 4. Optics sample vectors (21): fixture vs CPU reference + control examples.
+    const std::vector<std::string> samples = json_array_objects_after(profilesJson, "opticsSamples");
+    CHECK(samples.size() == 21u);
+    float splitFrost35Q90 = 0.0f;
+    float blurFrost35Q90 = 0.0f;
+    float deltaFrost35Q90X = 0.0f;
+    for (const std::string& sampleText : samples) {
+        std::string id;
+        CHECK(extract_json_string_after(sampleText, 0, "id", id));
+        const size_t expectedPos = sampleText.find("\"expected\"");
+        CHECK(expectedPos != std::string::npos);
+        const std::string inPart = sampleText.substr(0, expectedPos);
+        const std::string expPart = sampleText.substr(expectedPos);
+        auto numIn = [&](const char* key, float fallback) -> float {
+            double v = 0.0;
+            return extract_json_number_after(inPart, 0, key, v) ? static_cast<float>(v) : fallback;
+        };
+        auto boolIn = [&](const char* key, bool fallback) -> bool {
+            bool v = false;
+            return extract_json_bool_after(inPart, 0, key, v) ? v : fallback;
+        };
+        StraightSideInput si{};
+        si.radiusDip = numIn("radiusDip", 19.0f);
+        si.q = numIn("q", 0.0f);
+        si.dpi = numIn("dpi", 1.0f);
+        si.edgeWidth = numIn("edgeWidth", 10.0f);
+        si.refraction = numIn("refraction", 1.0f);
+        si.dispersion = numIn("dispersion", 0.55f);
+        si.blur = numIn("blur", 1.2f);
+        si.hover = numIn("hover", 0.0f);
+        si.press = numIn("press", 0.0f);
+        si.presence = numIn("presence", 1.0f);
+        si.parallaxDipX = numIn("parallaxDipX", 0.0f);
+        si.parallaxDipY = numIn("parallaxDipY", 0.0f);
+        si.hasBlurSrv = boolIn("hasBlurSrv", true);
+        si.allowRgb = boolIn("allowRgb", true);
+        si.bothSourcesHavePyramid = boolIn("bothSourcesHavePyramid", true);
+        si.crossfadeActive = boolIn("crossfadeActive", false);
+        const LensSample s = evaluate_straight_side(si);
+
+        double expDeltaLen = 0.0, expSplit = 0.0, expBlur = 0.0, expRawV = 0.0, expV = 0.0;
+        double expPath = 0.0, expBevel = 0.0, expU = 0.0, expF = 0.0, expIce = 0.0;
+        float expDeltaX = 0.0f, expDeltaY = 0.0f, expRX = 0.0f, expRY = 0.0f, expBX = 0.0f, expBY = 0.0f;
+        float expUVX = 0.0f, expUVY = 0.0f;
+        bool expRgb = false;
+        CHECK(extract_json_number_after(expPart, 0, "deltaLengthDip", expDeltaLen));
+        CHECK(extract_json_number_after(expPart, 0, "splitPx", expSplit));
+        CHECK(extract_json_number_after(expPart, 0, "blurPx", expBlur));
+        CHECK(extract_json_number_after(expPart, 0, "rawVLength", expRawV));
+        CHECK(extract_json_number_after(expPart, 0, "vLength", expV));
+        CHECK(extract_json_number_after(expPart, 0, "pathDip", expPath));
+        CHECK(extract_json_number_after(expPart, 0, "bevelWidthDip", expBevel));
+        CHECK(extract_json_number_after(expPart, 0, "u", expU));
+        CHECK(extract_json_number_after(expPart, 0, "frostF", expF));
+        CHECK(extract_json_number_after(expPart, 0, "ice", expIce));
+        CHECK(extract_json_vec2_after(expPart, 0, "deltaDip", expDeltaX, expDeltaY));
+        CHECK(extract_json_vec2_after(expPart, 0, "rSampleShiftDip", expRX, expRY));
+        CHECK(extract_json_vec2_after(expPart, 0, "bSampleShiftDip", expBX, expBY));
+        CHECK(extract_json_vec2_after(expPart, 0, "uvShiftDip", expUVX, expUVY));
+        CHECK(extract_json_bool_after(expPart, 0, "rgbEnabled", expRgb));
+        CHECK(near_eq(s.deltaLengthDip, static_cast<float>(expDeltaLen), 1e-3f));
+        CHECK(near_eq(s.splitPx, static_cast<float>(expSplit), 1e-3f));
+        CHECK(near_eq(s.blurPx, static_cast<float>(expBlur), 1e-3f));
+        CHECK(near_eq(s.rawVLength, static_cast<float>(expRawV), 1e-3f));
+        CHECK(near_eq(s.vLength, static_cast<float>(expV), 1e-3f));
+        CHECK(near_eq(s.pathDip, static_cast<float>(expPath), 1e-3f));
+        CHECK(near_eq(s.bevelWidthDip, static_cast<float>(expBevel), 1e-3f));
+        CHECK(near_eq(s.u, static_cast<float>(expU), 1e-3f));
+        CHECK(near_eq(s.frostF, static_cast<float>(expF), 1e-3f));
+        CHECK(near_eq(s.ice, static_cast<float>(expIce), 1e-3f));
+        CHECK(near_eq(s.deltaDip.x, expDeltaX, 1e-3f) && near_eq(s.deltaDip.y, expDeltaY, 1e-3f));
+        CHECK(near_eq(s.rSampleShiftDip.x, expRX, 1e-3f) && near_eq(s.rSampleShiftDip.y, expRY, 1e-3f));
+        CHECK(near_eq(s.bSampleShiftDip.x, expBX, 1e-3f) && near_eq(s.bSampleShiftDip.y, expBY, 1e-3f));
+        CHECK(near_eq(s.uvShiftDip.x, expUVX, 1e-3f) && near_eq(s.uvShiftDip.y, expUVY, 1e-3f));
+        CHECK(s.rgbEnabled == expRgb);
+
+        if (id == "frost35_q90") {
+            splitFrost35Q90 = s.splitPx;
+            blurFrost35Q90 = s.blurPx;
+            deltaFrost35Q90X = s.deltaDip.x;
+            // Right side: delta is inward (-x); B deviates further toward center than R.
+            CHECK(s.deltaDip.x < 0.0f);
+            CHECK(s.splitPx > 0.0f);
+            CHECK(s.bSampleShiftDip.x < s.deltaDip.x);
+            CHECK(s.rSampleShiftDip.x > s.deltaDip.x);
+            CHECK(std::fabs(s.bSampleShiftDip.x) > std::fabs(s.rSampleShiftDip.x));
+        } else if (id == "frost35_left_q90") {
+            // Left side mirrored: delta is +x; B still further toward center (+x).
+            CHECK(s.deltaDip.x > 0.0f);
+            CHECK(s.bSampleShiftDip.x > s.deltaDip.x);
+            CHECK(s.rSampleShiftDip.x < s.deltaDip.x);
+        } else if (id == "frost35_g0") {
+            CHECK(near_eq(s.deltaLengthDip, 0.0f, 1e-5f));
+            CHECK(near_eq(s.uvShiftDip.x, 0.0f, 1e-5f) && near_eq(s.uvShiftDip.y, 0.0f, 1e-5f));
+            CHECK(near_eq(s.parallaxDip.x, 0.0f, 1e-5f));
+            CHECK(near_eq(s.splitPx, 0.0f, 1e-5f));
+            CHECK(s.blurPx > 0.5f); // focus remains allowed when g=0
+        } else if (id == "frost35_no_blur_srv" || id == "frost35_no_allow_rgb" ||
+                   id == "frost35_crossfade_missing_prev") {
+            CHECK(near_eq(s.splitPx, 0.0f, 1e-5f));
+            CHECK(near_eq(s.rSampleShiftDip.x, s.uvShiftDip.x, 1e-5f) &&
+                  near_eq(s.bSampleShiftDip.x, s.uvShiftDip.x, 1e-5f));
+        } else if (id == "frost35_crossfade_ok") {
+            CHECK(near_eq(s.splitPx, splitFrost35Q90, 1e-4f));
+        } else if (id == "frost100_q90") {
+            CHECK(near_eq(s.splitPx, 0.0f, 1e-5f));
+        } else if (id == "frost35_q0_center") {
+            CHECK(near_eq(s.deltaLengthDip, 0.0f, 1e-5f));
+            CHECK(near_eq(s.splitPx, 0.0f, 1e-5f));
+            CHECK(s.blurPx > 0.0f);
+        } else if (id == "frost35_parallax") {
+            CHECK(near_eq(s.uvShiftDip.x, s.deltaDip.x + 0.6f, 1e-4f));
+        } else if (id == "frost35_seam_eps_pos" || id == "frost35_seam_eps_neg") {
+            CHECK(near_eq(s.splitPx, 0.0f, 1e-5f));
+            CHECK(std::isfinite(s.deltaLengthDip));
+        }
+    }
+    // Seam at q=0: zero displacement at center, smooth odd symmetry across it.
+    {
+        StraightSideInput c{};
+        c.edgeWidth = f35.edgeWidth; c.refraction = f35.refraction;
+        c.dispersion = f35.dispersion; c.blur = f35.blur;
+        c.q = 0.0f;
+        const LensSample center = evaluate_straight_side(c);
+        CHECK(near_eq(center.deltaLengthDip, 0.0f, 1e-6f));
+        CHECK(near_eq(center.splitPx, 0.0f, 1e-6f));
+        CHECK(center.u == 0.0f);
+        c.q = 0.0001f;
+        const LensSample pos = evaluate_straight_side(c);
+        c.q = -0.0001f;
+        const LensSample neg = evaluate_straight_side(c);
+        CHECK(pos.deltaDip.x < 0.0f && neg.deltaDip.x > 0.0f);
+        CHECK(near_eq(pos.deltaDip.x + neg.deltaDip.x, 0.0f, 1e-6f));
+        CHECK(near_eq(pos.deltaLengthDip, neg.deltaLengthDip, 1e-6f));
+        CHECK(pos.deltaLengthDip < 0.01f);
+        CHECK(near_eq(pos.blurPx, center.blurPx, 1e-4f));
+    }
+
+    // 5. Geometry samples: endcap saturation, own cap center, smooth-min h seam.
+    const std::vector<std::string> geo = json_array_objects_after(profilesJson, "geometrySamples");
+    CHECK(geo.size() == 5u);
+    Shape capsule{};
+    capsule.kind = ShapeKind::Capsule;
+    capsule.centerX = 100.0f; capsule.centerY = 19.0f;
+    capsule.widthPx = 200.0f; capsule.heightPx = 38.0f;
+    capsule.cornerRadiusPx = 19.0f; capsule.squircleExp = 2.0f;
+    capsule.groupId = 0.0f; capsule.flags = kShapeFlagIsland;
+    capsule.presence = 1.0f;
+    const float capsulePts[3][2] = { { 190.0f, 19.0f }, { 190.0f, 28.0f }, { 200.5f, 19.0f } };
+    const char* capsuleIds[3] = { "capsule_endcap_axis", "capsule_endcap_corner", "capsule_outside_aa" };
+    for (int i = 0; i < 3; ++i) {
+        const SceneHit hit = evaluate_scene(&capsule, 1u, capsulePts[i][0], capsulePts[i][1], 0.0f);
+        CHECK(hit.valid);
+        LensInput li = lens_input_from_scene(hit, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f);
+        const LensSample s = evaluate_lens(li);
+        const std::string obj = json_object_for_id(profilesJson, capsuleIds[i]);
+        CHECK(!obj.empty());
+        const size_t lensPos = obj.find("\"lens\"");
+        CHECK(lensPos != std::string::npos);
+        double fixD = 0.0, fixH = 0.0, fixGW = 0.0, fixRawV = 0.0, fixV = 0.0, fixDelta = 0.0;
+        CHECK(extract_json_number_after(obj, 0, "dPx", fixD));
+        CHECK(extract_json_number_after(obj, 0, "h", fixH));
+        CHECK(extract_json_number_after(obj, 0, "gradWeight", fixGW));
+        CHECK(extract_json_number_after(obj, lensPos, "rawVLength", fixRawV));
+        CHECK(extract_json_number_after(obj, lensPos, "vLength", fixV));
+        CHECK(extract_json_number_after(obj, lensPos, "deltaLengthDip", fixDelta));
+        CHECK(near_eq(hit.dPx, static_cast<float>(fixD), 1e-3f));
+        CHECK(near_eq(hit.h, static_cast<float>(fixH), 1e-3f));
+        CHECK(near_eq(hit.gradWeight, static_cast<float>(fixGW), 1e-3f));
+        CHECK(near_eq(s.rawVLength, static_cast<float>(fixRawV), 1e-3f));
+        CHECK(near_eq(s.vLength, static_cast<float>(fixV), 1e-3f));
+        CHECK(near_eq(s.deltaLengthDip, static_cast<float>(fixDelta), 1e-3f));
+        CHECK(s.vLength <= 1.0f + 1e-4f);
+        CHECK(s.deltaLengthDip <= kDeltaCapRadiusFactor * s.radiusDip + 1e-3f);
+        if (i == 0) {
+            // Endcap has its own center: v.x=(190-(100+81))/19=9/19, not 90/19.
+            CHECK(near_eq(hit.localUvX, 0.95f, 1e-4f));
+            CHECK(near_eq(s.v.x, 9.0f / 19.0f, 1e-3f));
+            CHECK(near_eq(s.v.y, 0.0f, 1e-4f));
+        }
+    }
+    // Rectangular end with r<R attenuates longitudinal v by S(0,1,r/R); capsule keeps full.
+    {
+        Shape rect = capsule;
+        rect.kind = ShapeKind::RoundedRect;
+        rect.cornerRadiusPx = 4.0f;
+        const SceneHit hitRect = evaluate_scene(&rect, 1u, 190.0f, 19.0f, 0.0f);
+        LensInput li = lens_input_from_scene(hitRect, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f);
+        const LensSample sRect = evaluate_lens(li);
+        const SceneHit hitCap = evaluate_scene(&capsule, 1u, 190.0f, 19.0f, 0.0f);
+        LensInput liCap = lens_input_from_scene(hitCap, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f);
+        const LensSample sCap = evaluate_lens(liCap);
+        const float atten = appearance_detail::smoothstep01(0.0f, 1.0f, 4.0f / 19.0f);
+        CHECK(sRect.rawVLength < sCap.rawVLength);
+        CHECK(near_eq(sRect.rawVLength, sCap.rawVLength * atten, 2e-3f));
+    }
+    // Small radius corner attenuates bevel/path inside corner zone only; straight side unchanged.
+    {
+        Shape rounded{};
+        rounded.kind = ShapeKind::RoundedRect;
+        rounded.centerX = 24.0f; rounded.centerY = 24.0f;
+        rounded.widthPx = 48.0f; rounded.heightPx = 48.0f;
+        rounded.cornerRadiusPx = 4.0f; rounded.squircleExp = 2.0f;
+        rounded.presence = 1.0f;
+        const SceneHit cornerHit = evaluate_scene(&rounded, 1u, 46.0f, 46.0f, 0.0f);
+        LensInput li = lens_input_from_scene(cornerHit, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f);
+        const LensSample corner = evaluate_lens(li);
+        CHECK(corner.cornerAttenuation < 0.999f && corner.cornerAttenuation > 0.0f);
+        CHECK(corner.effectivePathDip < corner.pathDip);
+        const SceneHit sideHit = evaluate_scene(&rounded, 1u, 24.0f, 46.0f, 0.0f);
+        LensInput liSide = lens_input_from_scene(sideHit, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f);
+        const LensSample side = evaluate_lens(liSide);
+        CHECK(near_eq(side.cornerAttenuation, 1.0f, 1e-4f));
+        CHECK(near_eq(side.effectivePathDip, side.pathDip, 1e-4f));
+        // Equal sides: axis never switches abruptly; symmetric points stay symmetric.
+        const SceneHit symX = evaluate_scene(&rounded, 1u, 44.0f, 24.0f, 0.0f);
+        const SceneHit symY = evaluate_scene(&rounded, 1u, 24.0f, 44.0f, 0.0f);
+        const LensSample lsX = evaluate_lens(lens_input_from_scene(symX, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f));
+        const LensSample lsY = evaluate_lens(lens_input_from_scene(symY, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f));
+        CHECK(near_eq(lsX.rawVLength, lsY.rawVLength, 1e-4f));
+        CHECK(near_eq(lsX.cornerAttenuation, lsY.cornerAttenuation, 1e-4f));
+        CHECK(near_eq(lsX.deltaLengthDip, lsY.deltaLengthDip, 1e-4f));
+        Shape nearSquare = rounded;
+        nearSquare.widthPx = 48.02f;
+        const SceneHit nearHit = evaluate_scene(&nearSquare, 1u, 44.0f, 24.0f, 0.0f);
+        const LensSample lsNear = evaluate_lens(lens_input_from_scene(nearHit, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f));
+        CHECK(near_eq(lsNear.rawVLength, lsX.rawVLength, 0.01f));
+        CHECK(near_eq(lsNear.cornerAttenuation, lsX.cornerAttenuation, 0.01f));
+    }
+    // Squircle corner: raw |v|>1 saturates via capLength to 1, delta capped at 0.42R.
+    {
+        Shape sq = capsule;
+        sq.kind = ShapeKind::Superellipse;
+        sq.squircleExp = 8.0f;
+        const SceneHit hit = evaluate_scene(&sq, 1u, 197.0f, 35.0f, 0.0f);
+        LensInput li = lens_input_from_scene(hit, f35.edgeWidth, f35.refraction, f35.dispersion, f35.blur, 1.0f);
+        const LensSample s = evaluate_lens(li);
+        CHECK(s.rawVLength > 1.05f);
+        CHECK(near_eq(s.vLength, 1.0f, 1e-4f));
+        CHECK(s.deltaLengthDip <= kDeltaCapRadiusFactor * s.radiusDip + 1e-3f);
+        const std::string obj = json_object_for_id(profilesJson, "squircle_corner_saturation");
+        CHECK(!obj.empty());
+        const size_t lensPos = obj.find("\"lens\"");
+        double fixRawV = 0.0, fixV = 0.0, fixDelta = 0.0;
+        CHECK(extract_json_number_after(obj, lensPos, "rawVLength", fixRawV));
+        CHECK(extract_json_number_after(obj, lensPos, "vLength", fixV));
+        CHECK(extract_json_number_after(obj, lensPos, "deltaLengthDip", fixDelta));
+        CHECK(near_eq(s.rawVLength, static_cast<float>(fixRawV), 2e-3f));
+        CHECK(near_eq(s.vLength, static_cast<float>(fixV), 1e-3f));
+        CHECK(near_eq(s.deltaLengthDip, static_cast<float>(fixDelta), 2e-3f));
+    }
+    // Smooth-min seam: h continuous, fields blended with the same h, opposite gradients damped.
+    {
+        Shape left = capsule;
+        left.kind = ShapeKind::RoundedRect;
+        left.centerX = 100.0f; left.centerY = 100.0f;
+        left.widthPx = 48.0f; left.heightPx = 48.0f;
+        left.cornerRadiusPx = 12.0f; left.squircleExp = 2.0f;
+        left.groupId = 0.0f; left.flags = kShapeFlagIsland;
+        left.hover = 0.0f; left.press = 0.0f; left.presence = 1.0f;
+        Shape right = left;
+        right.centerX = 148.0f;
+        right.hover = 1.0f; right.press = 0.5f; right.presence = 0.75f;
+        Shape pair[2] = { left, right };
+        const SceneHit seam = evaluate_scene(pair, 2u, 124.0f, 100.0f, 12.0f);
+        CHECK(seam.valid);
+        CHECK(near_eq(seam.h, 0.5f, 1e-4f));
+        CHECK(near_eq(seam.dPx, -3.0f, 1e-3f));
+        CHECK(seam.gradWeight < 0.05f); // opposite normals cancel smoothly
+        CHECK(std::isfinite(seam.grad.x) && std::isfinite(seam.grad.y));
+        CHECK(near_eq(seam.localUvX, 0.5f, 1e-4f));
+        CHECK(near_eq(seam.rectSizePxX, 48.0f, 1e-4f) && near_eq(seam.minSidePx, 48.0f, 1e-4f));
+        CHECK(near_eq(seam.hover, 0.5f, 1e-4f));
+        CHECK(near_eq(seam.press, 0.25f, 1e-4f));
+        CHECK(near_eq(seam.presence, 0.875f, 1e-4f));
+        const std::string obj = json_object_for_id(profilesJson, "smin_seam_opposite_gradients");
+        CHECK(!obj.empty());
+        const size_t hitPos = obj.find("\"hit\"");
+        CHECK(hitPos != std::string::npos);
+        double fixD = 0.0, fixH = 0.0, fixGW = 0.0, fixHover = 0.0, fixPress = 0.0, fixPres = 0.0;
+        CHECK(extract_json_number_after(obj, hitPos, "dPx", fixD));
+        CHECK(extract_json_number_after(obj, hitPos, "h", fixH));
+        CHECK(extract_json_number_after(obj, hitPos, "gradWeight", fixGW));
+        CHECK(extract_json_number_after(obj, hitPos, "hover", fixHover));
+        CHECK(extract_json_number_after(obj, hitPos, "press", fixPress));
+        CHECK(extract_json_number_after(obj, hitPos, "presence", fixPres));
+        CHECK(near_eq(seam.dPx, static_cast<float>(fixD), 1e-3f));
+        CHECK(near_eq(seam.h, static_cast<float>(fixH), 1e-3f));
+        CHECK(near_eq(seam.gradWeight, static_cast<float>(fixGW), 1e-3f));
+        CHECK(near_eq(seam.hover, static_cast<float>(fixHover), 1e-3f));
+        CHECK(near_eq(seam.press, static_cast<float>(fixPress), 1e-3f));
+        CHECK(near_eq(seam.presence, static_cast<float>(fixPres), 1e-3f));
+
+        float prevH = -1.0f;
+        float prevUvX = 0.0f;
+        for (int step = 0; step <= 120; ++step) {
+            const float px = 109.0f + static_cast<float>(step) * 0.25f;
+            const SceneHit h = evaluate_scene(pair, 2u, px, 100.0f, 12.0f);
+            CHECK(std::isfinite(h.h) && h.h >= -1e-5f && h.h <= 1.0f + 1e-5f);
+            CHECK(std::isfinite(h.localUvX) && std::isfinite(h.minSidePx));
+            if (step > 0) {
+                CHECK(std::fabs(h.h - prevH) < 0.06f); // no h jump at ownership seam
+                CHECK(std::fabs(h.localUvX - prevUvX) < 0.08f);
+            }
+            prevH = h.h;
+            prevUvX = h.localUvX;
+        }
+        // Different groups: no smooth-min.
+        Shape otherGroup = right;
+        otherGroup.groupId = 1.0f;
+        Shape groups[2] = { left, otherGroup };
+        const SceneHit gHit = evaluate_scene(groups, 2u, 124.0f, 100.0f, 12.0f);
+        CHECK(near_eq(gHit.dPx, 0.0f, 1e-4f));
+        CHECK(gHit.h == 1.0f);
+        // Element flag: no smooth-min inside a group either.
+        Shape elem = right;
+        elem.flags = kShapeFlagIsland | kShapeFlagElement;
+        Shape elements[2] = { left, elem };
+        const SceneHit eHit = evaluate_scene(elements, 2u, 124.0f, 100.0f, 12.0f);
+        CHECK(near_eq(eHit.dPx, 0.0f, 1e-4f));
+        CHECK(eHit.h == 1.0f || eHit.h == 0.0f);
+    }
+
+    // 6. External glint helper vectors (continuous x/y/z, only w changes) + reset.
+    const std::vector<std::string> glints = json_array_objects_after(profilesJson, "glintVectors");
+    CHECK(glints.size() == 10u);
+    for (const std::string& gText : glints) {
+        std::string id;
+        CHECK(extract_json_string_after(gText, 0, "id", id));
+        const size_t inputPos = gText.find("\"input\"");
+        CHECK(inputPos != std::string::npos);
+        const size_t bracket = gText.find('[', inputPos);
+        CHECK(bracket != std::string::npos);
+        const char* p = gText.c_str() + bracket + 1;
+        char* endPtr = nullptr;
+        const float hIn = static_cast<float>(std::strtod(p, &endPtr));
+        CHECK(endPtr != p);
+        p = endPtr;
+        while (*p && *p != ',') ++p;
+        if (*p == ',') ++p;
+        const float pIn = static_cast<float>(std::strtod(p, &endPtr));
+        CHECK(endPtr != p);
+        p = endPtr;
+        while (*p && *p != ',') ++p;
+        if (*p == ',') ++p;
+        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+        const bool ext = (gText.compare(static_cast<size_t>(p - gText.c_str()), 4, "true") == 0);
+        const LiquidMotionOptics o = compute_liquid_motion_optics(hIn, pIn, ext);
+        double eh = 0.0, ep = 0.0, epar = 0.0, eg = 0.0;
+        const size_t expPos = gText.find("\"expected\"");
+        CHECK(extract_json_number_after(gText, expPos, "hover", eh));
+        CHECK(extract_json_number_after(gText, expPos, "press", ep));
+        CHECK(extract_json_number_after(gText, expPos, "parallaxDip", epar));
+        CHECK(extract_json_number_after(gText, expPos, "shaderGlintEnabled", eg));
+        CHECK(near_eq(o.hover, static_cast<float>(eh), 1e-4f));
+        CHECK(near_eq(o.press, static_cast<float>(ep), 1e-4f));
+        CHECK(near_eq(o.parallaxDip, static_cast<float>(epar), 1e-4f));
+        CHECK(near_eq(o.shaderGlintEnabled, static_cast<float>(eg), 1e-4f));
+    }
+    {
+        const LiquidMotionOptics nanOptics = compute_liquid_motion_optics(
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            true);
+        CHECK(nanOptics.hover == 0.0f && nanOptics.press == 0.0f && nanOptics.parallaxDip == 0.0f);
+        CHECK(nanOptics.shaderGlintEnabled == 0.0f);
+        const LiquidMotionOptics keep = set_liquid_external_glint_active(
+            compute_liquid_motion_optics(0.37f, 0.62f, false), true);
+        CHECK(near_eq(keep.hover, 0.37f) && near_eq(keep.press, 0.62f));
+        CHECK(near_eq(keep.shaderGlintEnabled, 0.0f));
+        const LiquidMotionOptics zero = reset_liquid_motion_optics();
+        CHECK(zero.hover == 0.0f && zero.press == 0.0f && zero.parallaxDip == 0.0f && zero.shaderGlintEnabled == 0.0f);
+    }
+
+    // 7. Luma vectors vs fixture (C3 preserved, C# paired).
+    const std::vector<std::string> lumas = json_array_objects_after(profilesJson, "lumaVectors");
+    CHECK(lumas.size() == 4u);
+    AppearanceContext ctxDark{};
+    ctxDark.systemLight = false;
+    ctxDark.transparencyEnabled = true;
+    AppearanceContext ctxLight = ctxDark;
+    ctxLight.systemLight = true;
+    for (const std::string& lText : lumas) {
+        double p10 = 0.0, p50 = 0.0, p90 = 0.0, rg = 0.0, sg = 0.0, noise = 0.0;
+        double darkStroke = 0.0, lightStroke = 0.0;
+        bool lightBg = false, darkBg = false;
+        CHECK(extract_json_number_after(lText, 0, "p10", p10));
+        CHECK(extract_json_number_after(lText, 0, "p50", p50));
+        CHECK(extract_json_number_after(lText, 0, "p90", p90));
+        const size_t expPos = lText.find("\"expected\"");
+        CHECK(extract_json_number_after(lText, expPos, "reflectionGain", rg));
+        CHECK(extract_json_number_after(lText, expPos, "shadowGain", sg));
+        CHECK(extract_json_number_after(lText, expPos, "noiseOpacity", noise));
+        CHECK(extract_json_bool_after(lText, expPos, "lightBackground", lightBg));
+        CHECK(extract_json_bool_after(lText, expPos, "darkBackground", darkBg));
+        CHECK(extract_json_number_after(lText, expPos, "resolvedF35DarkStroke", darkStroke));
+        CHECK(extract_json_number_after(lText, expPos, "resolvedF35LightStroke", lightStroke));
+        WallpaperAnalysis a{};
+        a.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma;
+        a.stripLumaP10 = static_cast<float>(p10);
+        a.stripLumaP50 = static_cast<float>(p50);
+        a.stripLumaP90 = static_cast<float>(p90);
+        const LiquidLumaAdaptation la = compute_liquid_luma_adaptation(a);
+        CHECK(la.valid);
+        CHECK(la.lightBackground == lightBg && la.darkBackground == darkBg);
+        CHECK(near_eq(la.reflectionGain, static_cast<float>(rg), 3e-4f));
+        CHECK(near_eq(la.shadowGain, static_cast<float>(sg), 3e-4f));
+        CHECK(near_eq(la.noiseOpacity, static_cast<float>(noise), 3e-4f));
+        const ResolvedMaterialAppearance rDark = resolve_material_appearance(f35, a, ctxDark);
+        const ResolvedMaterialAppearance rLight = resolve_material_appearance(f35, a, ctxLight);
+        CHECK(near_eq(rDark.strokeOpacity, static_cast<float>(darkStroke), 5e-4f));
+        CHECK(near_eq(rLight.strokeOpacity, static_cast<float>(lightStroke), 5e-4f));
+        CHECK((rDark.flags & kAppearanceLumaAdapted) != 0u);
+        CHECK((rLight.flags & kAppearanceLumaAdapted) != 0u);
+    }
+
+    // 8. Resolver vectors vs fixture: manual tintOpacity, custom, transparency, high contrast, disabled.
+    const std::vector<std::string> resolvers = json_array_objects_after(profilesJson, "resolverVectors");
+    CHECK(resolvers.size() == 17u);
+    for (const std::string& rText : resolvers) {
+        double lvl = 0.0;
+        bool systemLight = false, adaptive = false, custom = false, transparency = true;
+        bool highContrast = false, effectsDisabled = false;
+        CHECK(extract_json_number_after(rText, 0, "level", lvl));
+        CHECK(extract_json_bool_after(rText, 0, "systemLight", systemLight));
+        CHECK(extract_json_bool_after(rText, 0, "adaptive", adaptive));
+        CHECK(extract_json_bool_after(rText, 0, "customOverride", custom));
+        CHECK(extract_json_bool_after(rText, 0, "transparency", transparency));
+        if (rText.find("\"highContrast\"") != std::string::npos) {
+            CHECK(extract_json_bool_after(rText, 0, "highContrast", highContrast));
+        }
+        if (rText.find("\"effectsDisabled\"") != std::string::npos) {
+            CHECK(extract_json_bool_after(rText, 0, "effectsDisabled", effectsDisabled));
+        }
+        GlassMaterialParams m = make_liquid_glass_material(static_cast<uint8_t>(lvl));
+        float manualR = 0.0f, manualG = 0.0f, manualB = 0.0f;
+        if (extract_json_vec3_after(rText, 0, "manualTint", manualR, manualG, manualB)) {
+            m.tintR = manualR; m.tintG = manualG; m.tintB = manualB;
+        }
+        double manualOp = 0.0;
+        if (extract_json_number_after(rText, 0, "manualTintOpacity", manualOp)) {
+            m.tintOpacity = static_cast<float>(manualOp);
+        }
+        WallpaperAnalysis a{};
+        const size_t analysisPos = rText.find("\"analysis\"");
+        const bool hasAnalysis = analysisPos != std::string::npos &&
+            rText.compare(analysisPos + 12u, 4u, "null") != 0;
+        if (hasAnalysis) {
+            double flags = 0.0, p10 = 0.0, p50 = 0.0, p90 = 0.0;
+            CHECK(extract_json_number_after(rText, analysisPos, "flags", flags));
+            CHECK(extract_json_number_after(rText, analysisPos, "p10", p10));
+            CHECK(extract_json_number_after(rText, analysisPos, "p50", p50));
+            CHECK(extract_json_number_after(rText, analysisPos, "p90", p90));
+            a.flags = static_cast<uint32_t>(flags);
+            a.stripLumaP10 = static_cast<float>(p10);
+            a.stripLumaP50 = static_cast<float>(p50);
+            a.stripLumaP90 = static_cast<float>(p90);
+        }
+        AppearanceContext ctx{};
+        ctx.systemLight = systemLight;
+        ctx.adaptiveWallpaperColor = adaptive;
+        ctx.customOverride = custom;
+        ctx.transparencyEnabled = transparency;
+        ctx.highContrast = highContrast;
+        ctx.effectsDisabled = effectsDisabled;
+        const ResolvedMaterialAppearance res = resolve_material_appearance(m, a, ctx);
+        const size_t expPos = rText.find("\"expected\"");
+        CHECK(expPos != std::string::npos);
+        float tintR = 0.0f, tintG = 0.0f, tintB = 0.0f;
+        float strokeR = 0.0f, strokeG = 0.0f, strokeB = 0.0f;
+        double tintOp = 0.0, lumOp = 0.0, noiseOp = 0.0, strokeOp = 0.0, minY = 0.0, maxY = 0.0, flagsOut = 0.0;
+        CHECK(extract_json_vec3_after(rText, expPos, "tint", tintR, tintG, tintB));
+        CHECK(extract_json_vec3_after(rText, expPos, "stroke", strokeR, strokeG, strokeB));
+        CHECK(extract_json_number_after(rText, expPos, "tintOpacity", tintOp));
+        CHECK(extract_json_number_after(rText, expPos, "luminosityOpacity", lumOp));
+        CHECK(extract_json_number_after(rText, expPos, "noiseOpacity", noiseOp));
+        CHECK(extract_json_number_after(rText, expPos, "strokeOpacity", strokeOp));
+        CHECK(extract_json_number_after(rText, expPos, "minBackgroundY", minY));
+        CHECK(extract_json_number_after(rText, expPos, "maxBackgroundY", maxY));
+        CHECK(extract_json_number_after(rText, expPos, "flags", flagsOut));
+        CHECK(near_eq(res.tint.r, tintR, 4e-4f) && near_eq(res.tint.g, tintG, 4e-4f) && near_eq(res.tint.b, tintB, 4e-4f));
+        CHECK(near_eq(res.stroke.r, strokeR, 4e-4f) && near_eq(res.stroke.g, strokeG, 4e-4f) && near_eq(res.stroke.b, strokeB, 4e-4f));
+        CHECK(near_eq(res.tintOpacity, static_cast<float>(tintOp), 4e-4f));
+        CHECK(near_eq(res.luminosityOpacity, static_cast<float>(lumOp), 4e-4f));
+        CHECK(near_eq(res.noiseOpacity, static_cast<float>(noiseOp), 4e-4f));
+        CHECK(near_eq(res.strokeOpacity, static_cast<float>(strokeOp), 4e-4f));
+        CHECK(near_eq(res.minBackgroundY, static_cast<float>(minY), 4e-4f));
+        CHECK(near_eq(res.maxBackgroundY, static_cast<float>(maxY), 4e-4f));
+        CHECK(res.flags == static_cast<uint32_t>(flagsOut));
+    }
+
+    // 9. Normalization boundary vectors + non-finite fallback.
+    const std::vector<std::string> norms = json_array_objects_after(profilesJson, "normalizationVectors");
+    CHECK(norms.size() == 11u);
+    for (const std::string& nText : norms) {
+        double matKind = 0.0, ew = 0.0, sharp = 0.0, disp = 0.0;
+        CHECK(extract_json_number_after(nText, 0, "material", matKind));
+        const size_t inPos = nText.find("\"input\"");
+        const size_t expPos = nText.find("\"expected\"");
+        CHECK(extract_json_number_after(nText, inPos, "edgeWidth", ew));
+        CHECK(extract_json_number_after(nText, inPos, "specularSharpness", sharp));
+        CHECK(extract_json_number_after(nText, inPos, "dispersion", disp));
+        double expEw = 0.0, expSharp = 0.0, expDisp = 0.0;
+        CHECK(extract_json_number_after(nText, expPos, "edgeWidth", expEw));
+        CHECK(extract_json_number_after(nText, expPos, "specularSharpness", expSharp));
+        CHECK(extract_json_number_after(nText, expPos, "dispersion", expDisp));
+        GlassMaterialParams m{};
+        m.material = static_cast<uint32_t>(matKind);
+        m.edgeWidth = static_cast<float>(ew);
+        m.specularSharpness = static_cast<float>(sharp);
+        m.dispersion = static_cast<float>(disp);
+        const GlassMaterialParams n = normalize_liquid_render_optics(m);
+        CHECK(near_eq(n.edgeWidth, static_cast<float>(expEw), 1e-4f));
+        CHECK(near_eq(n.specularSharpness, static_cast<float>(expSharp), 1e-4f));
+        CHECK(near_eq(n.dispersion, static_cast<float>(expDisp), 1e-4f));
+    }
+    {
+        GlassMaterialParams bad = make_liquid_glass_material(35u);
+        bad.edgeWidth = std::numeric_limits<float>::quiet_NaN();
+        bad.specularSharpness = std::numeric_limits<float>::infinity();
+        bad.dispersion = -std::numeric_limits<float>::infinity();
+        const GlassMaterialParams fixed = normalize_liquid_render_optics(bad);
+        CHECK(near_eq(fixed.edgeWidth, 10.0f) && near_eq(fixed.specularSharpness, 19.0f) && near_eq(fixed.dispersion, 0.0f));
+    }
+
+    // 10. Manual Liquid settings and luma resilience (non-finite analysis fields are sanitized).
+    {
+        GlassMaterialParams manual = make_liquid_glass_material(35u);
+        manual.tintOpacity = 0.0f;
+        AppearanceContext customCtx{};
+        customCtx.customOverride = true;
+        customCtx.adaptiveWallpaperColor = true;
+        const ResolvedMaterialAppearance rManual = resolve_material_appearance(manual, noLuma, customCtx);
+        CHECK(near_eq(rManual.tintOpacity, 0.0f, 1e-6f));
+        CHECK((rManual.flags & kAppearanceAdaptive) != 0u);
+        manual.tintOpacity = 0.21f;
+        customCtx.adaptiveWallpaperColor = false;
+        const ResolvedMaterialAppearance rManual2 = resolve_material_appearance(manual, noLuma, customCtx);
+        CHECK(near_eq(rManual2.tintOpacity, 0.21f, 1e-6f));
+        WallpaperAnalysis nanAnalysis{};
+        nanAnalysis.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma;
+        nanAnalysis.stripLumaP10 = std::numeric_limits<float>::quiet_NaN();
+        nanAnalysis.stripLumaP50 = std::numeric_limits<float>::quiet_NaN();
+        nanAnalysis.stripLumaP90 = std::numeric_limits<float>::quiet_NaN();
+        const LiquidLumaAdaptation nanLuma = compute_liquid_luma_adaptation(nanAnalysis);
+        CHECK(nanLuma.valid && std::isfinite(nanLuma.reflectionGain) && std::isfinite(nanLuma.shadowGain));
+        const ResolvedMaterialAppearance nanResolved = resolve_material_appearance(f35, nanAnalysis, ctxDark);
+        CHECK(std::isfinite(nanResolved.strokeOpacity) && std::isfinite(nanResolved.noiseOpacity));
+        GlassMaterialParams nanBlur = f35;
+        nanBlur.blur = std::numeric_limits<float>::quiet_NaN();
+        const ResolvedMaterialAppearance nanBlurResolved = resolve_material_appearance(nanBlur, noLuma, ctxDark);
+        CHECK(std::isfinite(nanBlurResolved.tintOpacity) && std::isfinite(nanBlurResolved.luminosityOpacity));
+    }
+}
+
 void test_render_api_types() {
     // Compile-time check that all 4 preview C-API extensions match exact pointer types without linking RoundlyRender.dll.
     using SetMonitorFn = HRESULT(__stdcall*)(RoundlyPreviewHandle, uint32_t);
@@ -1390,11 +2242,16 @@ void test_render_api_types() {
 int main() {
     const std::filesystem::path migPath = find_fixture_file("tests/fixtures/material_first/migration_fixtures.json");
     const std::filesystem::path appPath = find_fixture_file("tests/fixtures/material_first/appearance_fixtures.json");
+    const std::filesystem::path liquidProfilesPath = find_fixture_file("tests/fixtures/liquid/profiles.json");
+    const std::filesystem::path liquidReadmePath = find_fixture_file("tests/fixtures/liquid/README.md");
     CHECK_MSG(!migPath.empty(), "Locate migration_fixtures.json");
     CHECK_MSG(!appPath.empty(), "Locate appearance_fixtures.json");
+    CHECK_MSG(!liquidProfilesPath.empty(), "Locate liquid profiles.json");
+    CHECK_MSG(!liquidReadmePath.empty(), "Locate liquid README.md");
 
     const std::string migrationJson = read_text_file(migPath);
     const std::string appearanceJson = read_text_file(appPath);
+    const std::string liquidProfilesJson = read_text_file(liquidProfilesPath);
 
     test_ipc_contracts();
     test_schema4_codec_and_sweep(migrationJson);
@@ -1402,6 +2259,7 @@ int main() {
     test_migration(migrationJson);
     test_appearance_contracts(appearanceJson);
     test_glass_optics_contracts();
+    test_liquid_optics_and_parity(liquidProfilesJson);
     test_render_api_types();
 
     std::printf("roundly_contracts_tests: checks=%d failures=%d\n", g_checks, g_failures);

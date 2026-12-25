@@ -7,6 +7,7 @@
 #include "roundly_motion.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -26,6 +27,26 @@ inline bool motion_plan_should_clear_after_frame(
     uint64_t deadlineQpc) noexcept {
     return hasPlan && !active && deadlineQpc != 0u;
 }
+
+// The render loop restores the final layout before its deferred Present. Keep that frame
+// armed until Present succeeds; otherwise an expired plan can clear pending Ready first.
+class WorkerMotionFinalFrame {
+public:
+    void arm() noexcept { pending_ = true; }
+    bool pending() const noexcept { return pending_; }
+    bool needed(bool active, bool hasPlan, uint64_t deadlineQpc) const noexcept {
+        return pending_ || motion_plan_should_clear_after_frame(active, hasPlan, deadlineQpc);
+    }
+    bool consume_after_present() noexcept {
+        const bool wasPending = pending_;
+        pending_ = false;
+        return wasPending;
+    }
+    void reset() noexcept { pending_ = false; }
+
+private:
+    bool pending_ = false;
+};
 
 // Returns the wait timeout in ms for the render loop:
 // - inactive: INFINITE (no periodic timer, no Present)
@@ -174,6 +195,803 @@ inline MotionCadenceStats compute_motion_cadence_stats(
     out.p95IntervalMs = sorted[idx];
     out.over150PeriodRatio = static_cast<double>(over) / static_cast<double>(intervals.size());
     return out;
+}
+
+// S2 worker timing and interaction state. Everything in this block is pure CPU code so
+// the render runner can exercise input, readiness and idle behavior without a GPU.
+inline constexpr uint32_t kWorkerInvalidShape = std::numeric_limits<uint32_t>::max();
+inline constexpr uint32_t kWorkerSourceReadyTimeoutMs = 500u;
+
+enum class WorkerFrameSource : uint32_t {
+    None = 0u,
+    Transparent = 1u,
+    Wallpaper = 2u,
+    WgcWindow = 3u,
+    SolidFallback = 4u,
+    SyntheticFallback = 5u,
+};
+
+// Identity of the exact surface/layout/source state that produced a first frame.
+// Ready is allowed only while this snapshot is valid and unchanged across Present.
+struct WorkerReadyFrameSnapshot {
+    uint64_t surfaceIdentity = 0u;
+    uint64_t layoutRevision = 0u;
+    uint64_t sourceGeneration = 0u;
+    uint64_t wallpaperGeneration = 0u;
+    uint32_t widthPx = 0u;
+    uint32_t heightPx = 0u;
+    uint32_t shapeCount = 0u;
+    bool layoutGeometryValid = false;
+    bool prepPending = true;
+    bool hasBackdrop = false;
+    bool hasBlurredBackdrop = false;
+    bool hasLiveBackdrop = false;
+    bool syntheticFallback = false;
+    WorkerFrameSource source = WorkerFrameSource::None;
+
+    bool valid() const noexcept {
+        if (surfaceIdentity == 0u || !layoutGeometryValid || shapeCount == 0u ||
+            widthPx == 0u || heightPx == 0u || prepPending ||
+            sourceGeneration != wallpaperGeneration) {
+            return false;
+        }
+        if (source == WorkerFrameSource::WgcWindow) return hasLiveBackdrop;
+        if (source != WorkerFrameSource::Wallpaper && source != WorkerFrameSource::SolidFallback) {
+            return false;
+        }
+        return hasBackdrop && hasBlurredBackdrop && !syntheticFallback;
+    }
+
+    bool same_identity(const WorkerReadyFrameSnapshot& other) const noexcept {
+        return surfaceIdentity == other.surfaceIdentity &&
+               layoutRevision == other.layoutRevision &&
+               sourceGeneration == other.sourceGeneration &&
+               wallpaperGeneration == other.wallpaperGeneration &&
+               widthPx == other.widthPx && heightPx == other.heightPx &&
+               shapeCount == other.shapeCount &&
+               layoutGeometryValid == other.layoutGeometryValid &&
+               prepPending == other.prepPending &&
+               hasBackdrop == other.hasBackdrop &&
+               hasBlurredBackdrop == other.hasBlurredBackdrop &&
+               hasLiveBackdrop == other.hasLiveBackdrop &&
+               syntheticFallback == other.syntheticFallback &&
+               source == other.source;
+    }
+};
+
+enum class WorkerDirtyFlag : uint32_t {
+    None = 0u,
+    Motion = 1u << 0,
+    Pointer = 1u << 1,
+    Style = 1u << 2,
+    Backdrop = 1u << 3,
+    Crossfade = 1u << 4,
+    Source = 1u << 5,
+    Layout = 1u << 6,
+    Accessibility = 1u << 7,
+};
+
+inline uint64_t worker_frame_period_qpc(uint64_t qpcHz, uint32_t refreshHz) noexcept {
+    if (qpcHz == 0u) qpcHz = kMotionQpcHzDefault;
+    const uint32_t hz = std::clamp(refreshHz == 0u ? 60u : refreshHz, 30u, 360u);
+    const long double ticks = static_cast<long double>(qpcHz) / static_cast<long double>(hz);
+    if (ticks >= static_cast<long double>(std::numeric_limits<uint64_t>::max())) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return std::max<uint64_t>(1u, static_cast<uint64_t>(ticks + 0.5L));
+}
+
+inline uint64_t worker_next_frame_deadline(
+    uint64_t nowQpc,
+    uint64_t previousDeadlineQpc,
+    bool active,
+    uint64_t qpcHz,
+    uint32_t refreshHz) noexcept {
+    if (!active) return 0u;
+    const uint64_t period = worker_frame_period_qpc(qpcHz, refreshHz);
+    if (previousDeadlineQpc > nowQpc) return previousDeadlineQpc;
+    if (nowQpc > std::numeric_limits<uint64_t>::max() - period) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return nowQpc + period;
+}
+
+struct WorkerDeadlineSet {
+    uint64_t motion = 0u;
+    uint64_t pointer = 0u;
+    uint64_t style = 0u;
+    uint64_t source = 0u;
+    uint64_t crossfade = 0u;
+    uint64_t readyTimeout = 0u;
+    uint64_t frameGate = 0u;
+
+    uint64_t nearest() const noexcept {
+        uint64_t out = 0u;
+        const auto take = [&out](uint64_t value) {
+            if (value != 0u && (out == 0u || value < out)) out = value;
+        };
+        take(motion);
+        take(pointer);
+        take(style);
+        take(source);
+        take(crossfade);
+        take(readyTimeout);
+        take(frameGate);
+        return out;
+    }
+
+    void clear() noexcept {
+        motion = pointer = style = source = crossfade = readyTimeout = frameGate = 0u;
+    }
+};
+
+// Sign matches sdSquircleL2Fast in roundly_glass.hlsl: negative is inside.
+inline float worker_shape_sdf(const RoundlyShapeRect& shape, float x, float y) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(shape.x) || !std::isfinite(shape.y) ||
+        !std::isfinite(shape.w) || !std::isfinite(shape.h) ||
+        shape.w <= 0.0f || shape.h <= 0.0f) {
+        return std::numeric_limits<float>::infinity();
+    }
+    const float minSide = std::min(shape.w, shape.h);
+    const float radius = std::clamp(std::isfinite(shape.cornerRadius) ? shape.cornerRadius : 0.0f, 0.0f, minSide * 0.5f);
+    const float halfX = std::max(shape.w * 0.5f, 0.5f);
+    const float halfY = std::max(shape.h * 0.5f, 0.5f);
+    const float innerX = std::max(halfX - radius, 0.0f);
+    const float innerY = std::max(halfY - radius, 0.0f);
+    const float qx = std::fabs(x - (shape.x + halfX)) - innerX;
+    const float qy = std::fabs(y - (shape.y + halfY)) - innerY;
+    if (qx > 0.0f && qy > 0.0f) {
+        const float exponent = std::clamp(std::isfinite(shape.squircleExp) ? shape.squircleExp : 2.0f, 2.0f, 16.0f);
+        if (exponent > 2.05f) {
+            const float sx = std::max(qx, 1e-5f);
+            const float sy = std::max(qy, 1e-5f);
+            const float nx = std::pow(sx, exponent - 1.0f);
+            const float ny = std::pow(sy, exponent - 1.0f);
+            const float f = std::pow(std::max(nx * sx + ny * sy, 1e-5f), 1.0f / exponent);
+            return f - radius;
+        }
+        return std::hypot(qx, qy) - radius;
+    }
+    return std::max(qx, qy) - radius;
+}
+
+inline uint32_t worker_hit_test(
+    const RoundlyShapeRect* shapes,
+    uint32_t count,
+    float x,
+    float y) noexcept {
+    if (!shapes || count == 0u || count > kMotionMaxPlanRecords ||
+        !std::isfinite(x) || !std::isfinite(y)) {
+        return kWorkerInvalidShape;
+    }
+    std::vector<uint32_t> order;
+    order.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [shapes](uint32_t a, uint32_t b) {
+        return shapes[a].groupId < shapes[b].groupId;
+    });
+
+    uint32_t best = kWorkerInvalidShape;
+    uint32_t bestElement = kWorkerInvalidShape;
+    float bestDistance = std::numeric_limits<float>::infinity();
+    float bestElementDistance = std::numeric_limits<float>::infinity();
+    for (uint32_t index : order) {
+        const RoundlyShapeRect& shape = shapes[index];
+        constexpr uint32_t kElement = 1u << 1;
+        constexpr uint32_t kOverflow = 1u << 4;
+        if ((shape.flags & kOverflow) != 0u) continue;
+        const float distance = worker_shape_sdf(shape, x, y);
+        if (distance > 0.0f) continue;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = index;
+        }
+        if ((shape.flags & kElement) != 0u && distance < bestElementDistance) {
+            bestElementDistance = distance;
+            bestElement = index;
+        }
+    }
+    return bestElement != kWorkerInvalidShape ? bestElement : best;
+}
+
+inline uint32_t worker_remap_shape(
+    const RoundlyShapeRect& previous,
+    const RoundlyShapeRect* shapes,
+    uint32_t count) noexcept {
+    if (!shapes || count == 0u || count > kMotionMaxPlanRecords) return kWorkerInvalidShape;
+    uint32_t best = kWorkerInvalidShape;
+    float bestScore = -1.0f;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const RoundlyShapeRect& candidate = shapes[i];
+        const float overlap = motion_rect_overlap_ratio(previous, candidate);
+        if (overlap <= 0.01f) continue;
+        float score = overlap * 4.0f;
+        if (previous.groupId == candidate.groupId) score += 0.25f;
+        if (previous.flags == candidate.flags) score += 0.125f;
+        const float prevCx = previous.x + previous.w * 0.5f;
+        const float prevCy = previous.y + previous.h * 0.5f;
+        const float nextCx = candidate.x + candidate.w * 0.5f;
+        const float nextCy = candidate.y + candidate.h * 0.5f;
+        score += 1.0f / (1.0f + std::hypot(prevCx - nextCx, prevCy - nextCy));
+        if (score > bestScore) {
+            bestScore = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+struct WorkerPointerApplyResult {
+    bool accepted = false;
+    bool applied = false;
+    bool dirty = false;
+    bool impulse = false;
+};
+
+class WorkerPointerState {
+public:
+    WorkerPointerState() = default;
+
+    void reset() noexcept {
+        *this = WorkerPointerState{};
+    }
+
+    void note_present(uint64_t qpc) noexcept {
+        if (qpc > lastPresentQpc_) lastPresentQpc_ = qpc;
+    }
+
+    void refresh_targets(const RoundlyShapeRect* shapes, uint32_t count) noexcept {
+        store_targets(shapes, count);
+    }
+
+    bool confirm_generation(
+        uint32_t epoch,
+        uint32_t generation,
+        const RoundlyShapeRect* shapes,
+        uint32_t count,
+        uint64_t nowQpc,
+        uint64_t qpcHz) noexcept {
+        if (epoch == 0u || generation == 0u) return false;
+        if (appliedEpoch_ != 0u) {
+            if (epoch < appliedEpoch_ ||
+                (epoch == appliedEpoch_ && generation < appliedGeneration_)) {
+                return false;
+            }
+            if (epoch == appliedEpoch_ && generation == appliedGeneration_) {
+                return hasPending_;
+            }
+        }
+        clear_transient();
+        appliedEpoch_ = epoch;
+        appliedGeneration_ = generation;
+        if (hasPending_ && pending_.epoch == epoch && pending_.generation == generation) {
+            const RoundlyMotionPointerPayload pending = pending_;
+            hasPending_ = false;
+            pending_ = {};
+            return apply_confirmed(pending, shapes, count, nowQpc, qpcHz).applied;
+        }
+        return true;
+    }
+
+    WorkerPointerApplyResult apply(
+        const RoundlyMotionPointerPayload& pointer,
+        const RoundlyShapeRect* shapes,
+        uint32_t count,
+        uint64_t nowQpc,
+        uint64_t qpcHz) noexcept {
+        WorkerPointerApplyResult out{};
+        if (!is_valid_motion_pointer(pointer) || nowQpc == 0u) return out;
+        if (pointer.qpc != 0u && lastEventQpc_ != 0u && pointer.qpc < lastEventQpc_) return out;
+
+        if (appliedEpoch_ == 0u) {
+            appliedEpoch_ = pointer.epoch;
+            appliedGeneration_ = pointer.generation;
+        } else if (pointer.epoch < appliedEpoch_ ||
+                   (pointer.epoch == appliedEpoch_ && pointer.generation < appliedGeneration_)) {
+            return out;
+        } else if (pointer.epoch > appliedEpoch_ || pointer.generation > appliedGeneration_) {
+            pending_ = pointer;
+            hasPending_ = true;
+            out.accepted = true;
+            return out;
+        }
+
+        out = apply_confirmed(pointer, shapes, count, nowQpc, qpcHz);
+        out.accepted = out.applied;
+        return out;
+    }
+
+    bool update(uint64_t nowQpc, uint64_t qpcHz, uint32_t refreshHz) noexcept {
+        (void)refreshHz;
+        local_.set_qpc_frequency(qpcHz);
+        lastNowQpc_ = nowQpc;
+        const MotionLocalSample next = local_.sample(nowQpc, targets_.data(), targetCount_);
+        const float nextHover = std::max(next.hover, next.hoverLeaving);
+        const float previousHover = std::max(lastSample_.hover, lastSample_.hoverLeaving);
+        const bool changed = local_.consume_dirty() ||
+                             std::fabs(nextHover - previousHover) > 1e-6f ||
+                             std::fabs(next.press - lastSample_.press) > 1e-6f ||
+                             next.active != lastSample_.active ||
+                             next.impulse != lastSample_.impulse;
+        lastSample_ = next;
+        return changed;
+    }
+
+    bool valid() const noexcept { return sample().pointerValid; }
+    float x() const noexcept { return sample().xPx; }
+    float y() const noexcept { return sample().yPx; }
+    float hover() const noexcept {
+        const auto value = sample();
+        return std::max(value.hover, value.hoverLeaving);
+    }
+    float hover_current() const noexcept { return sample().hover; }
+    float hover_leaving() const noexcept { return sample().hoverLeaving; }
+    float press() const noexcept { return sample().press; }
+    uint32_t hovered_target() const noexcept { return token_to_index(sample().hoverToken); }
+    uint32_t hover_leaving_target() const noexcept { return token_to_index(sample().hoverLeavingToken); }
+    uint32_t down_target() const noexcept { return token_to_index(sample().heldToken); }
+    uint32_t press_target() const noexcept { return token_to_index(sample().pressToken); }
+    uint32_t pressed_target() const noexcept {
+        const auto value = sample();
+        if (value.heldToken == 0u) return kWorkerInvalidShape;
+        const MotionLocalTarget* held = find_target(value.heldToken);
+        if (!held || !motion_shape_contains_point(held->rect, value.xPx, value.yPx)) {
+            return kWorkerInvalidShape;
+        }
+        return token_to_index(value.pressToken);
+    }
+    const RoundlyShapeRect* target_shape(uint32_t index) const noexcept {
+        return index < targetCount_ ? &targets_[index].rect : nullptr;
+    }
+    const RoundlyShapeRect& down_shape() const noexcept {
+        const auto value = sample();
+        const MotionLocalTarget* held = find_target(value.heldToken);
+        if (held) return held->rect;
+        static const RoundlyShapeRect empty{};
+        return empty;
+    }
+    bool impulse_active() const noexcept { return sample().impulse; }
+    uint32_t applied_epoch() const noexcept { return appliedEpoch_; }
+    uint32_t applied_generation() const noexcept { return appliedGeneration_; }
+
+    bool active(uint64_t nowQpc) const noexcept {
+        return local_.sample(nowQpc, targets_.data(), targetCount_).active;
+    }
+
+    uint64_t next_deadline_qpc() const noexcept { return sample().nextDeadlineQpc; }
+
+private:
+    uint32_t token_to_index(uint64_t token) const noexcept {
+        return token == 0u || token > targetCount_ ? kWorkerInvalidShape
+                                                   : static_cast<uint32_t>(token - 1u);
+    }
+
+    const MotionLocalTarget* find_target(uint64_t token) const noexcept {
+        for (size_t i = 0u; i < targetCount_; ++i) {
+            if (targets_[i].token == token) return &targets_[i];
+        }
+        return nullptr;
+    }
+
+    MotionLocalSample sample() const noexcept {
+        return local_.sample(lastNowQpc_, targets_.data(), targetCount_);
+    }
+
+    void clear_transient() noexcept {
+        local_.reset();
+        local_.set_motion_allowed(true, 0u);
+        targets_ = {};
+        targetCount_ = 0u;
+        lastSample_ = {};
+        lastNowQpc_ = 0u;
+        lastPresentQpc_ = downQpc_ = 0u;
+        nextToken_ = 1u;
+    }
+
+    void store_targets(const RoundlyShapeRect* shapes, uint32_t count) noexcept {
+        const auto previous = targets_;
+        const size_t previousCount = targetCount_;
+        targetCount_ = shapes ? std::min<uint32_t>(count, kMotionMaxPlanRecords) : 0u;
+        targets_ = {};
+        std::array<uint64_t, kMotionMaxPlanRecords> assigned{};
+        for (uint32_t i = 0u; i < targetCount_; ++i) {
+            uint64_t token = 0u;
+            float bestScore = -1.0f;
+            for (size_t j = 0u; j < previousCount; ++j) {
+                const MotionHitShape& old = previous[j];
+                bool alreadyAssigned = false;
+                for (uint32_t k = 0u; k < i; ++k) {
+                    if (assigned[k] == old.token) {
+                        alreadyAssigned = true;
+                        break;
+                    }
+                }
+                if (alreadyAssigned || old.groupId != shapes[i].groupId) continue;
+                const float overlap = motion_rect_overlap_ratio(old.rect, shapes[i]);
+                if (overlap < 0.05f) continue;
+                float score = overlap * 4.0f;
+                if (old.rect.flags == shapes[i].flags) score += 0.25f;
+                const float oldCx = old.rect.x + old.rect.w * 0.5f;
+                const float oldCy = old.rect.y + old.rect.h * 0.5f;
+                const float newCx = shapes[i].x + shapes[i].w * 0.5f;
+                const float newCy = shapes[i].y + shapes[i].h * 0.5f;
+                score += 1.0f / (1.0f + std::hypot(oldCx - newCx, oldCy - newCy));
+                if (score > bestScore) {
+                    bestScore = score;
+                    token = old.token;
+                }
+            }
+            if (token == 0u) token = nextToken_++;
+            assigned[i] = token;
+            MotionHitShape& target = targets_[i];
+            target.token = token;
+            target.role = 0u;
+            target.groupId = shapes[i].groupId;
+            target.action = static_cast<uint32_t>(MotionAction::None);
+            target.ready = true;
+            target.visible = true;
+            target.presence = 1.0f;
+            target.rect = shapes[i];
+        }
+    }
+
+    WorkerPointerApplyResult apply_confirmed(
+        const RoundlyMotionPointerPayload& pointer,
+        const RoundlyShapeRect* shapes,
+        uint32_t count,
+        uint64_t nowQpc,
+        uint64_t qpcHz) noexcept {
+        WorkerPointerApplyResult out{};
+        out.accepted = true;
+        out.applied = true;
+        store_targets(shapes, count);
+        local_.set_qpc_frequency(qpcHz);
+        local_.set_motion_allowed(true, nowQpc);
+        const auto phase = static_cast<MotionPointerPhase>(pointer.phase);
+        const bool accepted = local_.on_phase(
+            phase, pointer.xPx, pointer.yPx, nowQpc, targets_.data(), targetCount_);
+        lastNowQpc_ = nowQpc;
+        if (phase == MotionPointerPhase::Down) downQpc_ = nowQpc;
+        if (accepted && phase == MotionPointerPhase::Up) {
+            lastSample_ = local_.sample(nowQpc, targets_.data(), targetCount_);
+            out.impulse = lastSample_.impulse;
+        }
+        if (pointer.qpc != 0u) lastEventQpc_ = pointer.qpc;
+        out.dirty = accepted;
+        out.applied = accepted;
+        return out;
+    }
+
+    uint32_t appliedEpoch_ = 0u;
+    uint32_t appliedGeneration_ = 0u;
+    bool hasPending_ = false;
+    RoundlyMotionPointerPayload pending_{};
+    mutable MotionLocalPointerState local_{};
+    std::array<MotionHitShape, kMotionMaxPlanRecords> targets_{};
+    size_t targetCount_ = 0u;
+    MotionLocalSample lastSample_{};
+    uint64_t lastNowQpc_ = 0u;
+    uint64_t lastEventQpc_ = 0u;
+    uint64_t lastPresentQpc_ = 0u;
+    uint64_t downQpc_ = 0u;
+    uint64_t nextToken_ = 1u;
+};
+
+struct WorkerShapePointerWeights {
+    float hover = 0.0f;
+    float press = 0.0f;
+};
+
+// Maps local pointer targets to the currently rendered shape order. Static layouts use
+// identical indices; motion layouts may omit Remove records, so geometry remapping is used.
+inline void worker_pointer_weights_for_shapes(
+    const WorkerPointerState& pointer,
+    const RoundlyShapeRect* shapes,
+    uint32_t count,
+    WorkerShapePointerWeights* outWeights,
+    uint32_t capacity) noexcept {
+    if (!outWeights || !shapes || count == 0u || capacity < count) return;
+    for (uint32_t i = 0u; i < count; ++i) outWeights[i] = {};
+    const auto mapTarget = [&](uint32_t targetIndex) -> uint32_t {
+        const RoundlyShapeRect* target = pointer.target_shape(targetIndex);
+        if (!target) return kWorkerInvalidShape;
+        if (targetIndex < count && motion_shape_rect_equal(*target, shapes[targetIndex])) {
+            return targetIndex;
+        }
+        return worker_remap_shape(*target, shapes, count);
+    };
+    const auto addHover = [&](uint32_t targetIndex, float value) {
+        if (value <= 0.0f) return;
+        const uint32_t shapeIndex = mapTarget(targetIndex);
+        if (shapeIndex < count) outWeights[shapeIndex].hover = std::max(outWeights[shapeIndex].hover, value);
+    };
+    addHover(pointer.hovered_target(), pointer.hover_current());
+    addHover(pointer.hover_leaving_target(), pointer.hover_leaving());
+    const uint32_t pressIndex = mapTarget(pointer.press_target());
+    if (pressIndex < count) outWeights[pressIndex].press = pointer.press();
+}
+
+// Keep the last cursor position while hover/press fade out after Leave. Cancel and
+// CaptureLost clear immediately because they leave no active deadline.
+inline bool worker_pointer_cursor_visible(const WorkerPointerState& pointer) noexcept {
+    return pointer.valid() || pointer.next_deadline_qpc() != 0u;
+}
+
+class WorkerGlintOwner {
+public:
+    void update(bool t2OwnsSurface, bool sourceReady, bool sourceBlending) noexcept {
+        if (!t2OwnsSurface) {
+            external_ = true;
+            shader_ = false;
+            suppressed_ = false;
+        } else if (!sourceReady) {
+            external_ = true;
+            shader_ = false;
+            suppressed_ = true;
+        } else if (sourceBlending) {
+            external_ = false;
+            shader_ = false;
+            suppressed_ = true;
+        } else {
+            external_ = false;
+            shader_ = true;
+            suppressed_ = false;
+        }
+    }
+
+    bool external_active() const noexcept { return external_; }
+    bool shader_enabled() const noexcept { return shader_; }
+    bool suppressed() const noexcept { return suppressed_; }
+
+private:
+    bool external_ = true;
+    bool shader_ = false;
+    bool suppressed_ = false;
+};
+
+class WorkerSurfaceLifecycle {
+public:
+    enum class FirstFrameResult : uint32_t {
+        NotPending = 0u,
+        Waiting = 1u,
+        Ready = 2u,
+        Failed = 3u,
+    };
+
+    bool begin(
+        uint32_t epoch,
+        uint32_t generation,
+        uint64_t transitionId,
+        uint64_t nowQpc,
+        uint64_t qpcHz) noexcept {
+        if (!source_switch_begin(source_, 1u, epoch, generation, transitionId, nowQpc)) return false;
+        qpcHz_ = qpcHz == 0u ? kMotionQpcHzDefault : qpcHz;
+        pendingReady_ = false;
+        readySent_ = false;
+        failed_ = false;
+        readyDeadlineQpc_ = add_timeout(nowQpc);
+        return true;
+    }
+
+    bool prepare(uint64_t nowQpc, uint64_t qpcHz) noexcept {
+        (void)qpcHz;
+        if (source_.phase != SourceSwitchPhase::Preparing || pendingReady_ || readySent_) return false;
+        pendingReady_ = true;
+        failed_ = false;
+        // Prepare starts its own 500 ms budget. The earlier MotionPlan deadline only
+        // detects a missing Prepare while the worker is processing timers.
+        source_.prepareStartQpc = nowQpc;
+        readyDeadlineQpc_ = add_timeout(nowQpc);
+        return true;
+    }
+
+    bool complete_first_frame(uint64_t nowQpc, uint64_t qpcHz) noexcept {
+        return complete_first_frame(nowQpc, qpcHz, true, true) == FirstFrameResult::Ready;
+    }
+
+    FirstFrameResult complete_first_frame(
+        uint64_t nowQpc,
+        uint64_t qpcHz,
+        bool frameValid,
+        bool presentSucceeded,
+        bool skipBlendIfSameSource = false) noexcept {
+        if (!pendingReady_) return FirstFrameResult::NotPending;
+        if (!presentSucceeded) return fail_pending();
+        if (nowQpc >= readyDeadlineQpc_) return fail_pending();
+        if (!frameValid) return FirstFrameResult::Waiting;
+        const bool skipBlend = skipBlendIfSameSource && activeTransitionId_ != 0u;
+        if (!source_switch_on_ready(source_, source_.epoch, source_.generation,
+                source_.transitionId, true, nowQpc, qpcHz)) {
+            return fail_pending();
+        }
+        pendingReady_ = false;
+        readySent_ = true;
+        failed_ = false;
+        activeEpoch_ = source_.epoch;
+        activeGeneration_ = source_.generation;
+        activeTransitionId_ = source_.transitionId;
+        if (skipBlend) {
+            source_.phase = SourceSwitchPhase::Settled;
+        }
+        return FirstFrameResult::Ready;
+    }
+
+    bool failed() noexcept {
+        if (failed_) return true;
+        if (!pendingReady_ && source_.phase != SourceSwitchPhase::Preparing &&
+            source_.phase != SourceSwitchPhase::Ready) {
+            return false;
+        }
+        pendingReady_ = false;
+        failed_ = true;
+        source_switch_on_failed(source_, source_.transitionId);
+        return true;
+    }
+
+    bool release(uint64_t transitionId) noexcept {
+        if (pendingReady_ && transitionId == source_.transitionId) {
+            pendingReady_ = false;
+            readyDeadlineQpc_ = 0u;
+            source_switch_on_failed(source_, transitionId);
+            return true;
+        }
+        if (activeTransitionId_ != 0u && activeTransitionId_ == transitionId) {
+            activeEpoch_ = activeGeneration_ = 0u;
+            activeTransitionId_ = 0u;
+            return true;
+        }
+        return false;
+    }
+
+    SourceBlendSample sample(uint64_t nowQpc, uint64_t qpcHz) noexcept {
+        return source_switch_sample(source_, nowQpc, qpcHz);
+    }
+
+    bool pending_ready() const noexcept { return pendingReady_; }
+    bool ready_sent() const noexcept { return readySent_; }
+    bool is_failed() const noexcept { return failed_; }
+    uint64_t ready_deadline_qpc() const noexcept { return readyDeadlineQpc_; }
+    uint64_t next_deadline_qpc() const noexcept {
+        if (pendingReady_ || source_.phase == SourceSwitchPhase::Preparing) return readyDeadlineQpc_;
+        if (source_.phase == SourceSwitchPhase::Ready || source_.phase == SourceSwitchPhase::Blending) {
+            const uint64_t duration = motion_ms_to_qpc(source_.blendDurationMs, qpcHz_);
+            return source_.readyQpc > std::numeric_limits<uint64_t>::max() - duration
+                ? std::numeric_limits<uint64_t>::max() : source_.readyQpc + duration;
+        }
+        return 0u;
+    }
+    uint32_t active_epoch() const noexcept { return activeEpoch_; }
+    uint32_t active_generation() const noexcept { return activeGeneration_; }
+    uint64_t active_transition_id() const noexcept { return activeTransitionId_; }
+    SourceSwitchPhase phase() const noexcept { return source_.phase; }
+
+private:
+    uint64_t add_timeout(uint64_t nowQpc) const noexcept {
+        const uint64_t timeout = motion_ms_to_qpc(kWorkerSourceReadyTimeoutMs, qpcHz_);
+        return nowQpc > std::numeric_limits<uint64_t>::max() - timeout
+            ? std::numeric_limits<uint64_t>::max() : nowQpc + timeout;
+    }
+
+    FirstFrameResult fail_pending() noexcept {
+        pendingReady_ = false;
+        failed_ = true;
+        source_switch_on_failed(source_, source_.transitionId);
+        return FirstFrameResult::Failed;
+    }
+
+    SourceSwitchState source_{};
+    uint64_t qpcHz_ = kMotionQpcHzDefault;
+    bool pendingReady_ = false;
+    bool readySent_ = false;
+    bool failed_ = false;
+    uint64_t readyDeadlineQpc_ = 0u;
+    uint32_t activeEpoch_ = 0u;
+    uint32_t activeGeneration_ = 0u;
+    uint64_t activeTransitionId_ = 0u;
+};
+
+class WorkerStyleTransition {
+public:
+    void begin(
+        const GlassMaterialParams& from,
+        const GlassMaterialParams& to,
+        uint64_t nowQpc,
+        uint32_t durationMs,
+        uint64_t qpcHz,
+        bool allowMotion = true) noexcept {
+        from_ = from;
+        to_ = to;
+        startQpc_ = nowQpc;
+        const uint64_t duration = motion_ms_to_qpc(durationMs, qpcHz);
+        endQpc_ = nowQpc > std::numeric_limits<uint64_t>::max() - duration
+            ? std::numeric_limits<uint64_t>::max() : nowQpc + duration;
+        active_ = allowMotion && is_liquid(from.material) && is_liquid(to.material) && durationMs != 0u;
+    }
+
+    GlassMaterialParams sample(uint64_t nowQpc, uint64_t qpcHz) const noexcept {
+        (void)qpcHz;
+        if (!active_) return to_;
+        const uint64_t span = endQpc_ > startQpc_ ? endQpc_ - startQpc_ : 0u;
+        const float t = span == 0u ? 1.0f : motion_clamp01(static_cast<float>(
+            static_cast<long double>((nowQpc > startQpc_ ? nowQpc - startQpc_ : 0u)) /
+            static_cast<long double>(span)));
+        const float eased = t * t * (3.0f - 2.0f * t);
+        GlassMaterialParams out = to_;
+        out.refraction = motion_lerp(from_.refraction, to_.refraction, eased);
+        out.edgeWidth = motion_lerp(from_.edgeWidth, to_.edgeWidth, eased);
+        out.dispersion = motion_lerp(from_.dispersion, to_.dispersion, eased);
+        out.blur = motion_lerp(from_.blur, to_.blur, eased);
+        out.saturation = motion_lerp(from_.saturation, to_.saturation, eased);
+        out.smoothK = motion_lerp(from_.smoothK, to_.smoothK, eased);
+        const MotionRgb tint = motion_mix_color_linear(
+            MotionRgb{ from_.tintR, from_.tintG, from_.tintB },
+            MotionRgb{ to_.tintR, to_.tintG, to_.tintB }, eased);
+        out.tintR = tint.r;
+        out.tintG = tint.g;
+        out.tintB = tint.b;
+        out.tintOpacity = motion_lerp(from_.tintOpacity, to_.tintOpacity, eased);
+        out.rimDarkening = motion_lerp(from_.rimDarkening, to_.rimDarkening, eased);
+        out.specularIntensity = motion_lerp(from_.specularIntensity, to_.specularIntensity, eased);
+        out.specularSharpness = motion_lerp(from_.specularSharpness, to_.specularSharpness, eased);
+        out.fresnel = motion_lerp(from_.fresnel, to_.fresnel, eased);
+        out.lightDirX = motion_lerp(from_.lightDirX, to_.lightDirX, eased);
+        out.lightDirY = motion_lerp(from_.lightDirY, to_.lightDirY, eased);
+        return out;
+    }
+
+    bool active(uint64_t nowQpc) const noexcept { return active_ && nowQpc < endQpc_; }
+    bool needs_final_frame(uint64_t nowQpc) const noexcept { return active_ && nowQpc >= endQpc_; }
+    void clear() noexcept { active_ = false; startQpc_ = endQpc_ = 0u; }
+    uint64_t next_deadline_qpc() const noexcept { return active_ ? endQpc_ : 0u; }
+    const GlassMaterialParams& target() const noexcept { return to_; }
+
+private:
+    static bool is_liquid(uint32_t material) noexcept {
+        return material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos26) ||
+               material == static_cast<uint32_t>(MaterialKind::LiquidGlassIos27);
+    }
+
+    GlassMaterialParams from_{};
+    GlassMaterialParams to_{};
+    uint64_t startQpc_ = 0u;
+    uint64_t endQpc_ = 0u;
+    bool active_ = false;
+};
+
+inline uint32_t worker_motion_render_shapes(
+    const MotionSample& sample,
+    RoundlyShapeRect* outShapes,
+    uint32_t capacity) noexcept {
+    if (!outShapes || capacity == 0u) return 0u;
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < sample.count && i < kMotionMaxPlanRecords && count < capacity; ++i) {
+        const MotionSampledShape& sampled = sample.shapes[i];
+        if (!motion_shape_is_valid(sampled.shape)) continue;
+        RoundlyShapeRect shape = sampled.shape;
+        shape.groupId = sampled.to.groupId;
+        shape.flags = sampled.to.flags;
+        outShapes[count++] = shape;
+    }
+    return count;
+}
+
+inline uint32_t worker_motion_hit_shapes(
+    const MotionSample& sample,
+    RoundlyShapeRect* outShapes,
+    uint32_t capacity) noexcept {
+    if (!outShapes || capacity == 0u) return 0u;
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < sample.count && i < kMotionMaxPlanRecords && count < capacity; ++i) {
+        const MotionSampledShape& sampled = sample.shapes[i];
+        if (sampled.action == static_cast<uint32_t>(MotionAction::Remove)) continue;
+        if (!motion_shape_is_valid(sampled.shape)) continue;
+        RoundlyShapeRect shape = sampled.shape;
+        shape.groupId = sampled.to.groupId;
+        shape.flags = sampled.to.flags;
+        outShapes[count++] = shape;
+    }
+    return count;
 }
 
 } // namespace roundly

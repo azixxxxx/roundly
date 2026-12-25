@@ -42,6 +42,19 @@ struct CompactDockRootRequest {
     bool hasNativeOverflow = false;
     bool compactRequested = false;
     bool hasUnarrangedElement = false;
+    // Production evaluates the target layout first and commits native transforms only
+    // after TapLayoutCommitGate accepts that frame. Tests keep the legacy immediate mode.
+    bool deferTransforms = false;
+    // Deterministic failure-injection hook for offline transform rollback tests.
+    uint64_t failTransformCommitForHandle = 0;
+    using TransformCommitHook = std::function<bool(
+        uint64_t rootH,
+        uint64_t elementHandle,
+        winrt::Windows::UI::Xaml::Media::TranslateTransform& txSlot,
+        double dxDips,
+        double dyDips,
+        PropertyRollbackJournal& rollback)>;
+    TransformCommitHook transformCommitHook;
     uint64_t treeGeneration = 0;
     uint32_t configRevision = 0;
 
@@ -76,6 +89,8 @@ struct CompactDockEvalResult {
     bool inFallback = false;
     CompactDockFallbackReason fallbackReason = CompactDockFallbackReason::None;
     bool transformsWritten = false;
+    bool transformsPending = false;
+    bool transformCommitFailed = false;
     bool needStabilizationCheck = false;
     bool showDesktopCounterShifted = false;
     int32_t appliedAppsOffsetPx = 0;
@@ -97,7 +112,10 @@ public:
     HwndRgnDeduplicator& operator=(const HwndRgnDeduplicator&) = delete;
 
     // Applies `rgn` to `hwnd` only when different from last applied region; captures original HRGN on first touch.
-    bool apply_rgn(HWND hwnd, RgnResult& rgn) noexcept;
+    bool apply_rgn(HWND hwnd, RgnResult& rgn, bool* outDidChange = nullptr) noexcept;
+
+    // Returns true if this deduplicator currently tracks an applied region for `hwnd`.
+    bool has_applied(HWND hwnd) const noexcept;
 
     // Restores the original HRGN (or nullptr) for a single HWND and releases cached handles.
     void restore_hwnd(HWND hwnd) noexcept;
@@ -135,6 +153,15 @@ public:
         PropertyRollbackJournal& rollback,
         CompactDockEvalResult& outResult) noexcept;
 
+    // Commits the batch produced by a deferred evaluate_and_apply call. Returns false
+    // only when the transform batch failed and was rolled back.
+    bool apply_pending_transforms(
+        const CompactDockRootRequest& req,
+        PropertyRollbackJournal& rollback,
+        CompactDockEvalResult& outResult) noexcept;
+
+    void discard_pending_transforms(uint64_t rootH) noexcept;
+
     void notify_structural_change(uint64_t rootH) noexcept;
     void on_element_removed(uint64_t elementHandle) noexcept;
     void on_root_removed(uint64_t rootH, PropertyRollbackJournal& rollback) noexcept;
@@ -144,6 +171,34 @@ public:
     bool has_active_root(uint64_t rootH) const noexcept;
 
 private:
+    struct PendingTransformBatch {
+        bool valid = false;
+        bool rollbackOnly = false;
+        TaskbarEdge edge = TaskbarEdge::Bottom;
+        float dpiScale = 1.0f;
+        uint64_t inputHash = 0u;
+        CompactDockSolution solution{};
+        int32_t appsPx = 0;
+        int32_t trayPx = 0;
+        int32_t startRelPx = 0;
+        int32_t showDesktopRelPx = 0;
+        int32_t clockRelPx = 0;
+        bool showDesktopCounterShifted = false;
+        uint64_t trayMoveHandle = 0u;
+        uint64_t showDesktopHandle = 0u;
+        uint64_t clockHandle = 0u;
+        winrt::Windows::UI::Xaml::FrameworkElement trayMoveEl{ nullptr };
+        winrt::Windows::UI::Xaml::FrameworkElement showDesktopEl{ nullptr };
+        winrt::Windows::UI::Xaml::FrameworkElement clockEl{ nullptr };
+        std::unordered_map<uint64_t, winrt::Windows::UI::Xaml::FrameworkElement> startElements;
+        std::unordered_map<uint64_t, winrt::Windows::UI::Xaml::FrameworkElement> appElements;
+        std::vector<uint64_t> startHandles;
+        std::vector<uint64_t> appHandles;
+        std::unordered_set<uint64_t> activeStartSet;
+        std::unordered_set<uint64_t> activeAppSet;
+        std::unordered_set<uint64_t> postApplyForeignHandles;
+    };
+
     struct RootContext {
         uint64_t rootH = 0;
         HWND tbHwnd = nullptr;
@@ -177,6 +232,7 @@ private:
         CompactDockSolution lastSolution{};
 
         bool inFallback = false;
+        CompactDockFallbackReason fallbackReason = CompactDockFallbackReason::None;
         uint32_t agreeingFrames = 0;
         bool hasFallbackCandidate = false;
         float candA0 = 0.0f;
@@ -185,10 +241,18 @@ private:
         float candT1 = 0.0f;
 
         uint32_t stabilizationChecksRemaining = 2;
+        uint32_t stabilizationRefreshRetries = 0;
+        bool hadUnarrangedElement = false;
+        bool awaitingStableSolver = false;
+        bool hasPendingSolverHash = false;
+        uint64_t pendingSolverHash = 0;
+        uint32_t pendingSolverAgreeingFrames = 0;
         bool isApplying = false;
         bool pointerDragActive = false;
         bool showDesktopCounterShifted = false;
         std::string diagNote;
+        PendingTransformBatch pendingBatch;
+        PendingTransformBatch committedBatch;
 
         // Event wiring per root
         winrt::weak_ref<winrt::Windows::UI::Xaml::FrameworkElement> watchedRepeater;
@@ -210,10 +274,23 @@ private:
     };
 
     void ensure_root_events(RootContext& ctx, const CompactDockRootRequest& req) noexcept;
+    bool apply_transform_batch(
+        RootContext& ctx,
+        const CompactDockRootRequest& req,
+        PropertyRollbackJournal& rollback,
+        PendingTransformBatch& batch,
+        CompactDockEvalResult& outResult) noexcept;
     void rollback_context_safely(
         RootContext& ctx,
         PropertyRollbackJournal& rollback,
         const std::unordered_set<uint64_t>& postApplyForeignHandles) noexcept;
+    void fill_applied_state(const RootContext& ctx, CompactDockEvalResult& outResult) const noexcept;
+    bool restore_committed_transform_batch(
+        RootContext& ctx,
+        const PendingTransformBatch& batch,
+        const CompactDockRootRequest& req,
+        PropertyRollbackJournal& rollback,
+        const std::unordered_set<uint64_t>& skipHandles) noexcept;
 
     std::unordered_map<uint64_t, RootContext> m_contexts;
 };

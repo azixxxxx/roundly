@@ -61,6 +61,13 @@ struct StripCropPlan {
     uint32_t texHeight = 0;
     uint64_t vramBytes = 0;
     UvRect taskbarUvInStrip{};
+    uint32_t requestedBlurMarginPx = 0;
+    uint32_t effectiveBlurMarginPx = 0;
+    uint32_t stripWidthPx = 0;
+    uint32_t stripHeightPx = 0;
+    float texelScale = 1.0f;
+    bool budgetLimited = false;
+    bool resolutionReduced = false;
 };
 
 struct PreviewCropPlan {
@@ -72,6 +79,8 @@ struct PreviewCropPlan {
     uint32_t texHeight = 0;
     UvRect stripUvInTexture{};
     UvRect monitorBackdropUv{};
+    bool budgetLimited = false;
+    bool resolutionReduced = false;
 };
 
 struct WallpaperStageTimings {
@@ -85,6 +94,12 @@ struct WallpaperStageTimings {
     bool usedRoiDecode = false;
     bool usedOverview = false;
     bool usedBlockFallback = false;
+    uint64_t stripVramBytes = 0;
+    uint64_t blurredVramBytes = 0;
+    uint64_t micaVramBytes = 0;
+    bool stripBudgetLimited = false;
+    bool stripResolutionReduced = false;
+    float stripTexelScale = 1.0f;
 };
 
 struct WallpaperJobSnapshot {
@@ -376,6 +391,11 @@ public:
 
     // Bounded scratch budget for wallpaper CPU preparation (derived from v1.2 memory targets).
     static constexpr uint64_t kScratchBudgetBytes = 64ull * 1024ull * 1024ull;
+    // Hard per-monitor sharp strip GPU budget (G03: 4,194,304 B; 7680x144x4 = 4,423,680 B is over).
+    static constexpr uint64_t kStripBudgetBytes = 4ull * 1024ull * 1024ull;
+    // Minimum blur/UV margin retained when reducing the nominal 48 px margin to fit the strip budget.
+    static constexpr uint32_t kMinStripBlurMarginPx = 32u;
+    static constexpr uint32_t kMaxStripTextureDim = 16384u;
     static uint64_t EstimateDecodeScratchBytes(
         uint32_t srcW,
         uint32_t srcH,
@@ -388,6 +408,10 @@ public:
         uint32_t micaW,
         uint32_t micaH) noexcept;
     static HRESULT ValidateScratchBudget(uint64_t bytes) noexcept;
+    static HRESULT ValidateStripBudget(uint64_t bytes) noexcept;
+    static bool IsStripPlanWithinBudget(const StripCropPlan& plan) noexcept;
+    static uint64_t ComputeBlurredPyramidBytes(uint32_t width, uint32_t height) noexcept;
+    static uint64_t ComputeBackdropVramBytes(const BakedWallpaper& wp) noexcept;
 
     // Test-only fault injection for WIC scaler fallback coverage (reset after test).
     static void SetForceWicScalerFailureForTests(bool force) noexcept;

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -261,6 +262,55 @@ inline uint64_t motion_plan_deadline_qpc(
     return h.startQpc + dur;
 }
 
+inline uint32_t motion_record_delay_ms(
+    uint32_t action,
+    uint32_t appearOrderIndex,
+    const RoundlyShapeRect& from,
+    const RoundlyShapeRect& to) noexcept;
+inline uint32_t motion_record_duration_ms(
+    uint32_t action,
+    const RoundlyShapeRect& from,
+    const RoundlyShapeRect& to,
+    uint32_t headerDurationMs) noexcept;
+
+// Plan duration is max(delay + duration) across records (Appear stagger included);
+// falls back to header.durationMs when the plan has no records.
+inline uint32_t motion_plan_total_duration_ms(
+    const RoundlyMotionPlanHeader& h,
+    const RoundlyMotionPlanRecord* records,
+    uint32_t count) noexcept {
+    if (records == nullptr || count == 0u || h.count == 0u) {
+        return h.durationMs;
+    }
+    if (count > h.count) {
+        count = h.count;
+    }
+    uint32_t appearIndex = 0u;
+    uint32_t maxMs = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const RoundlyMotionPlanRecord& r = records[i];
+        const uint32_t delay = motion_record_delay_ms(r.action, appearIndex, r.from, r.to);
+        if (static_cast<MotionAction>(r.action) == MotionAction::Appear) {
+            ++appearIndex;
+        }
+        const uint32_t dur = motion_record_duration_ms(r.action, r.from, r.to, h.durationMs);
+        maxMs = std::max(maxMs, delay + dur);
+    }
+    return (maxMs == 0u) ? h.durationMs : maxMs;
+}
+
+inline uint64_t motion_plan_deadline_with_records_qpc(
+    const RoundlyMotionPlanHeader& h,
+    const RoundlyMotionPlanRecord* records,
+    uint32_t count,
+    uint64_t qpcHz = kMotionQpcHzDefault) noexcept {
+    const uint64_t dur = motion_ms_to_qpc(motion_plan_total_duration_ms(h, records, count), qpcHz);
+    if (h.startQpc > std::numeric_limits<uint64_t>::max() - dur) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return h.startQpc + dur;
+}
+
 inline float motion_clamp01(float v) noexcept {
     return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
 }
@@ -272,6 +322,103 @@ inline float motion_lerp(float a, float b, float t) noexcept {
 inline float motion_ease_out_cubic(float t) noexcept {
     const float u = 1.0f - motion_clamp01(t);
     return 1.0f - u * u * u;
+}
+
+// v1.3 unified curves: E(t) = 1 - (1 - t)^3 and S(t) = t^2 * (3 - 2t).
+inline float motion_ease_smoothstep(float t) noexcept {
+    const float x = motion_clamp01(t);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+inline float motion_smoothstep_edges(float edge0, float edge1, float x) noexcept {
+    if (edge1 <= edge0) {
+        return (x >= edge1) ? 1.0f : 0.0f;
+    }
+    return motion_ease_smoothstep((x - edge0) / (edge1 - edge0));
+}
+
+enum class MotionCurve : uint32_t {
+    EaseOutCubic = 0,
+    Smoothstep = 1
+};
+
+inline float motion_apply_curve(float t, MotionCurve curve) noexcept {
+    return (curve == MotionCurve::Smoothstep) ? motion_ease_smoothstep(t) : motion_ease_out_cubic(t);
+}
+
+// Single QPC time scale: t = clamp((QPC - start - delay) / duration, 0, 1).
+// Subtraction-based to stay safe near uint64 limits; returns exact 0 and 1 endpoints.
+inline float motion_qpc_progress(
+    uint64_t nowQpc,
+    uint64_t startQpc,
+    uint64_t delayQpc,
+    uint64_t durationQpc) noexcept {
+    if (nowQpc <= startQpc) {
+        return 0.0f;
+    }
+    const uint64_t elapsed = nowQpc - startQpc;
+    if (elapsed <= delayQpc) {
+        return 0.0f;
+    }
+    const uint64_t active = elapsed - delayQpc;
+    if (durationQpc == 0u || active >= durationQpc) {
+        return 1.0f;
+    }
+    const long double ratio = static_cast<long double>(active) / static_cast<long double>(durationQpc);
+    return motion_clamp01(static_cast<float>(ratio));
+}
+
+// v1.3 shared state transition policy for TAP and worker via activeState and previous style
+// (no new wire fields). Priority itself lives in resolve_dynamic_state().
+inline constexpr uint32_t kMotionStateStartDurationMs = 140u;
+inline constexpr uint32_t kMotionStateMaximizeDurationMs = 200u;
+inline constexpr uint32_t kMotionStateDefaultDurationMs = 160u;
+
+struct MotionStateTransitionPolicy {
+    bool styleChanged = false;
+    bool stopDecorations = false;
+    bool motionAllowed = true;
+    bool useSpring = false;
+    bool useSmoothstep = true;
+    uint32_t durationMs = 0u;
+    DynamicStateId fromState = DynamicStateId::Desktop;
+    DynamicStateId toState = DynamicStateId::Desktop;
+};
+
+inline MotionStateTransitionPolicy motion_state_transition_policy(
+    DynamicStateId previousState,
+    DynamicStateId activeState,
+    bool styleChanged,
+    bool systemAnimationsEnabled,
+    bool batterySaver,
+    bool highContrast,
+    bool fullscreenApp,
+    bool transparencyEnabled) noexcept {
+    MotionStateTransitionPolicy out{};
+    out.styleChanged = styleChanged;
+    out.fromState = previousState;
+    out.toState = activeState;
+    out.motionAllowed = systemAnimationsEnabled && !batterySaver && !highContrast &&
+                        !fullscreenApp && transparencyEnabled;
+    out.stopDecorations = fullscreenApp || batterySaver || highContrast ||
+                          !systemAnimationsEnabled || !transparencyEnabled;
+    out.useSpring = false;
+    out.useSmoothstep = true;
+    if (!styleChanged || !out.motionAllowed || out.stopDecorations) {
+        out.durationMs = 0u;
+        return out;
+    }
+    // Start/Search entry wins when several conditions match in one tick.
+    if (activeState == DynamicStateId::StartOpen || activeState == DynamicStateId::SearchOpen) {
+        out.durationMs = kMotionStateStartDurationMs;
+    } else if (activeState == DynamicStateId::MaximizedWindow ||
+               previousState == DynamicStateId::MaximizedWindow) {
+        // Maximize and restore.
+        out.durationMs = kMotionStateMaximizeDurationMs;
+    } else {
+        out.durationMs = kMotionStateDefaultDurationMs;
+    }
+    return out;
 }
 
 inline RoundlyShapeRect motion_interpolate_shape(
@@ -324,6 +471,120 @@ inline uint32_t motion_stagger_delay_ms(uint32_t index, uint32_t perItemMs = 20u
     const uint32_t perItem = std::clamp(perItemMs, kMotionStaggerPerItemMinMs, kMotionStaggerPerItemMaxMs);
     const uint64_t raw = static_cast<uint64_t>(index) * static_cast<uint64_t>(perItem);
     return (raw > kMotionStaggerTotalMaxMs) ? kMotionStaggerTotalMaxMs : static_cast<uint32_t>(raw);
+}
+
+inline constexpr uint32_t kMotionStaggerPerItemMs = 20u;
+inline constexpr uint32_t kMotionRemoveDurationMs = 90u;
+inline constexpr uint32_t kMotionMorphExpandDurationMs = 200u;
+inline constexpr uint32_t kMotionMorphCompressDurationMs = 160u;
+inline constexpr uint32_t kMotionPressReleaseDurationMs = 130u;
+
+inline float motion_rect_area(const RoundlyShapeRect& r) noexcept {
+    if (r.w <= 0.0f || r.h <= 0.0f) {
+        return 0.0f;
+    }
+    return r.w * r.h;
+}
+
+inline bool motion_shape_rect_equal(const RoundlyShapeRect& a, const RoundlyShapeRect& b, float eps = 1e-3f) noexcept {
+    return std::fabs(a.x - b.x) <= eps && std::fabs(a.y - b.y) <= eps &&
+           std::fabs(a.w - b.w) <= eps && std::fabs(a.h - b.h) <= eps &&
+           std::fabs(a.cornerRadius - b.cornerRadius) <= eps &&
+           std::fabs(a.squircleExp - b.squircleExp) <= eps &&
+           a.groupId == b.groupId && a.flags == b.flags;
+}
+
+// Deterministic per-record timeline (same derivation in TAP, daemon router and worker/preview).
+// Appear stagger: delay = min(20 * index, 72) ms in visual/record order; already shown glyph
+// (from == to) has zero delay. Remove: 90 ms. Morph: expand 200 ms E, compress 160 ms S,
+// equal size 160 ms E. Move/Dissolve: 160 ms (Move honours header duration override).
+inline uint32_t motion_record_delay_ms(
+    uint32_t action,
+    uint32_t appearOrderIndex,
+    const RoundlyShapeRect& from,
+    const RoundlyShapeRect& to) noexcept {
+    if (action != static_cast<uint32_t>(MotionAction::Appear)) {
+        return 0u;
+    }
+    if (motion_shape_rect_equal(from, to)) {
+        return 0u;
+    }
+    return motion_stagger_delay_ms(appearOrderIndex, kMotionStaggerPerItemMs);
+}
+
+inline uint32_t motion_record_duration_ms(
+    uint32_t action,
+    const RoundlyShapeRect& from,
+    const RoundlyShapeRect& to,
+    uint32_t headerDurationMs) noexcept {
+    switch (static_cast<MotionAction>(action)) {
+        case MotionAction::Appear:
+            return kMotionAppearDurationMs;
+        case MotionAction::Remove:
+            return kMotionRemoveDurationMs;
+        case MotionAction::Move:
+            return (headerDurationMs == 0u) ? kMotionAppearDurationMs : headerDurationMs;
+        case MotionAction::Morph: {
+            const float fromArea = motion_rect_area(from);
+            const float toArea = motion_rect_area(to);
+            if (toArea > fromArea * 1.0001f) {
+                return kMotionMorphExpandDurationMs;
+            }
+            return kMotionMorphCompressDurationMs;
+        }
+        case MotionAction::Dissolve:
+            return kMotionAppearDurationMs;
+        default:
+            return (headerDurationMs == 0u) ? kMotionAppearDurationMs : headerDurationMs;
+    }
+}
+
+inline MotionCurve motion_record_curve(
+    uint32_t action,
+    const RoundlyShapeRect& from,
+    const RoundlyShapeRect& to) noexcept {
+    switch (static_cast<MotionAction>(action)) {
+        case MotionAction::Appear:
+        case MotionAction::Move:
+            return MotionCurve::EaseOutCubic;
+        case MotionAction::Remove:
+        case MotionAction::Dissolve:
+            return MotionCurve::Smoothstep;
+        case MotionAction::Morph: {
+            const float fromArea = motion_rect_area(from);
+            const float toArea = motion_rect_area(to);
+            return (toArea < fromArea * 0.9999f) ? MotionCurve::Smoothstep : MotionCurve::EaseOutCubic;
+        }
+        default:
+            return MotionCurve::EaseOutCubic;
+    }
+}
+
+// Local action presence: Appear p = E(t), Remove p = 1 - S(t), other actions stay present.
+inline float motion_action_presence_from(uint32_t action, float fromPresence, float progress) noexcept {
+    const float t = motion_clamp01(progress);
+    const float from = motion_clamp01(fromPresence);
+    switch (static_cast<MotionAction>(action)) {
+        case MotionAction::Appear:
+            return from + (1.0f - from) * motion_ease_out_cubic(t);
+        case MotionAction::Remove:
+            return from * (1.0f - motion_ease_smoothstep(t));
+        default:
+            return 1.0f;
+    }
+}
+
+inline float motion_action_presence(uint32_t action, float progress) noexcept {
+    const float from = (static_cast<MotionAction>(action) == MotionAction::Remove) ? 1.0f : 0.0f;
+    return motion_action_presence_from(action, from, progress);
+}
+
+// Presence coverage: separate S(0, 0.15, p) only when no glyph is present; glyph -> full coverage.
+inline float motion_presence_coverage(float presence, bool hasGlyph) noexcept {
+    if (hasGlyph) {
+        return 1.0f;
+    }
+    return motion_smoothstep_edges(0.0f, 0.15f, motion_clamp01(presence));
 }
 
 // Press parameters (proposal P1: scale 0.96 over 60-80 ms, reflection -20%).
@@ -464,13 +725,6 @@ struct MotionShapePair {
     float overlap = 0.0f;
 };
 
-inline float motion_rect_area(const RoundlyShapeRect& r) noexcept {
-    if (r.w <= 0.0f || r.h <= 0.0f) {
-        return 0.0f;
-    }
-    return r.w * r.h;
-}
-
 inline float motion_rect_intersection_area(const RoundlyShapeRect& a, const RoundlyShapeRect& b) noexcept {
     const float x0 = std::max(a.x, b.x);
     const float y0 = std::max(a.y, b.y);
@@ -582,8 +836,12 @@ inline std::vector<MotionShapePair> match_motion_shapes(
     return out;
 }
 
-// Pure sampler state machine: retarget cancels previous plan, continues from current position,
-// limits speed against overshoot and never moves outside the from/to bounding box.
+// Pure sampler state machine. Legacy retarget continues from the current sample;
+// TAP opts into preferCommittedFrom so a new generation starts from the last
+// committed target supplied in r.from. TAP also opts into retainActiveRemovals so
+// outgoing contours keep their original clock across a replacement plan. A zero-delta
+// Move/Dissolve is an explicit static-geometry barrier and always keeps r.from == r.to,
+// even for legacy callers. Speed limiting and presence carry-over remain.
 inline constexpr float kMotionMaxSpeedPxPerMs = 6.0f;
 
 struct MotionSampledShape {
@@ -594,6 +852,12 @@ struct MotionSampledShape {
     RoundlyShapeRect to{};
     RoundlyShapeRect shape{};
     float progress = 0.0f;
+    float presence = 1.0f;
+    float fromPresence = 1.0f;
+    bool carriedPresence = false;
+    uint32_t delayMs = 0u;
+    uint32_t durationMs = 0u;
+    uint32_t curve = 0u; // MotionCurve
 };
 
 struct MotionSample {
@@ -637,7 +901,9 @@ public:
         const RoundlyMotionPlanHeader& header,
         const RoundlyMotionPlanRecord* records,
         uint64_t nowQpc,
-        uint64_t qpcHz = kMotionQpcHzDefault) noexcept {
+        uint64_t qpcHz = kMotionQpcHzDefault,
+        bool preferCommittedFrom = false,
+        bool retainActiveRemovals = false) noexcept {
         if (!is_valid_motion_plan_header(header) || (header.count > 0u && records == nullptr)) {
             return false;
         }
@@ -653,30 +919,129 @@ public:
         if (qpcHz == 0u) {
             qpcHz = kMotionQpcHzDefault;
         }
+        if (!retainActiveRemovals) {
+            retainedRemovalCount_ = 0u;
+        }
+        const uint64_t previousQpcHz = qpcHz_;
         qpcHz_ = qpcHz;
 
+        // Only an entirely static Move/Dissolve plan is a geometry barrier. A mixed
+        // plan must keep plan_same_target semantics so moving records do not restart.
+        bool hasStaticGeometryBarrier = header.count > 0u;
+        for (uint32_t i = 0; i < header.count; ++i) {
+            const MotionAction action = static_cast<MotionAction>(records[i].action);
+            if (!motion_shape_rect_equal(records[i].from, records[i].to) ||
+                (action != MotionAction::Move && action != MotionAction::Dissolve)) {
+                hasStaticGeometryBarrier = false;
+                break;
+            }
+        }
+
+        // Repeated event for the same target: keep the running clock (do not restart it).
+        // A static-geometry barrier is different: it must snap an in-flight prior plan
+        // to the committed target even when that target is unchanged.
+        if (!hasStaticGeometryBarrier && hasPlan_ && plan_.monitorKey == header.monitorKey &&
+            plan_.epoch == header.epoch && plan_same_target(records, header.count)) {
+            plan_ = header;
+            return true;
+        }
+
+        const uint64_t previousStartQpc = startQpc_;
         const MotionSample current = hasPlan_ ? sample_at(nowQpc) : MotionSample{};
+        RetainedRemoval nextRetained[kMotionMaxPlanRecords]{};
+        uint32_t nextRetainedCount = 0u;
+        if (retainActiveRemovals && hasPlan_) {
+            for (uint32_t i = 0; i < count_ && nextRetainedCount < kMotionMaxPlanRecords; ++i) {
+                const MotionSampledShape sampled = sample_shape_at(
+                    shapes_[i], previousStartQpc, previousQpcHz, nowQpc);
+                if (is_retained_removal(sampled)) {
+                    nextRetained[nextRetainedCount++] = RetainedRemoval{
+                        shapes_[i], previousStartQpc, previousQpcHz };
+                }
+            }
+            for (uint32_t i = 0; i < retainedRemovalCount_ && nextRetainedCount < kMotionMaxPlanRecords; ++i) {
+                const RetainedRemoval& retained = retainedRemovals_[i];
+                const MotionSampledShape sampled = sample_shape_at(
+                    retained.shape, retained.startQpc, retained.qpcHz, nowQpc);
+                if (!is_retained_removal(sampled)) continue;
+                bool duplicate = false;
+                for (uint32_t j = 0; j < nextRetainedCount; ++j) {
+                    if (nextRetained[j].shape.token == retained.shape.token) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) nextRetained[nextRetainedCount++] = retained;
+            }
+        }
         hasPlan_ = true;
         plan_ = header;
         startQpc_ = header.startQpc;
-        endQpc_ = motion_plan_deadline_qpc(header, qpcHz_);
+        endQpc_ = motion_plan_deadline_with_records_qpc(header, records, header.count, qpcHz_);
         count_ = header.count;
 
+        uint32_t appearIndex = 0u;
+        // A single Remove contour may transfer its state to at most one returning
+        // shape. Exact-token Appears reserve their Remove donors before any
+        // geometric lookup, and a claimed donor leaves the retained set even when
+        // it shifted.
+        bool usedDonor[kMotionMaxPlanRecords]{};
+        bool reservedExactDonor[kMotionMaxPlanRecords]{};
+        uint64_t usedDonorTokens[kMotionMaxPlanRecords]{};
+        uint32_t usedDonorCount = 0u;
+        for (uint32_t i = 0; i < header.count; ++i) {
+            if (static_cast<MotionAction>(records[i].action) != MotionAction::Appear) continue;
+            for (uint32_t j = 0; j < current.count && j < kMotionMaxPlanRecords; ++j) {
+                const MotionSampledShape& candidate = current.shapes[j];
+                if (candidate.token == records[i].token &&
+                    candidate.action == static_cast<uint32_t>(MotionAction::Remove) &&
+                    candidate.progress < 1.0f && candidate.presence > 0.0001f) {
+                    reservedExactDonor[j] = true;
+                    break;
+                }
+            }
+        }
         for (uint32_t i = 0; i < header.count; ++i) {
             const RoundlyMotionPlanRecord& r = records[i];
             const RoundlyShapeRect target = r.to;
             RoundlyShapeRect effectiveFrom = r.from;
+            const MotionAction action = static_cast<MotionAction>(r.action);
+            const bool staticGeometry = motion_shape_rect_equal(r.from, r.to) &&
+                (action == MotionAction::Move || action == MotionAction::Dissolve);
             const MotionSampledShape* prior = nullptr;
+            uint32_t priorIndex = kMotionMaxPlanRecords;
             for (uint32_t j = 0; j < current.count; ++j) {
                 if (current.shapes[j].token == r.token) {
                     prior = &current.shapes[j];
+                    priorIndex = j;
                     break;
                 }
             }
+            float fromPresence = 1.0f;
+            bool carriedPresence = false;
             if (prior != nullptr) {
-                effectiveFrom = prior->shape;
+                carriedPresence = true;
+                if (!preferCommittedFrom && !staticGeometry) {
+                    effectiveFrom = prior->shape;
+                }
+                fromPresence = prior->presence;
+                if (action == MotionAction::Appear && priorIndex < kMotionMaxPlanRecords &&
+                    prior->action == static_cast<uint32_t>(MotionAction::Remove)) {
+                    usedDonor[priorIndex] = true;
+                    bool alreadyTracked = false;
+                    for (uint32_t d = 0; d < usedDonorCount; ++d) {
+                        if (usedDonorTokens[d] == prior->token) {
+                            alreadyTracked = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyTracked && usedDonorCount < kMotionMaxPlanRecords) {
+                        usedDonorTokens[usedDonorCount++] = prior->token;
+                    }
+                }
             } else {
-                // Token changed but same role: continue from the current role shape when unique.
+                // Token changed but same role: carry presence, and only the legacy
+                // retarget mode carries the intermediate role geometry.
                 uint32_t matches = 0u;
                 const MotionSampledShape* rolePrior = nullptr;
                 for (uint32_t j = 0; j < current.count; ++j) {
@@ -685,11 +1050,96 @@ public:
                         rolePrior = &current.shapes[j];
                     }
                 }
-                if (matches == 1u && rolePrior != nullptr) {
-                    effectiveFrom = rolePrior->shape;
+                if (static_cast<MotionAction>(r.action) == MotionAction::Appear) {
+                    // A new token is a fresh Appear unless it reverses an active Remove
+                    // of the same role. A live neighbor (even a unique role) must never
+                    // donate its presence to the appearing shape.
+                    const MotionSampledShape* bestRemove = nullptr;
+                    uint32_t bestRemoveIndex = kMotionMaxPlanRecords;
+                    float bestOverlap = 0.0f;
+                    float bestDistance = std::numeric_limits<float>::max();
+                    for (uint32_t j = 0; j < current.count && j < kMotionMaxPlanRecords; ++j) {
+                        const MotionSampledShape& candidate = current.shapes[j];
+                        if (usedDonor[j] || reservedExactDonor[j]) continue;
+                        if (candidate.role != r.role ||
+                            candidate.action != static_cast<uint32_t>(MotionAction::Remove) ||
+                            candidate.progress >= 1.0f || !(candidate.presence > 0.0001f)) {
+                            continue;
+                        }
+                        const float overlap = motion_rect_overlap_ratio(candidate.shape, r.to);
+                        if (overlap < 0.20f) continue;
+                        const float candidateCx = candidate.shape.x + candidate.shape.w * 0.5f;
+                        const float candidateCy = candidate.shape.y + candidate.shape.h * 0.5f;
+                        const float targetCx = r.to.x + r.to.w * 0.5f;
+                        const float targetCy = r.to.y + r.to.h * 0.5f;
+                        const float distance = std::hypot(targetCx - candidateCx, targetCy - candidateCy);
+                        if (bestRemove == nullptr || overlap > bestOverlap + 1e-4f ||
+                            (std::fabs(overlap - bestOverlap) <= 1e-4f && distance < bestDistance)) {
+                            bestRemove = &candidate;
+                            bestRemoveIndex = j;
+                            bestOverlap = overlap;
+                            bestDistance = distance;
+                        }
+                    }
+                    bool ambiguous = false;
+                    if (bestRemove != nullptr) {
+                        for (uint32_t j = 0; j < current.count && j < kMotionMaxPlanRecords; ++j) {
+                            const MotionSampledShape& candidate = current.shapes[j];
+                            if (&candidate == bestRemove || usedDonor[j] || reservedExactDonor[j] ||
+                                candidate.role != r.role ||
+                                candidate.action != static_cast<uint32_t>(MotionAction::Remove) ||
+                                candidate.progress >= 1.0f || !(candidate.presence > 0.0001f)) {
+                                continue;
+                            }
+                            const float overlap = motion_rect_overlap_ratio(candidate.shape, r.to);
+                            if (overlap < 0.20f) continue;
+                            const float candidateCx = candidate.shape.x + candidate.shape.w * 0.5f;
+                            const float candidateCy = candidate.shape.y + candidate.shape.h * 0.5f;
+                            const float targetCx = r.to.x + r.to.w * 0.5f;
+                            const float targetCy = r.to.y + r.to.h * 0.5f;
+                            const float distance = std::hypot(targetCx - candidateCx, targetCy - candidateCy);
+                            if (std::fabs(overlap - bestOverlap) <= 0.05f &&
+                                std::fabs(distance - bestDistance) <= 1.0f) {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (bestRemove != nullptr && !ambiguous) {
+                        carriedPresence = true;
+                        if (!preferCommittedFrom && !staticGeometry) {
+                            effectiveFrom = bestRemove->shape;
+                        }
+                        fromPresence = bestRemove->presence;
+                        if (bestRemoveIndex < kMotionMaxPlanRecords) {
+                            usedDonor[bestRemoveIndex] = true;
+                            if (usedDonorCount < kMotionMaxPlanRecords) {
+                                usedDonorTokens[usedDonorCount++] = bestRemove->token;
+                            }
+                        }
+                    } else {
+                        fromPresence = (!preferCommittedFrom && motion_shape_rect_equal(r.from, r.to))
+                            ? 1.0f : 0.0f;
+                    }
+                } else if (matches == 1u && rolePrior != nullptr) {
+                    // Unique role keeps identity across a synthetic readiness token for
+                    // Move/Dissolve; Appear is handled above by the Remove-donor rule.
+                    carriedPresence = true;
+                    if (!preferCommittedFrom && !staticGeometry) {
+                        effectiveFrom = rolePrior->shape;
+                    }
+                    fromPresence = rolePrior->presence;
+                } else {
+                    fromPresence = 1.0f;
                 }
             }
-            effectiveFrom = motion_limit_start_for_speed(effectiveFrom, target, header.durationMs);
+            const uint32_t delayMs = motion_record_delay_ms(r.action, appearIndex, r.from, r.to);
+            if (static_cast<MotionAction>(r.action) == MotionAction::Appear) {
+                ++appearIndex;
+            }
+            const uint32_t durationMs = motion_record_duration_ms(r.action, r.from, r.to, header.durationMs);
+            const MotionCurve curve = motion_record_curve(r.action, r.from, r.to);
+            effectiveFrom = motion_limit_start_for_speed(effectiveFrom, target, durationMs);
             shapes_[i] = MotionSampledShape{};
             shapes_[i].token = r.token;
             shapes_[i].role = r.role;
@@ -698,6 +1148,42 @@ public:
             shapes_[i].to = target;
             shapes_[i].shape = effectiveFrom;
             shapes_[i].progress = 0.0f;
+            shapes_[i].fromPresence = fromPresence;
+            shapes_[i].carriedPresence = carriedPresence;
+            shapes_[i].presence = fromPresence;
+            shapes_[i].delayMs = delayMs;
+            shapes_[i].durationMs = durationMs;
+            shapes_[i].curve = static_cast<uint32_t>(curve);
+        }
+
+        retainedRemovalCount_ = 0u;
+        for (uint32_t retainedIndex = 0; retainedIndex < nextRetainedCount; ++retainedIndex) {
+            if (retainedRemovalCount_ >= kMotionMaxPlanRecords) break;
+            const RetainedRemoval& candidate = nextRetained[retainedIndex];
+            bool donorClaimed = false;
+            for (uint32_t d = 0; d < usedDonorCount; ++d) {
+                if (usedDonorTokens[d] == candidate.shape.token) {
+                    donorClaimed = true;
+                    break;
+                }
+            }
+            if (donorClaimed) continue;
+            const MotionSampledShape sampled = sample_shape_at(
+                candidate.shape, candidate.startQpc, candidate.qpcHz, nowQpc);
+            if (!is_retained_removal(sampled)) continue;
+            bool represented = false;
+            for (uint32_t i = 0; i < count_; ++i) {
+                const MotionSampledShape& currentShape = shapes_[i];
+                if (currentShape.token == candidate.shape.token ||
+                    (currentShape.role == candidate.shape.role &&
+                     motion_rect_overlap_ratio(currentShape.to, sampled.shape) >= 0.999f)) {
+                    represented = true;
+                    break;
+                }
+            }
+            if (!represented) {
+                retainedRemovals_[retainedRemovalCount_++] = candidate;
+            }
         }
         return true;
     }
@@ -710,11 +1196,21 @@ public:
     }
 
     bool active(uint64_t nowQpc) const noexcept {
-        return hasPlan_ && nowQpc < endQpc_;
+        return hasPlan_ && (nowQpc < endQpc_ || has_active_retained_removal(nowQpc));
     }
 
     uint64_t next_deadline_qpc() const noexcept {
-        return hasPlan_ ? endQpc_ : 0u;
+        if (!hasPlan_) return 0u;
+        uint64_t deadline = endQpc_;
+        for (uint32_t i = 0; i < retainedRemovalCount_; ++i) {
+            const RetainedRemoval& retained = retainedRemovals_[i];
+            const uint64_t delayQpc = motion_ms_to_qpc(retained.shape.delayMs, retained.qpcHz);
+            const uint64_t durationQpc = motion_ms_to_qpc(retained.shape.durationMs, retained.qpcHz);
+            const uint64_t retainedDeadline = motion_shape_deadline_qpc(
+                retained.startQpc, delayQpc, durationQpc);
+            deadline = (std::max)(deadline, retainedDeadline);
+        }
+        return deadline;
     }
 
     bool has_plan() const noexcept { return hasPlan_; }
@@ -725,9 +1221,79 @@ public:
         startQpc_ = 0u;
         endQpc_ = 0u;
         count_ = 0u;
+        retainedRemovalCount_ = 0u;
     }
 
 private:
+    struct RetainedRemoval {
+        MotionSampledShape shape{};
+        uint64_t startQpc = 0u;
+        uint64_t qpcHz = kMotionQpcHzDefault;
+    };
+
+    static uint64_t motion_shape_deadline_qpc(
+        uint64_t startQpc, uint64_t delayQpc, uint64_t durationQpc) noexcept {
+        const uint64_t offset = delayQpc > std::numeric_limits<uint64_t>::max() - durationQpc
+            ? std::numeric_limits<uint64_t>::max() : delayQpc + durationQpc;
+        return startQpc > std::numeric_limits<uint64_t>::max() - offset
+            ? std::numeric_limits<uint64_t>::max() : startQpc + offset;
+    }
+
+    static MotionSampledShape sample_shape_at(
+        const MotionSampledShape& shape, uint64_t startQpc, uint64_t qpcHz, uint64_t nowQpc) noexcept {
+        MotionSampledShape out = shape;
+        const uint64_t delayQpc = motion_ms_to_qpc(shape.delayMs, qpcHz);
+        const uint64_t durationQpc = motion_ms_to_qpc(shape.durationMs, qpcHz);
+        const float raw = motion_qpc_progress(nowQpc, startQpc, delayQpc, durationQpc);
+        out.progress = raw;
+        if (raw <= 0.0f) {
+            out.shape = shape.from;
+            out.presence = shape.fromPresence;
+        } else if (raw >= 1.0f) {
+            out.shape = shape.to;
+            out.presence = motion_action_presence_from(shape.action, shape.fromPresence, 1.0f);
+        } else {
+            const float eased = motion_apply_curve(raw, static_cast<MotionCurve>(shape.curve));
+            out.shape = motion_interpolate_shape(shape.from, shape.to, eased);
+            out.presence = motion_action_presence_from(shape.action, shape.fromPresence, raw);
+        }
+        return out;
+    }
+
+    static bool is_retained_removal(const MotionSampledShape& shape) noexcept {
+        return shape.action == static_cast<uint32_t>(MotionAction::Remove) &&
+            shape.progress < 1.0f && shape.presence > 0.0001f && shape.token != 0u &&
+            motion_shape_is_valid(shape.shape) && shape.shape.w > 0.5f && shape.shape.h > 0.5f;
+    }
+
+    bool has_active_retained_removal(uint64_t nowQpc) const noexcept {
+        for (uint32_t i = 0; i < retainedRemovalCount_; ++i) {
+            const RetainedRemoval& retained = retainedRemovals_[i];
+            if (is_retained_removal(sample_shape_at(
+                    retained.shape, retained.startQpc, retained.qpcHz, nowQpc))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool plan_same_target(const RoundlyMotionPlanRecord* records, uint32_t count) const noexcept {
+        if (count != count_) {
+            return false;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const RoundlyMotionPlanRecord& r = records[i];
+            const MotionSampledShape& s = shapes_[i];
+            if (r.token != s.token || r.role != s.role || r.action != s.action) {
+                return false;
+            }
+            if (!motion_shape_rect_equal(r.to, s.to)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     MotionSample sample_at(uint64_t nowQpc) const noexcept {
         MotionSample out{};
         out.monitorKey = plan_.monitorKey;
@@ -735,51 +1301,72 @@ private:
         out.generation = plan_.generation;
         out.transitionId = plan_.transitionId;
         out.count = count_;
-        const uint64_t span = (endQpc_ > startQpc_) ? (endQpc_ - startQpc_) : 0u;
-        float raw = 1.0f;
-        if (nowQpc <= startQpc_) {
-            raw = 0.0f;
-        } else if (span == 0u || nowQpc >= endQpc_) {
-            raw = 1.0f;
-        } else {
-            raw = static_cast<float>(static_cast<long double>(nowQpc - startQpc_) /
-                                     static_cast<long double>(span));
-        }
-        const float clamped = motion_clamp01(raw);
-        const float eased = motion_ease_out_cubic(clamped);
-        out.progress = clamped;
-        out.active = (nowQpc < endQpc_);
+        float maxRaw = 0.0f;
         for (uint32_t i = 0; i < count_; ++i) {
-            MotionSampledShape s = shapes_[i];
-            s.progress = clamped;
-            s.shape = motion_interpolate_shape(s.from, s.to, eased);
-            out.shapes[i] = s;
+            const MotionSampledShape sampled = sample_shape_at(shapes_[i], startQpc_, qpcHz_, nowQpc);
+            maxRaw = std::max(maxRaw, sampled.progress);
+            out.shapes[i] = sampled;
         }
+        if (count_ == 0u) {
+            const uint64_t durQpc = motion_ms_to_qpc(plan_.durationMs, qpcHz_);
+            maxRaw = motion_qpc_progress(nowQpc, startQpc_, 0u, durQpc);
+        }
+        for (uint32_t i = 0; i < retainedRemovalCount_ && out.count < kMotionMaxPlanRecords; ++i) {
+            const RetainedRemoval& retained = retainedRemovals_[i];
+            const MotionSampledShape sampled = sample_shape_at(
+                retained.shape, retained.startQpc, retained.qpcHz, nowQpc);
+            if (!is_retained_removal(sampled)) continue;
+            bool duplicate = false;
+            for (uint32_t j = 0; j < out.count; ++j) {
+                const MotionSampledShape& present = out.shapes[j];
+                if (present.token == sampled.token ||
+                    (present.role == sampled.role &&
+                     motion_rect_overlap_ratio(present.to, sampled.shape) >= 0.999f)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            out.shapes[out.count++] = sampled;
+            maxRaw = std::max(maxRaw, sampled.progress);
+        }
+        out.active = nowQpc < endQpc_ || has_active_retained_removal(nowQpc);
+        out.progress = motion_clamp01(maxRaw);
         return out;
     }
 
     bool hasPlan_ = false;
     RoundlyMotionPlanHeader plan_{};
     MotionSampledShape shapes_[kMotionMaxPlanRecords]{};
+    RetainedRemoval retainedRemovals_[kMotionMaxPlanRecords]{};
     uint64_t startQpc_ = 0u;
     uint64_t endQpc_ = 0u;
     uint64_t qpcHz_ = kMotionQpcHzDefault;
     uint32_t count_ = 0u;
+    uint32_t retainedRemovalCount_ = 0u;
 };
 
-// Per-monitor pointer mailbox: one latest coordinate, one wake on empty -> non-empty, stop on exit.
+// Per-monitor pointer FIFO (v1.3): up to 32 phases per monitor, only adjacent Move for the
+// same monitor/epoch/generation coalesces; Down/Up/Leave/Cancel/CaptureLost are barriers.
+// Overflow drops an intermediate Move; when none exists it clears the queue with a guaranteed
+// Cancel and waits for a new Down. One wake drains up to 8 events FIFO; the remainder re-arms.
 class MotionPointerMailbox {
 public:
+    static constexpr uint32_t kMaxEventsPerMonitor = 32u;
+    static constexpr uint32_t kMaxDrainPerWake = 8u;
+
     struct Slot {
-        bool hasPending = false;
+        std::deque<RoundlyMotionPointerPayload> pending;
         bool wakeQueued = false;
-        RoundlyMotionPointerPayload payload{};
+        bool awaitingDown = false;
+        uint32_t dropped = 0u;
     };
 
     void reset() noexcept {
         slots_.clear();
         stopped_ = false;
         wakes_ = 0u;
+        overflowCount_ = 0u;
     }
 
     void stop() noexcept {
@@ -789,15 +1376,69 @@ public:
 
     bool stopped() const noexcept { return stopped_; }
     uint32_t wake_count() const noexcept { return wakes_; }
+    uint32_t overflow_count() const noexcept { return overflowCount_; }
 
-    // Returns true when consumer must be woken (queue was empty for this monitor).
+    // Returns true when consumer must be woken (a wake was armed for this monitor).
     bool post(const RoundlyMotionPointerPayload& p) noexcept {
         if (stopped_ || !is_valid_motion_pointer(p)) {
             return false;
         }
         Slot& slot = slots_[p.monitorKey];
-        slot.payload = p;
-        slot.hasPending = true;
+        const MotionPointerPhase phase = static_cast<MotionPointerPhase>(p.phase);
+        if (slot.awaitingDown && phase != MotionPointerPhase::Down) {
+            return false;
+        }
+
+        if (!slot.pending.empty() && phase == MotionPointerPhase::Move &&
+            static_cast<MotionPointerPhase>(slot.pending.back().phase) == MotionPointerPhase::Move &&
+            slot.pending.back().monitorKey == p.monitorKey &&
+            slot.pending.back().epoch == p.epoch &&
+            slot.pending.back().generation == p.generation) {
+            slot.pending.back() = p;
+            if (!slot.wakeQueued) {
+                slot.wakeQueued = true;
+                ++wakes_;
+                return true;
+            }
+            return false;
+        }
+
+        if (slot.pending.size() >= kMaxEventsPerMonitor) {
+            auto middleMove = slot.pending.end();
+            for (auto it = slot.pending.begin() + 1; it != slot.pending.end(); ++it) {
+                if (static_cast<MotionPointerPhase>(it->phase) == MotionPointerPhase::Move) {
+                    middleMove = it;
+                    break;
+                }
+            }
+            if (middleMove != slot.pending.end()) {
+                slot.pending.erase(middleMove);
+                ++slot.dropped;
+            } else {
+                slot.pending.clear();
+                slot.awaitingDown = true;
+                ++slot.dropped;
+                ++overflowCount_;
+                RoundlyMotionPointerPayload cancel = p;
+                cancel.phase = static_cast<uint32_t>(MotionPointerPhase::Cancel);
+                cancel.xPx = 0.0f;
+                cancel.yPx = 0.0f;
+                slot.pending.push_back(cancel);
+                if (phase != MotionPointerPhase::Down) {
+                    if (!slot.wakeQueued) {
+                        slot.wakeQueued = true;
+                        ++wakes_;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if (phase == MotionPointerPhase::Down) {
+            slot.awaitingDown = false;
+        }
+        slot.pending.push_back(p);
         if (!slot.wakeQueued) {
             slot.wakeQueued = true;
             ++wakes_;
@@ -808,25 +1449,55 @@ public:
 
     bool has_pending(uint32_t monitorKey) const noexcept {
         auto it = slots_.find(monitorKey);
-        return it != slots_.end() && it->second.hasPending;
+        return it != slots_.end() && !it->second.pending.empty();
     }
 
-    bool take_latest(uint32_t monitorKey, RoundlyMotionPointerPayload& out) noexcept {
+    size_t pending_count(uint32_t monitorKey) const noexcept {
         auto it = slots_.find(monitorKey);
-        if (it == slots_.end() || !it->second.hasPending) {
-            return false;
+        return (it == slots_.end()) ? 0u : it->second.pending.size();
+    }
+
+    bool awaiting_down(uint32_t monitorKey) const noexcept {
+        auto it = slots_.find(monitorKey);
+        return it != slots_.end() && it->second.awaitingDown;
+    }
+
+    uint32_t dropped_count(uint32_t monitorKey) const noexcept {
+        auto it = slots_.find(monitorKey);
+        return (it == slots_.end()) ? 0u : it->second.dropped;
+    }
+
+    // FIFO drain up to capacity events. If the queue empties, wakeQueued is cleared; if a
+    // remainder stays pending, wakeQueued stays armed so the caller can re-enqueue one wake
+    // under the same lock.
+    uint32_t take_batch(uint32_t monitorKey, RoundlyMotionPointerPayload* out, uint32_t capacity) noexcept {
+        auto it = slots_.find(monitorKey);
+        if (it == slots_.end() || it->second.pending.empty() || out == nullptr || capacity == 0u) {
+            return 0u;
         }
-        out = it->second.payload;
-        it->second.hasPending = false;
-        it->second.wakeQueued = false;
-        return true;
+        Slot& slot = it->second;
+        const uint32_t count = static_cast<uint32_t>(
+            std::min<size_t>(static_cast<size_t>(capacity), slot.pending.size()));
+        for (uint32_t i = 0; i < count; ++i) {
+            out[i] = slot.pending.front();
+            slot.pending.pop_front();
+        }
+        if (slot.pending.empty()) {
+            slot.wakeQueued = false;
+        }
+        return count;
+    }
+
+    // Legacy single-event pop (FIFO front) kept for existing callers/tests.
+    bool take_latest(uint32_t monitorKey, RoundlyMotionPointerPayload& out) noexcept {
+        return take_batch(monitorKey, &out, 1u) == 1u;
     }
 
     // Called when a queued wake dispatch item is evicted by queue overflow: the pending
-    // coordinate must still be deliverable. Returns true when a wake should be re-enqueued.
+    // events must still be deliverable. Returns true when a wake should be re-enqueued.
     bool rearm_wake(uint32_t monitorKey) noexcept {
         auto it = slots_.find(monitorKey);
-        if (it == slots_.end() || !it->second.hasPending) {
+        if (it == slots_.end() || it->second.pending.empty()) {
             if (it != slots_.end()) {
                 it->second.wakeQueued = false;
             }
@@ -836,10 +1507,21 @@ public:
         return true;
     }
 
+    // Connection break / delivery failure: drop queued phases for one monitor and wait for a
+    // new Down; the old Down/Up pair must never be applied after reconnect.
+    void drop_monitor(uint32_t monitorKey) noexcept {
+        auto it = slots_.find(monitorKey);
+        if (it != slots_.end()) {
+            it->second.pending.clear();
+            it->second.wakeQueued = false;
+            it->second.awaitingDown = false;
+        }
+    }
+
     size_t pending_monitor_count() const noexcept {
         size_t n = 0u;
         for (const auto& kv : slots_) {
-            if (kv.second.hasPending) ++n;
+            if (!kv.second.pending.empty()) ++n;
         }
         return n;
     }
@@ -848,6 +1530,7 @@ private:
     std::unordered_map<uint32_t, Slot> slots_;
     bool stopped_ = false;
     uint32_t wakes_ = 0u;
+    uint32_t overflowCount_ = 0u;
 };
 
 // T1 <-> T2 source switch: PrepareRender -> first valid Ready -> 120-180 ms blend.
@@ -867,6 +1550,7 @@ struct SourceSwitchState {
     uint32_t epoch = 0u;
     uint32_t generation = 0u;
     uint64_t transitionId = 0u;
+    uint64_t prepareStartQpc = 0u;
     uint64_t readyQpc = 0u;
     uint32_t blendDurationMs = 150u;
 };
@@ -874,6 +1558,7 @@ struct SourceSwitchState {
 inline constexpr uint32_t kMotionSourceBlendMinMs = 120u;
 inline constexpr uint32_t kMotionSourceBlendMaxMs = 180u;
 inline constexpr uint32_t kMotionSourceBlendDefaultMs = 150u;
+inline constexpr uint32_t kMotionSourcePrepareTimeoutMs = 500u;
 
 inline bool source_switch_begin(
     SourceSwitchState& st,
@@ -892,6 +1577,7 @@ inline bool source_switch_begin(
     st.generation = generation;
     st.transitionId = transitionId;
     st.phase = SourceSwitchPhase::Preparing;
+    st.prepareStartQpc = nowQpc;
     st.readyQpc = nowQpc;
     st.blendDurationMs = std::clamp(blendDurationMs, kMotionSourceBlendMinMs, kMotionSourceBlendMaxMs);
     return true;
@@ -903,8 +1589,17 @@ inline bool source_switch_on_ready(
     uint32_t generation,
     uint64_t transitionId,
     bool firstFrameValid,
-    uint64_t nowQpc) noexcept {
-    if (!firstFrameValid || st.phase != SourceSwitchPhase::Preparing) {
+    uint64_t nowQpc,
+    uint64_t qpcHz = kMotionQpcHzDefault) noexcept {
+    if (st.phase != SourceSwitchPhase::Preparing) {
+        return false;
+    }
+    const uint64_t timeoutQpc = motion_ms_to_qpc(kMotionSourcePrepareTimeoutMs, qpcHz);
+    if (nowQpc > st.prepareStartQpc && (nowQpc - st.prepareStartQpc) >= timeoutQpc) {
+        st.phase = SourceSwitchPhase::Failed; // prepare timeout: keep old T1, reject late Ready
+        return false;
+    }
+    if (!firstFrameValid) {
         return false;
     }
     if (epoch != st.epoch || generation != st.generation || transitionId != st.transitionId) {
@@ -918,7 +1613,9 @@ inline bool source_switch_on_ready(
 inline bool source_switch_on_failed(
     SourceSwitchState& st,
     uint64_t transitionId) noexcept {
-    if (st.phase != SourceSwitchPhase::Preparing && st.phase != SourceSwitchPhase::Ready) {
+    if (st.phase != SourceSwitchPhase::Preparing &&
+        st.phase != SourceSwitchPhase::Ready &&
+        st.phase != SourceSwitchPhase::Blending) {
         return false;
     }
     if (transitionId != 0u && transitionId != st.transitionId) {
@@ -926,6 +1623,17 @@ inline bool source_switch_on_failed(
     }
     st.phase = SourceSwitchPhase::Failed;
     return true;
+}
+
+// Device loss or system ban: fail the active switch immediately, keep old T1 visible.
+inline bool source_switch_on_device_lost(SourceSwitchState& st) noexcept {
+    if (st.phase == SourceSwitchPhase::Preparing ||
+        st.phase == SourceSwitchPhase::Ready ||
+        st.phase == SourceSwitchPhase::Blending) {
+        st.phase = SourceSwitchPhase::Failed;
+        return true;
+    }
+    return false;
 }
 
 struct SourceBlendSample {
@@ -940,11 +1648,20 @@ inline SourceBlendSample source_switch_sample(
     uint64_t nowQpc,
     uint64_t qpcHz = kMotionQpcHzDefault) noexcept {
     SourceBlendSample out{};
-    if (st.phase != SourceSwitchPhase::Ready && st.phase != SourceSwitchPhase::Blending) {
-        return out; // old source remains fully visible
+    if (st.phase == SourceSwitchPhase::Preparing) {
+        const uint64_t timeoutQpc = motion_ms_to_qpc(kMotionSourcePrepareTimeoutMs, qpcHz);
+        if (nowQpc > st.prepareStartQpc && (nowQpc - st.prepareStartQpc) >= timeoutQpc) {
+            st.phase = SourceSwitchPhase::Failed;
+            out.active = false;
+            return out; // timeout: old source remains fully visible
+        }
+        out.active = true; // switch in flight, old source fully visible until Ready
+        return out;
     }
     if (st.phase == SourceSwitchPhase::Ready) {
         st.phase = SourceSwitchPhase::Blending;
+    } else if (st.phase != SourceSwitchPhase::Blending) {
+        return out; // idle/settled/failed: old source remains fully visible
     }
     const uint64_t dur = motion_ms_to_qpc(st.blendDurationMs, qpcHz);
     float t = 1.0f;
@@ -977,6 +1694,570 @@ inline PremultipliedBlend source_blend_premultiplied(float oldAlpha, float newAl
     out.newAlpha = motion_clamp01(newAlpha) * k;
     out.totalAlpha = out.oldAlpha + out.newAlpha;
     return out;
+}
+
+// ============================================================================
+// v1.3 local target selection and pointer interaction (pure helper for worker/preview)
+// ============================================================================
+
+// Same contour test as GlassRenderer::HitTestShape: rounded rect with squircle corner
+// extension. Input shapes must already be in renderer draw order (groups ascending).
+struct MotionHitShape {
+    uint64_t token = 0u;
+    uint32_t role = 0u;
+    uint32_t groupId = 0u;
+    uint32_t action = 0u; // MotionAction; Remove is never a target
+    bool ready = true;
+    bool visible = true;
+    float presence = 1.0f;
+    RoundlyShapeRect rect{};
+};
+
+using MotionLocalTarget = MotionHitShape;
+
+inline bool motion_shape_contains_point(const RoundlyShapeRect& s, float xPx, float yPx) noexcept {
+    if (!std::isfinite(xPx) || !std::isfinite(yPx) ||
+        !std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.w) || !std::isfinite(s.h) ||
+        !std::isfinite(s.cornerRadius) || !std::isfinite(s.squircleExp)) {
+        return false;
+    }
+    const float halfW = std::max(s.w * 0.5f, 0.5f);
+    const float halfH = std::max(s.h * 0.5f, 0.5f);
+    const float radius = std::clamp(s.cornerRadius, 0.0f, std::min(halfW, halfH));
+    const float qx = std::fabs(xPx - (s.x + halfW)) - (halfW - radius);
+    const float qy = std::fabs(yPx - (s.y + halfH)) - (halfH - radius);
+    const float outside = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) - radius;
+    if (outside <= 0.0f) {
+        return true;
+    }
+    const float exponent = std::clamp(s.squircleExp, 2.0f, 16.0f);
+    if (exponent > 2.01f && qx > 0.0f && qy > 0.0f) {
+        const float nx = qx / std::max(radius, 0.5f);
+        const float ny = qy / std::max(radius, 0.5f);
+        if (std::pow(nx, exponent) + std::pow(ny, exponent) <= 1.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool motion_hit_shape_is_target(const MotionHitShape& s) noexcept {
+    if (s.token == 0u || !s.visible || !s.ready) {
+        return false;
+    }
+    if (s.action == static_cast<uint32_t>(MotionAction::Remove)) {
+        return false;
+    }
+    if (!(s.presence > 0.0001f)) {
+        return false;
+    }
+    return true;
+}
+
+inline int motion_hit_test_shapes(const MotionHitShape* shapes, size_t count, float xPx, float yPx) noexcept {
+    if (shapes == nullptr || count == 0u || !std::isfinite(xPx) || !std::isfinite(yPx)) {
+        return -1;
+    }
+    for (size_t i = count; i-- > 0u;) {
+        const MotionHitShape& s = shapes[i];
+        if (!motion_hit_shape_is_target(s)) {
+            continue;
+        }
+        if (motion_shape_contains_point(s.rect, xPx, yPx)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+inline uint64_t motion_select_target_token(const MotionHitShape* shapes, size_t count, float xPx, float yPx) noexcept {
+    const int idx = motion_hit_test_shapes(shapes, count, xPx, yPx);
+    return (idx >= 0) ? shapes[idx].token : 0u;
+}
+
+struct MotionLocalSample {
+    bool pointerValid = false;
+    float xPx = 0.0f;
+    float yPx = 0.0f;
+    uint64_t hoverToken = 0u;
+    float hover = 0.0f;
+    uint64_t hoverLeavingToken = 0u;
+    float hoverLeaving = 0.0f;
+    uint64_t pressToken = 0u;
+    float press = 0.0f;
+    uint64_t heldToken = 0u;
+    bool impulse = false;
+    bool active = false;
+    bool dirty = false;
+    uint64_t nextDeadlineQpc = 0u;
+};
+
+// Pure local interaction state for worker and preview:
+// - hover spring 200 ms (damping 0.86) / exit 140 ms E;
+// - press 70 ms E down, 130 ms E release to current hover;
+// - Down fixes target, Move never clears physical hold and never transfers press to a neighbor;
+// - leaving target fades press, returning before Up restores press on the original target only;
+// - Leave/Cancel/CaptureLost/target removal clear hold; Cancel cancels the impulse immediately;
+// - fast Down->Up before a frame keeps one short impulse on the same visible target;
+// - motion ban / Reduced Motion clears hover and press immediately (no impulse).
+class MotionLocalPointerState {
+public:
+    static constexpr float kMinImpulse = 0.15f;
+
+    void set_qpc_frequency(uint64_t qpcHz) noexcept {
+        qpcHz_ = (qpcHz == 0u) ? kMotionQpcHzDefault : qpcHz;
+    }
+
+    void reset() noexcept {
+        pointerValid_ = false;
+        xPx_ = 0.0f;
+        yPx_ = 0.0f;
+        lastQpc_ = 0u;
+        hoverToken_ = 0u;
+        hoverStartQpc_ = 0u;
+        hoverFrom_ = 0.0f;
+        hoverActive_ = false;
+        hoverLeaveToken_ = 0u;
+        hoverLeaveStartQpc_ = 0u;
+        hoverLeaveFrom_ = 0.0f;
+        heldToken_ = 0u;
+        pressToken_ = 0u;
+        pressStartQpc_ = 0u;
+        pressFrom_ = 0.0f;
+        pressTo_ = 0.0f;
+        pressDurationMs_ = 0u;
+        pressDownQpc_ = 0u;
+        pressObserved_ = false;
+        impulse_ = false;
+        pressSegmentActive_ = false;
+        dirty_ = false;
+    }
+
+    bool motion_allowed() const noexcept { return motionAllowed_; }
+
+    void set_motion_allowed(bool allowed, uint64_t nowQpc) noexcept {
+        if (!allowed) {
+            const bool hadState = pointerValid_ || hoverToken_ != 0u || hoverLeaveToken_ != 0u ||
+                                  pressToken_ != 0u || heldToken_ != 0u || impulse_ || pressSegmentActive_;
+            clear_interaction(nowQpc);
+            if (hadState || motionAllowed_) {
+                dirty_ = true;
+            }
+            motionAllowed_ = false;
+        } else {
+            motionAllowed_ = true;
+        }
+    }
+
+    bool consume_dirty() noexcept {
+        const bool d = dirty_;
+        dirty_ = false;
+        return d;
+    }
+
+    bool on_phase(
+        MotionPointerPhase phase,
+        float xPx,
+        float yPx,
+        uint64_t qpc,
+        const MotionLocalTarget* targets,
+        size_t count) noexcept {
+        if (phase == MotionPointerPhase::None || phase >= MotionPointerPhase::Count) {
+            return false;
+        }
+        if (phase == MotionPointerPhase::Cancel || phase == MotionPointerPhase::CaptureLost) {
+            clear_interaction(qpc);
+            dirty_ = true;
+            return true;
+        }
+        if (phase == MotionPointerPhase::Leave) {
+            pointerValid_ = false;
+            lastQpc_ = qpc;
+            if (!motionAllowed_) {
+                clear_interaction(qpc);
+                dirty_ = true;
+                return true;
+            }
+            set_hover_target(0u, qpc);
+            if (heldToken_ != 0u) {
+                const uint64_t target = heldToken_;
+                const float current = (pressToken_ == target) ? press_value_at(qpc) : 0.0f;
+                heldToken_ = 0u;
+                impulse_ = false;
+                begin_press_release(target, qpc, current, false);
+            }
+            dirty_ = true;
+            return true;
+        }
+        if (!std::isfinite(xPx) || !std::isfinite(yPx)) {
+            return false;
+        }
+        xPx_ = xPx;
+        yPx_ = yPx;
+        pointerValid_ = true;
+        lastQpc_ = qpc;
+        if (!motionAllowed_) {
+            clear_interaction(qpc);
+            pointerValid_ = true;
+            xPx_ = xPx;
+            yPx_ = yPx;
+            dirty_ = true;
+            return true;
+        }
+        if (phase == MotionPointerPhase::Down) {
+            const uint64_t hit = motion_select_target_token(targets, count, xPx_, yPx_);
+            set_hover_target(hit, qpc);
+            pressObserved_ = false;
+            impulse_ = false;
+            if (hit != 0u) {
+                heldToken_ = hit;
+                pressDownQpc_ = qpc;
+                begin_press_rise(hit, qpc);
+            } else {
+                heldToken_ = 0u;
+                if (pressToken_ != 0u) {
+                    begin_press_release(pressToken_, qpc);
+                }
+            }
+            return true;
+        }
+        if (phase == MotionPointerPhase::Move) {
+            const uint64_t hit = motion_select_target_token(targets, count, xPx_, yPx_);
+            set_hover_target(hit, qpc);
+            if (heldToken_ != 0u) {
+                const MotionLocalTarget* held = find_target(targets, count, heldToken_);
+                if (held == nullptr || !motion_hit_shape_is_target(*held)) {
+                    heldToken_ = 0u;
+                    pressToken_ = 0u;
+                    pressSegmentActive_ = false;
+                    impulse_ = false;
+                    dirty_ = true;
+                } else if (motion_shape_contains_point(held->rect, xPx_, yPx_)) {
+                    if (pressToken_ != heldToken_ || pressTo_ < 0.5f) {
+                        begin_press_rise(heldToken_, qpc);
+                    }
+                } else if (pressToken_ == heldToken_ && pressTo_ > 0.5f) {
+                    begin_press_release(heldToken_, qpc);
+                }
+            }
+            return true;
+        }
+        if (phase == MotionPointerPhase::Up) {
+            const uint64_t hit = motion_select_target_token(targets, count, xPx_, yPx_);
+            set_hover_target(hit, qpc);
+            if (heldToken_ != 0u) {
+                const uint64_t target = heldToken_;
+                const bool fastImpulse = !pressObserved_;
+                const float current = (pressToken_ == target) ? press_value_at(qpc) : 0.0f;
+                heldToken_ = 0u;
+                impulse_ = fastImpulse;
+                begin_press_release(target, qpc, current, fastImpulse);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    MotionLocalSample sample(uint64_t nowQpc, const MotionLocalTarget* targets, size_t count) noexcept {
+        MotionLocalSample out{};
+        if (!motionAllowed_) {
+            out.dirty = dirty_;
+            return out;
+        }
+        // Target removal / not-ready: clear hold and press immediately; hover exits or clears.
+        if (heldToken_ != 0u) {
+            const MotionLocalTarget* held = find_target(targets, count, heldToken_);
+            if (held == nullptr || !motion_hit_shape_is_target(*held)) {
+                heldToken_ = 0u;
+                pressToken_ = 0u;
+                pressSegmentActive_ = false;
+                impulse_ = false;
+                dirty_ = true;
+            }
+        }
+        if (hoverToken_ != 0u) {
+            const MotionLocalTarget* hv = find_target(targets, count, hoverToken_);
+            if (hv == nullptr || !motion_hit_shape_is_target(*hv)) {
+                hoverToken_ = 0u;
+                hoverActive_ = false;
+                dirty_ = true;
+            }
+        }
+        if (hoverLeaveToken_ != 0u) {
+            const MotionLocalTarget* lv = find_target(targets, count, hoverLeaveToken_);
+            if (lv == nullptr || !motion_hit_shape_is_target(*lv)) {
+                hoverLeaveToken_ = 0u;
+                hoverLeaveFrom_ = 0.0f;
+            }
+        }
+        if (pressToken_ != 0u) {
+            const MotionLocalTarget* pt = find_target(targets, count, pressToken_);
+            if (pt == nullptr || !motion_hit_shape_is_target(*pt)) {
+                pressToken_ = 0u;
+                pressSegmentActive_ = false;
+                impulse_ = false;
+                dirty_ = true;
+            }
+        }
+
+        // Settle finished segments so idle waits with no deadline.
+        if (hoverToken_ != 0u && hoverActive_ &&
+            elapsed_ms(nowQpc, hoverStartQpc_) >= static_cast<float>(kMotionHoverPeriodDefaultMs)) {
+            hoverActive_ = false;
+        }
+        if (hoverLeaveToken_ != 0u &&
+            elapsed_ms(nowQpc, hoverLeaveStartQpc_) >= static_cast<float>(kMotionHoverExitDefaultMs)) {
+            hoverLeaveToken_ = 0u;
+            hoverLeaveFrom_ = 0.0f;
+        }
+        if (pressToken_ != 0u && pressSegmentActive_ &&
+            elapsed_ms(nowQpc, pressStartQpc_) >= static_cast<float>(pressDurationMs_)) {
+            pressSegmentActive_ = false;
+            if (pressTo_ <= 0.0f && heldToken_ != pressToken_) {
+                pressToken_ = 0u;
+                impulse_ = false;
+            }
+        }
+        if (heldToken_ != 0u) {
+            pressObserved_ = true; // a frame observed the physical hold
+        }
+
+        out.pointerValid = pointerValid_;
+        out.xPx = xPx_;
+        out.yPx = yPx_;
+        out.hoverToken = hoverToken_;
+        out.hover = hover_value_at(nowQpc);
+        out.hoverLeavingToken = hoverLeaveToken_;
+        out.hoverLeaving = hover_leave_value_at(nowQpc);
+        out.pressToken = pressToken_;
+        out.press = press_value_at(nowQpc);
+        out.heldToken = heldToken_;
+        out.impulse = impulse_;
+        out.dirty = dirty_;
+
+        uint64_t next = 0u;
+        auto consider = [&next](uint64_t deadline) {
+            if (deadline != 0u && (next == 0u || deadline < next)) {
+                next = deadline;
+            }
+        };
+        if (hoverToken_ != 0u && hoverActive_) {
+            consider(hoverStartQpc_ + ms_to_qpc(static_cast<uint32_t>(kMotionHoverPeriodDefaultMs)));
+        }
+        if (hoverLeaveToken_ != 0u) {
+            consider(hoverLeaveStartQpc_ + ms_to_qpc(kMotionHoverExitDefaultMs));
+        }
+        if (pressToken_ != 0u && pressSegmentActive_) {
+            consider(pressStartQpc_ + ms_to_qpc(pressDurationMs_));
+        }
+        out.nextDeadlineQpc = next;
+        out.active = (next != 0u);
+        return out;
+    }
+
+    bool active(uint64_t nowQpc, const MotionLocalTarget* targets, size_t count) noexcept {
+        return sample(nowQpc, targets, count).active;
+    }
+
+    uint64_t next_deadline_qpc(uint64_t nowQpc, const MotionLocalTarget* targets, size_t count) noexcept {
+        return sample(nowQpc, targets, count).nextDeadlineQpc;
+    }
+
+private:
+    static const MotionLocalTarget* find_target(const MotionLocalTarget* targets, size_t count, uint64_t token) noexcept {
+        if (targets == nullptr || token == 0u) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (targets[i].token == token) {
+                return &targets[i];
+            }
+        }
+        return nullptr;
+    }
+
+    uint64_t ms_to_qpc(uint32_t ms) const noexcept {
+        return motion_ms_to_qpc(ms, qpcHz_);
+    }
+
+    float elapsed_ms(uint64_t nowQpc, uint64_t startQpc) const noexcept {
+        if (nowQpc <= startQpc) {
+            return 0.0f;
+        }
+        return static_cast<float>(static_cast<long double>(nowQpc - startQpc) * 1000.0L /
+                                  static_cast<long double>(qpcHz_));
+    }
+
+    float hover_value_at(uint64_t nowQpc) const noexcept {
+        if (hoverToken_ == 0u) {
+            return 0.0f;
+        }
+        const float elapsed = elapsed_ms(nowQpc, hoverStartQpc_);
+        if (elapsed >= kMotionHoverPeriodDefaultMs) {
+            return 1.0f;
+        }
+        const float response = motion_spring_response(elapsed, MotionHoverSpring{});
+        return motion_clamp01(hoverFrom_ + (1.0f - hoverFrom_) * response);
+    }
+
+    float hover_leave_value_at(uint64_t nowQpc) const noexcept {
+        if (hoverLeaveToken_ == 0u) {
+            return 0.0f;
+        }
+        const float elapsed = elapsed_ms(nowQpc, hoverLeaveStartQpc_);
+        if (elapsed >= static_cast<float>(kMotionHoverExitDefaultMs)) {
+            return 0.0f;
+        }
+        return motion_clamp01(hoverLeaveFrom_ *
+            (1.0f - motion_ease_out_cubic(elapsed / static_cast<float>(kMotionHoverExitDefaultMs))));
+    }
+
+    float press_value_at(uint64_t nowQpc) const noexcept {
+        if (pressToken_ == 0u) {
+            return 0.0f;
+        }
+        if (pressDurationMs_ == 0u) {
+            return motion_clamp01(pressTo_);
+        }
+        const float elapsed = elapsed_ms(nowQpc, pressStartQpc_);
+        const float t = motion_clamp01(elapsed / static_cast<float>(pressDurationMs_));
+        return motion_clamp01(pressFrom_ + (pressTo_ - pressFrom_) * motion_ease_out_cubic(t));
+    }
+
+    void clear_interaction(uint64_t nowQpc) noexcept {
+        pointerValid_ = false;
+        lastQpc_ = nowQpc;
+        hoverToken_ = 0u;
+        hoverStartQpc_ = 0u;
+        hoverFrom_ = 0.0f;
+        hoverActive_ = false;
+        hoverLeaveToken_ = 0u;
+        hoverLeaveStartQpc_ = 0u;
+        hoverLeaveFrom_ = 0.0f;
+        heldToken_ = 0u;
+        pressToken_ = 0u;
+        pressStartQpc_ = 0u;
+        pressFrom_ = 0.0f;
+        pressTo_ = 0.0f;
+        pressDurationMs_ = 0u;
+        pressDownQpc_ = 0u;
+        pressObserved_ = false;
+        impulse_ = false;
+        pressSegmentActive_ = false;
+    }
+
+    void set_hover_target(uint64_t newToken, uint64_t qpc) noexcept {
+        if (newToken == hoverToken_) {
+            return;
+        }
+        const float oldValue = hover_value_at(qpc);
+        if (hoverToken_ != 0u && oldValue > 0.0f) {
+            hoverLeaveToken_ = hoverToken_;
+            hoverLeaveStartQpc_ = qpc;
+            hoverLeaveFrom_ = oldValue;
+        }
+        hoverToken_ = newToken;
+        hoverStartQpc_ = qpc;
+        hoverFrom_ = 0.0f;
+        hoverActive_ = (newToken != 0u);
+        dirty_ = true;
+    }
+
+    void begin_press_rise(uint64_t token, uint64_t qpc) noexcept {
+        if (token == 0u) {
+            return;
+        }
+        const float current = (pressToken_ == token) ? press_value_at(qpc) : 0.0f;
+        if (pressToken_ != token && pressToken_ != 0u) {
+            // Never transfer press to another target; drop the old fading press.
+            pressToken_ = 0u;
+            pressSegmentActive_ = false;
+        }
+        pressToken_ = token;
+        pressStartQpc_ = qpc;
+        pressFrom_ = current;
+        pressTo_ = 1.0f;
+        pressDurationMs_ = kMotionPressDurationMs;
+        pressSegmentActive_ = (current < 1.0f - 1e-6f);
+        dirty_ = true;
+    }
+
+    void begin_press_release(
+        uint64_t token,
+        uint64_t qpc,
+        float fromOverride = -1.0f,
+        bool forceImpulseFloor = false) noexcept {
+        if (token == 0u) {
+            pressToken_ = 0u;
+            pressSegmentActive_ = false;
+            return;
+        }
+        float current = (pressToken_ == token) ? press_value_at(qpc) : 0.0f;
+        if (fromOverride >= 0.0f) {
+            current = fromOverride;
+        }
+        if (forceImpulseFloor && current < 1e-4f) {
+            current = kMinImpulse;
+        }
+        pressToken_ = token;
+        pressStartQpc_ = qpc;
+        pressFrom_ = motion_clamp01(current);
+        pressTo_ = 0.0f;
+        pressDurationMs_ = kMotionPressReleaseDurationMs;
+        pressSegmentActive_ = (pressFrom_ > 1e-4f);
+        if (!pressSegmentActive_) {
+            pressToken_ = 0u;
+        }
+        dirty_ = true;
+    }
+
+    uint64_t qpcHz_ = kMotionQpcHzDefault;
+    bool motionAllowed_ = true;
+    bool pointerValid_ = false;
+    float xPx_ = 0.0f;
+    float yPx_ = 0.0f;
+    uint64_t lastQpc_ = 0u;
+
+    uint64_t hoverToken_ = 0u;
+    uint64_t hoverStartQpc_ = 0u;
+    float hoverFrom_ = 0.0f;
+    bool hoverActive_ = false;
+    uint64_t hoverLeaveToken_ = 0u;
+    uint64_t hoverLeaveStartQpc_ = 0u;
+    float hoverLeaveFrom_ = 0.0f;
+
+    uint64_t heldToken_ = 0u;
+    uint64_t pressToken_ = 0u;
+    uint64_t pressStartQpc_ = 0u;
+    float pressFrom_ = 0.0f;
+    float pressTo_ = 0.0f;
+    uint32_t pressDurationMs_ = 0u;
+    uint64_t pressDownQpc_ = 0u;
+    bool pressObserved_ = false;
+    bool impulse_ = false;
+    bool pressSegmentActive_ = false;
+
+    bool dirty_ = false;
+};
+
+inline void motion_local_weights_for_token(
+    const MotionLocalSample& sample,
+    uint64_t token,
+    float& hover,
+    float& press) noexcept {
+    hover = 0.0f;
+    press = 0.0f;
+    if (token == 0u) {
+        return;
+    }
+    if (token == sample.hoverToken) {
+        hover = sample.hover;
+    } else if (token == sample.hoverLeavingToken) {
+        hover = sample.hoverLeaving;
+    }
+    if (token == sample.pressToken) {
+        press = sample.press;
+    }
 }
 
 // Wire helpers for constructing payload bytes (header + count records).

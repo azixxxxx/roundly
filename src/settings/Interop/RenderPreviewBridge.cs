@@ -60,6 +60,17 @@ internal static partial class RoundlyRenderNative
         out float outV1);
 }
 
+public enum PreviewPointerPhase : uint
+{
+    None = 0,
+    Move = 1,
+    Down = 2,
+    Up = 3,
+    Leave = 4,
+    Cancel = 5,
+    CaptureLost = 6
+}
+
 public sealed class RenderPreviewBridge : IDisposable
 {
     private static readonly object ResolverLock = new();
@@ -71,6 +82,8 @@ public sealed class RenderPreviewBridge : IDisposable
     private static nint _fnSetAppearance;
     private static nint _fnReloadBackdrop;
     private static nint _fnSetBackdropParams;
+    private static nint _fnUpdatePointer;
+    private static nint _fnTickMotion;
 
     private nint _previewHandle;
     private bool _isBound;
@@ -129,6 +142,8 @@ public sealed class RenderPreviewBridge : IDisposable
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetAppearance", out _fnSetAppearance);
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_ReloadBackdrop", out _fnReloadBackdrop);
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetBackdropParams", out _fnSetBackdropParams);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_UpdatePointer", out _fnUpdatePointer);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_TickMotion", out _fnTickMotion);
     }
 
     public bool SupportsMonitorAppearanceApi =>
@@ -138,6 +153,7 @@ public sealed class RenderPreviewBridge : IDisposable
         _fnReloadBackdrop != nint.Zero;
 
     public bool SupportsCombinedBackdropParamsApi => _fnSetBackdropParams != nint.Zero;
+    public bool SupportsPointerMotionApi => _fnUpdatePointer != nint.Zero && _fnTickMotion != nint.Zero;
 
     private static nint ResolveRenderCoreDll(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
@@ -257,6 +273,55 @@ public sealed class RenderPreviewBridge : IDisposable
         try
         {
             return RoundlyRenderNative.RoundlyPreview_UpdateCursor(_previewHandle, x, y) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public unsafe bool UpdatePointer(PreviewPointerPhase phase, float x, float y)
+    {
+        if (!IsBound)
+        {
+            return false;
+        }
+
+        if (!SupportsPointerMotionApi)
+        {
+            // Old DLL: preserve cursor tracking only. Never synthesize a press from coordinates.
+            return UpdateCursor(phase == PreviewPointerPhase.Leave ? -1000f : x,
+                phase == PreviewPointerPhase.Leave ? -1000f : y);
+        }
+
+        try
+        {
+            nint fn = _fnUpdatePointer;
+            var cb = (delegate* unmanaged[Stdcall]<nint, uint, float, float, int>)fn;
+            return cb(_previewHandle, (uint)phase, x, y) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public unsafe bool TickMotion(out bool needsNextFrame)
+    {
+        needsNextFrame = false;
+        nint fn = _fnTickMotion;
+        if (!IsBound || !SupportsPointerMotionApi || fn == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            var cb = (delegate* unmanaged[Stdcall]<nint, uint*, int>)fn;
+            uint needs = 0u;
+            int hr = cb(_previewHandle, &needs);
+            needsNextFrame = needs != 0u;
+            return hr >= 0;
         }
         catch
         {

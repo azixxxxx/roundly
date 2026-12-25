@@ -5,6 +5,7 @@
 
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 
 #include <algorithm>
@@ -213,8 +214,17 @@ bool apply_translate_transform(
     wux::Media::TranslateTransform& txSlot,
     double dxDips,
     double dyDips,
-    PropertyRollbackJournal& rollback) noexcept {
-    if (!el || handle == 0) return false;
+    PropertyRollbackJournal& rollback,
+    const CompactDockRootRequest::TransformCommitHook& hook) noexcept {
+    if (handle == 0) return false;
+    if (hook) {
+        try {
+            return hook(rootH, handle, txSlot, dxDips, dyDips, rollback);
+        } catch (...) {
+            return false;
+        }
+    }
+    if (!el) return false;
     try {
         if (!txSlot) {
             txSlot = wux::Media::TranslateTransform();
@@ -261,7 +271,15 @@ void main_span_of(const MeasuredElement& me, bool vertical, float& out0, float& 
 // HwndRgnDeduplicator
 // =============================================================================
 
-bool HwndRgnDeduplicator::apply_rgn(HWND hwnd, RgnResult& rgn) noexcept {
+bool HwndRgnDeduplicator::has_applied(HWND hwnd) const noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    auto it = m_entries.find(hwnd);
+    if (it == m_entries.end() || !it->second.hasSavedOriginal) return false;
+    return GetPropW(hwnd, L"Roundly.HwndRgnOwner") == reinterpret_cast<HANDLE>(const_cast<HwndRgnDeduplicator*>(this));
+}
+
+bool HwndRgnDeduplicator::apply_rgn(HWND hwnd, RgnResult& rgn, bool* outDidChange) noexcept {
+    if (outDidChange) *outDidChange = false;
     if (!hwnd || !IsWindow(hwnd)) return false;
     const HANDLE ownerToken = reinterpret_cast<HANDLE>(this);
     const wchar_t* ownerProp = L"Roundly.HwndRgnOwner";
@@ -328,10 +346,13 @@ bool HwndRgnDeduplicator::apply_rgn(HWND hwnd, RgnResult& rgn) noexcept {
             }
             entry.lastAppliedHrgn = copy;
             entry.lastWasCustom = true;
+            if (outDidChange) *outDidChange = true;
             return true;
         }
         entry.lastWasCustom = false;
-        return SetWindowRgn(hwnd, nullptr, TRUE) != 0;
+        const bool ok = SetWindowRgn(hwnd, nullptr, TRUE) != 0;
+        if (ok && outDidChange) *outDidChange = true;
+        return ok;
     }
 
     HRGN candidate = rgn.hrgn;
@@ -360,6 +381,7 @@ bool HwndRgnDeduplicator::apply_rgn(HWND hwnd, RgnResult& rgn) noexcept {
     }
     entry.lastAppliedHrgn = copy;
     entry.lastWasCustom = true;
+    if (outDidChange) *outDidChange = true;
     return true;
 }
 
@@ -533,7 +555,15 @@ void CompactDockController::ensure_root_events(RootContext& ctx, const CompactDo
                 const uint64_t rh = req.rootH;
                 auto sched = req.scheduleRefresh;
                 ctx.pressedHandler = winrt::box_value(wux::Input::PointerEventHandler(
-                    [this, rh](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const&) {
+                    [this, rh](wf::IInspectable const&, wux::Input::PointerRoutedEventArgs const& args) {
+                        try {
+                            auto props = args.GetCurrentPoint(nullptr).Properties();
+                            if (!props.IsLeftButtonPressed() || props.IsRightButtonPressed() || props.IsMiddleButtonPressed()) {
+                                return;
+                            }
+                        } catch (...) {
+                            return;
+                        }
                         auto it = m_contexts.find(rh);
                         if (it != m_contexts.end()) {
                             it->second.pointerDragActive = true;
@@ -575,6 +605,284 @@ void CompactDockController::rollback_context_safely(
         ctx.rootH,
         postApplyForeignHandles.empty() ? nullptr : &postApplyForeignHandles);
     ctx.clear_transforms();
+    ctx.pendingBatch = {};
+    ctx.committedBatch = {};
+    ctx.awaitingStableSolver = false;
+    ctx.hasPendingSolverHash = false;
+    ctx.pendingSolverAgreeingFrames = 0;
+}
+
+void CompactDockController::fill_applied_state(
+    const RootContext& ctx,
+    CompactDockEvalResult& outResult) const noexcept {
+    outResult.active = ctx.lastSolution.active && !ctx.inFallback;
+    outResult.inFallback = ctx.inFallback;
+    outResult.fallbackReason = ctx.fallbackReason;
+    outResult.showDesktopCounterShifted = ctx.showDesktopCounterShifted;
+    outResult.appliedAppsOffsetPx = ctx.appliedAppsPx;
+    outResult.appliedTrayOffsetPx = ctx.appliedTrayPx;
+    outResult.appliedStartRelOffsetPx = ctx.appliedStartRelPx;
+    outResult.appliedShowDesktopOffsetPx = ctx.appliedShowDesktopPx;
+    outResult.appliedClockRelOffsetPx = ctx.appliedClockRelPx;
+}
+
+bool CompactDockController::restore_committed_transform_batch(
+    RootContext& ctx,
+    const PendingTransformBatch& batch,
+    const CompactDockRootRequest& req,
+    PropertyRollbackJournal& rollback,
+    const std::unordered_set<uint64_t>& skipHandles) noexcept {
+    if (!batch.valid || batch.rollbackOnly || !batch.solution.active || batch.solution.inFallback) {
+        return true;
+    }
+
+    const bool vertical = RgnCalculator::is_vertical_edge(batch.edge);
+    const float dpiScale = (std::isfinite(batch.dpiScale) && batch.dpiScale > 0.0f) ? batch.dpiScale : 1.0f;
+    wux::Media::TranslateTransform hookTx{ nullptr };
+    bool ok = true;
+    ctx.clear_transforms();
+    ctx.trayTargetHandle = 0u;
+    ctx.showDesktopHandle = 0u;
+    ctx.clockHandle = 0u;
+
+    for (uint64_t sh : batch.startHandles) {
+        if (sh == 0u || skipHandles.count(sh) > 0) continue;
+        const auto element = batch.startElements.find(sh);
+        if (element == batch.startElements.end() || (!element->second && !req.transformCommitHook)) continue;
+        const int32_t total = batch.appsPx + batch.startRelPx;
+        if (total == 0) continue;
+        const double dx = vertical ? 0.0 : (static_cast<double>(total) / dpiScale);
+        const double dy = vertical ? (static_cast<double>(total) / dpiScale) : 0.0;
+        ok = apply_translate_transform(req.rootH, sh, element->second, req.transformCommitHook ? hookTx : ctx.startTxs[sh], dx, dy, rollback, req.transformCommitHook) && ok;
+    }
+    for (uint64_t ah : batch.appHandles) {
+        if (ah == 0u || skipHandles.count(ah) > 0) continue;
+        const auto element = batch.appElements.find(ah);
+        if (element == batch.appElements.end() || (!element->second && !req.transformCommitHook)) continue;
+        if (batch.appsPx == 0) continue;
+        const double dx = vertical ? 0.0 : (static_cast<double>(batch.appsPx) / dpiScale);
+        const double dy = vertical ? (static_cast<double>(batch.appsPx) / dpiScale) : 0.0;
+        ok = apply_translate_transform(req.rootH, ah, element->second, req.transformCommitHook ? hookTx : ctx.appTxs[ah], dx, dy, rollback, req.transformCommitHook) && ok;
+    }
+    if ((batch.trayMoveEl || req.transformCommitHook) && batch.trayMoveHandle != 0u &&
+        skipHandles.count(batch.trayMoveHandle) == 0 && batch.trayPx != 0) {
+        const double dx = vertical ? 0.0 : (static_cast<double>(batch.trayPx) / dpiScale);
+        const double dy = vertical ? (static_cast<double>(batch.trayPx) / dpiScale) : 0.0;
+        ok = apply_translate_transform(
+            req.rootH, batch.trayMoveHandle, batch.trayMoveEl, req.transformCommitHook ? hookTx : ctx.trayTx, dx, dy, rollback, req.transformCommitHook) && ok;
+    }
+    if ((batch.showDesktopEl || req.transformCommitHook) && batch.showDesktopHandle != 0u &&
+        skipHandles.count(batch.showDesktopHandle) == 0 && batch.showDesktopRelPx != 0) {
+        const double dx = vertical ? 0.0 : (static_cast<double>(batch.showDesktopRelPx) / dpiScale);
+        const double dy = vertical ? (static_cast<double>(batch.showDesktopRelPx) / dpiScale) : 0.0;
+        ok = apply_translate_transform(
+            req.rootH, batch.showDesktopHandle, batch.showDesktopEl, req.transformCommitHook ? hookTx : ctx.showDesktopTx, dx, dy, rollback, req.transformCommitHook) && ok;
+    }
+    if ((batch.clockEl || req.transformCommitHook) && batch.clockHandle != 0u &&
+        skipHandles.count(batch.clockHandle) == 0 && batch.clockRelPx != 0) {
+        const double dx = vertical ? 0.0 : (static_cast<double>(batch.clockRelPx) / dpiScale);
+        const double dy = vertical ? (static_cast<double>(batch.clockRelPx) / dpiScale) : 0.0;
+        ok = apply_translate_transform(
+            req.rootH, batch.clockHandle, batch.clockEl, req.transformCommitHook ? hookTx : ctx.clockTx, dx, dy, rollback, req.transformCommitHook) && ok;
+    }
+
+    ctx.repeaterHandle = req.repeaterHandle;
+    ctx.trayTargetHandle = batch.trayMoveHandle;
+    ctx.showDesktopHandle = batch.showDesktopHandle;
+    ctx.clockHandle = batch.clockHandle;
+    ctx.startHandles = batch.startHandles;
+    ctx.appHandles = batch.appHandles;
+    ctx.appliedAppsPx = batch.appsPx;
+    ctx.appliedTrayPx = batch.trayPx;
+    ctx.appliedStartRelPx = batch.startRelPx;
+    ctx.appliedShowDesktopPx = batch.showDesktopRelPx;
+    ctx.appliedClockRelPx = batch.clockRelPx;
+    ctx.showDesktopCounterShifted = batch.showDesktopCounterShifted;
+    ctx.lastSolution = batch.solution;
+    ctx.inFallback = batch.solution.inFallback;
+    ctx.fallbackReason = batch.solution.fallbackReason;
+    if (ok) ctx.committedBatch = batch;
+    return ok;
+}
+
+bool CompactDockController::apply_transform_batch(
+    RootContext& ctx,
+    const CompactDockRootRequest& req,
+    PropertyRollbackJournal& rollback,
+    PendingTransformBatch& batch,
+    CompactDockEvalResult& outResult) noexcept {
+    outResult.transformsPending = false;
+    outResult.transformsWritten = false;
+    outResult.transformCommitFailed = false;
+    if (!batch.valid) return true;
+
+    const bool vertical = RgnCalculator::is_vertical_edge(req.edge);
+    const float dpiScale = (std::isfinite(req.dpiScale) && req.dpiScale > 0.0f) ? req.dpiScale : 1.0f;
+    wux::Media::TranslateTransform hookTx{ nullptr };
+    const bool trayTargetChanged = ctx.trayTargetHandle != 0 && ctx.trayTargetHandle != batch.trayMoveHandle;
+    bool batchOk = true;
+    ctx.isApplying = true;
+
+    if (batch.rollbackOnly || !batch.solution.active || batch.solution.inFallback) {
+        rollback_context_safely(ctx, rollback, batch.postApplyForeignHandles);
+    } else {
+        // Unwind stale recycled/closed button handles before applying the active batch.
+        for (auto it = ctx.startTxs.begin(); it != ctx.startTxs.end();) {
+            if (!batch.activeStartSet.count(it->first)) {
+                if (!batch.postApplyForeignHandles.count(it->first)) {
+                    rollback.rollback_compact_element(it->first);
+                }
+                it = ctx.startTxs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = ctx.appTxs.begin(); it != ctx.appTxs.end();) {
+            if (!batch.activeAppSet.count(it->first)) {
+                if (!batch.postApplyForeignHandles.count(it->first)) {
+                    rollback.rollback_compact_element(it->first);
+                }
+                it = ctx.appTxs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (trayTargetChanged && !batch.postApplyForeignHandles.count(ctx.trayTargetHandle)) {
+            rollback.rollback_compact_element(ctx.trayTargetHandle);
+            ctx.trayTx = nullptr;
+        }
+
+        // Apply the complete native transform batch only after the layout gate accepts
+        // the matching target frame. Any failure rolls the whole batch back.
+        for (uint64_t sh : batch.startHandles) {
+            if (sh == 0u) continue;
+            if (req.failTransformCommitForHandle == sh) {
+                batchOk = false;
+                break;
+            }
+            auto it = std::find_if(req.startGroupElements.begin(), req.startGroupElements.end(),
+                [sh](const auto& entry) { return entry.first == sh; });
+            if (it == req.startGroupElements.end() || (!it->second && !req.transformCommitHook)) continue;
+            if ((batch.appsPx + batch.startRelPx) != 0 || ctx.startTxs.count(sh)) {
+                const double dx = vertical ? 0.0 : (static_cast<double>(batch.appsPx + batch.startRelPx) / dpiScale);
+                const double dy = vertical ? (static_cast<double>(batch.appsPx + batch.startRelPx) / dpiScale) : 0.0;
+                batchOk = batchOk && apply_translate_transform(
+                    req.rootH, sh, it->second, req.transformCommitHook ? hookTx : ctx.startTxs[sh], dx, dy, rollback, req.transformCommitHook);
+                if (!batchOk) break;
+            }
+        }
+        if (batchOk) {
+            for (uint64_t ah : batch.appHandles) {
+                if (ah == 0u) continue;
+                if (req.failTransformCommitForHandle == ah) {
+                    batchOk = false;
+                    break;
+                }
+                auto it = std::find_if(req.appGroupElements.begin(), req.appGroupElements.end(),
+                    [ah](const auto& entry) { return entry.first == ah; });
+                if (it == req.appGroupElements.end() || (!it->second && !req.transformCommitHook)) continue;
+                if (batch.appsPx != 0 || ctx.appTxs.count(ah)) {
+                    const double dx = vertical ? 0.0 : (static_cast<double>(batch.appsPx) / dpiScale);
+                    const double dy = vertical ? (static_cast<double>(batch.appsPx) / dpiScale) : 0.0;
+                    batchOk = batchOk && apply_translate_transform(
+                        req.rootH, ah, it->second, req.transformCommitHook ? hookTx : ctx.appTxs[ah], dx, dy, rollback, req.transformCommitHook);
+                    if (!batchOk) break;
+                }
+            }
+        }
+        if (batchOk && (batch.trayMoveEl || req.transformCommitHook) && batch.trayMoveHandle != 0u) {
+            if (req.failTransformCommitForHandle == batch.trayMoveHandle) {
+                batchOk = false;
+            } else if (batch.trayPx != 0 || ctx.trayTx) {
+                const double dx = vertical ? 0.0 : (static_cast<double>(batch.trayPx) / dpiScale);
+                const double dy = vertical ? (static_cast<double>(batch.trayPx) / dpiScale) : 0.0;
+                batchOk = batchOk && apply_translate_transform(
+                    req.rootH, batch.trayMoveHandle, batch.trayMoveEl, req.transformCommitHook ? hookTx : ctx.trayTx, dx, dy, rollback, req.transformCommitHook);
+            }
+        }
+        if (batchOk && (req.showDesktopEl || req.transformCommitHook) && req.showDesktopHandle != 0u) {
+            if (req.failTransformCommitForHandle == req.showDesktopHandle) {
+                batchOk = false;
+            } else if (batch.showDesktopRelPx != 0 || ctx.showDesktopTx) {
+                const double dx = vertical ? 0.0 : (static_cast<double>(batch.showDesktopRelPx) / dpiScale);
+                const double dy = vertical ? (static_cast<double>(batch.showDesktopRelPx) / dpiScale) : 0.0;
+                batchOk = batchOk && apply_translate_transform(
+                    req.rootH, req.showDesktopHandle, req.showDesktopEl, req.transformCommitHook ? hookTx : ctx.showDesktopTx, dx, dy, rollback, req.transformCommitHook);
+            }
+        }
+        if (batchOk && (req.clockEl || req.transformCommitHook) && req.clockHandle != 0u) {
+            if (req.failTransformCommitForHandle == req.clockHandle) {
+                batchOk = false;
+            } else if (batch.clockRelPx != 0 || ctx.clockTx) {
+                const double dx = vertical ? 0.0 : (static_cast<double>(batch.clockRelPx) / dpiScale);
+                const double dy = vertical ? (static_cast<double>(batch.clockRelPx) / dpiScale) : 0.0;
+                batchOk = batchOk && apply_translate_transform(
+                    req.rootH, req.clockHandle, req.clockEl, req.transformCommitHook ? hookTx : ctx.clockTx, dx, dy, rollback, req.transformCommitHook);
+            }
+        }
+    }
+
+    ctx.isApplying = false;
+    if (!batchOk) {
+        const PendingTransformBatch committedBatch = ctx.committedBatch;
+        rollback_context_safely(ctx, rollback, batch.postApplyForeignHandles);
+        const bool restoredCommitted = restore_committed_transform_batch(
+            ctx, committedBatch, req, rollback, batch.postApplyForeignHandles);
+        ctx.inFallback = true;
+        ctx.fallbackReason = CompactDockFallbackReason::InvalidGeometry;
+        ctx.agreeingFrames = 0;
+        ctx.hasFallbackCandidate = false;
+        ctx.hasLastHash = false;
+        if (restoredCommitted && committedBatch.valid && !committedBatch.rollbackOnly) {
+            ctx.lastSolution = committedBatch.solution;
+        } else {
+            ctx.lastSolution = {};
+        }
+        fill_applied_state(ctx, outResult);
+        outResult.diagNote = "TransformWriteFailedRollback";
+        outResult.transformCommitFailed = true;
+        return false;
+    }
+
+    ctx.repeaterHandle = req.repeaterHandle;
+    ctx.trayTargetHandle = batch.trayMoveHandle;
+    ctx.showDesktopHandle = batch.showDesktopHandle;
+    ctx.clockHandle = batch.clockHandle;
+    ctx.startHandles = batch.startHandles;
+    ctx.appHandles = batch.appHandles;
+    ctx.appliedAppsPx = batch.appsPx;
+    ctx.appliedTrayPx = batch.trayPx;
+    ctx.appliedStartRelPx = batch.startRelPx;
+    ctx.appliedShowDesktopPx = batch.showDesktopRelPx;
+    ctx.appliedClockRelPx = batch.clockRelPx;
+    ctx.showDesktopCounterShifted = batch.showDesktopCounterShifted;
+    ctx.lastInputHash = batch.inputHash;
+    ctx.hasLastHash = true;
+    ctx.lastSolution = batch.solution;
+    ctx.inFallback = batch.solution.inFallback;
+    ctx.fallbackReason = batch.solution.fallbackReason;
+    ctx.agreeingFrames = batch.solution.nextAgreeingFramesSinceFallback;
+    if (batch.rollbackOnly) {
+        ctx.hasLastHash = false;
+        ctx.lastSolution = {};
+        ctx.inFallback = false;
+        ctx.agreeingFrames = 0;
+        ctx.committedBatch = {};
+    } else {
+        ctx.committedBatch = batch;
+    }
+    ctx.stabilizationRefreshRetries = 0;
+    outResult.active = batch.solution.active;
+    outResult.inFallback = batch.solution.inFallback;
+    outResult.fallbackReason = batch.solution.fallbackReason;
+    outResult.showDesktopCounterShifted = batch.showDesktopCounterShifted;
+    outResult.appliedAppsOffsetPx = batch.appsPx;
+    outResult.appliedTrayOffsetPx = batch.trayPx;
+    outResult.appliedStartRelOffsetPx = batch.startRelPx;
+    outResult.appliedShowDesktopOffsetPx = batch.showDesktopRelPx;
+    outResult.appliedClockRelOffsetPx = batch.clockRelPx;
+    outResult.transformsWritten = !batch.rollbackOnly && batch.solution.active && !batch.solution.inFallback;
+    return true;
 }
 
 void CompactDockController::evaluate_and_apply(
@@ -588,6 +896,7 @@ void CompactDockController::evaluate_and_apply(
     if (ctx.isApplying) {
         return;
     }
+    ctx.pendingBatch = {};
     ctx.rootH = req.rootH;
 
     // Reset stabilization budget when external structure, monitor, edge, DPI, or config revision changes
@@ -597,6 +906,7 @@ void CompactDockController::evaluate_and_apply(
         ctx.tbHwnd != req.tbHwnd ||
         ctx.lastConfigRev != req.configRevision) {
         ctx.stabilizationChecksRemaining = 2;
+        ctx.stabilizationRefreshRetries = 0;
         ctx.generation = req.treeGeneration;
         ctx.edge = req.edge;
         ctx.dpi = req.dpi;
@@ -607,9 +917,23 @@ void CompactDockController::evaluate_and_apply(
         ctx.hasFallbackCandidate = false;
     }
 
+    // Unarranged retries and solver stabilization have separate budgets. The first
+    // arranged frame after a burst must schedule one refresh even if the layout gate
+    // stopped its own refresh window on the eighth invalid observation.
+    if (ctx.hadUnarrangedElement && !req.hasUnarrangedElement) {
+        ctx.stabilizationRefreshRetries = 0;
+    }
+    ctx.hadUnarrangedElement = req.hasUnarrangedElement;
+
     const bool vertical = RgnCalculator::is_vertical_edge(req.edge);
     const float dpiScale = (std::isfinite(req.dpiScale) && req.dpiScale > 0.0f) ? req.dpiScale : 1.0f;
     ctx.diagNote.clear();
+    auto schedule_stabilization_refresh = [&]() {
+        constexpr uint32_t kMaxStabilizationRefreshes = 8u;
+        if (ctx.stabilizationRefreshRetries >= kMaxStabilizationRefreshes) return;
+        ++ctx.stabilizationRefreshRetries;
+        if (req.scheduleRefresh) req.scheduleRefresh(24);
+    };
 
     // 1. Inspect currently attached transforms before touching anything.
     // NOTE: TaskbarFrameRepeater is NEVER transformed because SystemTrayFrame lives inside it
@@ -684,7 +1008,7 @@ void CompactDockController::evaluate_and_apply(
     startGroupHandles.reserve(req.startGroupElements.size());
     bool startForeign = false, startClobbered = false;
     for (const auto& [sh, sfe] : req.startGroupElements) {
-        if (sh == 0 || !sfe) continue;
+        if (sh == 0 || (!sfe && !req.transformCommitHook)) continue;
         startGroupHandles.push_back(sh);
         activeStartSet.insert(sh);
         auto itTx = ctx.startTxs.find(sh);
@@ -708,7 +1032,7 @@ void CompactDockController::evaluate_and_apply(
     appGroupHandles.reserve(req.appGroupElements.size());
     bool appsForeign = false, appsClobbered = false;
     for (const auto& [ah, afe] : req.appGroupElements) {
-        if (ah == 0 || !afe) continue;
+        if (ah == 0 || (!afe && !req.transformCommitHook)) continue;
         appGroupHandles.push_back(ah);
         activeAppSet.insert(ah);
         auto itTx = ctx.appTxs.find(ah);
@@ -788,34 +1112,12 @@ void CompactDockController::evaluate_and_apply(
     }
     *req.elements = natElements;
 
-    // 2. If Compact Dock is disabled for this config/preset, unwind ONLY Compact Dock properties cleanly
-    if (!req.compactRequested || !req.config || req.config->enabled == 0) {
-        ctx.detach_events();
-        rollback_context_safely(ctx, rollback, postApplyForeignHandles);
-        ctx.inFallback = false;
-        ctx.agreeingFrames = 0;
-        ctx.hasFallbackCandidate = false;
-        ctx.hasLastHash = false;
-        outResult.active = false;
-        outResult.fallbackReason = CompactDockFallbackReason::Disabled;
-        return;
-    }
-
-    ensure_root_events(ctx, req);
-
-    // 3. Drag-and-drop / pointer capture freeze: never jump geometry mid-drag
-    const bool pointerHeld = ctx.pointerDragActive ||
-        has_any_native_pointer_capture(req.taskbarFrame, req.repeaterEl, req.trayFrameEl) ||
-        is_lbutton_down_in_window(req.tbHwnd);
-    if (anim_sync::compact_drag_freeze_allowed(
-            pointerHeld, ctx.hasLastHash, ctx.lastSolution.active,
-            appsClobbered, startClobbered, trayClobbered, sdClobbered, clkClobbered)) {
+    auto reapply_context_shift = [&]() {
         const int32_t keepAppsTotal = ctx.appliedAppsPx;
         const int32_t keepStartTotal = ctx.appliedAppsPx + ctx.appliedStartRelPx;
         const int32_t keepTrayTotal = ctx.appliedTrayPx;
         const int32_t keepSdTotal = keepTrayTotal + ctx.appliedShowDesktopPx;
         const int32_t keepClkTotal = keepTrayTotal + ctx.appliedClockRelPx;
-
         for (auto& me : *req.elements) {
             float delta = 0.0f;
             if (me.kind == TaskbarElementKind::StartButton || me.kind == TaskbarElementKind::SearchOrSystem) {
@@ -833,10 +1135,69 @@ void CompactDockController::evaluate_and_apply(
             }
             shift_element_main(me, delta, vertical);
         }
+    };
+
+    // 2. If Compact Dock is disabled for this config/preset, unwind ONLY Compact Dock properties cleanly
+    if (!req.compactRequested || !req.config || req.config->enabled == 0) {
+        ctx.detach_events();
+        ctx.lastSolution = {};
+        ctx.inFallback = false;
+        ctx.fallbackReason = CompactDockFallbackReason::Disabled;
+        outResult.active = false;
+        outResult.fallbackReason = CompactDockFallbackReason::Disabled;
+        const bool hasAppliedTransforms = ctx.hasLastHash || ctx.appliedAppsPx != 0 ||
+            ctx.appliedTrayPx != 0 || ctx.appliedStartRelPx != 0 ||
+            ctx.appliedShowDesktopPx != 0 || ctx.appliedClockRelPx != 0 ||
+            !ctx.startTxs.empty() || !ctx.appTxs.empty() || ctx.trayTx || ctx.showDesktopTx || ctx.clockTx;
+        if (req.deferTransforms) {
+            ctx.pendingBatch = PendingTransformBatch{};
+            if (hasAppliedTransforms) {
+                ctx.pendingBatch.valid = true;
+                ctx.pendingBatch.rollbackOnly = true;
+                ctx.pendingBatch.solution.fallbackReason = CompactDockFallbackReason::Disabled;
+                outResult.transformsPending = true;
+            }
+            return;
+        }
+        rollback_context_safely(ctx, rollback, postApplyForeignHandles);
+        ctx.inFallback = false;
+        ctx.agreeingFrames = 0;
+        ctx.hasFallbackCandidate = false;
+        ctx.hasLastHash = false;
+        ctx.awaitingStableSolver = false;
+        ctx.hasPendingSolverHash = false;
+        ctx.pendingSolverAgreeingFrames = 0;
+        return;
+    }
+
+    // An incomplete Arrange is not a solver input. Keep the last applied transforms,
+    // leave the measured elements in that same coordinate system, and retry later.
+    if (req.hasUnarrangedElement) {
+        reapply_context_shift();
+        ctx.awaitingStableSolver = true;
+        ctx.hasPendingSolverHash = false;
+        ctx.pendingSolverAgreeingFrames = 0;
+        fill_applied_state(ctx, outResult);
+        outResult.needStabilizationCheck = true;
+        outResult.diagNote = "UnarrangedFreeze";
+        schedule_stabilization_refresh();
+        return;
+    }
+
+    ensure_root_events(ctx, req);
+
+    // 3. Drag-and-drop / pointer capture freeze: never jump geometry mid-drag
+    const bool pointerHeld = ctx.pointerDragActive ||
+        has_any_native_pointer_capture(req.taskbarFrame, req.repeaterEl, req.trayFrameEl) ||
+        is_lbutton_down_in_window(req.tbHwnd);
+    if (anim_sync::compact_drag_freeze_allowed(
+            pointerHeld, ctx.hasLastHash, ctx.lastSolution.active,
+            appsClobbered, startClobbered, trayClobbered, sdClobbered, clkClobbered)) {
+        reapply_context_shift();
 
         outResult.active = true;
-        outResult.appliedAppsOffsetPx = keepAppsTotal;
-        outResult.appliedTrayOffsetPx = keepTrayTotal;
+        outResult.appliedAppsOffsetPx = ctx.appliedAppsPx;
+        outResult.appliedTrayOffsetPx = ctx.appliedTrayPx;
         outResult.appliedStartRelOffsetPx = ctx.appliedStartRelPx;
         outResult.appliedShowDesktopOffsetPx = ctx.appliedShowDesktopPx;
         outResult.appliedClockRelOffsetPx = ctx.appliedClockRelPx;
@@ -1004,13 +1365,15 @@ void CompactDockController::evaluate_and_apply(
 
     if (invalidHwnd || mainForeign || mainClipBlocked) {
         rollback_context_safely(ctx, rollback, postApplyForeignHandles);
+        ctx.lastSolution = {};
         ctx.inFallback = true;
+        ctx.fallbackReason = invalidHwnd
+            ? CompactDockFallbackReason::AmbiguousHwnd
+            : (mainForeign ? CompactDockFallbackReason::ForeignTransform : CompactDockFallbackReason::UnsafeClip);
         ctx.agreeingFrames = 0;
         outResult.active = false;
         outResult.inFallback = true;
-        outResult.fallbackReason = invalidHwnd
-            ? CompactDockFallbackReason::AmbiguousHwnd
-            : (mainForeign ? CompactDockFallbackReason::ForeignTransform : CompactDockFallbackReason::UnsafeClip);
+        outResult.fallbackReason = ctx.fallbackReason;
         outResult.diagNote = compact_fallback_reason_name(outResult.fallbackReason);
         return;
     }
@@ -1147,6 +1510,33 @@ void CompactDockController::evaluate_and_apply(
     fnv1a_mix(h, targetSdRel);
     fnv1a_mix(h, targetClkRel);
 
+    auto freeze_current_solution = [&]() {
+        reapply_context_shift();
+        fill_applied_state(ctx, outResult);
+        outResult.needStabilizationCheck = true;
+        outResult.diagNote = "SolverStabilization";
+        schedule_stabilization_refresh();
+    };
+
+    // After an unarranged burst, require two identical solver results before
+    // writing any RenderTransform. This prevents 438 -> 601 -> 655 -> 709 chases.
+    if (ctx.awaitingStableSolver) {
+        if (!ctx.hasPendingSolverHash || ctx.pendingSolverHash != h) {
+            ctx.pendingSolverHash = h;
+            ctx.hasPendingSolverHash = true;
+            ctx.pendingSolverAgreeingFrames = 1u;
+        } else {
+            ctx.pendingSolverAgreeingFrames = (std::min)(2u, ctx.pendingSolverAgreeingFrames + 1u);
+        }
+        if (ctx.pendingSolverAgreeingFrames < 2u) {
+            freeze_current_solution();
+            return;
+        }
+        ctx.awaitingStableSolver = false;
+        ctx.hasPendingSolverHash = false;
+        ctx.pendingSolverAgreeingFrames = 0u;
+    }
+
     bool anyStartOrAppMissingTx = false;
     bool staleButtonTxPresent = false;
     if (sol.active) {
@@ -1194,127 +1584,56 @@ void CompactDockController::evaluate_and_apply(
         (ctx.appliedClockRelPx == targetClkRel);
 
     if (!alreadyApplied) {
-        ctx.isApplying = true;
-        bool batchOk = true;
-
-        if (!sol.active || sol.inFallback) {
-            rollback_context_safely(ctx, rollback, postApplyForeignHandles);
-        } else {
-            // Unwind any stale recycled/closed button handles before applying active batch
-            for (auto it = ctx.startTxs.begin(); it != ctx.startTxs.end();) {
-                if (!activeStartSet.count(it->first)) {
-                    if (!postApplyForeignHandles.count(it->first)) {
-                        rollback.rollback_compact_element(it->first);
-                    }
-                    it = ctx.startTxs.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            for (auto it = ctx.appTxs.begin(); it != ctx.appTxs.end();) {
-                if (!activeAppSet.count(it->first)) {
-                    if (!postApplyForeignHandles.count(it->first)) {
-                        rollback.rollback_compact_element(it->first);
-                    }
-                    it = ctx.appTxs.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            if (trayTargetChanged && !postApplyForeignHandles.count(ctx.trayTargetHandle)) {
-                rollback.rollback_compact_element(ctx.trayTargetHandle);
-                ctx.trayTx = nullptr;
-            }
-
-            // Prepare & apply batch atomically on individual Start/App buttons + SystemTrayFrame;
-            // compensating rollback on any failure.
-            for (const auto& [sh, sfe] : req.startGroupElements) {
-                if (sh == 0 || !sfe) continue;
-                if (targetStartTotal != 0 || ctx.startTxs.count(sh)) {
-                    const double dx = vertical ? 0.0 : (static_cast<double>(targetStartTotal) / dpiScale);
-                    const double dy = vertical ? (static_cast<double>(targetStartTotal) / dpiScale) : 0.0;
-                    batchOk = batchOk && apply_translate_transform(
-                        req.rootH, sh, sfe, ctx.startTxs[sh], dx, dy, rollback);
-                    if (!batchOk) break;
-                }
-            }
-            if (batchOk) {
-                for (const auto& [ah, afe] : req.appGroupElements) {
-                    if (ah == 0 || !afe) continue;
-                    if (targetAppsTotal != 0 || ctx.appTxs.count(ah)) {
-                        const double dx = vertical ? 0.0 : (static_cast<double>(targetAppsTotal) / dpiScale);
-                        const double dy = vertical ? (static_cast<double>(targetAppsTotal) / dpiScale) : 0.0;
-                        batchOk = batchOk && apply_translate_transform(
-                            req.rootH, ah, afe, ctx.appTxs[ah], dx, dy, rollback);
-                        if (!batchOk) break;
-                    }
-                }
-            }
-            if (batchOk && trayMoveEl && trayMoveHandle != 0) {
-                if (targetTrayTotal != 0 || ctx.trayTx) {
-                    const double dx = vertical ? 0.0 : (static_cast<double>(targetTrayTotal) / dpiScale);
-                    const double dy = vertical ? (static_cast<double>(targetTrayTotal) / dpiScale) : 0.0;
-                    batchOk = batchOk && apply_translate_transform(
-                        req.rootH, trayMoveHandle, trayMoveEl, ctx.trayTx, dx, dy, rollback);
-                }
-            }
-            if (batchOk && req.showDesktopEl && req.showDesktopHandle != 0) {
-                if (targetSdRel != 0 || ctx.showDesktopTx) {
-                    const double dx = vertical ? 0.0 : (static_cast<double>(targetSdRel) / dpiScale);
-                    const double dy = vertical ? (static_cast<double>(targetSdRel) / dpiScale) : 0.0;
-                    batchOk = batchOk && apply_translate_transform(
-                        req.rootH, req.showDesktopHandle, req.showDesktopEl, ctx.showDesktopTx, dx, dy, rollback);
-                }
-            }
-            if (batchOk && req.clockEl && req.clockHandle != 0) {
-                if (targetClkRel != 0 || ctx.clockTx) {
-                    const double dx = vertical ? 0.0 : (static_cast<double>(targetClkRel) / dpiScale);
-                    const double dy = vertical ? (static_cast<double>(targetClkRel) / dpiScale) : 0.0;
-                    batchOk = batchOk && apply_translate_transform(
-                        req.rootH, req.clockHandle, req.clockEl, ctx.clockTx, dx, dy, rollback);
-                }
-            }
-
-            if (!batchOk) {
-                rollback_context_safely(ctx, rollback, postApplyForeignHandles);
-            } else {
-                outResult.transformsWritten = true;
-            }
+        PendingTransformBatch batch{};
+        batch.valid = true;
+        batch.edge = req.edge;
+        batch.dpiScale = dpiScale;
+        batch.inputHash = h;
+        batch.solution = sol;
+        batch.appsPx = targetAppsTotal;
+        batch.trayPx = targetTrayTotal;
+        batch.startRelPx = targetStartRel;
+        batch.showDesktopRelPx = targetSdRel;
+        batch.clockRelPx = targetClkRel;
+        batch.showDesktopCounterShifted = sdCounterShiftActive;
+        batch.trayMoveHandle = trayMoveHandle;
+        batch.trayMoveEl = trayMoveEl;
+        batch.showDesktopHandle = req.showDesktopHandle;
+        batch.showDesktopEl = req.showDesktopEl;
+        batch.clockHandle = req.clockHandle;
+        batch.clockEl = req.clockEl;
+        batch.startHandles = startGroupHandles;
+        batch.appHandles = appGroupHandles;
+        batch.activeStartSet = activeStartSet;
+        batch.activeAppSet = activeAppSet;
+        batch.postApplyForeignHandles = postApplyForeignHandles;
+        batch.startElements.reserve(req.startGroupElements.size());
+        for (const auto& [sh, element] : req.startGroupElements) {
+            if (sh != 0u && (element || req.transformCommitHook)) batch.startElements.emplace(sh, element);
         }
-        ctx.isApplying = false;
-
-        if (!batchOk) {
-            ctx.inFallback = true;
-            ctx.agreeingFrames = 0;
-            ctx.hasLastHash = false;
-            outResult.active = false;
-            outResult.inFallback = true;
-            outResult.fallbackReason = CompactDockFallbackReason::InvalidGeometry;
-            outResult.diagNote = "TransformWriteFailedRollback";
+        batch.appElements.reserve(req.appGroupElements.size());
+        for (const auto& [ah, element] : req.appGroupElements) {
+            if (ah != 0u && (element || req.transformCommitHook)) batch.appElements.emplace(ah, element);
+        }
+        if (req.deferTransforms) {
+            ctx.pendingBatch = std::move(batch);
+            outResult.transformsPending = true;
+        } else if (!apply_transform_batch(ctx, req, rollback, batch, outResult)) {
             return;
         }
-
-        ctx.repeaterHandle = req.repeaterHandle;
-        ctx.trayTargetHandle = trayMoveHandle;
-        ctx.showDesktopHandle = req.showDesktopHandle;
-        ctx.clockHandle = req.clockHandle;
-        ctx.startHandles = std::move(startGroupHandles);
-        ctx.appHandles = std::move(appGroupHandles);
-
-        ctx.appliedAppsPx = targetAppsTotal;
-        ctx.appliedTrayPx = targetTrayTotal;
-        ctx.appliedStartRelPx = targetStartRel;
-        ctx.appliedShowDesktopPx = targetSdRel;
-        ctx.appliedClockRelPx = targetClkRel;
-        ctx.showDesktopCounterShifted = sdCounterShiftActive;
-
-        ctx.lastInputHash = h;
-        ctx.hasLastHash = true;
-        ctx.lastSolution = sol;
     }
 
-    ctx.inFallback = sol.inFallback;
-    ctx.agreeingFrames = sol.nextAgreeingFramesSinceFallback;
+    if (!req.deferTransforms) {
+        ctx.inFallback = sol.inFallback;
+        ctx.agreeingFrames = sol.nextAgreeingFramesSinceFallback;
+    } else if (sol.inFallback) {
+        // Hysteresis is solver state, not a native write. Advance it even while the
+        // layout gate withholds transforms, otherwise a rejected first agreeing frame
+        // would repeat forever with agreeingFrames == 1.
+        ctx.inFallback = true;
+        ctx.fallbackReason = sol.fallbackReason;
+        ctx.agreeingFrames = sol.nextAgreeingFramesSinceFallback;
+    }
 
     // 9. Feed exact post-solver coordinates as SINGLE source of truth into req.elements
     const int32_t postAppsTotal = sol.active ? targetAppsTotal : 0;
@@ -1343,8 +1662,8 @@ void CompactDockController::evaluate_and_apply(
 
     // 10. Bounded stabilization checks (max 2, one-shot LayoutUpdated only if unarranged elements exist)
     const bool waitingSecondAgree =
-        ctx.inFallback && (sol.fallbackReason == CompactDockFallbackReason::HysteresisWaiting) &&
-        (ctx.agreeingFrames == 1u);
+        sol.inFallback && (sol.fallbackReason == CompactDockFallbackReason::HysteresisWaiting) &&
+        (sol.nextAgreeingFramesSinceFallback == 1u);
     if ((req.hasUnarrangedElement || waitingSecondAgree) && ctx.stabilizationChecksRemaining > 0) {
         --ctx.stabilizationChecksRemaining;
         outResult.needStabilizationCheck = true;
@@ -1392,10 +1711,41 @@ void CompactDockController::evaluate_and_apply(
     }
 }
 
+bool CompactDockController::apply_pending_transforms(
+    const CompactDockRootRequest& req,
+    PropertyRollbackJournal& rollback,
+    CompactDockEvalResult& outResult) noexcept {
+    outResult.transformsPending = false;
+    outResult.transformsWritten = false;
+    outResult.transformCommitFailed = false;
+    auto it = m_contexts.find(req.rootH);
+    if (it != m_contexts.end()) {
+        fill_applied_state(it->second, outResult);
+    }
+    if (it == m_contexts.end() || !it->second.pendingBatch.valid) {
+        return true;
+    }
+    if (it->second.isApplying) {
+        outResult.transformCommitFailed = true;
+        return false;
+    }
+    PendingTransformBatch batch = std::move(it->second.pendingBatch);
+    it->second.pendingBatch = {};
+    return apply_transform_batch(it->second, req, rollback, batch, outResult);
+}
+
+void CompactDockController::discard_pending_transforms(uint64_t rootH) noexcept {
+    auto it = m_contexts.find(rootH);
+    if (it != m_contexts.end()) {
+        it->second.pendingBatch = {};
+    }
+}
+
 void CompactDockController::notify_structural_change(uint64_t rootH) noexcept {
     auto it = m_contexts.find(rootH);
     if (it != m_contexts.end()) {
         it->second.stabilizationChecksRemaining = 2;
+        it->second.stabilizationRefreshRetries = 0;
         it->second.hasLastHash = false;
     }
 }
@@ -1434,6 +1784,17 @@ void CompactDockController::on_element_removed(uint64_t elementHandle) noexcept 
             ctx.appliedStartRelPx = 0;
             ctx.hasLastHash = false;
         }
+        if (ctx.committedBatch.trayMoveHandle == elementHandle) {
+            ctx.committedBatch.trayMoveEl = nullptr;
+        }
+        if (ctx.committedBatch.showDesktopHandle == elementHandle) {
+            ctx.committedBatch.showDesktopEl = nullptr;
+        }
+        if (ctx.committedBatch.clockHandle == elementHandle) {
+            ctx.committedBatch.clockEl = nullptr;
+        }
+        ctx.committedBatch.startElements.erase(elementHandle);
+        ctx.committedBatch.appElements.erase(elementHandle);
     }
 }
 

@@ -39,6 +39,8 @@ inline constexpr GUID kEffectGaussianBlurClsid =
     { 0x1feb6d69, 0x2fe6, 0x4ac9, { 0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5 } };
 inline constexpr GUID kEffectLinearTransferClsid =
     { 0xad47c8fd, 0x63ef, 0x4acc, { 0x9b, 0x51, 0x67, 0x97, 0x9c, 0x03, 0x6c, 0x06 } };
+inline constexpr GUID kEffectArithmeticCompositeClsid =
+    { 0xfc151437, 0x049a, 0x4784, { 0xa2, 0x4a, 0xf1, 0xc4, 0xda, 0xf2, 0x09, 0x87 } };
 
 class D2DFloodEffect : public winrt::implements<
     D2DFloodEffect,
@@ -170,6 +172,41 @@ private:
 
 uint8_t scale_alpha(float a) noexcept {
     return static_cast<uint8_t>(std::lround(std::clamp(a, 0.0f, 1.0f) * 255.0f));
+}
+
+void scale_gradient_brush_alpha(const wuc::CompositionBrush& brush, float mul) noexcept {
+    if (!brush || std::fabs(mul - 1.0f) <= 0.0005f) return;
+    const float clampedMul = std::clamp(mul, 0.0f, 2.0f);
+    try {
+        auto scale_stops = [clampedMul](auto const& gradient) {
+            if (!gradient) return;
+            auto stops = gradient.ColorStops();
+            const uint32_t count = stops.Size();
+            for (uint32_t i = 0; i < count; ++i) {
+                auto stop = stops.GetAt(i);
+                auto color = stop.Color();
+                color.A = scale_alpha((static_cast<float>(color.A) / 255.0f) * clampedMul);
+                stop.Color(color);
+            }
+        };
+        if (auto lg = brush.try_as<wuc::CompositionLinearGradientBrush>()) {
+            scale_stops(lg);
+        } else if (auto rg = brush.try_as<wuc::CompositionRadialGradientBrush>()) {
+            scale_stops(rg);
+        }
+    } catch (...) {
+    }
+}
+
+void scale_sprite_shape_gradient_alpha(const wuc::CompositionShape& shape, float mul) noexcept {
+    if (!shape || std::fabs(mul - 1.0f) <= 0.0005f) return;
+    try {
+        if (auto sp = shape.try_as<wuc::CompositionSpriteShape>()) {
+            scale_gradient_brush_alpha(sp.FillBrush(), mul);
+            scale_gradient_brush_alpha(sp.StrokeBrush(), mul);
+        }
+    } catch (...) {
+    }
 }
 
 float srgb_to_linear_channel(float c) noexcept {
@@ -586,6 +623,87 @@ private:
     wge::IGraphicsEffectSource m_source;
 };
 
+class D2DArithmeticCompositeEffect : public winrt::implements<
+    D2DArithmeticCompositeEffect,
+    wge::IGraphicsEffect,
+    wge::IGraphicsEffectSource,
+    ABI::Windows::Graphics::Effects::IGraphicsEffectD2D1Interop> {
+public:
+    // Source index 0 is "Source" (coefficient B), index 1 is "Destination" (coefficient C):
+    // Output = C1*Source*Destination + C2*Source + C3*Destination + C4.
+    D2DArithmeticCompositeEffect(wge::IGraphicsEffectSource sourceNew, wge::IGraphicsEffectSource sourceOld)
+        : m_sources{ std::move(sourceNew), std::move(sourceOld) } {}
+
+    winrt::hstring Name() const { return winrt::hstring(m_name); }
+    void Name(winrt::hstring const& value) { m_name = value; }
+
+    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) noexcept override {
+        if (!id) return E_POINTER;
+        *id = kEffectArithmeticCompositeClsid;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
+        LPCWSTR name,
+        UINT* index,
+        ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING* mapping) noexcept override {
+        if (!name || !index || !mapping) return E_POINTER;
+        if (wcscmp(name, L"Coefficients") == 0) {
+            *index = D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS;
+            *mapping = ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        if (wcscmp(name, L"ClampOutput") == 0) {
+            *index = D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT;
+            *mapping = ABI::Windows::Graphics::Effects::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) noexcept override {
+        if (!count) return E_POINTER;
+        *count = 2;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetProperty(UINT index, ABI::Windows::Foundation::IPropertyValue** value) noexcept override {
+        if (!value) return E_POINTER;
+        *value = nullptr;
+        try {
+            if (index == D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS) {
+                std::array<float, 4> coeffs{ 0.0f, 1.0f, 0.0f, 0.0f };
+                auto pv = wf::PropertyValue::CreateSingleArray(coeffs).as<wf::IPropertyValue>();
+                return pv.as(IID_PPV_ARGS(value));
+            }
+            if (index == D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT) {
+                auto pv = wf::PropertyValue::CreateBoolean(true).as<wf::IPropertyValue>();
+                return pv.as(IID_PPV_ARGS(value));
+            }
+        } catch (...) {
+            return E_FAIL;
+        }
+        return E_INVALIDARG;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSource(UINT index, ABI::Windows::Graphics::Effects::IGraphicsEffectSource** source) noexcept override {
+        if (!source) return E_POINTER;
+        *source = nullptr;
+        if (index >= 2 || !m_sources[index]) return E_INVALIDARG;
+        return m_sources[index].as(IID_PPV_ARGS(source));
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) noexcept override {
+        if (!count) return E_POINTER;
+        *count = 2;
+        return S_OK;
+    }
+
+private:
+    std::wstring m_name = L"Blend";
+    std::array<wge::IGraphicsEffectSource, 2> m_sources;
+};
+
 struct SharedCompositorNoise {
     wuc::CompositionGraphicsDevice graphicsDevice{ nullptr };
     wuc::CompositionDrawingSurface drawingSurface{ nullptr };
@@ -813,6 +931,119 @@ bool squircle_rects_approx_equal(
     return true;
 }
 
+T1PremultipliedBlendSample t1_blend_premultiplied(float oldAlpha, float newAlpha, float t) noexcept {
+    const float k = std::clamp(t, 0.0f, 1.0f);
+    T1PremultipliedBlendSample out{};
+    out.oldWeight = 1.0f - k;
+    out.newWeight = k;
+    out.totalAlpha = std::clamp(oldAlpha, 0.0f, 1.0f) * out.oldWeight +
+                     std::clamp(newAlpha, 0.0f, 1.0f) * out.newWeight;
+    return out;
+}
+
+T1PremultipliedColor t1_blend_premultiplied_rgba(
+    const T1PremultipliedColor& oldColor,
+    const T1PremultipliedColor& newColor,
+    float t) noexcept {
+    const float k = std::clamp(t, 0.0f, 1.0f);
+    const float wOld = 1.0f - k;
+    T1PremultipliedColor out{};
+    out.r = oldColor.r * wOld + newColor.r * k;
+    out.g = oldColor.g * wOld + newColor.g * k;
+    out.b = oldColor.b * wOld + newColor.b * k;
+    out.a = oldColor.a * wOld + newColor.a * k;
+    return out;
+}
+
+float t1_source_over_independent_alpha(float oldAlpha, float newAlpha, float t) noexcept {
+    const float k = std::clamp(t, 0.0f, 1.0f);
+    const float oldA = std::clamp(oldAlpha, 0.0f, 1.0f) * (1.0f - k);
+    const float newA = std::clamp(newAlpha, 0.0f, 1.0f) * k;
+    return newA + oldA * (1.0f - newA);
+}
+
+T1PremultipliedColor t1_source_over_independent_rgba(
+    const T1PremultipliedColor& oldColor,
+    const T1PremultipliedColor& newColor,
+    float t) noexcept {
+    const float k = std::clamp(t, 0.0f, 1.0f);
+    const float oldA = std::clamp(oldColor.a, 0.0f, 1.0f) * (1.0f - k);
+    const float newA = std::clamp(newColor.a, 0.0f, 1.0f) * k;
+    const float oldPremul = std::clamp(oldColor.a, 0.0f, 1.0f) > 1e-6f ? oldA / oldColor.a : 0.0f;
+    const float newPremul = std::clamp(newColor.a, 0.0f, 1.0f) > 1e-6f ? newA / newColor.a : 0.0f;
+    T1PremultipliedColor out{};
+    out.r = newColor.r * newPremul + oldColor.r * oldPremul * (1.0f - newA);
+    out.g = newColor.g * newPremul + oldColor.g * oldPremul * (1.0f - newA);
+    out.b = newColor.b * newPremul + oldColor.b * oldPremul * (1.0f - newA);
+    out.a = newA + oldA * (1.0f - newA);
+    return out;
+}
+
+float t1_interaction_highlight_opacity(float specularIntensity, float hoverWeight, float pressWeight) noexcept {
+    const float h = std::clamp(hoverWeight, 0.0f, 1.0f);
+    const float p = std::clamp(pressWeight, 0.0f, 1.0f);
+    const float base = std::clamp(specularIntensity * 0.12f, 0.02f, kT1HoverMaxOpacity);
+    const float hoverPart = base * (1.0f + kT1HoverAmplitudeGain * h) *
+                            (1.0f - (1.0f - kT1PressBrightnessGain) * p);
+    const float glowPart = kT1PressGlowPeakOpacity * p;
+    return std::clamp(hoverPart + glowPart, 0.0f, kT1HoverMaxOpacity);
+}
+
+float t1_hover_body_gain(float hoverWeight, float pressWeight) noexcept {
+    const float h = std::clamp(hoverWeight, 0.0f, 1.0f);
+    const float p = std::clamp(pressWeight, 0.0f, 1.0f);
+    return 1.0f + kT1HoverBodyGain * h * (1.0f - 0.20f * p);
+}
+
+float t1_presence_coverage(float presence, bool hasGlyph) noexcept {
+    if (hasGlyph) return 1.0f;
+    const float p = std::clamp(presence, 0.0f, 1.0f);
+    const float t = std::clamp(p / kT1PresenceCoverageEdge, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float t1_presence_scale(bool appearing, float progress, float currentScale) noexcept {
+    const float cur = std::clamp(currentScale, 0.5f, 1.5f);
+    const float k = std::clamp(progress, 0.0f, 1.0f);
+    if (appearing) {
+        const float remaining = 1.0f - k;
+        const float eased = 1.0f - remaining * remaining * remaining;
+        return cur + (1.0f - cur) * eased;
+    }
+    const float smooth = k * k * (3.0f - 2.0f * k);
+    return cur + (kT1RemoveScaleTo - cur) * smooth;
+}
+
+SquircleRect t1_local_shape_rect(const SquircleRect& base, float scale) noexcept {
+    const float s = std::clamp(std::isfinite(scale) ? scale : 1.0f, 0.5f, 1.5f);
+    const float cx = base.x + base.w * 0.5f;
+    const float cy = base.y + base.h * 0.5f;
+    SquircleRect out = base;
+    out.w = base.w * s;
+    out.h = base.h * s;
+    out.x = cx - out.w * 0.5f;
+    out.y = cy - out.h * 0.5f;
+    out.cornerRadius = base.cornerRadius * s;
+    return out;
+}
+
+bool t1_local_shape_states_approx_equal(
+    const std::vector<T1LocalShapeState>& a,
+    const std::vector<T1LocalShapeState>& b,
+    float eps) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::fabs(a[i].presence - b[i].presence) > eps ||
+            std::fabs(a[i].scale - b[i].scale) > eps ||
+            std::fabs(a[i].hover - b[i].hover) > eps ||
+            std::fabs(a[i].press - b[i].press) > eps ||
+            a[i].hasGlyph != b[i].hasGlyph) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void PersistentGlassVisualTree::try_init_effect_brush() noexcept {
     if (!m_compositor) {
         return;
@@ -941,6 +1172,29 @@ void PersistentGlassVisualTree::try_init_effect_brush() noexcept {
     }
 }
 
+void PersistentGlassVisualTree::try_init_blend_graph() noexcept {
+    if (!m_compositor || m_blendFactory) {
+        return;
+    }
+    try {
+        wuc::CompositionEffectSourceParameter newParam(L"New");
+        wuc::CompositionEffectSourceParameter oldParam(L"Old");
+        auto blendFx = winrt::make<D2DArithmeticCompositeEffect>(
+            newParam.as<wge::IGraphicsEffectSource>(),
+            oldParam.as<wge::IGraphicsEffectSource>());
+        std::vector<winrt::hstring> anim = {
+            winrt::hstring(L"Blend.Coefficients")
+        };
+        m_blendFactory = m_compositor.CreateEffectFactory(blendFx, anim);
+        if (m_blendFactory) {
+            m_capabilitiesMask |= kT1CapArithmeticBlend;
+        }
+    } catch (...) {
+        m_blendFactory = nullptr;
+        m_blendBrush = nullptr;
+    }
+}
+
 void PersistentGlassVisualTree::try_init_blurred_wallpaper_brush() noexcept {
     if (!m_compositor || m_micaBrushAttempted || m_blurredWallpaperBrush) {
         return;
@@ -1054,6 +1308,7 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
             m_hostBackdropBrush = nullptr;
         }
         try_init_effect_brush();
+        try_init_blend_graph();
         try_init_blurred_wallpaper_brush();
         m_backdropSprite = compositor.CreateSpriteVisual();
         if (m_acrylicEffectBrush) {
@@ -1086,6 +1341,11 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_bodyVisual = compositor.CreateShapeVisual();
         m_bodyVisual.IsVisible(false);
 
+        // Layer 4b: Per-island inner shadow (contour gradient on the shadow side, inside clip)
+        m_innerShadowVisual = compositor.CreateShapeVisual();
+        m_innerShadowVisual.IsVisible(false);
+        m_capabilitiesMask |= kT1CapInnerShadow;
+
         // Layer 5: Compositor-side hover specular highlight
         m_highlightBrush = compositor.CreateRadialGradientBrush();
         m_highlightBrush.MappingMode(wuc::CompositionMappingMode::Relative);
@@ -1107,7 +1367,12 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         contentChildren.InsertAtTop(m_tintSprite);
         contentChildren.InsertAtTop(m_noiseSprite);
         contentChildren.InsertAtTop(m_bodyVisual);
+        contentChildren.InsertAtTop(m_innerShadowVisual);
         contentChildren.InsertAtTop(m_highlightSprite);
+
+        m_pendingExternalBrush = compositor.CreateSurfaceBrush();
+        m_pendingExternalBrush.Stretch(wuc::CompositionStretch::Fill);
+        m_capabilitiesMask |= kT1CapLocalShapeStates;
 
         auto glassChildren = m_glass.Children();
         glassChildren.InsertAtTop(m_content);
@@ -1158,6 +1423,46 @@ bool PersistentGlassVisualTree::ensure_initialized(const wuc::Compositor& compos
         m_lastMotionOpacity = 1.0f;
         m_motionApplyCount = 0;
         m_clipTransitionCount = 0;
+        m_localShapeStatesActive = false;
+        m_sourceSwitch = SourceSwitchState{};
+        m_sourceSwitchBeginQpc = 0u;
+        m_lastNowQpc = 0u;
+        m_pendingReleaseTransitionIds.clear();
+        m_lastInProcessBackdropBrush = nullptr;
+        m_lastBlendOldBrush = nullptr;
+        m_lastBlendNewBrush = nullptr;
+        m_activeExternalTransitionId = 0u;
+        m_rejectedReadyCount = 0u;
+        m_sourceSwitchActive = false;
+        m_activeSource = T1SourceKind::InProcess;
+        m_pendingTarget = T1SourceKind::InProcess;
+        m_previousSource = T1SourceKind::InProcess;
+        m_lastBlendMode = T1SourceBlendMode::None;
+        m_lastFallbackReason = T1SourceFallbackReason::None;
+        m_glintOwner = T1GlintOwner::None;
+        m_blendProgress = 0.0f;
+        m_blendOldWeight = 1.0f;
+        m_blendNewWeight = 0.0f;
+        m_t1LayerWeight = 1.0f;
+        m_noiseLayerOpacity = 0.0f;
+        m_blendInProgress = false;
+        m_externalShown = false;
+        m_pendingExternalSurface = nullptr;
+        m_activeExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+        m_activeExternalAbi = nullptr;
+        m_hoverWeight = 0.0f;
+        m_pressWeight = 0.0f;
+        m_lastSpecular = 0.5f;
+        m_highlightOpacityTarget = 0.0f;
+        m_highlightGlowRadiusDips = 0.0f;
+        m_highlightMinDimDips = 24.0f;
+        m_lastHighlightDurationMs = 0u;
+        m_lastHighlightSpring = false;
+        m_lastLightX = 0.52f;
+        m_lastLightY = 0.85f;
+        m_lastRimStrokeDips = 1.0f;
+        m_lastLocalShapeStates.clear();
         ++m_creationCount;
         return true;
     } catch (...) {
@@ -1222,7 +1527,8 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
             params.animationsEnabled,
             (params.appearanceFlags & kAppearanceSaver) != 0u,
             (params.appearanceFlags & kAppearanceHighContrast) != 0u);
-        if (clipPathChanged && params.motionClipTransition && clipMotionAllowed && m_content) {
+        if (clipPathChanged && params.motionClipTransition && clipMotionAllowed && m_content &&
+            !params.useLocalShapeStates) {
             try {
                 auto settle = m_compositor.CreateScalarKeyFrameAnimation();
                 settle.Duration(std::chrono::milliseconds(kMotionAppearDurationMs));
@@ -1269,6 +1575,56 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
     const float dx = lx / std::max(lNorm, 1e-3f);
     const float dy = ly / std::max(lNorm, 1e-3f);
     const float specAmt = std::clamp(params.specularIntensity, 0.0f, 1.5f);
+    m_lastLightX = dx;
+    m_lastLightY = dy;
+    m_lastRimStrokeDips = px1;
+
+    const bool hasLocalStates = params.useLocalShapeStates &&
+        !params.clipRects.empty() &&
+        params.localShapeStates.size() == params.clipRects.size();
+    auto state_for = [&](size_t idx) -> T1LocalShapeState {
+        if (hasLocalStates && idx < params.localShapeStates.size()) {
+            return params.localShapeStates[idx];
+        }
+        return T1LocalShapeState{};
+    };
+    auto body_mul_for = [&](size_t idx) -> float {
+        const T1LocalShapeState st = state_for(idx);
+        const float cov = t1_presence_coverage(st.presence, st.hasGlyph);
+        const float h = std::clamp(st.hover, 0.0f, 1.0f);
+        const float p = std::clamp(st.press, 0.0f, 1.0f);
+        return cov * (1.0f + 0.05f * h) * (1.0f - 0.20f * p);
+    };
+    auto cap_mul_for = [&](size_t idx) -> float {
+        const T1LocalShapeState st = state_for(idx);
+        const float cov = t1_presence_coverage(st.presence, st.hasGlyph);
+        const float h = std::clamp(st.hover, 0.0f, 1.0f);
+        const float p = std::clamp(st.press, 0.0f, 1.0f);
+        return cov * (1.0f + 0.25f * h) * (1.0f - 0.20f * p);
+    };
+    auto append_body = [&](const wuc::CompositionShape& shape, float mul) {
+        scale_sprite_shape_gradient_alpha(shape, mul);
+        m_bodyVisual.Shapes().Append(shape);
+    };
+    auto append_rim = [&](const wuc::CompositionShape& shape, float mul) {
+        scale_sprite_shape_gradient_alpha(shape, mul);
+        try {
+            // ColorBrush has no gradient stops to scale. Clone it per shape so a
+            // shared nominal brush is never mutated and neighbors keep their alpha.
+            if (std::fabs(mul - 1.0f) > 0.0005f) {
+                if (auto sp = shape.try_as<wuc::CompositionSpriteShape>()) {
+                    if (auto colorBrush = sp.StrokeBrush().try_as<wuc::CompositionColorBrush>()) {
+                        auto color = colorBrush.Color();
+                        const float clampedMul = std::clamp(mul, 0.0f, 2.0f);
+                        color.A = scale_alpha((static_cast<float>(color.A) / 255.0f) * clampedMul);
+                        sp.StrokeBrush(m_compositor.CreateColorBrush(color));
+                    }
+                }
+            }
+        } catch (...) {
+        }
+        m_rimVisual.Shapes().Append(shape);
+    };
 
     // 2b. Per-island subtle optical depth, top specular cap & opposite-side caustic (ONLY for Liquid Glass T1 inside clip)
     if (m_bodyVisual) {
@@ -1301,7 +1657,11 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
             const uint8_t capSecAlphaCircle = static_cast<uint8_t>(std::lround(static_cast<double>(capHiAlpha) * 0.80));
             const uint8_t capSecAlphaRect = static_cast<uint8_t>(std::lround(static_cast<double>(capHiAlpha) * 0.65));
 
+            size_t bodyShapeIndex = 0u;
             for (const auto& r : params.clipRects) {
+                const float bodyMul = body_mul_for(bodyShapeIndex);
+                const float capMul = cap_mul_for(bodyShapeIndex);
+                ++bodyShapeIndex;
                 auto shapePath = wuc::CompositionPath(make_squircle_geometry_source({ r }));
                 auto bodyGeo = m_compositor.CreatePathGeometry(shapePath);
                 auto capGeo = m_compositor.CreatePathGeometry(shapePath);
@@ -1366,7 +1726,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     linGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(1.00f, winrt::Windows::UI::Color{ scale_alpha((0.04f + 0.02f * crystalClear) * matBodyScale), 0, 0, 0 }));
                     volShape.FillBrush(linGrad);
                 }
-                bodyShapes.Append(volShape);
+                append_body(volShape, bodyMul);
 
                 // Local per-endcap spotlights on elongated capsules (no flat gradient across straight span);
                 // twin-pole linear specular cap on Circles (secondary 0.80 * primary) & compact rects.
@@ -1396,7 +1756,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     capPriBrush.ColorStops().Append(m_compositor.CreateColorGradientStop(0.40f, winrt::Windows::UI::Color{ capMidAlpha, 230, 240, 252 }));
                     capPriBrush.ColorStops().Append(m_compositor.CreateColorGradientStop(1.00f, winrt::Windows::UI::Color{ 0, 255, 255, 255 }));
                     capPriShape.FillBrush(capPriBrush);
-                    bodyShapes.Append(capPriShape);
+                    append_body(capPriShape, capMul);
 
                     auto secCapGeo = m_compositor.CreatePathGeometry(shapePath);
                     auto capSecShape = m_compositor.CreateSpriteShape(secCapGeo);
@@ -1409,7 +1769,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     capSecBrush.ColorStops().Append(m_compositor.CreateColorGradientStop(0.45f, winrt::Windows::UI::Color{ static_cast<uint8_t>(capSecAlphaRect / 3), 232, 242, 255 }));
                     capSecBrush.ColorStops().Append(m_compositor.CreateColorGradientStop(1.00f, winrt::Windows::UI::Color{ 0, 255, 255, 255 }));
                     capSecShape.FillBrush(capSecBrush);
-                    bodyShapes.Append(capSecShape);
+                    append_body(capSecShape, capMul);
                 } else {
                     const uint8_t capSecAlpha = isCircle ? capSecAlphaCircle : capSecAlphaRect;
                     auto capShape = m_compositor.CreateSpriteShape(capGeo);
@@ -1428,13 +1788,62 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     capGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(0.88f, winrt::Windows::UI::Color{ 0, 255, 255, 255 }));
                     capGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(1.00f, winrt::Windows::UI::Color{ capSecAlpha, 236, 244, 255 }));
                     capShape.FillBrush(capGrad);
-                    bodyShapes.Append(capShape);
+                    append_body(capShape, capMul);
                 }
             }
         }
         m_lastBodySpecular = params.specularIntensity;
         m_lastBodyLightX = params.lightDirX;
         m_lastBodyLightY = params.lightDirY;
+    }
+
+    // 2c. Per-island inner shadow (4..8% dark contour gradient on the shadow side, inside clip)
+    if (m_innerShadowVisual) {
+        m_innerShadowVisual.Size(fullSize);
+        auto innerShapes = m_innerShadowVisual.Shapes();
+        innerShapes.Clear();
+        if (!isDisabled && !isOpaqueFallback && isLiquid && !params.useExternalSurface && hasClip) {
+            const float frostNorm = (params.blurDips > 0.001f)
+                ? std::clamp((params.blurDips - 1.2f) / 8.8f, 0.0f, 1.0f)
+                : std::clamp((params.tintOpacity - 0.075f) / 0.305f, 0.0f, 1.0f);
+            const bool isLightTheme = ((params.appearanceFlags & kAppearanceLight) != 0u);
+            const float baseShadow = (0.04f + 0.04f * frostNorm) * (isLightTheme ? 0.85f : 1.0f);
+            for (size_t i = 0; i < params.clipRects.size(); ++i) {
+                const auto& r = params.clipRects[i];
+                const T1LocalShapeState st = state_for(i);
+                const float cov = t1_presence_coverage(st.presence, st.hasGlyph);
+                const float pressMul = 1.0f - 0.20f * std::clamp(st.press, 0.0f, 1.0f);
+                const uint8_t shadowAlpha = scale_alpha(baseShadow * cov * pressMul);
+                if (shadowAlpha == 0u) {
+                    continue;
+                }
+                const float minDim = std::min(r.w, r.h);
+                if (minDim <= 2.0f) {
+                    continue;
+                }
+                const float inset = std::clamp(minDim * 0.06f, 1.0f, 3.0f);
+                const auto innerRects = offset_squircle_rects({ r }, -inset);
+                auto innerGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source(innerRects)));
+                auto innerShape = m_compositor.CreateSpriteShape(innerGeo);
+                const float sx = (dx >= 0.0f) ? r.x : (r.x + r.w);
+                const float sy = (dy >= 0.0f) ? r.y : (r.y + r.h);
+                const float ox = (dx >= 0.0f) ? (r.x + r.w) : r.x;
+                const float oy = (dy >= 0.0f) ? (r.y + r.h) : r.y;
+                auto shadowGrad = m_compositor.CreateLinearGradientBrush();
+                shadowGrad.MappingMode(wuc::CompositionMappingMode::Absolute);
+                shadowGrad.StartPoint(wfn::float2{ sx, sy });
+                shadowGrad.EndPoint(wfn::float2{ ox, oy });
+                shadowGrad.ExtendMode(wuc::CompositionGradientExtendMode::Clamp);
+                shadowGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(0.00f, winrt::Windows::UI::Color{ 0, 0, 0, 0 }));
+                shadowGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(0.55f, winrt::Windows::UI::Color{ 0, 0, 0, 0 }));
+                shadowGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(0.82f, winrt::Windows::UI::Color{ static_cast<uint8_t>(std::lround(shadowAlpha * 0.55)), 0, 0, 0 }));
+                shadowGrad.ColorStops().Append(m_compositor.CreateColorGradientStop(1.00f, winrt::Windows::UI::Color{ shadowAlpha, 0, 0, 0 }));
+                innerShape.StrokeBrush(shadowGrad);
+                innerShape.StrokeThickness(inset * 2.0f);
+                innerShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
+                innerShapes.Append(innerShape);
+            }
+        }
     }
 
     // 3. Rebuild unified 1-physical-px rims / elevation borders
@@ -1468,14 +1877,15 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
 
                     if (strokeAlpha > 0u) {
                         auto strokeBrush = m_compositor.CreateColorBrush(strokeRgb);
-                        for (const auto& r : params.clipRects) {
+                        for (size_t i = 0; i < params.clipRects.size(); ++i) {
+                            const auto& r = params.clipRects[i];
                             auto rGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
                             auto rShape = m_compositor.CreateSpriteShape(rGeo);
                             rShape.StrokeBrush(strokeBrush);
                             rShape.StrokeThickness(px1);
                             rShape.IsStrokeNonScaling(true);
                             rShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                            shapes.Append(rShape);
+                            append_rim(rShape, cap_mul_for(i));
                         }
                     }
                 } else {
@@ -1514,6 +1924,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     const auto outerRects = offset_squircle_rects(params.clipRects, 0.5f * px1);
                     for (size_t i = 0; i < params.clipRects.size(); ++i) {
                         const auto& r = params.clipRects[i];
+                        const float rimMul = cap_mul_for(i);
                         const float minDim = std::min(r.w, r.h);
                         const float maxDim = std::max(r.w, r.h);
                         const bool isCircle = (std::fabs(r.w - r.h) <= 1.5f) && (r.cornerRadius >= minDim * 0.45f);
@@ -1533,7 +1944,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                             oShape.StrokeThickness(px1);
                             oShape.IsStrokeNonScaling(true);
                             oShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                            shapes.Append(oShape);
+                            append_rim(oShape, rimMul);
                         }
 
                         if (hiAlpha > 0) {
@@ -1545,7 +1956,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 baseShape.StrokeThickness(px1);
                                 baseShape.IsStrokeNonScaling(true);
                                 baseShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                                shapes.Append(baseShape);
+                                append_rim(baseShape, rimMul);
 
                                 const float endRimRad = std::min(maxDim * 0.40f, minDim * 1.35f);
 
@@ -1563,7 +1974,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 priShape.StrokeThickness(px1);
                                 priShape.IsStrokeNonScaling(true);
                                 priShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                                shapes.Append(priShape);
+                                append_rim(priShape, rimMul);
 
                                 auto secGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
                                 auto secShape = m_compositor.CreateSpriteShape(secGeo);
@@ -1579,7 +1990,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 secShape.StrokeThickness(px1);
                                 secShape.IsStrokeNonScaling(true);
                                 secShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                                shapes.Append(secShape);
+                                append_rim(secShape, rimMul);
                             } else {
                                 auto rGeo = m_compositor.CreatePathGeometry(wuc::CompositionPath(make_squircle_geometry_source({ r })));
                                 auto rShape = m_compositor.CreateSpriteShape(rGeo);
@@ -1597,7 +2008,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 rShape.StrokeThickness(px1);
                                 rShape.IsStrokeNonScaling(true);
                                 rShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                                shapes.Append(rShape);
+                                append_rim(rShape, rimMul);
                             }
                         }
 
@@ -1640,7 +2051,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                                 innerShape.StrokeThickness(px1);
                                 innerShape.IsStrokeNonScaling(true);
                                 innerShape.StrokeLineJoin(wuc::CompositionStrokeLineJoin::Round);
-                                shapes.Append(innerShape);
+                                append_rim(innerShape, rimMul);
                             }
                         }
                     }
@@ -1677,7 +2088,7 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
                     sp.StrokeBrush(m_compositor.CreateColorBrush(dockedCol));
                     sp.StrokeThickness(px1);
                     sp.IsStrokeNonScaling(true);
-                    shapes.Append(sp);
+                    append_rim(sp, cap_mul_for(0));
                 }
             }
         }
@@ -1704,12 +2115,21 @@ void PersistentGlassVisualTree::rebuild_geometry_and_rims(const VisualUpdatePara
     m_lastMaxBgY = params.maxBackgroundY;
     m_lastTintColor = params.tintColor;
     m_lastStrokeColor = params.strokeColor;
+    m_lastLocalShapeStates = hasLocalStates ? params.localShapeStates : std::vector<T1LocalShapeState>{};
     ++m_clipUpdateCount;
 }
 
 void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcept {
+    update(params, params.nowQpc);
+}
+
+void PersistentGlassVisualTree::update(const VisualUpdateParams& params, uint64_t nowQpc) noexcept {
     if (!m_root || !m_compositor || !m_glass) return;
     try {
+        const uint64_t effectiveNow = (nowQpc != 0u) ? nowQpc : params.nowQpc;
+        if (effectiveNow != 0u) m_lastNowQpc = effectiveNow;
+        const uint64_t sampleNow = (effectiveNow != 0u) ? effectiveNow : m_lastNowQpc;
+
         m_widthDips = std::max(0.0f, params.widthDips);
         m_heightDips = std::max(0.0f, params.heightDips);
         const wfn::float2 fullSize{ m_widthDips, m_heightDips };
@@ -1719,6 +2139,10 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
         // Stream D: reduced motion, High Contrast or Battery Saver immediately cancel all decorative effects.
         const bool saverActive = ((params.appearanceFlags & kAppearanceSaver) != 0u);
         const bool highContrastActive = ((params.appearanceFlags & kAppearanceHighContrast) != 0u);
+        const bool transparencyOff = ((params.appearanceFlags & kAppearanceTransparencyOff) != 0u);
+        const bool isDisabled = ((params.appearanceFlags & kAppearanceDisabled) != 0u);
+        const bool isOpaqueFallback = highContrastActive || transparencyOff;
+        const bool policySafeT1 = isDisabled || isOpaqueFallback || saverActive;
         m_systemEffectsBlocked = saverActive || highContrastActive;
         const bool motionEffectsAllowed = should_enable_motion_effects(
             params.animationsEnabled, saverActive, highContrastActive);
@@ -1732,15 +2156,55 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
                 }
             }
         }
+        if (policySafeT1 && (m_sourceSwitchActive || m_activeSource == T1SourceKind::External)) {
+            cancel_source_switch_for_policy(T1SourceFallbackReason::PolicyRestricted);
+        }
+        advance_source_switch(sampleNow);
 
         m_root.Size(fullSize);
         m_glass.Size(fullSize);
         if (m_shadowSprite) m_shadowSprite.Size(fullSize);
 
+        // Effective clip rects: per-shape local scale for T1 local shape states.
+        VisualUpdateParams p = params;
+        const bool localStatesValid = p.useLocalShapeStates && !p.clipRects.empty() &&
+            p.localShapeStates.size() == p.clipRects.size();
+        m_localShapeStatesActive = localStatesValid;
+        if (localStatesValid) {
+            if (!motionEffectsAllowed || policySafeT1) {
+                // Reduced Motion, High Contrast, Transparency off and Battery Saver
+                // commit the static endpoint; no presence, scale or interaction impulse survives.
+                for (auto& state : p.localShapeStates) {
+                    state.presence = 1.0f;
+                    state.scale = 1.0f;
+                    state.hover = 0.0f;
+                    state.press = 0.0f;
+                }
+            }
+            for (size_t i = 0; i < p.clipRects.size(); ++i) {
+                p.clipRects[i] = t1_local_shape_rect(p.clipRects[i], p.localShapeStates[i].scale);
+            }
+        } else {
+            p.useLocalShapeStates = false;
+        }
+
         {
             if (!motionEffectsAllowed) {
                 // VD08: forbidden motion always resets own-layer motion to neutral values.
                 apply_motion_visual(0.0f, 0.0f, 1.0f, 1.0f, false);
+            } else if (p.useLocalShapeStates) {
+                // Local per-shape motion owns geometry/layers; never scale the whole panel with a dominant record.
+                if (std::fabs(m_lastMotionOffsetX) > 1e-4f || std::fabs(m_lastMotionOffsetY) > 1e-4f ||
+                    std::fabs(m_lastMotionScale - 1.0f) > 1e-4f || std::fabs(m_lastMotionOpacity - 1.0f) > 1e-4f) {
+                    apply_motion_visual(0.0f, 0.0f, 1.0f, 1.0f, false);
+                }
+                if (m_content) {
+                    try {
+                        m_content.StopAnimation(L"Opacity");
+                        m_content.Opacity(1.0f);
+                    } catch (...) {
+                    }
+                }
             } else {
                 const float targetScale = std::clamp(params.motionScale, 0.5f, 1.5f);
                 const float targetOpacity = std::clamp(params.motionOpacity, 0.0f, 1.0f);
@@ -1758,9 +2222,9 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
             }
         }
 
-        const bool usingExternal = params.useExternalSurface && (params.externalSurface != nullptr);
-        const bool isDisabled = ((params.appearanceFlags & kAppearanceDisabled) != 0u);
-        const bool isOpaqueFallback = ((params.appearanceFlags & (kAppearanceHighContrast | kAppearanceTransparencyOff)) != 0u);
+        const bool externalReadyParams = params.useExternalSurface && (params.externalSurface != nullptr);
+        const bool externalParams = (params.useExternalSurface || params.externalSurfacePending) &&
+            (params.externalSurface != nullptr);
         const bool isClear = (params.materialKind == MaterialKind::Clear);
         const bool isSolid = (params.materialKind == MaterialKind::Solid);
         const bool isMica = (params.materialKind == MaterialKind::MicaEmulated ||
@@ -1780,6 +2244,78 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
         m_lastAppliedBlurStdDev = 0.0f;
         m_lastAppliedLinYIntercept = 0.0f;
         m_lastAppliedLinSlope = 1.0f;
+        m_lastInProcessBackdropBrush = nullptr;
+        m_noiseLayerOpacity = 0.0f;
+
+        // Resolve Ready-gated switch vs legacy immediate external mode.
+        bool showT1 = false;
+        bool showExternalSettled = false;
+        bool blendActive = false;
+        if (m_sourceSwitchActive) {
+            if (m_blendInProgress) {
+                blendActive = true;
+            } else if (m_activeSource == T1SourceKind::External && m_externalShown) {
+                showExternalSettled = true;
+            } else {
+                showT1 = true;
+            }
+        } else if (m_sourceSwitch.phase == SourceSwitchPhase::Failed) {
+            if (m_activeSource == T1SourceKind::External && (!externalReadyParams || policySafeT1)) {
+                if (m_activeExternalTransitionId != 0u) {
+                    queue_pending_release(m_activeExternalTransitionId);
+                    m_activeExternalTransitionId = 0u;
+                }
+                m_activeSource = T1SourceKind::InProcess;
+                m_externalShown = false;
+                m_activeExternalSurface = nullptr;
+                m_activeExternalAbi = nullptr;
+            }
+            showT1 = (m_activeSource != T1SourceKind::External);
+            showExternalSettled = !showT1;
+        } else {
+            if (policySafeT1 || !externalReadyParams) {
+                if (m_activeSource == T1SourceKind::External && m_activeExternalTransitionId != 0u) {
+                    queue_pending_release(m_activeExternalTransitionId);
+                    m_activeExternalTransitionId = 0u;
+                }
+                m_activeSource = T1SourceKind::InProcess;
+                m_externalShown = false;
+                m_activeExternalSurface = nullptr;
+                m_activeExternalAbi = nullptr;
+                showT1 = true;
+            } else {
+                m_activeSource = T1SourceKind::External;
+                m_externalShown = true;
+                showExternalSettled = true;
+            }
+        }
+
+        // Bind pending external surface while a switch to External is in flight.
+        if (externalParams && m_sourceSwitchActive && m_pendingTarget == T1SourceKind::External) {
+            void* surfAbi = winrt::get_abi(params.externalSurface);
+            if (surfAbi != m_pendingExternalAbi || !m_pendingExternalSurface) {
+                m_pendingExternalBrush.Surface(params.externalSurface);
+                m_pendingExternalSurface = params.externalSurface;
+                m_pendingExternalAbi = surfAbi;
+            }
+        } else if (showExternalSettled && externalReadyParams && !m_sourceSwitchActive) {
+            void* surfAbi = winrt::get_abi(params.externalSurface);
+            if (!m_activeExternalSurface || surfAbi != m_activeExternalAbi) {
+                m_activeExternalSurface = params.externalSurface;
+                m_activeExternalAbi = surfAbi;
+                m_externalBrush.Surface(params.externalSurface);
+                m_lastExternalSurfaceAbi = surfAbi;
+            }
+        }
+
+        const bool t1Involved = m_sourceSwitchActive &&
+            (m_previousSource == T1SourceKind::InProcess || m_pendingTarget == T1SourceKind::InProcess);
+        const bool t1Prepared = !isDisabled &&
+            (showT1 || t1Involved || (blendActive && m_previousSource == T1SourceKind::InProcess));
+        VisualUpdateParams t1Params = p;
+        t1Params.useExternalSurface = false;
+        t1Params.externalSurface = nullptr;
+        VisualUpdateParams geomParams = t1Prepared ? t1Params : p;
 
         // External surface layer (T2 / T3) vs T1 persistent graphs
         if (isDisabled) {
@@ -1788,24 +2324,14 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
             if (m_noiseSprite) m_noiseSprite.IsVisible(false);
             m_tintSprite.IsVisible(false);
             if (m_bodyVisual) m_bodyVisual.IsVisible(false);
+            if (m_innerShadowVisual) m_innerShadowVisual.IsVisible(false);
             if (m_rimVisual) m_rimVisual.IsVisible(false);
             if (m_shadowSprite) m_shadowSprite.IsVisible(false);
-        } else if (usingExternal) {
-            void* surfAbi = winrt::get_abi(params.externalSurface);
-            if (surfAbi != m_lastExternalSurfaceAbi) {
-                m_externalBrush.Surface(params.externalSurface);
-                m_lastExternalSurfaceAbi = surfAbi;
-            }
-            m_externalSprite.Size(fullSize);
-            m_externalSprite.IsVisible(true);
-
-            // NEVER draw T1 backdrop, noise, tint, body, rim, or shadow on top of active external T2 surface
+        } else if (!t1Prepared) {
+            // External-only: T1 backdrop/tint/noise layers stay hidden.
             m_backdropSprite.IsVisible(false);
             if (m_noiseSprite) m_noiseSprite.IsVisible(false);
             m_tintSprite.IsVisible(false);
-            if (m_bodyVisual) m_bodyVisual.IsVisible(false);
-            if (m_rimVisual) m_rimVisual.IsVisible(false);
-            if (m_shadowSprite) m_shadowSprite.IsVisible(false);
         } else {
             m_externalSprite.IsVisible(false);
 
@@ -1905,6 +2431,7 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
 
                 if (m_noiseSprite) {
                     if (hasNoise) {
+                        m_noiseLayerOpacity = effNoise;
                         m_noiseSprite.Size(fullSize);
                         m_noiseSprite.Opacity(effNoise);
                         m_noiseSprite.IsVisible(true);
@@ -1993,41 +2520,112 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
             }
         }
 
+        // Keep the actual T1 effect brush selected by the material branch above.
+        // Solid/Clear/tint-only and backdrop fallbacks intentionally stay null so
+        // source handoff uses AtomicFallback instead of blending a hidden layer.
+        m_lastInProcessBackdropBrush = nullptr;
+        if (m_backdropSprite && m_backdropSprite.IsVisible()) {
+            m_lastInProcessBackdropBrush = m_backdropSprite.Brush();
+        }
+
+        // Apply Ready-gated external visibility and arithmetic blend graph.
+        if (blendActive && m_pendingTarget == T1SourceKind::External && !m_pendingExternalSurface) {
+            source_switch_on_failed(m_sourceSwitch, m_sourceSwitch.transitionId);
+            m_sourceSwitchActive = false;
+            m_blendInProgress = false;
+            m_blendBrush = nullptr;
+            if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+            m_lastFallbackReason = T1SourceFallbackReason::ExternalSurfaceUnavailable;
+            blendActive = false;
+            if (m_activeSource == T1SourceKind::External) {
+                showExternalSettled = true;
+                showT1 = false;
+            } else {
+                showT1 = true;
+                showExternalSettled = false;
+            }
+        }
+        if (blendActive) {
+            if (setup_blend_brush()) {
+                m_lastBlendMode = T1SourceBlendMode::ArithmeticComposite;
+                m_backdropSprite.Brush(m_blendBrush);
+                m_backdropSprite.Opacity(1.0f);
+                m_backdropSprite.Size(fullSize);
+                m_backdropSprite.IsVisible(true);
+                m_tintSprite.IsVisible(false);
+                m_externalSprite.IsVisible(false);
+            } else {
+                // Graph unavailable: safe atomic replacement after Ready with recorded reason.
+                m_lastBlendMode = T1SourceBlendMode::AtomicFallback;
+                m_lastFallbackReason = T1SourceFallbackReason::EffectGraphUnavailable;
+                const T1SourceKind target = m_pendingTarget;
+                settle_source_switch(target);
+                blendActive = false;
+                if (m_activeSource == T1SourceKind::External) {
+                    showExternalSettled = true;
+                    showT1 = false;
+                } else {
+                    showT1 = true;
+                    showExternalSettled = false;
+                }
+            }
+        }
+        if (isDisabled) {
+            m_externalSprite.IsVisible(false);
+        } else if (!blendActive && showExternalSettled) {
+            m_externalSprite.Size(fullSize);
+            m_externalSprite.IsVisible(true);
+            m_backdropSprite.IsVisible(false);
+            if (m_noiseSprite) m_noiseSprite.IsVisible(false);
+            m_tintSprite.IsVisible(false);
+            if (m_bodyVisual) m_bodyVisual.IsVisible(false);
+            if (m_innerShadowVisual) m_innerShadowVisual.IsVisible(false);
+            if (m_rimVisual) m_rimVisual.IsVisible(false);
+            if (m_shadowSprite) m_shadowSprite.IsVisible(false);
+        } else if (!blendActive) {
+            m_externalSprite.IsVisible(false);
+        }
+
         // Geometric clip & vector AA rims/body/shadow: include all optical/tier state in dirty check
-        const bool hasClip = !isDisabled && params.clipEnabled && !params.clipRects.empty();
-        const bool needGeoOrDecor = hasClip || (!isDisabled && !usingExternal && !isClear && params.isDocked);
+        // The settled external surface already carries the shader silhouette. A
+        // second target clip would turn any sampled geometry mismatch into R ∩ C.
+        // T1 and the Ready-gated blend keep the geometric clip.
+        const bool hasClip = !isDisabled && geomParams.clipEnabled &&
+            !geomParams.clipRects.empty() && !showExternalSettled;
+        const bool needGeoOrDecor = hasClip || (!isDisabled && t1Prepared && !isClear && geomParams.isDocked);
         if (needGeoOrDecor) {
             const bool geoChanged =
-                (hasClip && (!m_clipPathGeo || !m_clip || !squircle_rects_approx_equal(params.clipRects, m_lastClipRects))) ||
+                (hasClip && (!m_clipPathGeo || !m_clip || !squircle_rects_approx_equal(geomParams.clipRects, m_lastClipRects))) ||
                 (m_lastClipEnabled != hasClip) ||
-                (m_lastUseExternalSurface != usingExternal) ||
-                (m_lastMaterialKind != params.materialKind) ||
-                (m_lastIsDocked != params.isDocked) ||
+                (m_lastUseExternalSurface != (geomParams.useExternalSurface && geomParams.externalSurface != nullptr)) ||
+                (m_lastMaterialKind != geomParams.materialKind) ||
+                (m_lastIsDocked != geomParams.isDocked) ||
                 std::fabs(m_lastGeoWidth - m_widthDips) > 0.5f ||
                 std::fabs(m_lastGeoHeight - m_heightDips) > 0.5f ||
-                std::fabs(params.dpiScale - m_lastDpiScale) > 0.01f ||
-                std::fabs(params.fresnel - m_lastFresnel) > 0.02f ||
-                std::fabs(params.specularIntensity - m_lastBodySpecular) > 0.02f ||
-                std::fabs(params.tintOpacity - m_lastTintOpacity) > 0.01f ||
-                std::fabs(params.rimDarkening - m_lastRimDarkening) > 0.02f ||
-                std::fabs(params.blurDips - m_lastBlurDips) > 0.10f ||
-                std::fabs(params.luminosityOpacity - m_lastLumOpacity) > 0.01f ||
-                std::fabs(params.noiseOpacity - m_lastNoiseOpacity) > 0.005f ||
-                std::fabs(params.strokeOpacity - m_lastStrokeOpacity) > 0.01f ||
-                (m_lastAppearanceFlags != params.appearanceFlags) ||
-                (m_lastHasResolvedAppearance != params.hasResolvedAppearance) ||
-                std::fabs(params.minBackgroundY - m_lastMinBgY) > 0.002f ||
-                std::fabs(params.maxBackgroundY - m_lastMaxBgY) > 0.002f ||
-                std::fabs(params.lightDirX - m_lastBodyLightX) > 0.02f ||
-                std::fabs(params.lightDirY - m_lastBodyLightY) > 0.02f ||
-                (m_lastTintColor.R != params.tintColor.R ||
-                 m_lastTintColor.G != params.tintColor.G ||
-                 m_lastTintColor.B != params.tintColor.B) ||
-                (m_lastStrokeColor.R != params.strokeColor.R ||
-                 m_lastStrokeColor.G != params.strokeColor.G ||
-                 m_lastStrokeColor.B != params.strokeColor.B);
+                std::fabs(geomParams.dpiScale - m_lastDpiScale) > 0.01f ||
+                std::fabs(geomParams.fresnel - m_lastFresnel) > 0.02f ||
+                std::fabs(geomParams.specularIntensity - m_lastBodySpecular) > 0.02f ||
+                std::fabs(geomParams.tintOpacity - m_lastTintOpacity) > 0.01f ||
+                std::fabs(geomParams.rimDarkening - m_lastRimDarkening) > 0.02f ||
+                std::fabs(geomParams.blurDips - m_lastBlurDips) > 0.10f ||
+                std::fabs(geomParams.luminosityOpacity - m_lastLumOpacity) > 0.01f ||
+                std::fabs(geomParams.noiseOpacity - m_lastNoiseOpacity) > 0.005f ||
+                std::fabs(geomParams.strokeOpacity - m_lastStrokeOpacity) > 0.01f ||
+                (m_lastAppearanceFlags != geomParams.appearanceFlags) ||
+                (m_lastHasResolvedAppearance != geomParams.hasResolvedAppearance) ||
+                std::fabs(geomParams.minBackgroundY - m_lastMinBgY) > 0.002f ||
+                std::fabs(geomParams.maxBackgroundY - m_lastMaxBgY) > 0.002f ||
+                std::fabs(geomParams.lightDirX - m_lastBodyLightX) > 0.02f ||
+                std::fabs(geomParams.lightDirY - m_lastBodyLightY) > 0.02f ||
+                (m_lastTintColor.R != geomParams.tintColor.R ||
+                 m_lastTintColor.G != geomParams.tintColor.G ||
+                 m_lastTintColor.B != geomParams.tintColor.B) ||
+                (m_lastStrokeColor.R != geomParams.strokeColor.R ||
+                 m_lastStrokeColor.G != geomParams.strokeColor.G ||
+                 m_lastStrokeColor.B != geomParams.strokeColor.B) ||
+                !t1_local_shape_states_approx_equal(geomParams.localShapeStates, m_lastLocalShapeStates);
             if (geoChanged) {
-                rebuild_geometry_and_rims(params);
+                rebuild_geometry_and_rims(geomParams);
             }
             if (hasClip) {
                 if (!m_clipAttached && m_clip) {
@@ -2038,17 +2636,21 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
                 m_glass.Clip(nullptr);
                 m_clipAttached = false;
             }
-            const bool showOpticalBody = !usingExternal && !isDisabled && !isOpaqueFallback && isLiquid && hasClip;
-            const bool showRim = !usingExternal && !isDisabled && !isClear && (hasClip || params.isDocked);
+            const bool showOpticalBody = t1Prepared && !isDisabled && !isOpaqueFallback && isLiquid && hasClip;
+            const bool showRim = t1Prepared && !isDisabled && !isClear && (hasClip || geomParams.isDocked);
             if (m_bodyVisual) {
                 m_bodyVisual.Size(fullSize);
                 m_bodyVisual.IsVisible(showOpticalBody);
+            }
+            if (m_innerShadowVisual) {
+                m_innerShadowVisual.Size(fullSize);
+                m_innerShadowVisual.IsVisible(showOpticalBody);
             }
             if (m_rimVisual) {
                 m_rimVisual.Size(fullSize);
                 m_rimVisual.IsVisible(showRim);
             }
-            const bool showShadow = !usingExternal && !isDisabled && !isClear && hasClip && !params.disableShadow && (m_dropShadow != nullptr);
+            const bool showShadow = t1Prepared && !isDisabled && !isClear && hasClip && !geomParams.disableShadow && (m_dropShadow != nullptr);
             if (m_shadowSprite) m_shadowSprite.IsVisible(showShadow);
             m_lastShadowVisible = showShadow;
         } else {
@@ -2057,18 +2659,553 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params) noexcep
                 m_clipAttached = false;
             }
             if (m_bodyVisual) m_bodyVisual.IsVisible(false);
+            if (m_innerShadowVisual) m_innerShadowVisual.IsVisible(false);
             if (m_rimVisual) m_rimVisual.IsVisible(false);
             if (m_shadowSprite) m_shadowSprite.IsVisible(false);
             m_lastShadowVisible = false;
             m_lastClipEnabled = false;
-            m_lastUseExternalSurface = usingExternal;
+            m_lastUseExternalSurface = geomParams.useExternalSurface && (geomParams.externalSurface != nullptr);
         }
 
-        const bool effectiveHover = params.animationsEnabled && params.hoverEligible && !usingExternal && !isDisabled && !isOpaqueFallback &&
-            !isClear && !isSolid && !isMica;
+        // Layer weights: T1 own layers fade linearly during source blend; external-only hides them.
+        const float wT1 = blendActive
+            ? ((m_previousSource == T1SourceKind::InProcess ? m_blendOldWeight : 0.0f) +
+               (m_pendingTarget == T1SourceKind::InProcess ? m_blendNewWeight : 0.0f))
+            : (showT1 ? 1.0f : 0.0f);
+        m_t1LayerWeight = std::clamp(wT1, 0.0f, 1.0f);
+        if (isDisabled || (!showT1 && !blendActive)) {
+            if (m_bodyVisual) m_bodyVisual.IsVisible(false);
+            if (m_innerShadowVisual) m_innerShadowVisual.IsVisible(false);
+            if (m_rimVisual) m_rimVisual.IsVisible(false);
+            if (m_shadowSprite) m_shadowSprite.IsVisible(false);
+        }
+        if (saverActive) {
+            if (m_bodyVisual) m_bodyVisual.IsVisible(false);
+            if (m_innerShadowVisual) m_innerShadowVisual.IsVisible(false);
+        }
+        apply_layer_interaction_opacity();
+
+        // Single glint ownership: WUC on active T1, shader on settled external, none during handoff.
+        if (isDisabled || policySafeT1 || !motionEffectsAllowed) {
+            m_glintOwner = T1GlintOwner::None;
+        } else if (m_sourceSwitchActive) {
+            m_glintOwner = T1GlintOwner::None;
+        } else if (!blendActive && showExternalSettled) {
+            m_glintOwner = T1GlintOwner::Shader;
+        } else if (showT1 && params.hoverEligible && params.animationsEnabled && !isClear && !isSolid && !isMica) {
+            m_glintOwner = T1GlintOwner::Wuc;
+        } else {
+            m_glintOwner = T1GlintOwner::None;
+        }
+
+        const bool effectiveHover = motionEffectsAllowed && params.animationsEnabled && params.hoverEligible &&
+            !showExternalSettled && !blendActive && !isDisabled && !isOpaqueFallback &&
+            !isClear && !isSolid && !isMica && !saverActive;
         if (!effectiveHover && m_isHovered) {
             set_hover_active(false, nullptr, 0.0f, params.animationsEnabled);
         }
+        if (m_sourceSwitchActive && (m_isHovered || m_pressed)) {
+            reset_interaction(false);
+        }
+    } catch (...) {
+    }
+}
+
+void PersistentGlassVisualTree::advance_source_switch(uint64_t nowQpc) noexcept {
+    if (!m_sourceSwitchActive) {
+        return;
+    }
+    const uint64_t now = (nowQpc != 0u) ? nowQpc : m_sourceSwitch.readyQpc;
+    if (m_sourceSwitch.phase == SourceSwitchPhase::Preparing) {
+        const uint64_t timeoutTicks = motion_ms_to_qpc(kT1SourceSwitchTimeoutMs, tap_qpc_frequency());
+        if (m_sourceSwitchBeginQpc != 0u && now >= m_sourceSwitchBeginQpc + timeoutTicks) {
+            source_switch_on_failed(m_sourceSwitch, m_sourceSwitch.transitionId);
+            m_sourceSwitchActive = false;
+            m_blendInProgress = false;
+            m_blendBrush = nullptr;
+            m_lastFallbackReason = T1SourceFallbackReason::Timeout;
+            if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+            m_pendingExternalSurface = nullptr;
+            m_pendingExternalAbi = nullptr;
+            if (m_activeSource == T1SourceKind::External) {
+                if (m_activeExternalTransitionId != 0u) {
+                    queue_pending_release(m_activeExternalTransitionId);
+                    m_activeExternalTransitionId = 0u;
+                }
+                m_activeSource = T1SourceKind::InProcess;
+                m_externalShown = false;
+                m_activeExternalSurface = nullptr;
+                m_activeExternalAbi = nullptr;
+            }
+        }
+        return;
+    }
+    if (m_sourceSwitch.phase == SourceSwitchPhase::Ready ||
+        m_sourceSwitch.phase == SourceSwitchPhase::Blending) {
+        if (!m_animationsApplied) {
+            // Reduced Motion / system animations off: commit the exact endpoint now.
+            settle_source_switch(m_pendingTarget);
+            return;
+        }
+        if (m_sourceSwitch.phase == SourceSwitchPhase::Ready && !m_blendFactory) {
+            // No arithmetic graph available: atomic replacement after Ready with recorded reason.
+            m_lastBlendMode = T1SourceBlendMode::AtomicFallback;
+            m_lastFallbackReason = T1SourceFallbackReason::EffectGraphUnavailable;
+            settle_source_switch(m_pendingTarget);
+            return;
+        }
+        const SourceBlendSample sample = source_switch_sample(m_sourceSwitch, now, tap_qpc_frequency());
+        m_blendProgress = sample.progress;
+        m_blendOldWeight = sample.oldWeight;
+        m_blendNewWeight = sample.newWeight;
+        m_blendInProgress = sample.active;
+        if (!sample.active || m_sourceSwitch.phase == SourceSwitchPhase::Settled) {
+            settle_source_switch(m_pendingTarget);
+        }
+    }
+}
+
+void PersistentGlassVisualTree::settle_source_switch(T1SourceKind newKind) noexcept {
+    const T1SourceKind oldKind = m_previousSource;
+    if (oldKind == T1SourceKind::External && m_activeExternalTransitionId != 0u) {
+        if (newKind != T1SourceKind::External ||
+            m_activeExternalTransitionId != m_sourceSwitch.transitionId) {
+            queue_pending_release(m_activeExternalTransitionId);
+        }
+    }
+    if (newKind == T1SourceKind::External) {
+        if (m_pendingExternalSurface) {
+            m_activeExternalSurface = m_pendingExternalSurface;
+            m_activeExternalAbi = m_pendingExternalAbi;
+            m_externalBrush.Surface(m_activeExternalSurface);
+            m_lastExternalSurfaceAbi = m_activeExternalAbi;
+        }
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        if (m_backdropSprite) m_backdropSprite.Brush(nullptr);
+        m_activeExternalTransitionId = m_sourceSwitch.transitionId;
+        m_externalShown = true;
+    } else {
+        m_externalShown = false;
+        m_activeExternalTransitionId = 0u;
+        m_activeExternalSurface = nullptr;
+        m_activeExternalAbi = nullptr;
+    }
+    m_activeSource = newKind;
+    m_sourceSwitchActive = false;
+    m_blendInProgress = false;
+    m_blendProgress = 1.0f;
+    m_blendOldWeight = 0.0f;
+    m_blendNewWeight = 1.0f;
+    m_blendBrush = nullptr;
+    if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+    m_pendingExternalSurface = nullptr;
+    m_pendingExternalAbi = nullptr;
+    if (m_sourceSwitch.phase != SourceSwitchPhase::Settled) {
+        m_sourceSwitch.phase = SourceSwitchPhase::Settled;
+    }
+}
+
+void PersistentGlassVisualTree::cancel_source_switch_for_policy(T1SourceFallbackReason reason) noexcept {
+    if (m_sourceSwitchActive) {
+        source_switch_on_failed(m_sourceSwitch, m_sourceSwitch.transitionId);
+        m_sourceSwitchActive = false;
+        m_blendInProgress = false;
+        m_lastFallbackReason = reason;
+    }
+    m_blendBrush = nullptr;
+    m_pendingExternalSurface = nullptr;
+    m_pendingExternalAbi = nullptr;
+    m_pendingExternalBrush.Surface(nullptr);
+    if (m_activeSource == T1SourceKind::External) {
+        if (m_activeExternalTransitionId != 0u) {
+            queue_pending_release(m_activeExternalTransitionId);
+            m_activeExternalTransitionId = 0u;
+        }
+        m_activeSource = T1SourceKind::InProcess;
+        m_externalShown = false;
+        m_activeExternalSurface = nullptr;
+        m_activeExternalAbi = nullptr;
+    }
+    if (m_externalSprite) m_externalSprite.IsVisible(false);
+    reset_interaction(false);
+}
+
+bool PersistentGlassVisualTree::setup_blend_brush() noexcept {
+    if (!m_compositor || !m_blendFactory) {
+        return false;
+    }
+    try {
+        wuc::CompositionBrush oldBrush{ nullptr };
+        wuc::CompositionBrush newBrush{ nullptr };
+        auto inProcessBrush = [&]() -> wuc::CompositionBrush {
+            if (!m_backdropSprite || !m_backdropSprite.IsVisible()) return nullptr;
+            auto brush = m_backdropSprite.Brush();
+            // Only an effect brush represents the prepared T1 backdrop. A raw
+            // backdrop/tint fallback cannot participate in the arithmetic graph.
+            if (!brush.try_as<wuc::CompositionEffectBrush>()) return nullptr;
+            return brush;
+        };
+        if (m_previousSource == T1SourceKind::External) {
+            oldBrush = m_externalBrush.as<wuc::CompositionBrush>();
+        } else {
+            oldBrush = inProcessBrush();
+        }
+        if (m_pendingTarget == T1SourceKind::External) {
+            newBrush = m_pendingExternalBrush.as<wuc::CompositionBrush>();
+        } else {
+            newBrush = inProcessBrush();
+        }
+        if (!oldBrush || !newBrush) {
+            m_lastBlendOldBrush = nullptr;
+            m_lastBlendNewBrush = nullptr;
+            return false;
+        }
+        m_lastBlendOldBrush = oldBrush;
+        m_lastBlendNewBrush = newBrush;
+        if (!m_blendBrush) {
+            m_blendBrush = m_blendFactory.CreateBrush();
+        }
+        if (!m_blendBrush) {
+            return false;
+        }
+        m_blendBrush.SetSourceParameter(L"New", newBrush);
+        m_blendBrush.SetSourceParameter(L"Old", oldBrush);
+        // D2D arithmetic composite: Output = C1*Source*Destination + C2*Source + C3*Destination + C4.
+        // Source (index 0) is New with C2 = newWeight; Destination (index 1) is Old with C3 = oldWeight.
+        m_blendBrush.Properties().InsertVector4(
+            L"Blend.Coefficients",
+            wfn::float4{ 0.0f, m_blendNewWeight, m_blendOldWeight, 0.0f });
+        return true;
+    } catch (...) {
+        m_blendBrush = nullptr;
+        return false;
+    }
+}
+
+void PersistentGlassVisualTree::apply_layer_interaction_opacity() noexcept {
+    try {
+        const float bodyGain = m_localShapeStatesActive
+            ? 1.0f
+            : t1_hover_body_gain(m_hoverWeight, m_pressWeight);
+        const float rimGain = m_localShapeStatesActive
+            ? 1.0f
+            : (1.0f + 0.25f * m_hoverWeight) * (1.0f - 0.20f * m_pressWeight);
+        const float motionOp = std::clamp(m_lastMotionOpacity, 0.0f, 1.0f);
+        if (m_bodyVisual) m_bodyVisual.Opacity(std::clamp(m_t1LayerWeight * bodyGain, 0.0f, 1.5f));
+        if (m_innerShadowVisual) m_innerShadowVisual.Opacity(std::clamp(m_t1LayerWeight * bodyGain, 0.0f, 1.5f));
+        if (m_rimVisual) m_rimVisual.Opacity(std::clamp(m_t1LayerWeight * rimGain * motionOp, 0.0f, 1.5f));
+        if (m_shadowSprite) m_shadowSprite.Opacity(std::clamp(m_t1LayerWeight * motionOp, 0.0f, 1.0f));
+        if (m_noiseSprite) {
+            const float noiseOpacity = std::clamp(m_noiseLayerOpacity * m_t1LayerWeight, 0.0f, 0.10f);
+            m_noiseSprite.Opacity(noiseOpacity);
+            m_noiseSprite.IsVisible(noiseOpacity > 0.0005f);
+        }
+    } catch (...) {
+    }
+}
+
+bool PersistentGlassVisualTree::begin_source_switch(
+    uint32_t monitorKey,
+    uint32_t epoch,
+    uint32_t generation,
+    uint64_t transitionId,
+    uint64_t nowQpc,
+    T1SourceKind target,
+    uint32_t blendDurationMs) noexcept {
+    if (monitorKey == 0u || epoch == 0u || generation == 0u || transitionId == 0u) {
+        return false;
+    }
+    if (m_sourceSwitchActive) {
+        // Retarget: roll back the in-flight switch to the previously visible source.
+        if (m_pendingTarget == T1SourceKind::External &&
+            (m_sourceSwitch.phase == SourceSwitchPhase::Ready ||
+             m_sourceSwitch.phase == SourceSwitchPhase::Blending) &&
+            m_sourceSwitch.transitionId != 0u) {
+            queue_pending_release(m_sourceSwitch.transitionId);
+        }
+        m_sourceSwitchActive = false;
+        m_blendInProgress = false;
+        m_blendBrush = nullptr;
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        m_pendingExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+        m_activeSource = m_previousSource;
+        m_externalShown = (m_previousSource == T1SourceKind::External);
+    }
+    if (!source_switch_begin(m_sourceSwitch, monitorKey, epoch, generation, transitionId, nowQpc, blendDurationMs)) {
+        return false;
+    }
+    m_sourceSwitchActive = true;
+    m_sourceSwitchBeginQpc = nowQpc;
+    m_pendingTarget = target;
+    m_previousSource = m_activeSource;
+    m_lastBlendMode = T1SourceBlendMode::None;
+    m_lastFallbackReason = T1SourceFallbackReason::None;
+    m_blendProgress = 0.0f;
+    m_blendOldWeight = 1.0f;
+    m_blendNewWeight = 0.0f;
+    m_blendInProgress = false;
+    reset_interaction(false);
+    m_glintOwner = T1GlintOwner::None;
+    return true;
+}
+
+bool PersistentGlassVisualTree::notify_source_ready(
+    uint32_t epoch,
+    uint32_t generation,
+    uint64_t transitionId,
+    uint64_t nowQpc,
+    bool firstFrameValid) noexcept {
+    if (!m_sourceSwitchActive || m_sourceSwitch.phase != SourceSwitchPhase::Preparing) {
+        ++m_rejectedReadyCount;
+        return false;
+    }
+    const uint64_t timeoutTicks = motion_ms_to_qpc(kT1SourceSwitchTimeoutMs, tap_qpc_frequency());
+    if (m_sourceSwitchBeginQpc != 0u && nowQpc >= m_sourceSwitchBeginQpc + timeoutTicks) {
+        source_switch_on_failed(m_sourceSwitch, m_sourceSwitch.transitionId);
+        m_sourceSwitchActive = false;
+        m_blendInProgress = false;
+        m_blendBrush = nullptr;
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        m_lastFallbackReason = T1SourceFallbackReason::Timeout;
+        m_pendingExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+        ++m_rejectedReadyCount;
+        return false;
+    }
+    if (!source_switch_on_ready(m_sourceSwitch, epoch, generation, transitionId, firstFrameValid,
+            nowQpc, tap_qpc_frequency())) {
+        ++m_rejectedReadyCount;
+        return false;
+    }
+    m_lastNowQpc = nowQpc;
+    m_blendProgress = 0.0f;
+    m_blendOldWeight = 1.0f;
+    m_blendNewWeight = 0.0f;
+    m_blendInProgress = true;
+    m_lastBlendMode = T1SourceBlendMode::None;
+    return true;
+}
+
+bool PersistentGlassVisualTree::accept_external_generation(
+    uint32_t epoch,
+    uint32_t generation,
+    uint64_t transitionId,
+    const wuc::ICompositionSurface& surface,
+    uint64_t nowQpc) noexcept {
+    if (epoch == 0u || generation == 0u || transitionId == 0u || !surface ||
+        m_sourceSwitchActive ||
+        m_activeSource != T1SourceKind::External || !m_externalShown ||
+        !m_activeExternalSurface || !m_activeExternalAbi ||
+        winrt::get_abi(surface) != m_activeExternalAbi) {
+        return false;
+    }
+    m_activeExternalTransitionId = transitionId;
+    m_sourceSwitch = SourceSwitchState{};
+    m_sourceSwitch.monitorKey = 0u;
+    m_sourceSwitch.epoch = epoch;
+    m_sourceSwitch.generation = generation;
+    m_sourceSwitch.transitionId = transitionId;
+    m_sourceSwitch.phase = SourceSwitchPhase::Settled;
+    m_sourceSwitch.prepareStartQpc = nowQpc;
+    m_sourceSwitch.readyQpc = nowQpc;
+    m_lastNowQpc = nowQpc;
+    m_lastFallbackReason = T1SourceFallbackReason::None;
+    return true;
+}
+
+bool PersistentGlassVisualTree::notify_source_failed(uint64_t transitionId) noexcept {
+    if (m_activeSource == T1SourceKind::External &&
+        m_activeExternalTransitionId != 0u &&
+        (transitionId == 0u || transitionId == m_activeExternalTransitionId)) {
+        if (m_activeExternalTransitionId != 0u) {
+            queue_pending_release(m_activeExternalTransitionId);
+        }
+        m_activeSource = T1SourceKind::InProcess;
+        m_externalShown = false;
+        m_activeExternalTransitionId = 0u;
+        m_activeExternalSurface = nullptr;
+        m_activeExternalAbi = nullptr;
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        m_pendingExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+        if (m_externalBrush) m_externalBrush.Surface(nullptr);
+        m_lastExternalSurfaceAbi = nullptr;
+        m_sourceSwitch.phase = SourceSwitchPhase::Failed;
+        m_sourceSwitchActive = false;
+        m_blendInProgress = false;
+        m_blendBrush = nullptr;
+        m_lastFallbackReason = T1SourceFallbackReason::Failed;
+        if (m_externalSprite) m_externalSprite.IsVisible(false);
+        if (m_backdropSprite) m_backdropSprite.Brush(nullptr);
+        reset_interaction(false);
+        return true;
+    }
+    if (!m_sourceSwitchActive) {
+        return false;
+    }
+    if (!source_switch_on_failed(m_sourceSwitch, transitionId)) {
+        return false;
+    }
+    m_sourceSwitchActive = false;
+    m_blendInProgress = false;
+    m_blendBrush = nullptr;
+    if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+    m_lastFallbackReason = T1SourceFallbackReason::Failed;
+    m_pendingExternalSurface = nullptr;
+    m_pendingExternalAbi = nullptr;
+    if (m_activeSource == T1SourceKind::InProcess) {
+        m_externalShown = false;
+    }
+    return true;
+}
+
+bool PersistentGlassVisualTree::notify_device_lost(uint64_t transitionId) noexcept {
+    (void)transitionId;
+    bool changed = false;
+    if (m_sourceSwitchActive) {
+        source_switch_on_failed(m_sourceSwitch, m_sourceSwitch.transitionId);
+        m_sourceSwitchActive = false;
+        changed = true;
+    }
+    if (m_activeSource == T1SourceKind::External) {
+        // A settled external source has no active switch object to fail. Leave a
+        // tombstone so a later useExternalSurface=true cannot resurrect it without Ready.
+        m_sourceSwitch.phase = SourceSwitchPhase::Failed;
+        if (m_activeExternalTransitionId != 0u) {
+            queue_pending_release(m_activeExternalTransitionId);
+            m_activeExternalTransitionId = 0u;
+        }
+        m_activeSource = T1SourceKind::InProcess;
+        m_externalShown = false;
+        m_activeExternalSurface = nullptr;
+        m_activeExternalAbi = nullptr;
+        changed = true;
+    }
+    if (m_pendingExternalSurface || m_pendingExternalAbi) {
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        m_pendingExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+        changed = true;
+    }
+    m_blendInProgress = false;
+    m_blendBrush = nullptr;
+    m_lastFallbackReason = T1SourceFallbackReason::DeviceLost;
+    m_glintOwner = T1GlintOwner::None;
+    if (m_externalSprite) m_externalSprite.IsVisible(false);
+    reset_interaction(false);
+    return changed;
+}
+
+void PersistentGlassVisualTree::notify_surface_released(uint64_t transitionId) noexcept {
+    if (transitionId == 0u) {
+        return;
+    }
+    for (auto it = m_pendingReleaseTransitionIds.begin(); it != m_pendingReleaseTransitionIds.end(); ) {
+        if (*it == transitionId) {
+            it = m_pendingReleaseTransitionIds.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_sourceSwitchActive && m_sourceSwitch.transitionId == transitionId) {
+        source_switch_on_failed(m_sourceSwitch, transitionId);
+        m_sourceSwitchActive = false;
+        m_blendInProgress = false;
+        m_blendBrush = nullptr;
+        m_lastFallbackReason = T1SourceFallbackReason::StaleReady;
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        m_pendingExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+    }
+    // A Released for the visible surface is authoritative: it must never be
+    // reused by a later tier change. Confirmation of an already queued release
+    // only clears brush bindings because the tree has already left that source.
+    if (m_activeSource == T1SourceKind::External &&
+        m_activeExternalTransitionId == transitionId) {
+        m_sourceSwitchActive = false;
+        m_blendInProgress = false;
+        m_blendBrush = nullptr;
+        if (m_pendingExternalBrush) m_pendingExternalBrush.Surface(nullptr);
+        m_pendingExternalSurface = nullptr;
+        m_pendingExternalAbi = nullptr;
+        m_activeSource = T1SourceKind::InProcess;
+        m_externalShown = false;
+        m_activeExternalTransitionId = 0u;
+        m_activeExternalSurface = nullptr;
+        m_activeExternalAbi = nullptr;
+        m_lastFallbackReason = T1SourceFallbackReason::StaleReady;
+        m_sourceSwitch.phase = SourceSwitchPhase::Failed;
+        if (m_externalSprite) m_externalSprite.IsVisible(false);
+        if (m_backdropSprite) m_backdropSprite.Brush(nullptr);
+        if (m_externalBrush) m_externalBrush.Surface(nullptr);
+        m_lastExternalSurfaceAbi = nullptr;
+        reset_interaction(false);
+        return;
+    }
+    // Closing a plan never destroys a different active surface identity.
+    if (m_activeSource != T1SourceKind::External &&
+        m_activeExternalTransitionId != transitionId &&
+        m_externalBrush) {
+        m_externalBrush.Surface(nullptr);
+        m_activeExternalSurface = nullptr;
+        m_activeExternalAbi = nullptr;
+        m_lastExternalSurfaceAbi = nullptr;
+    }
+}
+
+uint64_t PersistentGlassVisualTree::take_pending_release_transition_id() noexcept {
+    if (m_pendingReleaseTransitionIds.empty()) {
+        return 0u;
+    }
+    const uint64_t id = m_pendingReleaseTransitionIds.front();
+    m_pendingReleaseTransitionIds.erase(m_pendingReleaseTransitionIds.begin());
+    return id;
+}
+
+void PersistentGlassVisualTree::queue_pending_release(uint64_t transitionId) noexcept {
+    if (transitionId == 0u) return;
+    for (uint64_t existing : m_pendingReleaseTransitionIds) {
+        if (existing == transitionId) return;
+    }
+    m_pendingReleaseTransitionIds.push_back(transitionId);
+}
+
+void PersistentGlassVisualTree::animate_highlight_opacity(
+    float targetOpacity,
+    uint32_t durationMs,
+    bool animationsEnabled) noexcept {
+    if (!m_highlightSprite) return;
+    m_highlightOpacityTarget = std::clamp(targetOpacity, 0.0f, 1.0f);
+    try {
+        if (!animationsEnabled || !m_compositor) {
+            m_highlightSprite.StopAnimation(L"Opacity");
+            m_highlightSprite.Opacity(m_highlightOpacityTarget);
+            return;
+        }
+        auto anim = m_compositor.CreateScalarKeyFrameAnimation();
+        anim.Duration(std::chrono::milliseconds(durationMs));
+        auto ease = m_compositor.CreateCubicBezierEasingFunction(
+            wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
+        anim.InsertKeyFrame(1.0f, m_highlightOpacityTarget, ease);
+        m_highlightSprite.StartAnimation(L"Opacity", anim);
+    } catch (...) {
+        try {
+            m_highlightSprite.Opacity(m_highlightOpacityTarget);
+        } catch (...) {
+        }
+    }
+}
+
+void PersistentGlassVisualTree::configure_highlight_radius(bool pressed) noexcept {
+    m_highlightGlowRadiusDips = pressed ? kT1PressGlowRadiusDips : 0.0f;
+    if (!m_highlightBrush) return;
+    try {
+        const float minDim = std::max(24.0f, m_highlightMinDimDips);
+        const float rel = pressed
+            ? std::clamp(kT1PressGlowRadiusDips / minDim, 0.05f, 1.0f)
+            : 0.5f;
+        m_highlightBrush.EllipseRadius(wfn::float2{ rel, rel });
     } catch (...) {
     }
 }
@@ -2080,6 +3217,8 @@ void PersistentGlassVisualTree::apply_highlight_scale(
     bool spring) noexcept {
     if (!m_highlightSprite) return;
     m_highlightScale = targetScale;
+    m_lastHighlightDurationMs = durationMs;
+    m_lastHighlightSpring = spring;
     try {
         if (!animationsEnabled || !m_compositor) {
             m_highlightSprite.StopAnimation(L"Scale");
@@ -2153,76 +3292,83 @@ void PersistentGlassVisualTree::set_press_active(bool pressed, bool animationsEn
     if (!m_highlightSprite) return;
     if (m_systemEffectsBlocked) {
         m_pressed = false;
+        m_pressWeight = 0.0f;
         m_reflectionGain = 1.0f;
+        apply_layer_interaction_opacity();
         return;
     }
-    m_pressed = pressed;
-    if (!m_isHovered) {
-        if (!pressed) {
-            m_reflectionGain = 1.0f;
-            m_highlightScale = 1.0f;
+    const bool effectiveAnimations = animationsEnabled && !m_systemEffectsBlocked;
+    if (pressed) {
+        m_pressed = true;
+        m_pressWeight = 1.0f;
+        if (!m_isHovered) {
+            apply_layer_interaction_opacity();
+            return;
         }
-        return;
-    }
-    try {
-        if (pressed) {
+        try {
             m_reflectionGain = kMotionPressReflectionGain;
-            apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, animationsEnabled, false);
-            const float targetOpacity = m_hoverBaseOpacity * kMotionPressReflectionGain;
-            if (animationsEnabled && m_compositor) {
-                auto anim = m_compositor.CreateScalarKeyFrameAnimation();
-                anim.Duration(std::chrono::milliseconds(kMotionPressDurationMs));
-                auto ease = m_compositor.CreateCubicBezierEasingFunction(
-                    wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
-                anim.InsertKeyFrame(1.0f, targetOpacity, ease);
-                m_highlightSprite.StartAnimation(L"Opacity", anim);
-            } else {
-                m_highlightSprite.StopAnimation(L"Opacity");
-                m_highlightSprite.Opacity(targetOpacity);
-            }
-        } else {
-            m_reflectionGain = 1.0f;
-            apply_highlight_scale(kMotionHoverScaleTarget, kMotionHoverExitDefaultMs, animationsEnabled, true);
-            if (animationsEnabled && m_compositor) {
-                auto anim = m_compositor.CreateScalarKeyFrameAnimation();
-                anim.Duration(std::chrono::milliseconds(motion_hover_exit_duration_ms(kMotionHoverExitDefaultMs)));
-                auto ease = m_compositor.CreateCubicBezierEasingFunction(
-                    wfn::float2{ 0.16f, 1.0f }, wfn::float2{ 0.30f, 1.0f });
-                anim.InsertKeyFrame(1.0f, m_hoverBaseOpacity, ease);
-                m_highlightSprite.StartAnimation(L"Opacity", anim);
-            } else {
-                m_highlightSprite.StopAnimation(L"Opacity");
-                m_highlightSprite.Opacity(m_hoverBaseOpacity);
-            }
+            configure_highlight_radius(true);
+            apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, effectiveAnimations, false);
+            animate_highlight_opacity(
+                t1_interaction_highlight_opacity(m_lastSpecular, m_hoverWeight, m_pressWeight),
+                kMotionPressDurationMs,
+                effectiveAnimations);
+            apply_layer_interaction_opacity();
+        } catch (...) {
         }
-    } catch (...) {
+    } else {
+        m_pressed = false;
+        m_pressWeight = 0.0f;
+        m_reflectionGain = 1.0f;
+        if (!m_isHovered) {
+            try {
+                m_highlightSprite.StopAnimation(L"Scale");
+                m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
+            } catch (...) {
+            }
+            m_highlightScale = 1.0f;
+            m_highlightOpacityTarget = 0.0f;
+            configure_highlight_radius(false);
+            apply_layer_interaction_opacity();
+            return;
+        }
+        try {
+            configure_highlight_radius(false);
+            apply_highlight_scale(kMotionHoverScaleTarget, kT1PressReleaseDurationMs, effectiveAnimations, false);
+            animate_highlight_opacity(
+                t1_interaction_highlight_opacity(m_lastSpecular, m_hoverWeight, 0.0f),
+                kT1PressReleaseDurationMs,
+                effectiveAnimations);
+            apply_layer_interaction_opacity();
+        } catch (...) {
+        }
     }
 }
 
 void PersistentGlassVisualTree::reset_interaction(bool animationsEnabled) noexcept {
-    if (!m_highlightSprite) {
-        m_isHovered = false;
-        m_pressed = false;
-        m_highlightScale = 1.0f;
-        m_reflectionGain = 1.0f;
-        return;
-    }
-    try {
-        m_highlightSprite.StopAnimation(L"Offset");
-        m_highlightSprite.StopAnimation(L"Scale");
-        m_highlightSprite.StopAnimation(L"Opacity");
-        m_highlightSprite.Opacity(0.0f);
-        m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
-        if (!animationsEnabled) {
+    (void)animationsEnabled;
+    if (m_highlightSprite) {
+        try {
+            m_highlightSprite.StopAnimation(L"Offset");
+            m_highlightSprite.StopAnimation(L"Scale");
+            m_highlightSprite.StopAnimation(L"Opacity");
+            m_highlightSprite.Opacity(0.0f);
+            m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
+            m_highlightSprite.Offset(wfn::float3{ 0.0f, 0.0f, 0.0f });
             m_highlightSprite.IsVisible(false);
+        } catch (...) {
         }
-    } catch (...) {
     }
     m_isHovered = false;
     m_pressed = false;
+    m_hoverWeight = 0.0f;
+    m_pressWeight = 0.0f;
     m_highlightScale = 1.0f;
     m_reflectionGain = 1.0f;
     m_hoverBaseOpacity = 0.0f;
+    m_highlightOpacityTarget = 0.0f;
+    configure_highlight_radius(false);
+    apply_layer_interaction_opacity();
 }
 
 void PersistentGlassVisualTree::set_hover_active(
@@ -2234,18 +3380,26 @@ void PersistentGlassVisualTree::set_hover_active(
     try {
         apply_implicit_animations(animationsEnabled);
         const bool effectiveAnimations = animationsEnabled && !m_systemEffectsBlocked;
+        const bool wucHoverAllowed = !m_sourceSwitchActive &&
+            !(m_activeSource == T1SourceKind::External && m_externalShown);
 
-        if (hovered && effectiveAnimations && pointerProps && specularIntensity > 0.01f) {
+        if (hovered && wucHoverAllowed && effectiveAnimations && pointerProps && specularIntensity > 0.01f) {
             const float minDim = std::max(24.0f, std::min(
                 (m_widthDips > 1.0f) ? m_widthDips : 48.0f,
                 (m_heightDips > 1.0f) ? m_heightDips : 48.0f));
+            m_highlightMinDimDips = minDim;
             const float hlW = minDim * 2.0f;
             const float hlH = minDim * 2.0f;
 
             m_highlightSprite.Size(wfn::float2{ hlW, hlH });
             m_highlightSprite.IsVisible(true);
+            m_lastSpecular = specularIntensity;
             m_hoverBaseOpacity = std::clamp(specularIntensity * 0.12f, 0.02f, kT1HoverMaxOpacity);
-            m_highlightSprite.Opacity(m_hoverBaseOpacity);
+            m_hoverWeight = 1.0f;
+            const float targetOpacity = t1_interaction_highlight_opacity(
+                specularIntensity, m_hoverWeight, m_pressWeight);
+            m_highlightOpacityTarget = targetOpacity;
+            m_highlightSprite.Opacity(targetOpacity);
 
             if (!m_hoverOffsetExpr) {
                 m_hoverOffsetExpr = m_compositor.CreateExpressionAnimation(
@@ -2255,34 +3409,59 @@ void PersistentGlassVisualTree::set_hover_active(
             m_hoverOffsetExpr.SetScalarParameter(L"halfW", hlW * 0.5f);
             m_hoverOffsetExpr.SetScalarParameter(L"halfH", hlH * 0.5f);
             m_highlightSprite.StartAnimation(L"Offset", m_hoverOffsetExpr);
+            configure_highlight_radius(m_pressed);
             if (m_pressed) {
+                m_pressWeight = 1.0f;
                 m_reflectionGain = kMotionPressReflectionGain;
-                m_highlightSprite.Opacity(m_hoverBaseOpacity * kMotionPressReflectionGain);
                 apply_highlight_scale(kMotionPressScale, kMotionPressDurationMs, effectiveAnimations, false);
             } else {
+                m_pressWeight = 0.0f;
                 m_reflectionGain = 1.0f;
                 apply_highlight_scale(kMotionHoverScaleTarget, 200u, effectiveAnimations, true);
             }
             m_isHovered = true;
+            apply_layer_interaction_opacity();
         } else {
-            m_highlightSprite.StopAnimation(L"Offset");
-            m_highlightSprite.StopAnimation(L"Scale");
-            m_highlightSprite.Opacity(0.0f);
-            m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
-            if (!animationsEnabled) {
+            const bool animateExit = hovered == false && effectiveAnimations && m_isHovered && wucHoverAllowed;
+            if (animateExit) {
+                m_isHovered = false;
+                m_pressed = false;
+                m_hoverWeight = 0.0f;
+                m_pressWeight = 0.0f;
+                m_reflectionGain = 1.0f;
+                configure_highlight_radius(false);
+                apply_highlight_scale(1.0f, kT1HoverExitDurationMs, true, false);
+                animate_highlight_opacity(0.0f, kT1HoverExitDurationMs, true);
+                apply_layer_interaction_opacity();
+            } else {
+                m_highlightSprite.StopAnimation(L"Offset");
+                m_highlightSprite.StopAnimation(L"Scale");
+                m_highlightSprite.StopAnimation(L"Opacity");
+                m_highlightSprite.Opacity(0.0f);
+                m_highlightSprite.Scale(wfn::float3{ 1.0f, 1.0f, 1.0f });
+                m_highlightSprite.Offset(wfn::float3{ 0.0f, 0.0f, 0.0f });
                 m_highlightSprite.IsVisible(false);
+                m_isHovered = false;
+                m_pressed = false;
+                m_hoverWeight = 0.0f;
+                m_pressWeight = 0.0f;
+                m_highlightScale = 1.0f;
+                m_reflectionGain = 1.0f;
+                m_hoverBaseOpacity = 0.0f;
+                m_highlightOpacityTarget = 0.0f;
+                configure_highlight_radius(false);
+                apply_layer_interaction_opacity();
             }
-            m_isHovered = false;
-            m_pressed = false;
-            m_highlightScale = 1.0f;
-            m_reflectionGain = 1.0f;
-            m_hoverBaseOpacity = 0.0f;
         }
     } catch (...) {
         m_isHovered = false;
         m_pressed = false;
+        m_hoverWeight = 0.0f;
+        m_pressWeight = 0.0f;
         m_highlightScale = 1.0f;
         m_reflectionGain = 1.0f;
+        m_highlightOpacityTarget = 0.0f;
+        apply_layer_interaction_opacity();
     }
 }
 
@@ -2309,6 +3488,9 @@ void PersistentGlassVisualTree::reset() noexcept {
         }
         if (m_bodyVisual) {
             m_bodyVisual.Shapes().Clear();
+        }
+        if (m_innerShadowVisual) {
+            m_innerShadowVisual.Shapes().Clear();
         }
         if (m_maskShapes) {
             m_maskShapes.Shapes().Clear();
@@ -2405,6 +3587,47 @@ void PersistentGlassVisualTree::reset() noexcept {
     m_compositor = nullptr;
     m_isHovered = false;
     m_capabilitiesMask = 0;
+
+    m_innerShadowVisual = nullptr;
+    m_blendFactory = nullptr;
+    m_blendBrush = nullptr;
+    m_pendingExternalBrush = nullptr;
+    m_pendingExternalSurface = nullptr;
+    m_activeExternalSurface = nullptr;
+    m_pendingExternalAbi = nullptr;
+    m_activeExternalAbi = nullptr;
+    m_sourceSwitch = SourceSwitchState{};
+    m_sourceSwitchBeginQpc = 0u;
+    m_lastNowQpc = 0u;
+    m_pendingReleaseTransitionIds.clear();
+    m_activeExternalTransitionId = 0u;
+    m_rejectedReadyCount = 0u;
+    m_sourceSwitchActive = false;
+    m_activeSource = T1SourceKind::InProcess;
+    m_pendingTarget = T1SourceKind::InProcess;
+    m_previousSource = T1SourceKind::InProcess;
+    m_lastBlendMode = T1SourceBlendMode::None;
+    m_lastFallbackReason = T1SourceFallbackReason::None;
+    m_glintOwner = T1GlintOwner::None;
+    m_blendProgress = 0.0f;
+    m_blendOldWeight = 1.0f;
+    m_blendNewWeight = 0.0f;
+    m_t1LayerWeight = 1.0f;
+    m_blendInProgress = false;
+    m_externalShown = false;
+    m_hoverWeight = 0.0f;
+    m_pressWeight = 0.0f;
+    m_lastSpecular = 0.5f;
+    m_highlightOpacityTarget = 0.0f;
+    m_highlightGlowRadiusDips = 0.0f;
+    m_highlightMinDimDips = 24.0f;
+    m_lastHighlightDurationMs = 0u;
+    m_lastHighlightSpring = false;
+    m_lastLightX = 0.52f;
+    m_lastLightY = 0.85f;
+    m_lastRimStrokeDips = 1.0f;
+    m_lastLocalShapeStates.clear();
+    m_localShapeStatesActive = false;
 }
 
 } // namespace roundly::tap

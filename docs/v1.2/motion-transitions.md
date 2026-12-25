@@ -116,3 +116,105 @@ pwsh -NoProfile -File .\scripts\perf_gate.ps1 -SkipBuild -Arch x64 -IdleSeconds 
 - C: интеграция завершена. `motionOptics` подключён в cbuffer 288 Б; `select_highlight_source` исключает двойной блик.
 - E: по умолчанию выключен. Подключение отложено: нет надёжного события идентификации кнопки и подтверждённого запуска.
 - Транспорт демона остаётся синхронным: одно сообщение на соединение. Почта указателя ограничивает поток одним последним значением на монитор. Постоянный канал требует изменений серверов TAP и render и вынесен в отдельный шаг.
+
+## 7. v1.3 Liquid Glass: FIFO фаз, router, шкала QPC, локальные action/presence (D2)
+
+Ветка `v1.3/liquid-glass`, база `3da1c6d`. Wire-форматы, opcodes 21/25..28, размеры 8/40/80/32/24 Б, `VERSION` и пороги `perf_gate` не менялись. Ниже согласованные интерфейсы для потребителей S2 (worker) и S3 (TAP/preview), а также изменения daemon.
+
+### 7.1. `MotionPointerMailbox` (shared FIFO)
+
+- `kMaxEventsPerMonitor = 32`, `kMaxDrainPerWake = 8`.
+- `post(p)`: валидирует payload; игнорирует всё кроме `Down`, пока слот ждёт нового `Down` после переполнения. Соседние `Move` для одного `monitorKey/epoch/generation` сливаются в один; `Down`, `Up`, `Leave`, `Cancel`, `CaptureLost`, а также `Move` с другой эпохой/поколением являются барьерами и не сливаются. Возвращает `true` только при взводе нового wake (переход `wakeQueued false -> true`), включая coalesce после вытесненного wake.
+- Переполнение 32: удаляется промежуточный `Move` (начиная со второго элемента); если `Move` нет, очередь очищается, гарантированно ставится `Cancel` (координаты 0,0), слот переходит в `awaitingDown` и принимает только новый `Down` (он добавляется после `Cancel`). `overflow_count()`, `dropped_count(monitor)`.
+- `take_batch(monitor, out, capacity)`: FIFO-выгрузка до `capacity` событий. При опустошении `wakeQueued=false`; при остатке `wakeQueued` остаётся взведённым, вызывающий под той же блокировкой ставит один wake.
+- `rearm_wake(monitor)` сохраняет семантику VD05 (вытеснение wake очередью диспетчера): снимает `wakeQueued` и возвращает `true`, если очередь не пуста.
+- `drop_monitor(monitor)`: разрыв соединения/ошибка доставки; очередь и `awaitingDown` сбрасываются, старые `Down/Up` не переносятся в новую сессию. `reset()` сбрасывает все слоты и `wake_count`; `stop()` прекращает приём.
+- `take_latest(monitor, out)` оставлен как совместимый попа одного FIFO-элемента (для старых тестов/вызовов). Потребителям TAP (S3) и daemon следует использовать `take_batch`.
+- Daemon (`main.cpp`, `ForwardMotionPointer`): под `stateMutex_` выгружает до 8 событий, при остатке под той же блокировкой ставит один wake (очередь диспетчера дедуплицирует wake по `monitorKey`), IPC отправляет вне блокировки; при ошибке доставки вызывает `note_delivery_failure(Render)` и `drop_monitor`. При смене `resetEpoch` отправка прерывается.
+
+### 7.2. Router и поверхность (`state_engine.*`)
+
+- `MotionMonitorState` хранит независимо от плана: `hasPointer/pointerEpoch/pointerGeneration/lastPointerQpc`, `pressActive/pressEpoch/pressGeneration`, `prepareQpc`, `hasRetiredSurface/retiredTransitionId`, `releasedTransitionId` и ограниченную по эпохе историю `releasedTransitionIds`. История отделяет завершение retired-поверхности от состояния текущей активной/подготовляемой поверхности.
+- `route_pointer`: разрешает начальную валидную пару на статическом layout до плана; отсекает устаревший QPC (`StaleQpc`), будущую эпоху (`FutureEpoch`), будущее поколение до подтверждения планом (`FutureGeneration`), устаревшее поколение (`StaleGeneration`); `Up` без принятого `Down` или от другого поколения/эпохи отклоняется (`StalePress`). `Down` фиксирует нажатие, `Up/Leave/Cancel/CaptureLost` снимают. Новый план с другой эпохой/поколением сбрасывает нажатие; старый `Up` к новой цели не применяется. `reset_connection` сбрасывает указатель/нажатие, сохраняя защиту используемой поверхности до `Released`.
+- `route_plan` использует полную длительность плана с учётом stagger (`motion_plan_deadline_with_records_qpc`). Закрытие плана новым поколением не уничтожает `readyTransitionId/surfaceInUse` активной поверхности.
+- `note_surface_prepare(..., nowQpc=0)` и `route_surface_state(state, nowQpc=0, qpcHz)`: `Prepare` требует совпадающий план; `Ready` требует подготовку той же тройки `monitorKey/epoch/generation/transitionId`; при `nowQpc != 0` подготовка старше 500 мс истекает (`PrepareTimeout`), поздний `Ready` отклоняется, старая поверхность/доступный T1 остаются. `Failed` во время подготовки очищает подготовку, не трогая активную поверхность.
+- `Ready` новой поверхности переводит прежнюю в `retiredTransitionId`, если она ещё не отпущена. `Released` retired-поверхности принимается после последнего использования, не меняет release-состояние текущей активной/подготовляемой поверхности и не пересылается в render (`forward=false`): worker уже переключил активный transition id, а его idempotent `Ack` на вытесненный `Released` страхует от ложного `note_delivery_failure`.
+- `Released` активной B во время `Prepare` C завершает только B и оставляет C подготовленной. `Ready` C принимается, B остаётся releasable. `Released` подготовленной поверхности запрещает её поздний `Ready`. Проверки `Prepare`/`Ready` используют идентификатор отпущенной поверхности, а не общий флаг `surfaceReleased`.
+- Повторный `Released` получает `accepted=true`, `forward=false` без изменения состояния. `can_release_surface` проверяет ограниченную историю отпущенных идентификаторов и не разрешает освобождение текущей поверхности без её `Released`.
+- `DaemonDispatchQueue`: `ForwardMotionPointer` дедуплицируется по `monitorKey` (один wake на монитор), при вытеснении сохраняется `rearm_wake`.
+
+### 7.3. Временная шкала, кривые и sampler (`roundly_motion.h`)
+
+- `motion_ease_smoothstep(t)=t^2(3-2t)`, `motion_ease_out_cubic(t)=1-(1-t)^3`, `MotionCurve {EaseOutCubic, Smoothstep}`, `motion_apply_curve`.
+- `motion_qpc_progress(now, start, delayQpc, durationQpc)` - единая шкала `t=clamp((QPC-start-delay)/duration,0,1)` без переполнений, точные 0 и 1; реальная частота `QueryPerformanceFrequency` передаётся вызывающим (`qpcHz_` в daemon).
+- `motion_record_delay_ms(action, appearOrderIndex, from, to)`: `Appear` - `min(20*i,72)` мс в порядке записей (визуальный порядок задаёт TAP, включая RTL); уже показанный глиф (`from == to`) - 0. Остальные действия - 0.
+- `motion_record_duration_ms(action, from, to, headerDurationMs)`: `Appear` 160, `Remove` 90, `Move` = `header.durationMs`, `Morph` расширение 200 / сжатие 160 / равный размер 160, `Dissolve` 160.
+- `motion_record_curve`: `Appear/Move` E, `Remove/Dissolve` S, `Morph` расширение E, сжатие S.
+- `motion_plan_total_duration_ms` / `motion_plan_deadline_with_records_qpc`: полная длительность `max(delay + duration)` по записям; при `count == 0` - `header.durationMs`.
+- `MotionSampledShape` расширен полями `presence`, `fromPresence`, `delayMs`, `durationMs`, `curve`. `MotionSampler::submit`: повтор той же цели (тот же monitor/epoch и совпадающие token/role/action/to) не перезапускает часы; при перенаправлении стартует с видимой геометрии и `presence`; точный endpoint (`shape == to`, `presence` 1/0) при `t >= 1`; скорость ограничена по длительности записи. `sample_at` использует `motion_qpc_progress` по каждой записи (stagger учитывается), `active/next_deadline_qpc` - по полной длительности плана.
+- `motion_action_presence_from(action, fromPresence, progress)`: `Appear p=from+(1-from)*E(t)`, `Remove p=from*(1-S(t))`, остальные 1. `motion_presence_coverage(p, hasGlyph)`: при глифе 1, иначе `S(0, 0.15, p)`.
+
+### 7.4. Политика состояний и `source_switch`
+
+- `motion_state_transition_policy(previousState, activeState, styleChanged, animations, batterySaver, highContrast, fullscreenApp, transparencyEnabled)`: `stopDecorations` для Fullscreen/BatterySaver/HighContrast/animations off/transparency off; при равенстве стилей 0; `StartOpen/SearchOpen` 140 мс S (приоритет при совпадении), `MaximizedWindow` и restore из `MaximizedWindow` 200 мс S, остальные 160 мс S; пружина не используется. `plan_state_motion` делегирует в этот helper; `StateMotionPlan` получил `useSmoothstep`, `delayMs`.
+- `SourceSwitchState` хранит `prepareStartQpc`; `source_switch_on_ready(..., nowQpc, qpcHz)` и `source_switch_sample` учитывают тайм-аут подготовки 500 мс (`kMotionSourcePrepareTimeoutMs`): по истечении - `Failed`, старый T1 полностью видим, поздний `Ready` отклоняется. `source_switch_on_device_lost` завершает Preparing/Ready/Blending в `Failed`. Смешивание после `Ready` линейное, 150 мс (120..180), `SourceBlendSample.active` истинен на Preparing/Ready/Blending.
+
+### 7.5. Локальный helper для worker/preview
+
+- `motion_shape_contains_point` повторяет `GlassRenderer::HitTestShape` (rounded rect + squircle, `radius/exp`); `motion_hit_test_shapes` / `motion_select_target_token` идут в обратном порядке отрисовки (последний в массиве - верхний), исключают `visible=false`, `ready=false`, `MotionAction::Remove`, `presence<=0.0001`, зазор и тень (проверяется только контур). Для Docked непрерывная подложка (`Background`) является валидной целью в зазоре между дочерними фигурами.
+- `MotionLocalPointerState` (алиас `MotionLocalTarget = MotionHitShape`): `set_qpc_frequency`, `set_motion_allowed`, `on_phase`, `sample(now, targets, count) -> MotionLocalSample`, `active`, `next_deadline_qpc`, `consume_dirty`. `MotionLocalSample` отдаёт `hoverToken/hover`, `hoverLeavingToken/hoverLeaving` (выход 140 мс E), `pressToken/press`, `heldToken`, `impulse`, `active`, `nextDeadlineQpc`; `motion_local_weights_for_token` раскладывает веса на токен.
+- Hover: пружина 200 мс (`motion_spring_response`, ζ=0,86, период 200 мс), выход 140 мс E, повтор той же цели не перезапускает пружину. Press: 70 мс E вниз, 130 мс E к 0; `Down` фиксирует цель, `Move` не снимает удержание и не переносит press на соседа; выход за цель гасит press, возврат до `Up` восстанавливает его только на исходной цели; `Up` снимает press и пересчитывает hover. `Leave` снимает удержание, `Cancel/CaptureLost` и удаление/неготовность цели очищают состояние сразу. Быстрый `Down->Up` до кадра даёт один короткий импульс на той же цели (`impulse=true`, минимальная амплитуда 0,15 при нулевом времени); `Cancel` импульса не даёт. Запрет движения/системные ограничения немедленно обнуляют hover/press, `active=false`, `nextDeadlineQpc=0`.
+- Интеграция S2: при смене поколения/эпохи worker вызывает `reset()` (или `set_motion_allowed(false)` при запрете), передаёт `ShapeVisualState.hover/press` из sample по токенам, `presence` берёт из `MotionSampledShape.presence`, покрытие - `motion_presence_coverage`. Preview (S4) использует те же helper'ы с QPC из DLL.
+
+### 7.6. Проверка D2
+
+Команды и результаты (изолированная сборка daemon-тестов вне репозитория, без `build_all`/`perf_gate`, т.к. общую сборку выполняет интегратор; CMake-переконфигурация в общем `build/x64-release` в этот момент упиралась в параллельную правку `roundly_glass.hlsl` другим исполнителем):
+
+- `cl /std:c++20 ... daemon_tests.cpp state_engine.cpp ...` - exit 0; `roundly_daemon_tests.exe` - exit 0, `2333 passed, 0 failed` (было `1970 passed, 0 failed` на базе).
+- `cl /c ... src/daemon/main.cpp` - exit 0 без предупреждений в зоне D2.
+- Покрыто тестами: FIFO-слияние/барьеры, выгрузка 8 + остаток, гонка wake/вытеснение, переполнение 32 с удалением промежуточного Move и сценарием `Cancel` + ожидание `Down`, два монитора, `drop_monitor`/reconnect/stop, router (начальная пара до плана, `StaleQpc`, `FutureGeneration/FutureEpoch`, сброс press, старый `Up`, mixed peers, surface timeout 500 мс, поздний `Ready`, `Failed`, retired surface `Released`, R13-04 (поздний `Released` A во время `Prepare` C, `Released` активной B во время `Prepare` C, повтор `Released`, дубликат `Prepare` B после освобождения A, запрет `Ready` отпущенной подготовленной поверхности)), временная шкала 3/10/24 МГц, кривые E/S, stagger/endpoint/presence, повтор той же цели, retarget из видимого presence, Remove 90 мс, Morph expand/compress, Dissolve, политика состояний (приоритет нескольких сигналов в одном такте, restore 200 мс, запрещённые состояния High Contrast/Transparency off/animations off/Fullscreen/BatterySaver), `source_switch` (timeout, поздний Ready, линейный бленд 150 мс, device lost), hit-test (контур, squircle, зазор, тень, Remove, not-ready, порядок, Docked), локальный helper (hover/press/hold/retarget/возврат/Up/Leave/Cancel/CaptureLost/удаление цели/импульс/запрет движения).
+- Контрпример пары: остановить layout (нет плана) -> начальная пара указателя и короткий клик дают импульс локального helper без `LayoutUpdate`; смена tier (`source_switch_begin/on_ready/sample` 150 мс, timeout 500 мс оставляет T1; план нового поколения сбрасывает press и отклоняет старый `Up`); повтор при запрете движения (High Contrast/animations off/transparency off) - `plan_state_motion` возвращает `stopDecorations=true`, `motionAllowed=false`, `durationMs=0`, локальный helper обнуляет hover/press и не создаёт импульс.
+
+Остаточные риски и live-пункты: реальный foreground и приоритет сигналов на живом Explorer, фактический кадр T1↔T2 на worker, реальная частота QPC на стенде и латентность IPC-очереди (синхронный транспорт daemon), интеграция `take_batch` в TAP (S3), передача `ShapeVisualState.presence` в worker (S2) и проверка на реальном WGC/DPI/нескольких мониторах остаются на этапы интеграции и live-проверок.
+
+### 7.7. FIX-T2-2: FIFO не голодает, Ready не запускает новый план
+
+Clean-прогон v1.3 показал 9 099 строк `[MOTION]` при нулевых `T2_Ext`. TAP отправлял новый MotionPlan и Prepare на каждый refresh, worker отвечал Ready, а daemon не передавал поверхность. Причина две:
+
+1. Обычный T1 MotionPlan тоже получал Prepare. Ready запускал следующий layout refresh и новый transitionId.
+2. `DaemonDispatchQueue::enqueue` заменял `SyncMonitorAnalysis` удалением старой записи и вставкой новой в конец. Каждый LayoutUpdate отодвигал анализ за поток Ready, поэтому `PushMonitorAppearance` и `transfer_surface_for_monitor` не выполнялись.
+
+Контракт изменён без изменения wire-форматов:
+
+- TAP помечает план признаком `prepareSurface`. Prepare отправляется только при наличии внешней поверхности или статического readiness-плана.
+- `TapStaticSurfacePlanGate`: один план на монитор/раскладку, после Ready ожидание `TransferSurfaceHandle`/`ApplyTap`, backoff 500 мс и максимум 8 попыток при отсутствии Ready.
+- Пока pending/Ready surface не привязана, TAP не создаёт новые поколения motion-плана.
+- `TapMotionLogLimiter`: не более 24 строк `[MOTION]` на монитор за 5 с.
+- Replaceable job обновляется по месту в FIFO. `SyncMonitorAnalysis` и `PushMonitorAppearance` сохраняют очередь перед повторными layout/Ready.
+- Повторный Prepare для уже подготовленного или готового перехода получает Ack без пересылки. Router сохраняет `surfaceReady`, worker сохраняет единственный Ready.
+
+Офлайн-проверка: `roundly_tap_tests` 5 555 проверок, 0 ошибок; `roundly_daemon_tests` 2 338 проверок, 0 ошибок; `roundly_render_tests` PASS, включая `[worker-motion] PASS`. Clean-старт и Liquid Frost 35 / Islands на живом Explorer не запускались.
+
+### 7.8. FIX-T2-3: DPI, устойчивый T2_Ext и L5
+
+Live-прогон v1.3 показал, что `T2_Ext` включался только в clean-старте, а после смены материала или формы уходил в `T2->T1` (361 строка, 76 `SurfaceUnavailable`). Причины и изменения:
+
+- Daemon был DPI-unaware: на 200% DPI ключ монитора из `EnumDisplayMonitors` не совпадал с ключом TAP/worker, `record_wallpaper_analysis` отклонял анализ, поверхность не передавалась. В `wWinMain` добавлен `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`, self-check проверяет per-monitor awareness.
+- TAP не сообщает `SurfaceUnavailable` при ожидании Ready нового поколения (только при `extSurface == nullptr` или `SourceSwitchPhase::Failed`) и сохраняет последнюю принятую поверхность видимой при подготовке следующего поколения в той же epoch.
+- Retired `Released` обрабатывается в daemon (`forward=false`), worker отвечает idempotent `Ack` на вытесненный `Released`.
+- Daemon при `NoCaps` повторно запрашивает caps у render; после delivery failure caps переармируются сразу, таймауты `ForwardMotionPlan`/`ForwardSurfaceState` равны 500 мс. `Ready`/`Failed` требуют только TAP caps и доходят до TAP даже при временно сброшенных render caps.
+- `TapStaticSurfacePlanGate` переармирует попытки, если ready surface потеряна на том же layout signature; без этого `T2_Ext` навсегда оставался в `T2->T1` после Notepad и повторного `apply`.
+- Worker отвечает на `LayoutUpdate`/`SetMonitorAppearance` без синхронного Present, чтобы не блокировать dispatch-очередь.
+- `RgnCalculator::compute_window_rgn` сохраняет зазор островов `>= max(minClickPx, 3 DIP, 6 px)`; на 200% DPI физические зазоры HRGN `6/6 px` (L5 проходит при DPI-aware замере).
+
+Проверка: `roundly_tap_tests` 5 560/0, `roundly_daemon_tests` 2 343/0, `roundly_render_tests` PASS, `perf_gate` 9/9 PASS (`avg=0.3519ms`, `p95=0.3607ms`). Live: clean-старт и смены формы дают `T2_Ext`; после двух прогонов Notepad 10/10 состояние автоматически возвращается в `T2_Ext` без `apply`; 9 быстрых `apply` дают финальный `T2_Ext`, `SurfaceUnavailable=0`, `[ERR]=0`, `[FITCHECK] viol=0`; Docked `rgnType=0` на `96x1800`.
+
+### 7.9. FIX-R13-04: `Released` не блокирует новую поверхность
+
+`Released` retired A больше не выставляет общий признак освобождения текущей поверхности. Router хранит ограниченную историю отпущенных `transitionId` и проверяет её по идентификатору. Поэтому поздний `Released` A не мешает `Prepare`/`Ready` C, а дубликат `Prepare` B после освобождения A остаётся Ack-only.
+
+`Released` активной B во время `Prepare` C завершает только B и оставляет C подготовленной. `Ready` C принимается, B остаётся releasable. Повтор `Released` активной, retired или подготовленной поверхности получает `accepted=true`, `forward=false` без изменения состояния. `Ready` отпущенной подготовленной поверхности отклоняется.
+
+Регрессии `test_v13_r13_04_surface_release_isolation` покрывают A→B→C с поздним `Released` A, освобождение активной B во время `Prepare` C, оба порядка освобождения A/B, повтор `Released`, дубликат `Prepare` B и поздний `Ready` отпущенной поверхности. T2 остаётся скрытым до `Ready` C.
+
+Проверка 19.12.2026: целевая сборка `roundly_daemon_tests` exit 0; `roundly_daemon_tests.exe` 2 440 проверок, 0 ошибок; `git diff --check` exit 0. Live не запускался.

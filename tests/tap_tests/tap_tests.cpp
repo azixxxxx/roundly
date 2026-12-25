@@ -1,12 +1,16 @@
 #include <Unknwn.h>
 #include <Windows.h>
+#include <CommCtrl.h>
 #include <DispatcherQueue.h>
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <ocidl.h>
 #include <oleauto.h>
+#include <shellapi.h>
+#include <olectl.h>
 #include <xamlom.h>
+#include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -16,6 +20,15 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Input.h>
+#include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <windows.graphics.interop.h>
 #include <windows.ui.composition.interop.h>
 
@@ -47,24 +60,31 @@
 #include <cstring>
 #include <limits>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
 using namespace roundly;
 using namespace roundly::tap;
+namespace wux = winrt::Windows::UI::Xaml;
 
 int g_failed = 0;
 int g_checks = 0;
@@ -77,6 +97,11 @@ int g_checks = 0;
             std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);                \
         }                                                                                \
     } while (0)
+
+#if __has_include("composition_motion_cases.h")
+#include "composition_motion_cases.h"
+#define ROUNDLY_TAP_HAS_D3_MOTION_HOOK 1
+#endif
 
 bool tap_ipc_test_exchange(
     const std::wstring& pipeName,
@@ -99,6 +124,24 @@ bool tap_ipc_test_exchange(
     CloseHandle(hp);
     return ok;
 }
+
+// The outbound regression needs the real RoundlyTapSite sender, not a model of it.
+// Compile the site into the test translation unit and expose only its private state
+// to this test file; production headers and the DLL remain unchanged.
+} // namespace
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
+#define private public
+#include "tap_site.cpp"
+#undef private
+
+namespace {
+
+using namespace roundly;
+using namespace roundly::tap;
+namespace wux = winrt::Windows::UI::Xaml;
 
 // Helper mode for FIX-LIVE-2 tap_tests: launched from a copied test executable named
 // roundlyd.exe (authorized daemon image) or foreign.exe (foreign image) to exercise the
@@ -1232,6 +1275,233 @@ private:
     IVisualTreeServiceCallback* m_callback = nullptr;
 };
 
+// R13-07C: exercise the real outbound_client_main with a local mock daemon.
+// The cases cover protocol rejection during Detach/reset, a Released packet
+// already extracted locally, exhausted Prepare retries and a missing endpoint.
+void test_v13_outbound_released_survival() {
+    std::printf("--- v1.3 outbound Released survival ---\n");
+    enum class Case {
+        DetachAck,
+        DetachRejected,
+        ResetAck,
+        ResetRejected,
+        Normal,
+        PrepareExhausted,
+        LocalPlanRejected,
+        MissingEndpointDetach,
+        MissingEndpointReset
+    };
+    const Case cases[] = {
+        Case::DetachAck, Case::DetachRejected,
+        Case::ResetAck, Case::ResetRejected,
+        Case::Normal, Case::PrepareExhausted, Case::LocalPlanRejected,
+        Case::MissingEndpointDetach, Case::MissingEndpointReset
+    };
+    for (size_t caseIndex = 0; caseIndex < sizeof(cases) / sizeof(cases[0]); ++caseIndex) {
+        const Case testCase = cases[caseIndex];
+        const bool missingEndpoint = testCase == Case::MissingEndpointDetach ||
+            testCase == Case::MissingEndpointReset;
+        auto site = std::make_unique<RoundlyTapSite>();
+        site->m_daemonPipeName = L"\\\\.\\pipe\\RoundlyTapOutboundR13C_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(caseIndex) + L"_" +
+            std::to_wstring(GetTickCount64());
+        site->m_daemonPid = GetCurrentProcessId();
+        site->m_motionChannel.on_caps_response(true, true,
+            RoundlyMotionCapsPayload{ kMotionCapsVersion, kMotionCapsKnownFlags });
+
+        const auto makeReleased = [](uint64_t transitionId) {
+            RoundlySurfaceStatePayload state{};
+            state.monitorKey = 1001u;
+            state.epoch = 1u;
+            state.generation = 1u;
+            state.transitionId = transitionId;
+            state.state = static_cast<uint32_t>(SurfaceStateKind::Released);
+            return state;
+        };
+        const auto seedReadyMap = [&]() {
+            for (uint64_t transitionId : { 301ull, 302ull }) {
+                RoundlySurfaceStatePayload state = makeReleased(transitionId);
+                state.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+                site->m_surfaceStateByTransitionId[transitionId] = state;
+            }
+        };
+        const auto seedReleasedQueue = [&]() {
+            site->m_surfaceStateQueue.queue(makeReleased(301ull));
+            site->m_surfaceStateQueue.queue(makeReleased(302ull));
+        };
+
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        HANDLE pointerSeen = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE bothReleased = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::atomic<bool> stopServer{ false };
+        std::atomic<uint32_t> releasedMask{ 0u };
+        std::atomic<uint32_t> prepareRejects{ 0u };
+        std::atomic<uint32_t> planRejects{ 0u };
+        std::thread server;
+        if (!missingEndpoint) {
+            pipe = CreateNamedPipeW(site->m_daemonPipeName.c_str(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1, 8192, 8192, 100, nullptr);
+            CHECK(pipe != INVALID_HANDLE_VALUE);
+            server = std::thread([&]() {
+                while (!stopServer.load(std::memory_order_acquire)) {
+                    if (!ConnectNamedPipe(pipe, nullptr) &&
+                        GetLastError() != ERROR_PIPE_CONNECTED) {
+                        break;
+                    }
+                    if (stopServer.load(std::memory_order_acquire)) break;
+                    RoundlyIpcHeader header{};
+                    std::vector<uint8_t> payload;
+                    if (!ipc_recv_message(pipe, header, payload)) break;
+                    RoundlyIpcMsgType response = RoundlyIpcMsgType::Ack;
+                    if (header.type == static_cast<uint32_t>(RoundlyIpcMsgType::MotionPointer)) {
+                        if (pointerSeen) SetEvent(pointerSeen);
+                        Sleep(120u);
+                        if (testCase == Case::DetachRejected || testCase == Case::ResetRejected) {
+                            response = RoundlyIpcMsgType::Error;
+                        }
+                    } else if (header.type == static_cast<uint32_t>(RoundlyIpcMsgType::MotionPlan)) {
+                        if (testCase == Case::LocalPlanRejected) {
+                            planRejects.fetch_add(1u, std::memory_order_relaxed);
+                            response = RoundlyIpcMsgType::Error;
+                        }
+                    } else if (header.type == static_cast<uint32_t>(RoundlyIpcMsgType::SurfaceState) &&
+                               payload.size() == sizeof(RoundlySurfaceStatePayload)) {
+                        RoundlySurfaceStatePayload state{};
+                        std::memcpy(&state, payload.data(), sizeof(state));
+                        if (state.state == static_cast<uint32_t>(SurfaceStateKind::Prepare)) {
+                            prepareRejects.fetch_add(1u, std::memory_order_relaxed);
+                            response = RoundlyIpcMsgType::Error;
+                        } else if (state.state == static_cast<uint32_t>(SurfaceStateKind::Released)) {
+                            if (state.transitionId == 301ull) releasedMask.fetch_or(1u, std::memory_order_relaxed);
+                            if (state.transitionId == 302ull) releasedMask.fetch_or(2u, std::memory_order_relaxed);
+                            if (releasedMask.load(std::memory_order_relaxed) == 3u && bothReleased) {
+                                SetEvent(bothReleased);
+                            }
+                        }
+                    }
+                    ipc_send_message(pipe, response, nullptr, 0);
+                    FlushFileBuffers(pipe);
+                    DisconnectNamedPipe(pipe);
+                }
+            });
+        }
+
+        if (testCase == Case::PrepareExhausted) {
+            RoundlySurfaceStatePayload prepare{};
+            prepare.monitorKey = 1001u;
+            prepare.epoch = 1u;
+            prepare.generation = 1u;
+            prepare.transitionId = 303ull;
+            prepare.state = static_cast<uint32_t>(SurfaceStateKind::Prepare);
+            site->m_surfaceStateQueue.retry(TapSurfaceStateQueue::PendingState{ prepare, 7u }, 7u);
+            site->m_motionRetryAfterTick = 0u;
+            seedReleasedQueue();
+        } else if (testCase == Case::LocalPlanRejected) {
+            RoundlyMotionPlanHeader header{};
+            header.monitorKey = 1001u;
+            header.epoch = 1u;
+            header.generation = 1u;
+            header.durationMs = 160u;
+            header.count = 1u;
+            header.transitionId = 401ull;
+            header.startQpc = tap_qpc_now();
+            RoundlyMotionPlanRecord record{};
+            record.token = 501ull;
+            record.role = static_cast<uint32_t>(MotionRole::AppButton);
+            record.action = static_cast<uint32_t>(MotionAction::Move);
+            record.from = RoundlyShapeRect{ 10.0f, 6.0f, 36.0f, 36.0f, 18.0f, 2.0f, 2u, kShapeFlagElement };
+            record.to = record.from;
+            RoundlyTapSite::PendingMotionPlan plan{};
+            plan.header = header;
+            plan.records = { record };
+            plan.bytes = motion_encode_plan(header, &record);
+            plan.rejectAttempts = 7u;
+            site->m_pendingMotionPlans[1001u] = std::move(plan);
+            seedReleasedQueue();
+        } else if (testCase == Case::Normal || testCase == Case::MissingEndpointReset) {
+            seedReleasedQueue();
+        } else {
+            seedReadyMap();
+        }
+
+        site->m_outboundThread = std::thread([&]() { site->outbound_client_main(); });
+        if (testCase == Case::DetachAck || testCase == Case::DetachRejected ||
+            testCase == Case::ResetAck || testCase == Case::ResetRejected) {
+            site->queue_pointer_event(1001u, MotionPointerPhase::Up, 0.0f, 0.0f);
+            CHECK(pointerSeen && WaitForSingleObject(pointerSeen, 1000u) == WAIT_OBJECT_0);
+        }
+
+        ULONGLONG elapsed = 0u;
+        if (testCase == Case::DetachAck || testCase == Case::DetachRejected) {
+            const ULONGLONG started = GetTickCount64();
+            site->m_detachInProgress.store(true, std::memory_order_release);
+            site->perform_ui_teardown_on_current_thread(true);
+            elapsed = GetTickCount64() - started;
+            CHECK(elapsed < 750u);
+            CHECK(site->m_surfaceDrainEvent &&
+                WaitForSingleObject(site->m_surfaceDrainEvent, 0u) == WAIT_OBJECT_0);
+        } else if (testCase == Case::ResetAck || testCase == Case::ResetRejected) {
+            site->apply_reset_on_ui_thread();
+        } else if (testCase == Case::MissingEndpointDetach) {
+            const ULONGLONG started = GetTickCount64();
+            site->m_detachInProgress.store(true, std::memory_order_release);
+            site->perform_ui_teardown_on_current_thread(true);
+            elapsed = GetTickCount64() - started;
+            CHECK(elapsed < 500u);
+            CHECK(site->m_surfaceDrainEvent &&
+                WaitForSingleObject(site->m_surfaceDrainEvent, 0u) == WAIT_OBJECT_0);
+        }
+
+        if (testCase == Case::MissingEndpointReset) {
+            const ULONGLONG started = GetTickCount64();
+            while (!site->m_motionChannel.failed() && GetTickCount64() - started < 500u) Sleep(5u);
+            elapsed = GetTickCount64() - started;
+            CHECK(site->m_motionChannel.failed());
+            CHECK(elapsed < 500u);
+            CHECK(site->m_surfaceStateQueue.pending_size() == 2u);
+        } else if (testCase != Case::MissingEndpointDetach) {
+            CHECK(bothReleased && WaitForSingleObject(bothReleased, 1000u) == WAIT_OBJECT_0);
+            CHECK(releasedMask.load(std::memory_order_relaxed) == 3u);
+        }
+
+        if (testCase == Case::PrepareExhausted) {
+            const ULONGLONG prepareStarted = GetTickCount64();
+            while (prepareRejects.load(std::memory_order_relaxed) == 0u &&
+                   GetTickCount64() - prepareStarted < 500u) {
+                Sleep(5u);
+            }
+            CHECK(prepareRejects.load(std::memory_order_relaxed) == 1u);
+            CHECK(site->m_motionChannel.enabled());
+        }
+        if (testCase == Case::LocalPlanRejected) {
+            CHECK(planRejects.load(std::memory_order_relaxed) == 1u);
+            CHECK(site->m_motionChannel.enabled());
+        }
+        if (testCase == Case::DetachRejected || testCase == Case::ResetRejected) {
+            CHECK(site->m_motionChannel.enabled());
+        }
+
+        site->m_stopping.store(true, std::memory_order_release);
+        if (site->m_stopEvent) SetEvent(site->m_stopEvent);
+        if (site->m_sendEvent) SetEvent(site->m_sendEvent);
+        if (site->m_outboundThread.joinable()) site->m_outboundThread.join();
+        site->m_shutdownDone.store(true, std::memory_order_release);
+        stopServer.store(true, std::memory_order_release);
+        if (server.joinable()) {
+            CancelSynchronousIo(server.native_handle());
+            HANDLE wake = CreateFileW(site->m_daemonPipeName.c_str(),
+                GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
+            server.join();
+        }
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        if (pointerSeen) CloseHandle(pointerSeen);
+        if (bothReleased) CloseHandle(bothReleased);
+    }
+}
+
 // =============================================================================
 // 5. Autonomous COM & Protocol M1 Contract check for RoundlyTAP.dll (NO explorer.exe!)
 // =============================================================================
@@ -1736,8 +2006,11 @@ void test_tap_dll_com_exports() {
             {
                 RoundlyIpcHeader respH{};
                 std::vector<uint8_t> respP;
+                const ULONGLONG detachStarted = GetTickCount64();
                 CHECK(tap_req(999u, RoundlyIpcMsgType::Detach, nullptr, 0, respH, respP));
+                const ULONGLONG detachElapsed = GetTickCount64() - detachStarted;
                 CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                CHECK(detachElapsed < 2000u);
 
                 bool pipeClosed = false;
                 for (int w = 0; w < 20; ++w) {
@@ -1807,7 +2080,10 @@ void test_tap_dll_com_exports() {
                     CHECK(mockVts->adviseCalls.load() == 1);
                     CHECK(mockVts->snapshotEvents.load() == 5);
 
-                    HANDLE pendingSurf = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    const std::wstring pendingSurfName =
+                        L"Local\\RoundlyTapPendingSurf_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+                        std::to_wstring(GetTickCount64());
+                    HANDLE pendingSurf = CreateEventW(nullptr, TRUE, FALSE, pendingSurfName.c_str());
                     CHECK(pendingSurf != nullptr);
                     bool transferAccepted = false;
                     if (pendingSurf) {
@@ -1832,8 +2108,13 @@ void test_tap_dll_com_exports() {
                         CHECK(rh.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
                     }
                     if (transferAccepted) {
-                        DWORD flags = 0;
-                        CHECK(!GetHandleInformation(pendingSurf, &flags));
+                        // Named-object check avoids handle-value reuse races: once the
+                        // transferred event handle is closed, the kernel object is gone.
+                        HANDLE reopened = OpenEventW(EVENT_MODIFY_STATE, FALSE, pendingSurfName.c_str());
+                        const DWORD reopenErr = GetLastError();
+                        if (reopened) CloseHandle(reopened);
+                        CHECK(reopened == nullptr);
+                        CHECK(reopenErr == ERROR_FILE_NOT_FOUND);
                     }
 
                     bool rPipeClosed = false;
@@ -2034,6 +2315,44 @@ void test_tap_dll_com_exports() {
                     CHECK(site2->SetSite(nullptr) == S_OK);
                     CHECK(GetTickCount64() - t1 < 500);
                 }
+            }
+        }
+
+        // Detach with a live authorized PID but no daemon endpoint must keep the
+        // autonomous rollback bounded; it must not wait for an unavailable server.
+        {
+            winrt::com_ptr<IClassFactory> missingFactory;
+            CHECK(SUCCEEDED(pGetClassObject(CLSID_RoundlyTap, IID_IClassFactory,
+                reinterpret_cast<void**>(missingFactory.put()))));
+            winrt::com_ptr<IObjectWithSite> missingSite;
+            CHECK(missingFactory && SUCCEEDED(missingFactory->CreateInstance(nullptr,
+                __uuidof(IObjectWithSite), reinterpret_cast<void**>(missingSite.put()))));
+            if (missingSite) {
+                const std::wstring missingTapPipe =
+                    L"\\\\.\\pipe\\RoundlyTapMissingDaemonIpc_" + std::to_wstring(GetCurrentProcessId());
+                winrt::com_ptr<IXamlDiagnostics> missingDiag;
+                missingDiag.attach(new MockXamlDiagnostics(
+                    L"\\\\.\\pipe\\RoundlyTapMissingDaemonEndpoint_" + std::to_wstring(GetCurrentProcessId()) +
+                    L"|pid=" + std::to_wstring(GetCurrentProcessId()) + L"|tappipe=" + missingTapPipe));
+                CHECK(missingSite->SetSite(missingDiag.get()) == S_OK);
+                bool missingReady = false;
+                for (int attempt = 0; attempt < 40; ++attempt) {
+                    if (WaitNamedPipeW(missingTapPipe.c_str(), 50u)) {
+                        missingReady = true;
+                        break;
+                    }
+                    Sleep(25u);
+                }
+                CHECK(missingReady);
+                RoundlyIpcHeader missingHdr{};
+                std::vector<uint8_t> missingPayload;
+                const ULONGLONG missingStarted = GetTickCount64();
+                CHECK(tap_ipc_test_exchange(missingTapPipe, RoundlyIpcMsgType::Detach,
+                    nullptr, 0, missingHdr, missingPayload));
+                const ULONGLONG missingElapsed = GetTickCount64() - missingStarted;
+                CHECK(missingHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                CHECK(missingElapsed < 500u);
+                CHECK(missingSite->SetSite(nullptr) == S_OK);
             }
         }
 
@@ -2914,10 +3233,19 @@ void test_compact_dock_solver_and_controller() {
             const RoundlyLayoutFrame lf = RgnCalculator::compute_layout_frame(rgnIn);
             RgnResult r1 = RgnCalculator::compute_window_rgn(rgnIn, lf);
             RgnResult r2 = RgnCalculator::compute_window_rgn(rgnIn, lf);
-            CHECK(rgnDedup.apply_rgn(dummyHwnd, r1) && r1.hrgn == nullptr);
+            bool r1Changed = false;
+            bool r2Changed = true;
+            CHECK(rgnDedup.apply_rgn(dummyHwnd, r1, &r1Changed) && r1.hrgn == nullptr && r1Changed);
+            CHECK(rgnDedup.has_applied(dummyHwnd));
             // Identical HRGN is deduplicated without SetWindowRgn and resets r2
-            CHECK(rgnDedup.apply_rgn(dummyHwnd, r2) && r2.hrgn == nullptr);
+            CHECK(rgnDedup.apply_rgn(dummyHwnd, r2, &r2Changed) && r2.hrgn == nullptr && !r2Changed);
+            RgnResult r3;
+            r3.useCustomRgn = true;
+            r3.hrgn = CreateRectRgn(0, 0, 120, 40);
+            bool r3Changed = false;
+            CHECK(rgnDedup.apply_rgn(dummyHwnd, r3, &r3Changed) && r3Changed);
             rgnDedup.restore_hwnd(dummyHwnd);
+            CHECK(!rgnDedup.has_applied(dummyHwnd));
             HRGN checkNull = CreateRectRgn(0, 0, 1, 1);
             const int rgnType = GetWindowRgn(dummyHwnd, checkNull);
             DeleteObject(checkNull);
@@ -2942,6 +3270,415 @@ void test_compact_dock_solver_and_controller() {
             customDedup.restore_hwnd(dummyHwnd);
             SetWindowRgn(dummyHwnd, nullptr, TRUE);
 
+            DestroyWindow(dummyHwnd);
+        }
+    }
+
+    // 5b. R13-06: unarranged compact-dock bursts freeze transforms and layout output.
+    {
+        HWND dummyHwnd = CreateWindowExW(
+            0, L"STATIC", L"RoundlyUnarrangedCompactControllerTest",
+            0, 0, 0, 1920, 48, nullptr, nullptr, nullptr, nullptr);
+        CHECK(dummyHwnd != nullptr);
+        if (dummyHwnd) {
+            const RoundlyConfigSnapshot cfg = make_default_config();
+            const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
+            PropertyRollbackJournal journal;
+            CompactDockController ctrl;
+            std::vector<MeasuredElement> rawElements{
+                MeasuredElement{ TaskbarElementKind::StartButton, 620.0f, 0.0f, 48.0f, 48.0f, true, false, false,
+                    { 624.0f, 4.0f, 40.0f, 40.0f }, { 632.0f, 12.0f, 24.0f, 24.0f }, false, 11u },
+                MeasuredElement{ TaskbarElementKind::AppButton, 672.0f, 0.0f, 44.0f, 48.0f, true, false, false,
+                    { 676.0f, 4.0f, 36.0f, 40.0f }, { 682.0f, 12.0f, 24.0f, 24.0f }, false, 12u },
+                MeasuredElement{ TaskbarElementKind::TrayArea, 1740.0f, 0.0f, 168.0f, 48.0f, true, false, false,
+                    { 1744.0f, 4.0f, 160.0f, 40.0f }, { 1750.0f, 12.0f, 24.0f, 24.0f }, false, 20u }
+            };
+            std::vector<MeasuredElement> elements = rawElements;
+            CompactDockRootRequest req{};
+            req.rootH = 2001u;
+            req.tbHwnd = dummyHwnd;
+            req.hasConfirmedHwndBinding = true;
+            req.monitorKey = 1u;
+            req.edge = TaskbarEdge::Bottom;
+            req.dpi = 96u;
+            req.dpiScale = 1.0f;
+            req.windowMainPx = 1920.0f;
+            req.windowCrossPx = 48.0f;
+            req.compactRequested = true;
+            req.configRevision = cfg.revision;
+            req.config = &cfg;
+            req.fitPlan = &plan;
+            req.repeaterHandle = 50u;
+            req.trayFrameHandle = 60u;
+            req.inRepeaterHandles = { 11u, 12u };
+            req.elements = &elements;
+            uint32_t refreshDelay = 0u;
+            uint32_t refreshCount = 0u;
+            req.scheduleRefresh = [&](DWORD delayMs) {
+                refreshDelay = delayMs;
+                ++refreshCount;
+            };
+
+            CompactDockEvalResult initial{};
+            ctrl.evaluate_and_apply(req, journal, initial);
+            CHECK(initial.active && initial.transformsWritten);
+            const int32_t appliedApps = initial.appliedAppsOffsetPx;
+            const int32_t appliedTray = initial.appliedTrayOffsetPx;
+
+            LayoutCalcInput frameInput{};
+            frameInput.monitorIndex = 1u;
+            frameInput.edge = TaskbarEdge::Bottom;
+            frameInput.dpi = 96u;
+            frameInput.widthPx = 1920u;
+            frameInput.heightPx = 48u;
+            frameInput.layout = cfg.baseLayout;
+            frameInput.elements = elements;
+            const auto beforeBurst = RgnCalculator::compute_layout_frame(frameInput);
+
+            req.hasUnarrangedElement = true;
+            for (float appsOff : { 438.0f, 601.0f, 655.0f, 709.0f, 438.0f }) {
+                elements = rawElements;
+                req.windowMainPx = 1920.0f + (appsOff - 438.0f) * 0.1f;
+                CompactDockEvalResult frozen{};
+                ctrl.evaluate_and_apply(req, journal, frozen);
+                CHECK(!frozen.transformsWritten);
+                CHECK(frozen.needStabilizationCheck);
+                CHECK(frozen.appliedAppsOffsetPx == appliedApps);
+                CHECK(frozen.appliedTrayOffsetPx == appliedTray);
+                CHECK(refreshDelay >= 16u && refreshDelay <= 40u);
+                frameInput.elements = elements;
+                const auto duringBurst = RgnCalculator::compute_layout_frame(frameInput);
+                CHECK(tap_layout_frames_equal(beforeBurst, duringBurst));
+            }
+            CHECK(refreshCount == 5u);
+            for (uint32_t extra = 0; extra < 4u; ++extra) {
+                elements = rawElements;
+                CompactDockEvalResult stillFrozen{};
+                ctrl.evaluate_and_apply(req, journal, stillFrozen);
+                CHECK(!stillFrozen.transformsWritten && stillFrozen.needStabilizationCheck);
+                CHECK(refreshCount == (std::min)(8u, 6u + extra));
+            }
+
+            req.hasUnarrangedElement = false;
+            req.windowMainPx = 1920.0f;
+            elements = rawElements;
+            CompactDockEvalResult firstAgree{};
+            ctrl.evaluate_and_apply(req, journal, firstAgree);
+            CHECK(!firstAgree.transformsWritten && firstAgree.needStabilizationCheck);
+            elements = rawElements;
+            CompactDockEvalResult secondAgree{};
+            ctrl.evaluate_and_apply(req, journal, secondAgree);
+            CHECK(!secondAgree.transformsWritten && !secondAgree.needStabilizationCheck);
+            CHECK(secondAgree.appliedAppsOffsetPx == appliedApps);
+            CHECK(secondAgree.appliedTrayOffsetPx == appliedTray);
+
+            // R13-06B: a new target after the burst remains virtual until the layout
+            // gate accepts it. Only apply_pending_transforms may write native transforms.
+            req.deferTransforms = true;
+            req.windowMainPx = 2000.0f;
+            elements = rawElements;
+            CompactDockEvalResult deferred{};
+            ctrl.evaluate_and_apply(req, journal, deferred);
+            CHECK(!deferred.transformsWritten && deferred.transformsPending);
+            CHECK(deferred.appliedAppsOffsetPx != appliedApps ||
+                  deferred.appliedTrayOffsetPx != appliedTray);
+            elements = rawElements;
+            CompactDockEvalResult deferredAgree{};
+            ctrl.evaluate_and_apply(req, journal, deferredAgree);
+            CHECK(!deferredAgree.transformsWritten && deferredAgree.transformsPending);
+            CompactDockEvalResult committed{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, committed));
+            CHECK(committed.transformsWritten && !committed.transformsPending);
+            CHECK(committed.appliedAppsOffsetPx == deferredAgree.appliedAppsOffsetPx);
+            CHECK(committed.appliedTrayOffsetPx == deferredAgree.appliedTrayOffsetPx);
+
+            // R13-06D: alreadyApplied has no pending batch. A no-op commit must keep
+            // the active compact state and the last applied offsets.
+            elements = rawElements;
+            CompactDockEvalResult unchanged{};
+            ctrl.evaluate_and_apply(req, journal, unchanged);
+            CHECK(!unchanged.transformsPending && !unchanged.transformsWritten);
+            CompactDockEvalResult unchangedCommit{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, unchangedCommit));
+            CHECK(unchangedCommit.active && !unchangedCommit.inFallback);
+            CHECK(unchangedCommit.fallbackReason == CompactDockFallbackReason::None);
+            CHECK(unchangedCommit.appliedAppsOffsetPx == committed.appliedAppsOffsetPx);
+            CHECK(unchangedCommit.appliedTrayOffsetPx == committed.appliedTrayOffsetPx);
+            CHECK(unchangedCommit.appliedStartRelOffsetPx == committed.appliedStartRelOffsetPx);
+            CHECK(unchangedCommit.appliedShowDesktopOffsetPx == committed.appliedShowDesktopOffsetPx);
+            CHECK(unchangedCommit.appliedClockRelOffsetPx == committed.appliedClockRelOffsetPx);
+
+            // R13-06D production regression: eight unarranged refreshes stop the gate,
+            // but the first arranged solver frame gets one independent controller
+            // refresh. Two valid arranged frames then commit without another event.
+            TapLayoutCommitGate productionGate;
+            TapLayoutCommitInput valid{};
+            frameInput.elements = elements;
+            const auto productionBase = RgnCalculator::compute_layout_frame(frameInput);
+            CHECK(!productionGate.observe(productionBase, valid).accepted);
+            CHECK(productionGate.observe(productionBase, valid).accepted);
+
+            req.windowMainPx = 1920.0f;
+            req.hasUnarrangedElement = true;
+            refreshCount = 0u;
+            uint32_t gateRefreshCount = 0u;
+            TapLayoutCommitInput unarrangedInput{};
+            unarrangedInput.hasUnarrangedElement = true;
+            for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
+                elements = rawElements;
+                CompactDockEvalResult frozen{};
+                ctrl.evaluate_and_apply(req, journal, frozen);
+                CHECK(!frozen.transformsPending && frozen.needStabilizationCheck);
+                frameInput.elements = elements;
+                const auto rejected = productionGate.observe(
+                    RgnCalculator::compute_layout_frame(frameInput), unarrangedInput, &productionBase);
+                CHECK(!rejected.accepted);
+                if (i + 1u < TapLayoutCommitGate::kMaxConsecutiveRejects) {
+                    CHECK(!rejected.stopRefresh && rejected.refreshDelayMs == 24u);
+                } else {
+                    CHECK(rejected.stopRefresh && rejected.usedFallback && rejected.refreshDelayMs == 0u);
+                }
+            }
+            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects);
+
+            req.hasUnarrangedElement = false;
+            elements = rawElements;
+            CompactDockEvalResult solverStabilization{};
+            ctrl.evaluate_and_apply(req, journal, solverStabilization);
+            CHECK(!solverStabilization.transformsPending && solverStabilization.needStabilizationCheck);
+            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects + 1u);
+            TapLayoutCommitInput stabilization{};
+            stabilization.needStabilizationCheck = true;
+            frameInput.elements = elements;
+            const auto solverRejected = productionGate.observe(
+                RgnCalculator::compute_layout_frame(frameInput), stabilization, &productionBase);
+            CHECK(!solverRejected.accepted && solverRejected.stopRefresh && solverRejected.refreshDelayMs == 0u);
+
+            elements = rawElements;
+            CompactDockEvalResult firstValid{};
+            ctrl.evaluate_and_apply(req, journal, firstValid);
+            CHECK(firstValid.transformsPending && !firstValid.needStabilizationCheck);
+            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects + 1u);
+            frameInput.elements = elements;
+            const auto productionTarget = RgnCalculator::compute_layout_frame(frameInput);
+            const auto firstValidDecision = productionGate.observe(productionTarget, valid, &productionBase);
+            CHECK(!firstValidDecision.accepted && !firstValidDecision.stopRefresh);
+            CHECK(firstValidDecision.refreshDelayMs == 24u);
+            ++gateRefreshCount;
+            ctrl.discard_pending_transforms(req.rootH);
+
+            elements = rawElements;
+            CompactDockEvalResult secondValid{};
+            ctrl.evaluate_and_apply(req, journal, secondValid);
+            CHECK(secondValid.transformsPending && !secondValid.needStabilizationCheck);
+            frameInput.elements = elements;
+            CHECK(tap_layout_frames_equal(RgnCalculator::compute_layout_frame(frameInput), productionTarget));
+            const auto secondValidDecision = productionGate.observe(productionTarget, valid, &productionBase);
+            CHECK(secondValidDecision.accepted && secondValidDecision.changed);
+            CompactDockEvalResult productionCommit{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, productionCommit));
+            CHECK(productionCommit.transformsWritten && !productionCommit.transformCommitFailed);
+            CHECK(productionCommit.appliedAppsOffsetPx == secondValid.appliedAppsOffsetPx);
+            CHECK(productionCommit.appliedTrayOffsetPx == secondValid.appliedTrayOffsetPx);
+            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects + 1u);
+            CHECK(gateRefreshCount == 1u);
+
+            // Disabled rollback and an already-disabled no-op both preserve the reason.
+            req.compactRequested = false;
+            elements = rawElements;
+            CompactDockEvalResult disabledRollback{};
+            ctrl.evaluate_and_apply(req, journal, disabledRollback);
+            CHECK(disabledRollback.transformsPending && !disabledRollback.active);
+            CHECK(disabledRollback.fallbackReason == CompactDockFallbackReason::Disabled);
+            CompactDockEvalResult disabledCommit{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, disabledCommit));
+            CHECK(!disabledCommit.active && !disabledCommit.inFallback && !disabledCommit.transformsWritten);
+            CHECK(disabledCommit.fallbackReason == CompactDockFallbackReason::Disabled);
+            CHECK(disabledCommit.appliedAppsOffsetPx == 0 && disabledCommit.appliedTrayOffsetPx == 0);
+
+            ctrl.reset_root(req.rootH, journal);
+            elements = rawElements;
+            CompactDockEvalResult disabledNoop{};
+            ctrl.evaluate_and_apply(req, journal, disabledNoop);
+            CHECK(!disabledNoop.transformsPending && !disabledNoop.active);
+            CHECK(disabledNoop.fallbackReason == CompactDockFallbackReason::Disabled);
+            CompactDockEvalResult disabledNoopCommit{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, disabledNoopCommit));
+            CHECK(!disabledNoopCommit.active && !disabledNoopCommit.inFallback);
+            CHECK(disabledNoopCommit.fallbackReason == CompactDockFallbackReason::Disabled);
+
+            DestroyWindow(dummyHwnd);
+        }
+    }
+
+    // 5c. R13-06C: a mid-batch transform failure restores the last committed compact
+    // frame, not the pre-Compact-Dock originals, and a later commit can recover.
+    {
+        class TransformBackend final : public IPropertyRollbackBackend {
+        public:
+            std::unordered_map<uint64_t, std::unordered_map<std::wstring, PropertyValue>> state;
+            bool read_local_value(uint64_t h, const std::wstring& k, PropertyValue& out) noexcept override {
+                const auto itH = state.find(h);
+                if (itH == state.end()) { out = PropertyValue::unset(); return true; }
+                const auto itK = itH->second.find(k);
+                out = (itK == itH->second.end()) ? PropertyValue::unset() : itK->second;
+                return true;
+            }
+            bool set_value(uint64_t h, const std::wstring& k, const PropertyValue& v) noexcept override {
+                state[h][k] = v;
+                return true;
+            }
+            bool clear_value(uint64_t h, const std::wstring& k) noexcept override {
+                if (state.count(h)) state[h].erase(k);
+                return true;
+            }
+            bool get_child_visual(uint64_t, std::any& out) noexcept override { out.reset(); return true; }
+            bool set_child_visual(uint64_t, const std::any&) noexcept override { return true; }
+        };
+
+        HWND dummyHwnd = CreateWindowExW(
+            0, L"STATIC", L"RoundlyTransformRollbackTest",
+            0, 0, 0, 1920, 48, nullptr, nullptr, nullptr, nullptr);
+        CHECK(dummyHwnd != nullptr);
+        if (dummyHwnd) {
+            const RoundlyConfigSnapshot cfg = make_default_config();
+            const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
+            TransformBackend backend;
+            PropertyRollbackJournal journal(&backend);
+            CompactDockController ctrl;
+
+            std::vector<MeasuredElement> rawElements{
+                MeasuredElement{ TaskbarElementKind::StartButton, 620.0f, 0.0f, 48.0f, 48.0f, true, false, false,
+                    { 624.0f, 4.0f, 40.0f, 40.0f }, { 632.0f, 12.0f, 24.0f, 24.0f }, false, 11u },
+                MeasuredElement{ TaskbarElementKind::AppButton, 672.0f, 0.0f, 44.0f, 48.0f, true, false, false,
+                    { 676.0f, 4.0f, 36.0f, 40.0f }, { 682.0f, 12.0f, 24.0f, 24.0f }, false, 12u },
+                MeasuredElement{ TaskbarElementKind::AppButton, 716.0f, 0.0f, 44.0f, 48.0f, true, false, false,
+                    { 720.0f, 4.0f, 36.0f, 40.0f }, { 726.0f, 12.0f, 24.0f, 24.0f }, false, 13u },
+                MeasuredElement{ TaskbarElementKind::TrayArea, 1740.0f, 0.0f, 168.0f, 48.0f, true, false, false,
+                    { 1744.0f, 4.0f, 160.0f, 40.0f }, { 1750.0f, 12.0f, 24.0f, 24.0f }, false, 60u }
+            };
+            std::vector<MeasuredElement> elements = rawElements;
+            CompactDockRootRequest req{};
+            req.rootH = 3001u;
+            req.tbHwnd = dummyHwnd;
+            req.hasConfirmedHwndBinding = true;
+            req.monitorKey = 1u;
+            req.edge = TaskbarEdge::Bottom;
+            req.dpi = 96u;
+            req.dpiScale = 1.0f;
+            req.windowMainPx = 1920.0f;
+            req.windowCrossPx = 48.0f;
+            req.compactRequested = true;
+            req.deferTransforms = true;
+            req.configRevision = cfg.revision;
+            req.config = &cfg;
+            req.fitPlan = &plan;
+            req.repeaterHandle = 50u;
+            req.trayFrameHandle = 60u;
+            req.inRepeaterHandles = { 11u, 12u, 13u };
+            req.startGroupElements.emplace_back(11u, wux::FrameworkElement{ nullptr });
+            req.appGroupElements.emplace_back(12u, wux::FrameworkElement{ nullptr });
+            req.appGroupElements.emplace_back(13u, wux::FrameworkElement{ nullptr });
+            req.elements = &elements;
+            req.transformCommitHook = [&](
+                uint64_t rootH, uint64_t handle, wux::Media::TranslateTransform&,
+                double dx, double dy, PropertyRollbackJournal& targetJournal) {
+                const std::wstring value = std::to_wstring(dx) + L"," + std::to_wstring(dy);
+                return targetJournal.set_compact_property(
+                    rootH, handle, kPropRenderTransform, PropertyValue::from(value));
+            };
+            auto expectValue = [&](uint64_t handle, double x, double y) {
+                const auto itH = backend.state.find(handle);
+                CHECK(itH != backend.state.end());
+                if (itH == backend.state.end()) return;
+                const auto itK = itH->second.find(kPropRenderTransform);
+                CHECK(itK != itH->second.end());
+                if (itK == itH->second.end() || !itK->second.payload.has_value()) return;
+                const std::wstring expected = std::to_wstring(x) + L"," + std::to_wstring(y);
+                CHECK(std::any_cast<std::wstring>(itK->second.payload) == expected);
+            };
+
+            CompactDockEvalResult initial{};
+            ctrl.evaluate_and_apply(req, journal, initial);
+            CHECK(initial.active && initial.transformsPending && !initial.transformsWritten);
+            CompactDockEvalResult initialCommit{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, initialCommit));
+            CHECK(initialCommit.transformsWritten && !initialCommit.transformCommitFailed);
+            const std::vector<MeasuredElement> committedElements = elements;
+            const double committedApps = static_cast<double>(initialCommit.appliedAppsOffsetPx);
+            const double committedTray = static_cast<double>(initialCommit.appliedTrayOffsetPx);
+            const double committedStart = committedApps + static_cast<double>(initialCommit.appliedStartRelOffsetPx);
+            expectValue(11u, committedStart, 0.0);
+            expectValue(12u, committedApps, 0.0);
+            expectValue(13u, committedApps, 0.0);
+            expectValue(60u, committedTray, 0.0);
+
+            req.windowMainPx = 2000.0f;
+            elements = committedElements;
+            CompactDockEvalResult candidate{};
+            ctrl.evaluate_and_apply(req, journal, candidate);
+            CHECK(candidate.active && candidate.transformsPending && !candidate.transformsWritten);
+            CHECK(candidate.appliedAppsOffsetPx != initialCommit.appliedAppsOffsetPx ||
+                  candidate.appliedTrayOffsetPx != initialCommit.appliedTrayOffsetPx);
+
+            // Start and the first AppButton are written before AppButton 13 fails.
+            req.failTransformCommitForHandle = 13u;
+            CompactDockEvalResult failed{};
+            CHECK(!ctrl.apply_pending_transforms(req, journal, failed));
+            CHECK(failed.transformCommitFailed && failed.inFallback && !failed.active);
+            CHECK(failed.fallbackReason == CompactDockFallbackReason::InvalidGeometry);
+            CHECK(!failed.transformsPending && !failed.transformsWritten);
+            CHECK(failed.appliedAppsOffsetPx == initialCommit.appliedAppsOffsetPx);
+            CHECK(failed.appliedTrayOffsetPx == initialCommit.appliedTrayOffsetPx);
+            CHECK(failed.appliedStartRelOffsetPx == initialCommit.appliedStartRelOffsetPx);
+            CHECK(failed.appliedShowDesktopOffsetPx == initialCommit.appliedShowDesktopOffsetPx);
+            CHECK(failed.appliedClockRelOffsetPx == initialCommit.appliedClockRelOffsetPx);
+            expectValue(11u, committedStart, 0.0);
+            expectValue(12u, committedApps, 0.0);
+            expectValue(13u, committedApps, 0.0);
+            expectValue(60u, committedTray, 0.0);
+
+            // A no-op commit after rollback must keep inFallback/InvalidGeometry and
+            // report the restored committed offsets, not the rejected target offsets.
+            CompactDockEvalResult failedNoop{};
+            CHECK(ctrl.apply_pending_transforms(req, journal, failedNoop));
+            CHECK(!failedNoop.active && failedNoop.inFallback && failedNoop.transformCommitFailed == false);
+            CHECK(failedNoop.fallbackReason == CompactDockFallbackReason::InvalidGeometry);
+            CHECK(failedNoop.appliedAppsOffsetPx == initialCommit.appliedAppsOffsetPx);
+            CHECK(failedNoop.appliedTrayOffsetPx == initialCommit.appliedTrayOffsetPx);
+            CHECK(failedNoop.appliedStartRelOffsetPx == initialCommit.appliedStartRelOffsetPx);
+            CHECK(failedNoop.appliedShowDesktopOffsetPx == initialCommit.appliedShowDesktopOffsetPx);
+            CHECK(failedNoop.appliedClockRelOffsetPx == initialCommit.appliedClockRelOffsetPx);
+
+            req.failTransformCommitForHandle = 0u;
+            bool recovered = false;
+            CompactDockEvalResult recoveredCommit{};
+            for (uint32_t attempt = 0; attempt < 4u && !recovered; ++attempt) {
+                elements = committedElements;
+                CompactDockEvalResult retry{};
+                ctrl.evaluate_and_apply(req, journal, retry);
+                if (retry.transformsPending && !retry.needStabilizationCheck) {
+                    recovered = ctrl.apply_pending_transforms(req, journal, recoveredCommit) &&
+                        recoveredCommit.transformsWritten && !recoveredCommit.transformCommitFailed;
+                } else {
+                    ctrl.discard_pending_transforms(req.rootH);
+                }
+            }
+            CHECK(recovered);
+            const double recoveredApps = static_cast<double>(recoveredCommit.appliedAppsOffsetPx);
+            const double recoveredTray = static_cast<double>(recoveredCommit.appliedTrayOffsetPx);
+            const double recoveredStart = recoveredApps + static_cast<double>(recoveredCommit.appliedStartRelOffsetPx);
+            expectValue(11u, recoveredStart, 0.0);
+            expectValue(12u, recoveredApps, 0.0);
+            expectValue(13u, recoveredApps, 0.0);
+            expectValue(60u, recoveredTray, 0.0);
+
+            // ResetTaskbar/Safe Mode still unwind to the true originals.
+            ctrl.reset_root(req.rootH, journal);
+            for (uint64_t handle : { 11u, 12u, 13u, 60u }) {
+                const auto itH = backend.state.find(handle);
+                CHECK(itH == backend.state.end() || itH->second.count(kPropRenderTransform) == 0u);
+            }
             DestroyWindow(dummyHwnd);
         }
     }
@@ -3911,7 +4648,7 @@ void test_wave2_material_first() {
                 CHECK(!treeA.body_visual().IsVisible());
                 CHECK(!treeA.rim_visual().IsVisible());
                 CHECK(!treeA.shadow_visual().IsVisible());
-                CHECK(treeA.glass_visual().Clip() != nullptr);
+                CHECK(treeA.glass_visual().Clip() == nullptr); // external silhouette owns the shape
                 CHECK(!treeA.native_mica_active());
             }
         }
@@ -4574,6 +5311,22 @@ void test_anim_sync_contracts() {
         CHECK(!dec.passed && dec.emptyActiveCircleViolation);
     }
 
+    // FITCHECK keeps DIP-authored tolerances at every DPI. The live Clock case
+    // [8,1179 57x118] inside [10,871 76x443] is exactly a 1 DIP left inset at 200%.
+    {
+        CHECK(anim_sync::fitcheck_tolerance_px(1.0f, 1.0f) == 1.0f);
+        CHECK(anim_sync::fitcheck_tolerance_px(1.0f, 1.5f) == 1.5f);
+        CHECK(anim_sync::fitcheck_tolerance_px(1.0f, 2.0f) == 2.0f);
+        const anim_sync::RectF clock200{ 8.0f, 1179.0f, 57.0f, 118.0f };
+        const anim_sync::RectF system200{ 10.0f, 871.0f, 76.0f, 443.0f };
+        CHECK(anim_sync::fitcheck_box_within_shape(clock200, system200, 1.0f, 2.0f));
+        const anim_sync::RectF clock100{ 4.0f, 589.5f, 28.5f, 59.0f };
+        const anim_sync::RectF system100{ 5.0f, 435.5f, 38.0f, 221.5f };
+        CHECK(anim_sync::fitcheck_box_within_shape(clock100, system100, 1.0f, 1.0f));
+        const anim_sync::RectF outside200{ 7.0f, 1179.0f, 57.0f, 118.0f };
+        CHECK(!anim_sync::fitcheck_box_within_shape(outside200, system200, 1.0f, 2.0f));
+    }
+
     // 5. CompensationTracker: 190 ms decay, retarget continuity, safety cancels, bounds clamp
     {
         const anim_sync::RectF bounds{ 0.0f, 0.0f, 1920.0f, 48.0f };
@@ -4769,6 +5522,10 @@ void test_anim_sync_contracts() {
         RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
         CHECK(rgn.useCustomRgn && !rgn.rgnRects.empty());
         CHECK(RgnCalculator::rgn_within_allowed_bounds(rgn, in, frame));
+        for (size_t i = 1; i < rgn.rgnRects.size(); ++i) {
+            const int gap = rgn.rgnRects[i].top - rgn.rgnRects[i - 1].bottom;
+            if (gap > 0) CHECK(gap >= 6);
+        }
 
         if (frame.shapeCount >= 2u) {
             const auto& a = frame.shapes[0];
@@ -5023,6 +5780,120 @@ void test_v12_motion_adapter() {
         CHECK(ch.failed() && !ch.enabled());
     }
 
+    // Transient daemon NoCaps rejections back off without disabling the channel.
+    {
+        CHECK(kTapMotionRejectMaxAttempts == 8u);
+        CHECK(tap_motion_retry_allowed(0u) && tap_motion_retry_allowed(7u));
+        CHECK(!tap_motion_retry_allowed(8u));
+        CHECK(tap_motion_reject_retry_delay_ms(0u) == 50u);
+        CHECK(tap_motion_reject_retry_delay_ms(1u) == 100u);
+        CHECK(tap_motion_reject_retry_delay_ms(2u) == 200u);
+        CHECK(tap_motion_reject_retry_delay_ms(3u) == 400u);
+        CHECK(tap_motion_reject_retry_delay_ms(4u) == 800u);
+        CHECK(tap_motion_reject_retry_delay_ms(7u) == 800u);
+    }
+
+    // Static surface readiness is one-shot per layout; retries are bounded and backed off.
+    {
+        TapStaticSurfacePlanGate gate;
+        CHECK(gate.should_attempt(1001u, 77u, 1000u, false));
+        CHECK(!gate.should_attempt(1001u, 77u, 1100u, false));
+        CHECK(!gate.should_attempt(1001u, 77u, 1499u, false));
+        CHECK(gate.should_attempt(1001u, 77u, 1500u, false));
+        gate.note_ready(1001u);
+        CHECK(!gate.should_attempt(1001u, 77u, 10000u, true)); // Ready pending handoff
+        CHECK(gate.should_attempt(1001u, 77u, 10000u, false)); // lost Ready re-arms on same layout
+        CHECK(!gate.should_attempt(1001u, 77u, 10100u, false)); // backoff applies after re-arm
+        CHECK(gate.should_attempt(1001u, 78u, 10000u, false));
+        gate.reset(1001u);
+        CHECK(gate.should_attempt(1001u, 78u, 10001u, false));
+
+        TapStaticSurfacePlanGate bounded;
+        for (uint32_t i = 0u; i < kTapStaticSurfacePlanRetryMaxAttempts; ++i) {
+            CHECK(bounded.should_attempt(1002u, 90u, 1000u + i * kTapStaticSurfacePlanRetryDelayMs, false));
+        }
+        CHECK(!bounded.should_attempt(1002u, 90u, 10000u, false));
+        CHECK(bounded.should_attempt(1002u, 91u, 10000u, false));
+    }
+
+    // Ready is scoped to one surface binding and one Prepare. Released/reset/handle
+    // replacement must force a fresh Ready even when monitorKey and epoch stay equal.
+    {
+        TapSurfaceBindingState binding;
+        TapReadyBinding ready{};
+        SourceSwitchState source{};
+        RoundlySurfaceStatePayload readyA{};
+        readyA.monitorKey = 1001u;
+        readyA.epoch = 7u;
+        readyA.generation = 3u;
+        readyA.transitionId = 100u;
+        readyA.state = static_cast<uint32_t>(SurfaceStateKind::Ready);
+
+        const uint64_t serialA = binding.begin_transfer(0xAAAu);
+        CHECK(serialA != 0u && binding.pending() && !binding.valid());
+        CHECK(binding.bind(serialA));
+        CHECK(source_switch_begin(source, 1001u, 7u, 3u, 100u, 1000u, 150u));
+        CHECK(tap_accept_surface_ready(binding, ready, source, serialA, readyA, 1010u, 1000u));
+        CHECK(tap_ready_binding_usable(binding, ready, 7u, false));
+
+        // A new generation on the same bound surface may keep the old Ready visible.
+        CHECK(source_switch_begin(source, 1001u, 7u, 4u, 101u, 1100u, 150u));
+        CHECK(tap_ready_binding_usable(binding, ready, 7u, false));
+        RoundlySurfaceStatePayload readyB = readyA;
+        readyB.generation = 4u;
+        readyB.transitionId = 101u;
+        CHECK(tap_accept_surface_ready(binding, ready, source, serialA, readyB, 1110u, 1000u));
+        CHECK(ready.bindingSerial == serialA && ready.state.transitionId == 101u);
+
+        // T2 -> T1 -> T2: Released invalidates Ready; the old Ready cannot arm a new switch.
+        ready = {};
+        source = {};
+        CHECK(!tap_accept_surface_ready(binding, ready, source, serialA, readyB, 1200u, 1000u));
+        CHECK(source_switch_begin(source, 1001u, 7u, 5u, 102u, 1300u, 150u));
+        CHECK(!tap_accept_surface_ready(binding, ready, source, serialA, readyB, 1310u, 1000u));
+        RoundlySurfaceStatePayload readyC = readyB;
+        readyC.generation = 5u;
+        readyC.transitionId = 102u;
+        CHECK(tap_accept_surface_ready(binding, ready, source, serialA, readyC, 1320u, 1000u));
+
+        // Handle replacement before Ready invalidates both the binding and the old Prepare.
+        const uint64_t serialB = binding.begin_transfer(0xBBBu);
+        CHECK(serialB != serialA && !binding.valid());
+        ready = {};
+        source = {};
+        CHECK(!tap_accept_surface_ready(binding, ready, source, serialA, readyC, 1400u, 1000u));
+        CHECK(source_switch_begin(source, 1001u, 7u, 6u, 103u, 1500u, 150u));
+        CHECK(!tap_accept_surface_ready(binding, ready, source, serialA, readyC, 1510u, 1000u));
+        CHECK(binding.bind(serialB));
+        RoundlySurfaceStatePayload readyD = readyC;
+        readyD.generation = 6u;
+        readyD.transitionId = 103u;
+        CHECK(!tap_accept_surface_ready(binding, ready, source, serialA, readyD, 1520u, 1000u));
+        CHECK(tap_accept_surface_ready(binding, ready, source, serialB, readyD, 1530u, 1000u));
+        CHECK(tap_ready_binding_usable(binding, ready, 7u, false));
+
+        // Reset/late Ready and Failed are never usable.
+        source = {};
+        CHECK(!tap_accept_surface_ready(binding, ready, source, serialB, readyD, 1600u, 1000u));
+        CHECK(!tap_ready_binding_usable(binding, ready, 8u, false));
+        CHECK(!tap_ready_binding_usable(binding, ready, 7u, true));
+        binding.invalidate();
+        CHECK(!tap_ready_binding_usable(binding, ready, 7u, false));
+    }
+
+    // Motion diagnostics cannot rotate the log during a protocol loop.
+    {
+        TapMotionLogLimiter limiter;
+        for (uint32_t i = 0; i < TapMotionLogLimiter::kMaxLinesPerWindow; ++i) {
+            CHECK(limiter.allow(1001u, 1000u));
+        }
+        CHECK(!limiter.allow(1001u, 1100u));
+        CHECK(limiter.allow(1002u, 1100u));
+        CHECK(limiter.allow(1001u, 1000u + TapMotionLogLimiter::kWindowMs));
+        limiter.reset();
+        CHECK(limiter.allow(1001u, 1100u));
+    }
+
     // T1 visual mapping: background move maps offset/scale; non-background move stays neutral;
     // appear/remove drive opacity; completed sample returns neutral.
     {
@@ -5056,6 +5927,1546 @@ void test_v12_motion_adapter() {
         sample.progress = 1.0f;
         vm = motion_sample_to_t1_visual(sample);
         CHECK(vm.opacity == 1.0f && vm.scale == 1.0f && vm.offsetX == 0.0f);
+    }
+}
+
+void test_v13_motion_adapter() {
+    std::printf("--- v1.3 S3 motion adapter (routed input, FIFO, contours, glyphs, handoff) ---\n");
+
+    auto pointer = [](MotionPointerPhase phase, float x, uint32_t monitorKey = 1001u,
+                      uint32_t epoch = 7u, uint32_t generation = 3u, uint64_t qpc = 100u) {
+        RoundlyMotionPointerPayload p{};
+        p.monitorKey = monitorKey;
+        p.epoch = epoch;
+        p.generation = generation;
+        p.phase = static_cast<uint32_t>(phase);
+        p.xPx = x;
+        p.yPx = 12.0f;
+        p.qpc = qpc;
+        return p;
+    };
+
+    // FIFO preserves barriers and coalesces only adjacent Move records.
+    {
+        TapPointerFifo fifo;
+        CHECK(fifo.post(pointer(MotionPointerPhase::Move, 1.0f)));
+        CHECK(!fifo.post(pointer(MotionPointerPhase::Move, 2.0f)));
+        CHECK(!fifo.post(pointer(MotionPointerPhase::Down, 3.0f)));
+        CHECK(!fifo.post(pointer(MotionPointerPhase::Move, 4.0f)));
+        CHECK(!fifo.post(pointer(MotionPointerPhase::Up, 5.0f)));
+        CHECK(!fifo.post(pointer(MotionPointerPhase::Leave, 0.0f)));
+        RoundlyMotionPointerPayload batch[8]{};
+        const size_t count = fifo.take_batch(1001u, batch, 8u);
+        CHECK(count == 5u);
+        CHECK(count > 0u && batch[0].phase == static_cast<uint32_t>(MotionPointerPhase::Move) && batch[0].xPx == 2.0f);
+        CHECK(count > 1u && batch[1].phase == static_cast<uint32_t>(MotionPointerPhase::Down));
+        CHECK(count > 2u && batch[2].phase == static_cast<uint32_t>(MotionPointerPhase::Move));
+        CHECK(count > 3u && batch[3].phase == static_cast<uint32_t>(MotionPointerPhase::Up));
+        CHECK(count > 4u && batch[4].phase == static_cast<uint32_t>(MotionPointerPhase::Leave));
+        CHECK(!fifo.has_pending(1001u) && fifo.wake_count() == 1u);
+    }
+
+    // A wake drains at most eight records and rearms while work remains.
+    {
+        TapPointerFifo fifo;
+        for (uint32_t i = 0; i < 20u; ++i) {
+            fifo.post(pointer(static_cast<MotionPointerPhase>((i % 2u) + 2u),
+                static_cast<float>(i), 1001u, 7u, 3u, 100u + i));
+        }
+        RoundlyMotionPointerPayload batch[8]{};
+        CHECK(fifo.take_batch(1001u, batch, 8u) == 8u);
+        CHECK(fifo.pending_count(1001u) == 12u && fifo.has_pending(1001u));
+        CHECK(fifo.rearm_wake(1001u));
+        CHECK(fifo.take_batch(1001u, batch, 8u) == 8u);
+        CHECK(fifo.pending_count(1001u) == 4u);
+        CHECK(fifo.take_batch(1001u, batch, 8u) == 4u);
+        CHECK(!fifo.has_pending(1001u));
+    }
+
+    // Overflow first removes an intermediate Move; otherwise it emits Cancel and waits for Down.
+    {
+        TapPointerFifo fifo;
+        fifo.post(pointer(MotionPointerPhase::Down, 0.0f));
+        fifo.post(pointer(MotionPointerPhase::Move, 1.0f));
+        for (uint32_t i = 0; i < 29u; ++i) fifo.post(pointer(MotionPointerPhase::Up, 2.0f));
+        fifo.post(pointer(MotionPointerPhase::Leave, 0.0f));
+        CHECK(fifo.pending_count(1001u) == TapPointerFifo::kCapacityPerMonitor);
+        fifo.post(pointer(MotionPointerPhase::Down, 3.0f));
+        CHECK(fifo.pending_count(1001u) == TapPointerFifo::kCapacityPerMonitor);
+        CHECK(fifo.dropped_count(1001u) == 1u && fifo.overflow_count() == 0u);
+        RoundlyMotionPointerPayload out{};
+        CHECK(fifo.take_batch(1001u, &out, 1u) == 1u &&
+            out.phase == static_cast<uint32_t>(MotionPointerPhase::Down));
+
+        TapPointerFifo hardOverflow;
+        for (uint32_t i = 0; i < TapPointerFifo::kCapacityPerMonitor; ++i) {
+            hardOverflow.post(pointer(MotionPointerPhase::Up, static_cast<float>(i)));
+        }
+        hardOverflow.post(pointer(MotionPointerPhase::Move, 99.0f));
+        CHECK(hardOverflow.waiting_for_down(1001u) && hardOverflow.overflow_count() == 1u);
+        hardOverflow.post(pointer(MotionPointerPhase::Up, 100.0f));
+        CHECK(hardOverflow.pending_count(1001u) == 1u);
+        hardOverflow.post(pointer(MotionPointerPhase::Down, 101.0f));
+        RoundlyMotionPointerPayload batch[2]{};
+        CHECK(hardOverflow.take_batch(1001u, batch, 2u) == 2u);
+        CHECK(batch[0].phase == static_cast<uint32_t>(MotionPointerPhase::Cancel));
+        CHECK(batch[1].phase == static_cast<uint32_t>(MotionPointerPhase::Down));
+        CHECK(!hardOverflow.waiting_for_down(1001u));
+    }
+
+    // Monitor queues are independent.
+    {
+        TapPointerFifo fifo;
+        fifo.post(pointer(MotionPointerPhase::Down, 1.0f, 1001u));
+        fifo.post(pointer(MotionPointerPhase::Down, 2.0f, 1002u));
+        RoundlyMotionPointerPayload out{};
+        CHECK(fifo.take_batch(1002u, &out, 1u) == 1u && out.monitorKey == 1002u);
+        CHECK(fifo.has_pending(1001u) && !fifo.has_pending(1002u));
+    }
+
+    // Coordinates are physical pixels relative to the real background; (0,0) is valid.
+    {
+        float x = -1.0f;
+        float y = -1.0f;
+        CHECK(tap_pointer_to_background_px(10.0f, 20.0f, 3.0f, 4.0f, 1.5f, x, y));
+        CHECK(x == 12.0f && y == 26.0f);
+        CHECK(tap_pointer_to_background_px(0.0f, 0.0f, 3.0f, 4.0f, 1.5f, x, y));
+        CHECK(x == -3.0f && y == -4.0f);
+        CHECK(!tap_pointer_to_background_px(std::numeric_limits<float>::quiet_NaN(), 0.0f,
+            0.0f, 0.0f, 1.0f, x, y));
+        CHECK(tap_pointer_to_background_dip(10.0f, 20.0f, 3.0f, 4.0f, 1.5f, x, y));
+        CHECK(x == 8.0f && std::fabs(y - (26.0f / 1.5f)) < 1e-4f);
+    }
+
+    // Pointer identity: right click is ignored, Move does not clear press, terminal phases do.
+    {
+        TapPointerState state;
+        CHECK(!state.on_enter(4u, false));
+        CHECK(state.on_enter(4u, true));
+        CHECK(!state.on_press(4u, true, true, false));
+        CHECK(state.on_press(4u, true, false, false));
+        CHECK(state.on_move(4u, true) && state.pressed());
+        CHECK(!state.on_move(5u, true) && state.pressed());
+        CHECK(!state.on_release(5u) && state.pressed());
+        CHECK(state.on_release(4u) && !state.pressed());
+        CHECK(state.on_press(4u, true, false, false));
+        CHECK(state.on_leave() && !state.pressed() && !state.hovered());
+        CHECK(state.on_press(4u, true, false, false));
+        CHECK(state.on_capture_lost() && !state.pressed());
+    }
+
+    auto makeFrame = [](uint32_t count, float offset) {
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.monitorIndex = 1001u;
+        frame.widthPx = 1920u;
+        frame.heightPx = 48u;
+        frame.shapeCount = count;
+        for (uint32_t i = 0; i < count && i < kMaxShapes; ++i) {
+            auto& s = frame.shapes[i];
+            s.x = offset + static_cast<float>(i) * 50.0f;
+            s.y = 4.0f;
+            s.w = 40.0f;
+            s.h = 40.0f;
+            s.cornerRadius = 12.0f;
+            s.squircleExp = 4.0f;
+            s.groupId = 2u;
+            s.flags = kShapeFlagElement | roundly::kShapeFlagNoBleed;
+        }
+        return frame;
+    };
+    auto readyFor = [](const RoundlyLayoutFrame& frame, uint64_t tokenBase) {
+        std::vector<TapMotionElement> ready;
+        for (uint32_t i = 0; i < frame.shapeCount && i < kMaxShapes; ++i) {
+            const auto& s = frame.shapes[i];
+            TapMotionElement e{};
+            e.token = tokenBase + i;
+            e.role = static_cast<uint32_t>(MotionRole::AppButton);
+            e.to = anim_sync::RectF{ s.x, s.y, s.w, s.h };
+            ready.push_back(e);
+        }
+        return ready;
+    };
+
+    // Real layout contours keep groupId/flags/order and stable tokens.
+    {
+        RoundlyLayoutFrame frameA = makeFrame(2u, 10.0f);
+        auto readyA = readyFor(frameA, 100u);
+        const TapLayoutSnapshot snapA = make_tap_layout_snapshot(frameA, readyA, 1001u, false);
+        CHECK(snapA.shapes.size() == 2u && snapA.shapes[0].token == 100u && snapA.shapes[1].token == 101u);
+        auto recordsA = build_tap_layout_motion_records(nullptr, snapA, 1001u);
+        CHECK(recordsA.size() == 2u &&
+            recordsA[0].action == static_cast<uint32_t>(MotionAction::Appear) &&
+            recordsA[1].action == static_cast<uint32_t>(MotionAction::Appear));
+        CHECK(recordsA[0].to.groupId == 2u && recordsA[0].to.flags == (kShapeFlagElement | roundly::kShapeFlagNoBleed));
+
+        RoundlyLayoutFrame frameB = makeFrame(2u, 20.0f);
+        auto readyB = readyFor(frameB, 100u);
+        const TapLayoutSnapshot snapB = make_tap_layout_snapshot(frameB, readyB, 1001u, false);
+        auto recordsB = build_tap_layout_motion_records(&snapA, snapB, 1001u);
+        CHECK(recordsB.size() == 2u && recordsB[0].token == 100u && recordsB[1].token == 101u);
+        CHECK(recordsB[0].action == static_cast<uint32_t>(MotionAction::Move));
+        CHECK(recordsB[0].from.x == 10.0f && recordsB[0].to.x == 20.0f);
+        CHECK(recordsB[0].from.flags == recordsB[0].to.flags);
+    }
+
+    // Static T2 readiness uses the real layout with identical from/to contours. It must
+    // not depend on glyph readiness or replace the multi-island geometry with one union box.
+    {
+        RoundlyLayoutFrame frame = makeFrame(3u, 10.0f);
+        const auto records = build_tap_static_surface_records(frame, 1001u);
+        CHECK(records.size() == frame.shapeCount);
+        for (uint32_t i = 0; i < records.size(); ++i) {
+            CHECK(records[i].token != 0u);
+            CHECK(records[i].action == static_cast<uint32_t>(MotionAction::Move));
+            CHECK(motion_shape_rect_equal(records[i].from, records[i].to));
+            CHECK(records[i].to.groupId == frame.shapes[i].groupId);
+            CHECK(records[i].to.flags == frame.shapes[i].flags);
+            CHECK(records[i].to.x == frame.shapes[i].x && records[i].to.w == frame.shapes[i].w);
+            if (i > 0u) CHECK(records[i - 1u].token != records[i].token);
+        }
+        TapMotionPlanState state(7u);
+        RoundlyMotionPlanHeader header{};
+        std::vector<RoundlyMotionPlanRecord> built;
+        CHECK(state.build_plan(1001u, 7001u, kTapStaticSurfacePlanDurationMs,
+            1000u, records, header, built));
+        CHECK(header.generation == 1u && header.count == records.size());
+        CHECK(is_valid_motion_plan(header, built.data(), motion_plan_wire_size(header.count)));
+        CHECK(build_tap_static_surface_records(frame, 0u).empty());
+    }
+
+    // No ready glyph means no active contour and no phantom record.
+    {
+        RoundlyLayoutFrame frame = makeFrame(1u, 10.0f);
+        const TapLayoutSnapshot snap = make_tap_layout_snapshot(frame, {}, 1001u, false);
+        CHECK(snap.shapes.size() == 1u && snap.shapes[0].token == 0u);
+        CHECK(build_tap_layout_motion_records(nullptr, snap, 1001u).empty());
+    }
+
+    // Docked remains one continuous Background contour through a move.
+    {
+        RoundlyLayoutFrame docked{};
+        docked.protocolVersion = kProtocolVersion;
+        docked.monitorIndex = 1001u;
+        docked.widthPx = 1920u;
+        docked.heightPx = 48u;
+        docked.shapeCount = 1u;
+        docked.shapes[0] = RoundlyShapeRect{ 0.0f, 0.0f, 1920.0f, 48.0f, 0.0f, 2.0f, 0u, kShapeFlagIsland };
+        const TapLayoutSnapshot snap = make_tap_layout_snapshot(docked, {}, 1001u, true);
+        auto records = build_tap_layout_motion_records(nullptr, snap, 1001u);
+        CHECK(records.size() == 1u && records[0].role == static_cast<uint32_t>(MotionRole::Background));
+        CHECK(records[0].to.w == 1920.0f && records[0].to.h == 48.0f);
+        const anim_sync::RectF fullDocked{ 0.0f, 0.0f, 1920.0f, 48.0f };
+        const anim_sync::RectF splitDocked{ 0.0f, 0.0f, 960.0f, 48.0f };
+        CHECK(anim_sync::docked_layout_continuous(&fullDocked, 1u, 1920.0f, 48.0f));
+        CHECK(!anim_sync::docked_layout_continuous(&splitDocked, 1u, 1920.0f, 48.0f));
+    }
+
+    // Docked layout uses HWND dimensions on every edge/DPI even if the last
+    // BackgroundControl Arrange pass still reports a stale half/80% size.
+    {
+        const TaskbarEdge edges[4] = {
+            TaskbarEdge::Left, TaskbarEdge::Top, TaskbarEdge::Right, TaskbarEdge::Bottom
+        };
+        const uint32_t dpis[2] = { 96u, 192u };
+        for (TaskbarEdge edge : edges) {
+            for (uint32_t dpi : dpis) {
+                const uint32_t scale = dpi / 96u;
+                const bool vertical = RgnCalculator::is_vertical_edge(edge);
+                const uint32_t winW = vertical ? 48u * scale : 1440u * scale;
+                const uint32_t winH = vertical ? 1440u * scale : 48u * scale;
+                const TapBackgroundGeometry resolved = tap_background_geometry_for_mode(
+                    LayoutMode::Docked, winW, winH,
+                    static_cast<float>(winW) * 0.5f,
+                    static_cast<float>(winH) * 0.8f,
+                    12.0f, 34.0f);
+                CHECK(resolved.widthPx == static_cast<float>(winW));
+                CHECK(resolved.heightPx == static_cast<float>(winH));
+                CHECK(resolved.originX == 0.0f && resolved.originY == 0.0f);
+
+                LayoutCalcInput in{};
+                in.edge = edge;
+                in.dpi = dpi;
+                in.widthPx = static_cast<uint32_t>(resolved.widthPx);
+                in.heightPx = static_cast<uint32_t>(resolved.heightPx);
+                in.layout = make_default_layout(LayoutMode::Docked);
+                const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+                CHECK(frame.shapeCount == 1u);
+                CHECK(frame.shapes[0].x == 0.0f && frame.shapes[0].y == 0.0f);
+                CHECK(frame.shapes[0].w == static_cast<float>(winW));
+                CHECK(frame.shapes[0].h == static_cast<float>(winH));
+                const RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
+                CHECK(!rgn.useCustomRgn);
+            }
+        }
+    }
+
+    // Regression: v1.2 dedup restored a saved 48x1440 HRGN after Circles/Islands.
+    // Docked must clear it, and leaving Docked must not dedup against that stale HRGN.
+    {
+        const LayoutMode modes[2] = { LayoutMode::IndividualElements, LayoutMode::Islands };
+        for (LayoutMode mode : modes) {
+            HWND hwnd = CreateWindowExW(
+                0, L"STATIC", L"RoundlyDockedRegionTest",
+                0, 0, 0, 96, 1800, HWND_MESSAGE, nullptr, nullptr, nullptr);
+            CHECK(hwnd != nullptr);
+            if (!hwnd) continue;
+
+            HwndRgnDeduplicator dedup;
+            TapDockedRegionGuard guard;
+            HRGN original = CreateRectRgn(0, 0, 48, 1440);
+            CHECK(original != nullptr);
+            if (original) {
+                CHECK(SetWindowRgn(hwnd, original, TRUE) != 0);
+            }
+
+            LayoutCalcInput in = make_edge_input(TaskbarEdge::Left, mode);
+            in.dpi = 192u;
+            in.widthPx = 96u;
+            in.heightPx = 1800u;
+            in.shadowExpandPx *= 2.0f;
+            for (MeasuredElement& el : in.elements) {
+                el.x *= 2.0f; el.y *= 2.0f; el.w *= 2.0f; el.h *= 2.0f;
+                el.chrome.x *= 2.0f; el.chrome.y *= 2.0f;
+                el.chrome.w *= 2.0f; el.chrome.h *= 2.0f;
+                el.content.x *= 2.0f; el.content.y *= 2.0f;
+                el.content.w *= 2.0f; el.content.h *= 2.0f;
+            }
+            const RoundlyLayoutFrame floatingFrame = RgnCalculator::compute_layout_frame(in);
+            RgnResult floating = RgnCalculator::compute_window_rgn(in, floatingFrame);
+            CHECK(floating.useCustomRgn && floating.hrgn != nullptr);
+            if (mode == LayoutMode::Islands) {
+                for (size_t i = 1; i < floating.rgnRects.size(); ++i) {
+                    const int gap = floating.rgnRects[i].top - floating.rgnRects[i - 1].bottom;
+                    if (gap > 0) CHECK(gap >= 6);
+                }
+            }
+            CHECK(dedup.apply_rgn(hwnd, floating));
+
+            // Reproduce the v1.2 regression before applying the Docked guard:
+            // an empty Docked result restores the saved partial original region.
+            RgnResult legacyDocked;
+            CHECK(dedup.apply_rgn(hwnd, legacyDocked));
+            HRGN probe = CreateRectRgn(0, 0, 1, 1);
+            RECT legacyBox{};
+            CHECK(probe != nullptr);
+            if (probe) {
+                CHECK(GetWindowRgn(hwnd, probe) == SIMPLEREGION);
+                CHECK(GetRgnBox(probe, &legacyBox) != NULLREGION);
+                CHECK(legacyBox.left == 0 && legacyBox.top == 0 &&
+                    legacyBox.right == 48 && legacyBox.bottom == 1440);
+                DeleteObject(probe);
+            }
+
+            CHECK(guard.apply(dedup, hwnd, true));
+            probe = CreateRectRgn(0, 0, 1, 1);
+            CHECK(probe != nullptr);
+            if (probe) {
+                CHECK(GetWindowRgn(hwnd, probe) == 0);
+                DeleteObject(probe);
+            }
+
+            CHECK(guard.apply(dedup, hwnd, false));
+            RgnResult floatingAgain = RgnCalculator::compute_window_rgn(in, floatingFrame);
+            CHECK(dedup.apply_rgn(hwnd, floatingAgain));
+            probe = CreateRectRgn(0, 0, 1, 1);
+            CHECK(probe != nullptr);
+            if (probe) {
+                CHECK(GetWindowRgn(hwnd, probe) != 0);
+                DeleteObject(probe);
+            }
+            CHECK(guard.apply(dedup, hwnd, true));
+            probe = CreateRectRgn(0, 0, 1, 1);
+            if (probe) {
+                CHECK(GetWindowRgn(hwnd, probe) == 0);
+                DeleteObject(probe);
+            }
+            guard.reset();
+            dedup.restore_hwnd(hwnd);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    // More than 64 real contours falls back to one whole-scene dissolve, never truncation.
+    {
+        RoundlyLayoutFrame frameA = makeFrame(kMaxShapes, 0.0f);
+        RoundlyLayoutFrame frameB = makeFrame(kMaxShapes, 5000.0f);
+        auto readyA = readyFor(frameA, 1000u);
+        auto readyB = readyFor(frameB, 2000u);
+        const TapLayoutSnapshot snapA = make_tap_layout_snapshot(frameA, readyA, 1001u, false);
+        const TapLayoutSnapshot snapB = make_tap_layout_snapshot(frameB, readyB, 1001u, false);
+        auto records = build_tap_layout_motion_records(&snapA, snapB, 1001u);
+        CHECK(records.size() == 1u && records[0].role == static_cast<uint32_t>(MotionRole::Background));
+        CHECK(records[0].action == static_cast<uint32_t>(MotionAction::Dissolve));
+    }
+
+    // Glyph readiness is immediate for coverage, while reveal opacity may still animate.
+    {
+        anim_sync::RevealTracker tracker;
+        anim_sync::RevealInput in{};
+        in.isNew = true;
+        in.validContentBox = true;
+        in.glyph = anim_sync::GlyphVisibility::Visible;
+        in.glyphAlreadyVisible = true;
+        in.staggerIndex = 5u;
+        in.nowMs = 1000u;
+        auto decision = tracker.evaluate(in);
+        CHECK(decision.mode == anim_sync::BackingMode::Element && decision.glyphReady);
+        CHECK(decision.coverage == 1.0f && decision.opacity == 0.0f);
+        in.nowMs = 1080u;
+        decision = tracker.evaluate(in);
+        CHECK(decision.opacity > 0.8f && decision.coverage == 1.0f);
+        in.removing = true;
+        in.nowMs = 1100u;
+        decision = tracker.evaluate(in);
+        CHECK(decision.mode == anim_sync::BackingMode::RemovalOutline && !decision.hitTestActive);
+        in.removing = false;
+        in.nowMs = 1120u;
+        decision = tracker.evaluate(in);
+        CHECK(decision.mode == anim_sync::BackingMode::Element && decision.coverage == 1.0f);
+        CHECK(decision.opacity >= 0.8f && decision.scale > 0.99f);
+    }
+
+    // Failed plus late Ready during press keeps alpha=1 and WUC owns the only glint.
+    {
+        SourceSwitchState source{};
+        CHECK(source_switch_begin(source, 1001u, 7u, 3u, 99u, 1000u, 150u));
+        CHECK(source_switch_on_failed(source, 99u));
+        CHECK(!source_switch_on_ready(source, 7u, 3u, 99u, true, 1010u));
+        auto failed = sample_tap_handoff(source, true, true, true, 1.0f, 1.0f, 1010u, 1000u);
+        CHECK(!failed.externalVisible && failed.pressActive);
+        CHECK(failed.oldAlpha == 1.0f && failed.newAlpha == 0.0f && failed.totalAlpha == 1.0f);
+        CHECK(failed.highlightSource == HighlightSource::Wuc);
+
+        CHECK(source_switch_begin(source, 1001u, 7u, 4u, 100u, 1100u, 150u));
+        CHECK(source_switch_on_ready(source, 7u, 4u, 100u, true, 1110u));
+        auto blending = sample_tap_handoff(source, false, true, true, 1.0f, 1.0f, 1185u, 1000u);
+        CHECK(blending.externalVisible && blending.pressActive);
+        CHECK(std::fabs(blending.oldAlpha - 0.5f) < 1e-4f);
+        CHECK(std::fabs(blending.newAlpha - 0.5f) < 1e-4f);
+        CHECK(std::fabs(blending.totalAlpha - 1.0f) < 1e-4f);
+        CHECK(blending.highlightSource == HighlightSource::None);
+        auto settled = sample_tap_handoff(source, false, true, true, 1.0f, 1.0f, 1270u, 1000u);
+        CHECK(settled.highlightSource == HighlightSource::Shader);
+    }
+
+    // Local T1 states follow clipRects order, preserve neighbors and carry pointer weights by token.
+    {
+        std::vector<TapLayoutShape> shapes(3u);
+        shapes[0].token = 101u;
+        shapes[0].role = static_cast<uint32_t>(MotionRole::StartButton);
+        shapes[0].shape = RoundlyShapeRect{ 10.0f, 5.0f, 38.0f, 38.0f, 19.0f, 2.0f, 1u, kShapeFlagElement };
+        shapes[1].token = 102u;
+        shapes[1].role = static_cast<uint32_t>(MotionRole::AppButton);
+        shapes[1].shape = RoundlyShapeRect{ 60.0f, 6.0f, 160.0f, 36.0f, 18.0f, 3.8f, 2u, kShapeFlagElement };
+        shapes[2].token = 103u;
+        shapes[2].role = static_cast<uint32_t>(MotionRole::AppButton);
+        shapes[2].shape = RoundlyShapeRect{ 240.0f, 6.0f, 160.0f, 36.0f, 18.0f, 3.8f, 2u, kShapeFlagElement };
+        const std::vector<SquircleRect> clipRects = {
+            { 10.0f, 5.0f, 38.0f, 38.0f, 19.0f, 2.0f },
+            { 60.0f, 6.0f, 160.0f, 36.0f, 18.0f, 3.8f },
+            { 240.0f, 6.0f, 160.0f, 36.0f, 18.0f, 3.8f }
+        };
+        const std::unordered_set<uint64_t> glyphReady{ 101u, 102u };
+
+        MotionSample sample{};
+        sample.count = 3u;
+        sample.progress = 0.5f;
+        sample.active = true;
+        sample.shapes[0].token = 101u;
+        sample.shapes[0].role = static_cast<uint32_t>(MotionRole::StartButton);
+        sample.shapes[0].action = static_cast<uint32_t>(MotionAction::Appear);
+        sample.shapes[0].from = RoundlyShapeRect{ 11.14f, 5.94f, 35.72f, 35.72f, 17.86f, 2.0f, 1u, kShapeFlagElement };
+        sample.shapes[0].to = shapes[0].shape;
+        sample.shapes[0].shape = sample.shapes[0].from;
+        sample.shapes[0].progress = 0.0f;
+        sample.shapes[0].presence = 0.0f;
+        sample.shapes[0].fromPresence = 0.0f;
+        sample.shapes[1].token = 102u;
+        sample.shapes[1].role = static_cast<uint32_t>(MotionRole::AppButton);
+        sample.shapes[1].action = static_cast<uint32_t>(MotionAction::Remove);
+        sample.shapes[1].from = shapes[1].shape;
+        sample.shapes[1].to = shapes[1].shape;
+        sample.shapes[1].shape = shapes[1].shape;
+        sample.shapes[1].progress = 0.5f;
+        sample.shapes[1].presence = 0.5f;
+        sample.shapes[1].fromPresence = 1.0f;
+        sample.shapes[2].token = 103u;
+        sample.shapes[2].role = static_cast<uint32_t>(MotionRole::AppButton);
+        sample.shapes[2].action = static_cast<uint32_t>(MotionAction::Move);
+        sample.shapes[2].from = shapes[2].shape;
+        sample.shapes[2].to = shapes[2].shape;
+        sample.shapes[2].shape = shapes[2].shape;
+        sample.shapes[2].progress = 0.5f;
+        sample.shapes[2].presence = 1.0f;
+        sample.shapes[2].fromPresence = 1.0f;
+
+        auto states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady);
+        CHECK(states.size() == 3u);
+        CHECK(states.size() == 3u && states[0].hasGlyph && !states[2].hasGlyph);
+        CHECK(states.size() == 3u && std::fabs(states[0].presence) < 1e-5f);
+        CHECK(states.size() == 3u && std::fabs(states[0].scale - kT1PresenceScaleFrom) < 1e-5f);
+        CHECK(states.size() == 3u && std::fabs(states[1].presence - 0.5f) < 1e-5f);
+        CHECK(states.size() == 3u && std::fabs(states[1].scale - 0.98f) < 1e-5f);
+        CHECK(states.size() == 3u && states[2].presence == 1.0f && states[2].scale == 1.0f);
+
+        for (float p : { 0.0f, 0.5f, 1.0f }) {
+            sample.shapes[0].progress = p;
+            sample.shapes[0].presence = motion_action_presence(
+                static_cast<uint32_t>(MotionAction::Appear), p);
+            sample.shapes[0].shape = motion_interpolate_shape(
+                sample.shapes[0].from, sample.shapes[0].to, motion_ease_out_cubic(p));
+            sample.shapes[1].progress = p;
+            sample.shapes[1].presence = motion_action_presence(
+                static_cast<uint32_t>(MotionAction::Remove), p);
+            states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady);
+            CHECK(states.size() == 3u);
+            CHECK(std::fabs(states[0].presence - sample.shapes[0].presence) < 1e-5f);
+            CHECK(std::fabs(states[0].scale - t1_presence_scale(true, p, kT1PresenceScaleFrom)) < 1e-5f);
+            CHECK(std::fabs(states[1].presence - sample.shapes[1].presence) < 1e-5f);
+            CHECK(std::fabs(states[1].scale - t1_presence_scale(false, p, 1.0f)) < 1e-5f);
+            CHECK(states[2].presence == 1.0f && states[2].scale == 1.0f);
+        }
+
+        // Stagger is per record: a delayed Appear stays at zero while a later record advances.
+        sample.shapes[0].progress = 0.0f;
+        sample.shapes[0].presence = 0.0f;
+        sample.shapes[0].shape = sample.shapes[0].from;
+        sample.shapes[1].progress = 0.0f;
+        sample.shapes[1].presence = 1.0f;
+        sample.shapes[2].action = static_cast<uint32_t>(MotionAction::Appear);
+        sample.shapes[2].from = RoundlyShapeRect{ 244.8f, 7.08f, 150.4f, 33.84f, 16.92f, 3.8f, 2u, kShapeFlagElement };
+        sample.shapes[2].shape = motion_interpolate_shape(
+            sample.shapes[2].from, sample.shapes[2].to, motion_ease_out_cubic(0.5f));
+        sample.shapes[2].progress = 0.5f;
+        sample.shapes[2].presence = motion_action_presence(
+            static_cast<uint32_t>(MotionAction::Appear), 0.5f);
+        sample.shapes[2].fromPresence = 0.0f;
+        states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady);
+        CHECK(states.size() == 3u && states[0].presence == 0.0f);
+        CHECK(states.size() == 3u && std::fabs(states[2].presence - 0.875f) < 1e-5f);
+        CHECK(states.size() == 3u && states[1].presence == 1.0f && states[1].scale == 1.0f);
+
+        MotionLocalSample interaction{};
+        interaction.hoverToken = 102u;
+        interaction.hover = 0.4f;
+        interaction.pressToken = 102u;
+        interaction.press = 0.7f;
+        states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady, interaction);
+        CHECK(states.size() == 3u);
+        CHECK(std::fabs(states[0].hover) < 1e-5f && std::fabs(states[0].press) < 1e-5f);
+        CHECK(std::fabs(states[1].hover - 0.4f) < 1e-5f && std::fabs(states[1].press - 0.7f) < 1e-5f);
+        CHECK(std::fabs(states[2].hover) < 1e-5f && std::fabs(states[2].press) < 1e-5f);
+
+        // Physical hold stays on the original token while hover moves to the neighbor.
+        MotionLocalTarget targets[2]{};
+        targets[0].token = 101u;
+        targets[0].role = shapes[0].role;
+        targets[0].rect = shapes[0].shape;
+        targets[1].token = 102u;
+        targets[1].role = shapes[1].role;
+        targets[1].rect = shapes[1].shape;
+        MotionLocalPointerState localPointer;
+        localPointer.set_qpc_frequency(1000u);
+        CHECK(localPointer.on_phase(MotionPointerPhase::Down, 29.0f, 24.0f, 1000u, targets, 2u));
+        MotionLocalSample held = localPointer.sample(1070u, targets, 2u);
+        CHECK(held.pressToken == 101u && std::fabs(held.press - 1.0f) < 1e-4f);
+        CHECK(localPointer.on_phase(MotionPointerPhase::Move, 140.0f, 24.0f, 1080u, targets, 2u));
+        MotionLocalSample moved = localPointer.sample(1090u, targets, 2u);
+        CHECK(moved.hoverToken == 102u && moved.pressToken == 101u);
+        states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady, moved);
+        CHECK(states.size() == 3u && states[0].press > 0.3f);
+        CHECK(states.size() == 3u && std::fabs(states[1].press) < 1e-5f);
+        CHECK(states.size() == 3u && states[1].hover > 0.0f);
+        CHECK(localPointer.on_phase(MotionPointerPhase::Up, 140.0f, 24.0f, 1090u, targets, 2u));
+        MotionLocalSample released = localPointer.sample(1160u, targets, 2u);
+        CHECK(released.pressToken == 101u);
+        states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady, released);
+        CHECK(states.size() == 3u && std::fabs(states[1].press) < 1e-5f);
+
+        // A unique role carries identity across a synthetic readiness token.
+        MotionSample roleFallback = sample;
+        roleFallback.count = 1u;
+        roleFallback.shapes[0] = sample.shapes[0];
+        roleFallback.shapes[0].token = 999u;
+        states = motion_sample_to_t1_local_states(roleFallback, shapes, clipRects, glyphReady);
+        CHECK(states.size() == 3u && std::fabs(states[0].presence - roleFallback.shapes[0].presence) < 1e-5f);
+
+        // Tokenless shapes may use role fallback only when the sampled contour
+        // actually overlaps them; a unique role alone must not animate a neighbor.
+        std::vector<TapLayoutShape> tokenlessShapes = shapes;
+        tokenlessShapes[0].token = 0u;
+        states = motion_sample_to_t1_local_states(roleFallback, tokenlessShapes, clipRects, glyphReady);
+        CHECK(states.size() == 3u && std::fabs(states[0].presence - roleFallback.shapes[0].presence) < 1e-5f);
+        roleFallback.shapes[0].to.x += 1000.0f;
+        states = motion_sample_to_t1_local_states(roleFallback, tokenlessShapes, clipRects, glyphReady);
+        CHECK(states.size() == 3u && states[0].presence == 1.0f && states[0].scale == 1.0f);
+
+        // Appearing/removing shapes are excluded from local hit-testing until
+        // they have visible presence, matching the worker target gate.
+        MotionLocalTarget appearingTarget = tap_local_target_for_shape(shapes[0], roleFallback, true);
+        CHECK(!motion_hit_shape_is_target(appearingTarget));
+        CHECK(motion_select_target_token(&appearingTarget, 1u, 29.0f, 24.0f) == 0u);
+        roleFallback.shapes[0].action = static_cast<uint32_t>(MotionAction::Remove);
+        roleFallback.shapes[0].presence = 0.5f;
+        appearingTarget = tap_local_target_for_shape(shapes[0], roleFallback, true);
+        CHECK(!motion_hit_shape_is_target(appearingTarget));
+        roleFallback.shapes[0].action = static_cast<uint32_t>(MotionAction::Appear);
+        appearingTarget = tap_local_target_for_shape(shapes[0], roleFallback, true);
+        CHECK(motion_hit_shape_is_target(appearingTarget));
+        CHECK(motion_select_target_token(&appearingTarget, 1u, 29.0f, 24.0f) == 101u);
+
+        VisualUpdateParams vpLocal{};
+        vpLocal.clipRects = clipRects;
+        vpLocal.motionOffsetX = 12.0f;
+        vpLocal.motionOffsetY = -8.0f;
+        vpLocal.motionScale = 0.8f;
+        vpLocal.motionOpacity = 0.4f;
+        vpLocal.motionClipTransition = true;
+        CHECK(apply_motion_sample_to_t1_local_states(
+            vpLocal, sample, shapes, glyphReady, interaction));
+        CHECK(vpLocal.useLocalShapeStates && vpLocal.localShapeStates.size() == clipRects.size());
+        CHECK(vpLocal.motionOffsetX == 0.0f && vpLocal.motionOffsetY == 0.0f);
+        CHECK(vpLocal.motionScale == 1.0f && vpLocal.motionOpacity == 1.0f);
+        CHECK(!vpLocal.motionClipTransition);
+        VisualUpdateParams vpMismatch = vpLocal;
+        vpMismatch.clipRects.pop_back();
+        CHECK(!apply_motion_sample_to_t1_local_states(
+            vpMismatch, sample, shapes, glyphReady, interaction));
+
+        // Remove -> Appear continues from presence 0.5 and scale 0.98, never from 0.94.
+        std::vector<TapLayoutShape> reversalShapes(1u);
+        reversalShapes[0].token = 201u;
+        reversalShapes[0].role = static_cast<uint32_t>(MotionRole::StartButton);
+        reversalShapes[0].shape = shapes[0].shape;
+        const std::vector<SquircleRect> reversalClip{ clipRects[0] };
+        const std::unordered_set<uint64_t> reversalGlyph{ 201u };
+        RoundlyMotionPlanRecord removeRecord{};
+        removeRecord.token = 201u;
+        removeRecord.role = static_cast<uint32_t>(MotionRole::StartButton);
+        removeRecord.action = static_cast<uint32_t>(MotionAction::Remove);
+        removeRecord.from = shapes[0].shape;
+        removeRecord.to = shapes[0].shape;
+        RoundlyMotionPlanRecord appearRecord = removeRecord;
+        appearRecord.action = static_cast<uint32_t>(MotionAction::Appear);
+        RoundlyMotionPlanHeader header{};
+        header.monitorKey = 1001u;
+        header.epoch = 7u;
+        header.generation = 1u;
+        header.durationMs = kMotionRemoveDurationMs;
+        header.count = 1u;
+        header.transitionId = 1u;
+        header.startQpc = 1000u;
+        MotionSampler sampler;
+        CHECK(sampler.submit(header, &removeRecord, 1000u, 1000u));
+        const MotionSample removing = sampler.sample(1045u);
+        auto removingStates = motion_sample_to_t1_local_states(
+            removing, reversalShapes, reversalClip, reversalGlyph);
+        CHECK(removingStates.size() == 1u && std::fabs(removingStates[0].presence - 0.5f) < 1e-5f);
+        CHECK(removingStates.size() == 1u && std::fabs(removingStates[0].scale - 0.98f) < 1e-5f);
+        header.generation = 2u;
+        header.transitionId = 2u;
+        header.durationMs = kMotionAppearDurationMs;
+        header.startQpc = 1045u;
+        CHECK(sampler.submit(header, &appearRecord, 1045u, 1000u));
+        const MotionSample relaunch = sampler.sample(1045u);
+        auto relaunchStates = motion_sample_to_t1_local_states(
+            relaunch, reversalShapes, reversalClip, reversalGlyph);
+        CHECK(relaunchStates.size() == 1u && std::fabs(relaunchStates[0].presence - 0.5f) < 1e-5f);
+        CHECK(relaunchStates.size() == 1u && std::fabs(relaunchStates[0].scale - 0.98f) < 1e-4f);
+        CHECK(relaunchStates.size() == 1u && relaunchStates[0].scale > kT1PresenceScaleFrom + 0.03f);
+
+        // R13-06B: TAP uses preferCommittedFrom=true and its Appear record carries the
+        // decorative 0.94 from-shape. Carried presence must still restart at 0.98.
+        MotionSampler committedSampler;
+        header.generation = 1u;
+        header.transitionId = 11u;
+        header.durationMs = kMotionRemoveDurationMs;
+        header.startQpc = 1000u;
+        CHECK(committedSampler.submit(header, &removeRecord, 1000u, 1000u, true));
+        CHECK(std::fabs(committedSampler.sample(1045u).shapes[0].presence - 0.5f) < 1e-5f);
+        header.generation = 2u;
+        header.transitionId = 12u;
+        header.durationMs = kMotionAppearDurationMs;
+        header.startQpc = 1045u;
+        RoundlyMotionPlanRecord decorativeAppear = appearRecord;
+        decorativeAppear.from = decorativeAppear.to;
+        decorativeAppear.from.x += decorativeAppear.from.w * 0.03f;
+        decorativeAppear.from.y += decorativeAppear.from.h * 0.03f;
+        decorativeAppear.from.w *= 0.94f;
+        decorativeAppear.from.h *= 0.94f;
+        CHECK(committedSampler.submit(header, &decorativeAppear, 1045u, 1000u, true));
+        auto committedRelaunchStates = motion_sample_to_t1_local_states(
+            committedSampler.sample(1045u), reversalShapes, reversalClip, reversalGlyph);
+        CHECK(committedRelaunchStates.size() == 1u);
+        CHECK(std::fabs(committedRelaunchStates[0].presence - 0.5f) < 1e-5f);
+        CHECK(std::fabs(committedRelaunchStates[0].scale - 0.98f) < 1e-4f);
+
+        // R13-07C: a unique live neighbor (Move) must not donate presence to a new
+        // token Appear; only an active Remove of the same role can reverse.
+        {
+            RoundlyMotionPlanRecord moveRecord{};
+            moveRecord.token = 301u;
+            moveRecord.role = static_cast<uint32_t>(MotionRole::AppButton);
+            moveRecord.action = static_cast<uint32_t>(MotionAction::Move);
+            moveRecord.from = shapes[0].shape;
+            moveRecord.to = shapes[0].shape;
+            RoundlyMotionPlanRecord newAppear{};
+            newAppear.token = 302u;
+            newAppear.role = static_cast<uint32_t>(MotionRole::AppButton);
+            newAppear.action = static_cast<uint32_t>(MotionAction::Appear);
+            newAppear.to = shapes[0].shape;
+            newAppear.from = newAppear.to;
+            newAppear.from.x += newAppear.from.w * 0.03f;
+            newAppear.from.y += newAppear.from.h * 0.03f;
+            newAppear.from.w *= 0.94f;
+            newAppear.from.h *= 0.94f;
+            RoundlyMotionPlanHeader h{};
+            h.monitorKey = 1001u;
+            h.epoch = 7u;
+            h.generation = 1u;
+            h.durationMs = 160u;
+            h.count = 1u;
+            h.transitionId = 21u;
+            h.startQpc = 1000u;
+            MotionSampler uniqueSampler;
+            CHECK(uniqueSampler.submit(h, &moveRecord, 1000u, 1000u, true));
+            CHECK(std::fabs(uniqueSampler.sample(1050u).shapes[0].presence - 1.0f) < 1e-5f);
+            h.generation = 2u;
+            h.transitionId = 22u;
+            h.durationMs = kMotionAppearDurationMs;
+            h.startQpc = 1050u;
+            CHECK(uniqueSampler.submit(h, &newAppear, 1050u, 1000u, true));
+            std::vector<TapLayoutShape> uniqueShapes(1u);
+            uniqueShapes[0].token = 302u;
+            uniqueShapes[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+            uniqueShapes[0].shape = shapes[0].shape;
+            const std::vector<SquircleRect> uniqueClip{ clipRects[0] };
+            const std::unordered_set<uint64_t> uniqueGlyph{ 302u };
+            auto uniqueStates = motion_sample_to_t1_local_states(
+                uniqueSampler.sample(1050u), uniqueShapes, uniqueClip, uniqueGlyph);
+            CHECK(uniqueStates.size() == 1u && std::fabs(uniqueStates[0].presence) < 1e-5f);
+            CHECK(uniqueStates.size() == 1u && std::fabs(uniqueStates[0].scale - kT1PresenceScaleFrom) < 1e-4f);
+
+            // Same single role, but the prior is an active Remove: reversal carries 0.5.
+            RoundlyMotionPlanRecord removeSingle{};
+            removeSingle.token = 401u;
+            removeSingle.role = static_cast<uint32_t>(MotionRole::AppButton);
+            removeSingle.action = static_cast<uint32_t>(MotionAction::Remove);
+            removeSingle.from = shapes[0].shape;
+            removeSingle.to = shapes[0].shape;
+            RoundlyMotionPlanRecord returnSingle = newAppear;
+            returnSingle.token = 402u;
+            RoundlyMotionPlanHeader rh{};
+            rh.monitorKey = 1001u;
+            rh.epoch = 7u;
+            rh.generation = 1u;
+            rh.durationMs = kMotionRemoveDurationMs;
+            rh.count = 1u;
+            rh.transitionId = 31u;
+            rh.startQpc = 2000u;
+            MotionSampler singleRemoveSampler;
+            CHECK(singleRemoveSampler.submit(rh, &removeSingle, 2000u, 1000u, true));
+            CHECK(std::fabs(singleRemoveSampler.sample(2045u).shapes[0].presence - 0.5f) < 1e-5f);
+            rh.generation = 2u;
+            rh.transitionId = 32u;
+            rh.durationMs = kMotionAppearDurationMs;
+            rh.startQpc = 2045u;
+            CHECK(singleRemoveSampler.submit(rh, &returnSingle, 2045u, 1000u, true));
+            uniqueShapes[0].token = 402u;
+            const std::unordered_set<uint64_t> returnGlyph{ 402u };
+            auto returnStates = motion_sample_to_t1_local_states(
+                singleRemoveSampler.sample(2045u), uniqueShapes, uniqueClip, returnGlyph);
+            CHECK(returnStates.size() == 1u && std::fabs(returnStates[0].presence - 0.5f) < 1e-5f);
+            CHECK(returnStates.size() == 1u && std::fabs(returnStates[0].scale - 0.98f) < 1e-4f);
+        }
+
+        // R13-07A: real A+B -> A -> A+B snapshots with two AppButton roles.
+        // The removed B contour stays in T1 while hit-test and HRGN only see A.
+        auto snapshotWithTokens = [&](const RoundlyLayoutFrame& frame, uint64_t tokenA, uint64_t tokenB) {
+            auto ready = readyFor(frame, tokenA);
+            if (frame.shapeCount > 1u) ready[1].token = tokenB;
+            return make_tap_layout_snapshot(frame, ready, 1001u, false);
+        };
+        auto clipsFor = [](const std::vector<TapLayoutShape>& shapes) {
+            std::vector<SquircleRect> clips;
+            clips.reserve(shapes.size());
+            for (const auto& shape : shapes) {
+                clips.push_back(SquircleRect{
+                    shape.shape.x, shape.shape.y, shape.shape.w, shape.shape.h,
+                    shape.shape.cornerRadius, shape.shape.squircleExp
+                });
+            }
+            return clips;
+        };
+        auto submitPlan = [](TapMotionPlanState& planState, MotionSampler& planSampler,
+                             uint64_t transitionId, uint64_t startQpc,
+                             const std::vector<RoundlyMotionPlanRecord>& records,
+                             uint32_t durationMs = kMotionAppearDurationMs) {
+            RoundlyMotionPlanHeader planHeader{};
+            std::vector<RoundlyMotionPlanRecord> builtRecords;
+            CHECK(planState.build_plan(1001u, transitionId, durationMs,
+                startQpc, records, planHeader, builtRecords));
+            CHECK(planSampler.submit(planHeader, builtRecords.data(), startQpc, 1000u, true, true));
+        };
+        auto sampledByToken = [](const MotionSample& sample, uint64_t token) -> const MotionSampledShape* {
+            for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
+                if (sample.shapes[i].token == token) return &sample.shapes[i];
+            }
+            return nullptr;
+        };
+
+        const RoundlyLayoutFrame frameAB = makeFrame(2u, 10.0f);
+        const RoundlyLayoutFrame frameA = makeFrame(1u, 10.0f);
+        const TapLayoutSnapshot snapshotAB = snapshotWithTokens(frameAB, 101u, 102u);
+        const TapLayoutSnapshot snapshotA = snapshotWithTokens(frameA, 101u, 102u);
+        const auto initialRecords = build_tap_layout_motion_records(nullptr, snapshotAB, 1001u);
+        const auto removalRecords = build_tap_layout_motion_records(&snapshotAB, snapshotA, 1001u);
+        CHECK(initialRecords.size() == 2u);
+        CHECK(removalRecords.size() == 2u);
+        CHECK(removalRecords[0].token == 101u &&
+            removalRecords[0].action == static_cast<uint32_t>(MotionAction::Move));
+        CHECK(removalRecords[1].token == 102u &&
+            removalRecords[1].action == static_cast<uint32_t>(MotionAction::Remove));
+
+        TapMotionPlanState removalPlanState(7u);
+        MotionSampler removalSampler;
+        submitPlan(removalPlanState, removalSampler, 1u, 1000u, initialRecords);
+        submitPlan(removalPlanState, removalSampler, 2u, 2000u, removalRecords);
+        const MotionSample removalSample = removalSampler.sample(2045u);
+        const MotionSampledShape* removingB = sampledByToken(removalSample, 102u);
+        CHECK(removingB != nullptr);
+        if (removingB != nullptr) {
+            CHECK(removingB->action == static_cast<uint32_t>(MotionAction::Remove));
+            CHECK(std::fabs(removingB->presence - 0.5f) < 1e-5f);
+        }
+
+        const auto visualRemoving = tap_t1_visual_shapes_with_removals(snapshotA, removalSample);
+        CHECK(visualRemoving.size() == 2u);
+        CHECK(visualRemoving.size() == 2u && visualRemoving[0].token == 101u && visualRemoving[1].token == 102u);
+        VisualUpdateParams removingVp{};
+        removingVp.clipRects = clipsFor(visualRemoving);
+        CHECK(apply_motion_sample_to_t1_local_states(removingVp, removalSample, visualRemoving, { 101u }));
+        CHECK(removingVp.useLocalShapeStates && removingVp.localShapeStates.size() == 2u);
+        if (removingVp.localShapeStates.size() == 2u) {
+            CHECK(removingVp.localShapeStates[0].presence == 1.0f);
+            CHECK(removingVp.localShapeStates[0].scale == 1.0f);
+            CHECK(std::fabs(removingVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
+            CHECK(std::fabs(removingVp.localShapeStates[1].scale - 0.98f) < 1e-4f);
+        }
+
+        std::vector<MotionLocalTarget> removingTargets;
+        for (const auto& shape : snapshotA.shapes) {
+            MotionLocalTarget target = tap_local_target_for_shape(shape, removalSample, true);
+            if (motion_hit_shape_is_target(target)) removingTargets.push_back(target);
+        }
+        CHECK(removingTargets.size() == 1u && removingTargets[0].token == 101u);
+        CHECK(motion_select_target_token(removingTargets.data(), removingTargets.size(), 30.0f, 24.0f) == 101u);
+        CHECK(motion_select_target_token(removingTargets.data(), removingTargets.size(), 80.0f, 24.0f) == 0u);
+
+        LayoutCalcInput removalRgnInput = make_edge_input(TaskbarEdge::Bottom, LayoutMode::IndividualElements);
+        removalRgnInput.shadowExpandPx = 0.0f;
+        removalRgnInput.layout.fittsEdgeExtend = 0u;
+        removalRgnInput.elements = {
+            { TaskbarElementKind::AppButton, 10.0f, 4.0f, 40.0f, 40.0f, true, false, false }
+        };
+        RgnResult removalRgn = RgnCalculator::compute_window_rgn(removalRgnInput, snapshotA.frame);
+        CHECK(RgnCalculator::hit_test(removalRgn, 30, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
+        CHECK(!RgnCalculator::hit_test(removalRgn, 80, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
+
+        const MotionSample removeComplete = removalSampler.sample(2090u);
+        const auto visualComplete = tap_t1_visual_shapes_with_removals(snapshotA, removeComplete);
+        CHECK(visualComplete.size() == 1u && visualComplete[0].token == 101u);
+
+        // R13-07C: an accepted A -> A plan after a tree-generation change must not
+        // replace the active Remove schedule. B keeps the original 90 ms clock,
+        // while hit-test and HRGN continue to see only the committed A layout.
+        const auto repeatedARecords = build_tap_layout_motion_records(&snapshotA, snapshotA, 1001u);
+        CHECK(repeatedARecords.size() == 1u);
+        CHECK(repeatedARecords.size() == 1u && repeatedARecords[0].token == 101u &&
+            repeatedARecords[0].action == static_cast<uint32_t>(MotionAction::Move) &&
+            motion_shape_rect_equal(repeatedARecords[0].from, repeatedARecords[0].to));
+        {
+            TapMotionPlanState repeatedPlanState(7u);
+            MotionSampler repeatedSampler;
+            MotionSampler controlSampler;
+            submitPlan(repeatedPlanState, repeatedSampler, 1u, 1000u, initialRecords);
+            submitPlan(repeatedPlanState, repeatedSampler, 2u, 2000u, removalRecords);
+            RoundlyMotionPlanHeader controlHeader{};
+            std::vector<RoundlyMotionPlanRecord> controlRecords;
+            CHECK(repeatedPlanState.build_plan(1001u, 99u, kMotionRemoveDurationMs,
+                2000u, removalRecords, controlHeader, controlRecords));
+            CHECK(controlSampler.submit(controlHeader, controlRecords.data(), 2000u, 1000u, true, true));
+            submitPlan(repeatedPlanState, repeatedSampler, 3u, 2040u, repeatedARecords, 1u);
+            CHECK(repeatedSampler.next_deadline_qpc() == 2090u);
+
+            const auto verifyRemovedContour = [&](uint64_t nowQpc, bool expectPresent, bool expectMidpoint) {
+                const MotionSample sampled = repeatedSampler.sample(nowQpc);
+                const MotionSampledShape* removed = sampledByToken(sampled, 102u);
+                CHECK((removed != nullptr) == expectPresent);
+                const MotionSample control = controlSampler.sample(nowQpc);
+                const MotionSampledShape* controlRemoved = sampledByToken(control, 102u);
+                if (expectPresent && removed != nullptr && controlRemoved != nullptr) {
+                    CHECK(removed->action == static_cast<uint32_t>(MotionAction::Remove));
+                    CHECK(std::fabs(removed->progress - controlRemoved->progress) < 1e-5f);
+                    CHECK(std::fabs(removed->presence - controlRemoved->presence) < 1e-5f);
+                }
+                const auto visual = tap_t1_visual_shapes_with_removals(snapshotA, sampled);
+                CHECK(visual.size() == (expectPresent ? 2u : 1u));
+                VisualUpdateParams vp{};
+                vp.clipRects = clipsFor(visual);
+                CHECK(apply_motion_sample_to_t1_local_states(vp, sampled, visual, { 101u }));
+                CHECK(vp.useLocalShapeStates && vp.localShapeStates.size() == visual.size());
+                if (vp.localShapeStates.size() == 2u && controlRemoved != nullptr) {
+                    VisualUpdateParams controlVp{};
+                    controlVp.clipRects = clipsFor(visual);
+                    CHECK(apply_motion_sample_to_t1_local_states(
+                        controlVp, control, visual, { 101u }));
+                    CHECK(vp.localShapeStates[0].presence == 1.0f && vp.localShapeStates[0].scale == 1.0f);
+                    CHECK(std::fabs(vp.localShapeStates[1].presence - controlVp.localShapeStates[1].presence) < 1e-5f);
+                    CHECK(std::fabs(vp.localShapeStates[1].scale - controlVp.localShapeStates[1].scale) < 1e-4f);
+                    if (expectMidpoint) {
+                        CHECK(std::fabs(vp.localShapeStates[1].presence - 0.5f) < 1e-5f);
+                        CHECK(std::fabs(vp.localShapeStates[1].scale - 0.98f) < 1e-4f);
+                    }
+                }
+                std::vector<MotionLocalTarget> targets;
+                for (const auto& shape : snapshotA.shapes) {
+                    MotionLocalTarget target = tap_local_target_for_shape(shape, sampled, true);
+                    if (motion_hit_shape_is_target(target)) targets.push_back(target);
+                }
+                CHECK(targets.size() == 1u && targets[0].token == 101u);
+                CHECK(motion_select_target_token(targets.data(), targets.size(), 80.0f, 24.0f) == 0u);
+                CHECK(RgnCalculator::hit_test(removalRgn, 30, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
+                CHECK(!RgnCalculator::hit_test(removalRgn, 80, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
+            };
+            verifyRemovedContour(2045u, true, true);
+            verifyRemovedContour(2089u, true, false);
+            verifyRemovedContour(2090u, false, false);
+            CHECK(!repeatedSampler.active(2090u));
+        }
+
+        // Returning B before the retained Remove endpoint consumes the saved state
+        // once. A new token continues at scale 0.98 and the neighbor A stays static.
+        {
+            TapMotionPlanState returnAfterRepeatPlanState(7u);
+            MotionSampler returnAfterRepeatSampler;
+            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 1u, 1000u, initialRecords);
+            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 2u, 2000u, removalRecords);
+            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 3u, 2040u, repeatedARecords, 1u);
+            const TapLayoutSnapshot snapshotReturn = snapshotWithTokens(frameAB, 101u, 103u);
+            const auto returnRecords = build_tap_layout_motion_records(&snapshotA, snapshotReturn, 1001u);
+            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 4u, 2045u, returnRecords);
+            const MotionSample returned = returnAfterRepeatSampler.sample(2045u);
+            CHECK(returned.count == 2u);
+            const MotionSampledShape* returnedB = sampledByToken(returned, 103u);
+            CHECK(returnedB != nullptr);
+            if (returnedB != nullptr) {
+                CHECK(returnedB->action == static_cast<uint32_t>(MotionAction::Appear));
+                CHECK(returnedB->carriedPresence);
+                CHECK(std::fabs(returnedB->fromPresence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(returnedB->presence - 0.5f) < 1e-5f);
+            }
+            CHECK(sampledByToken(returned, 102u) == nullptr);
+            const auto visualReturn = tap_t1_visual_shapes_with_removals(snapshotReturn, returned);
+            CHECK(visualReturn.size() == 2u && visualReturn[1].token == 103u);
+            VisualUpdateParams returnVp{};
+            returnVp.clipRects = clipsFor(visualReturn);
+            CHECK(apply_motion_sample_to_t1_local_states(
+                returnVp, returned, visualReturn, { 101u, 103u }));
+            CHECK(returnVp.useLocalShapeStates && returnVp.localShapeStates.size() == 2u);
+            if (returnVp.localShapeStates.size() == 2u) {
+                CHECK(returnVp.localShapeStates[0].presence == 1.0f && returnVp.localShapeStates[0].scale == 1.0f);
+                CHECK(std::fabs(returnVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(returnVp.localShapeStates[1].scale - 0.98f) < 1e-4f);
+            }
+        }
+
+        auto verifyReturn = [&](uint64_t returningToken) {
+            TapMotionPlanState returnPlanState(7u);
+            MotionSampler returnSampler;
+            submitPlan(returnPlanState, returnSampler, 1u, 1000u, initialRecords);
+            submitPlan(returnPlanState, returnSampler, 2u, 2000u, removalRecords);
+            CHECK(std::fabs(returnSampler.sample(2045u).shapes[1].presence - 0.5f) < 1e-5f);
+
+            const TapLayoutSnapshot snapshotReturn = snapshotWithTokens(frameAB, 101u, returningToken);
+            const auto returnRecords = build_tap_layout_motion_records(&snapshotA, snapshotReturn, 1001u);
+            CHECK(returnRecords.size() == 2u);
+            CHECK(returnRecords[1].token == returningToken &&
+                returnRecords[1].action == static_cast<uint32_t>(MotionAction::Appear));
+            submitPlan(returnPlanState, returnSampler, 3u, 2045u, returnRecords);
+            const MotionSample returned = returnSampler.sample(2045u);
+            const MotionSampledShape* returnedB = sampledByToken(returned, returningToken);
+            CHECK(returnedB != nullptr);
+            if (returnedB != nullptr) {
+                CHECK(returnedB->action == static_cast<uint32_t>(MotionAction::Appear));
+                CHECK(returnedB->carriedPresence);
+                CHECK(std::fabs(returnedB->fromPresence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(returnedB->presence - 0.5f) < 1e-5f);
+            }
+
+            const auto visualReturn = tap_t1_visual_shapes_with_removals(snapshotReturn, returned);
+            CHECK(visualReturn.size() == 2u && visualReturn[1].token == returningToken);
+            VisualUpdateParams returnVp{};
+            returnVp.clipRects = clipsFor(visualReturn);
+            CHECK(apply_motion_sample_to_t1_local_states(returnVp, returned, visualReturn, { 101u, returningToken }));
+            CHECK(returnVp.useLocalShapeStates && returnVp.localShapeStates.size() == 2u);
+            if (returnVp.localShapeStates.size() == 2u) {
+                CHECK(returnVp.localShapeStates[0].presence == 1.0f);
+                CHECK(returnVp.localShapeStates[0].scale == 1.0f);
+                CHECK(std::fabs(returnVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(returnVp.localShapeStates[1].scale - 0.98f) < 1e-4f);
+                CHECK(returnVp.localShapeStates[1].scale > kT1PresenceScaleFrom + 0.03f);
+            }
+        };
+        verifyReturn(102u); // same instance token
+        verifyReturn(103u); // recycled identity at the same unambiguous position
+
+        // R13-07D: a returning shape shifted by 1 px still claims the Remove once;
+        // the claimed donor leaves both the sample and the T1 visual list.
+        {
+            RoundlyLayoutFrame frameShifted = makeFrame(2u, 10.0f);
+            frameShifted.shapes[1].x += 1.0f;
+            const TapLayoutSnapshot snapshotShifted = snapshotWithTokens(frameShifted, 101u, 103u);
+            TapMotionPlanState shiftedState(7u);
+            MotionSampler shiftedSampler;
+            submitPlan(shiftedState, shiftedSampler, 1u, 1000u, initialRecords);
+            submitPlan(shiftedState, shiftedSampler, 2u, 2000u, removalRecords);
+            submitPlan(shiftedState, shiftedSampler, 3u, 2040u, repeatedARecords, 1u);
+            const auto shiftedRecords = build_tap_layout_motion_records(&snapshotA, snapshotShifted, 1001u);
+            submitPlan(shiftedState, shiftedSampler, 4u, 2045u, shiftedRecords);
+            const MotionSample shiftedReturned = shiftedSampler.sample(2045u);
+            CHECK(shiftedReturned.count == 2u);
+            CHECK(sampledByToken(shiftedReturned, 102u) == nullptr);
+            const MotionSampledShape* shiftedB = sampledByToken(shiftedReturned, 103u);
+            CHECK(shiftedB != nullptr);
+            if (shiftedB != nullptr) {
+                CHECK(shiftedB->action == static_cast<uint32_t>(MotionAction::Appear));
+                CHECK(shiftedB->carriedPresence);
+                CHECK(std::fabs(shiftedB->fromPresence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(shiftedB->presence - 0.5f) < 1e-5f);
+            }
+            const auto shiftedVisual = tap_t1_visual_shapes_with_removals(snapshotShifted, shiftedReturned);
+            CHECK(shiftedVisual.size() == 2u);
+            if (shiftedVisual.size() == 2u) {
+                CHECK(shiftedVisual[0].token == 101u && shiftedVisual[1].token == 103u);
+            }
+            // Re-sample before and after the original endpoint: no donor contour reappears.
+            const MotionSample shiftedLater = shiftedSampler.sample(2089u);
+            CHECK(sampledByToken(shiftedLater, 102u) == nullptr);
+            CHECK(sampledByToken(shiftedLater, 103u) != nullptr);
+            CHECK(tap_t1_visual_shapes_with_removals(snapshotShifted, shiftedLater).size() == 2u);
+            const MotionSample shiftedDone = shiftedSampler.sample(2090u);
+            CHECK(sampledByToken(shiftedDone, 102u) == nullptr);
+            CHECK(sampledByToken(shiftedDone, 103u) != nullptr);
+        }
+
+        // R13-07D: one Remove cannot feed two Appears. The first Appear claims the
+        // donor; a second competing Appear starts fresh at presence 0 / scale 0.94.
+        {
+            RoundlyLayoutFrame frameCompeting = makeFrame(3u, 10.0f);
+            frameCompeting.shapes[2].x = 90.0f;
+            auto readyCompeting = readyFor(frameCompeting, 101u);
+            readyCompeting[1].token = 103u;
+            readyCompeting[2].token = 104u;
+            const TapLayoutSnapshot snapshotCompeting =
+                make_tap_layout_snapshot(frameCompeting, readyCompeting, 1001u, false);
+            TapMotionPlanState competingState(7u);
+            MotionSampler competingSampler;
+            submitPlan(competingState, competingSampler, 1u, 1000u, initialRecords);
+            submitPlan(competingState, competingSampler, 2u, 2000u, removalRecords);
+            submitPlan(competingState, competingSampler, 3u, 2040u, repeatedARecords, 1u);
+            const auto competingRecords = build_tap_layout_motion_records(&snapshotA, snapshotCompeting, 1001u);
+            CHECK(competingRecords.size() == 3u);
+            submitPlan(competingState, competingSampler, 4u, 2045u, competingRecords);
+            const MotionSample competingSample = competingSampler.sample(2045u);
+            CHECK(competingSample.count == 3u);
+            CHECK(sampledByToken(competingSample, 102u) == nullptr);
+            const MotionSampledShape* firstAppear = sampledByToken(competingSample, 103u);
+            const MotionSampledShape* secondAppear = sampledByToken(competingSample, 104u);
+            CHECK(firstAppear != nullptr && secondAppear != nullptr);
+            if (firstAppear != nullptr) {
+                CHECK(firstAppear->carriedPresence);
+                CHECK(std::fabs(firstAppear->fromPresence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(firstAppear->presence - 0.5f) < 1e-5f);
+            }
+            if (secondAppear != nullptr) {
+                CHECK(!secondAppear->carriedPresence);
+                CHECK(std::fabs(secondAppear->fromPresence) < 1e-5f);
+                CHECK(std::fabs(secondAppear->presence) < 1e-5f);
+            }
+            const auto competingVisual = tap_t1_visual_shapes_with_removals(snapshotCompeting, competingSample);
+            CHECK(competingVisual.size() == 3u);
+            for (const auto& shape : competingVisual) {
+                CHECK(shape.token != 102u);
+            }
+            VisualUpdateParams competingVp{};
+            competingVp.clipRects = clipsFor(competingVisual);
+            CHECK(apply_motion_sample_to_t1_local_states(
+                competingVp, competingSample, competingVisual, { 101u, 103u, 104u }));
+            CHECK(competingVp.localShapeStates.size() == 3u);
+            if (competingVp.localShapeStates.size() == 3u) {
+                CHECK(std::fabs(competingVp.localShapeStates[1].scale - 0.98f) < 1e-4f);
+                CHECK(std::fabs(competingVp.localShapeStates[2].scale - kT1PresenceScaleFrom) < 1e-4f);
+            }
+        }
+
+        // R13-07E: an exact-token Appear reserves its Remove donor for the whole
+        // plan. A competing new-token Appear starts fresh in both record orders.
+        auto verifyExactCompeting = [&](bool oldTokenFirst) {
+            RoundlyLayoutFrame frameMixed = makeFrame(3u, 10.0f);
+            frameMixed.shapes[2].x = 50.0f;
+            auto readyMixed = readyFor(frameMixed, 101u);
+            readyMixed[1].token = 102u;
+            readyMixed[2].token = 103u;
+            const TapLayoutSnapshot snapshotMixed =
+                make_tap_layout_snapshot(frameMixed, readyMixed, 1001u, false);
+
+            auto makeMove = [](uint64_t token, const RoundlyShapeRect& rect) {
+                RoundlyMotionPlanRecord rec{};
+                rec.token = token;
+                rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+                rec.action = static_cast<uint32_t>(MotionAction::Move);
+                rec.from = rect;
+                rec.to = rect;
+                return rec;
+            };
+            auto makeAppear = [](uint64_t token, float x) {
+                RoundlyMotionPlanRecord rec{};
+                rec.token = token;
+                rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+                rec.action = static_cast<uint32_t>(MotionAction::Appear);
+                rec.to = RoundlyShapeRect{ x, 4.0f, 40.0f, 40.0f, 12.0f, 4.0f };
+                rec.from = rec.to;
+                rec.from.x += rec.from.w * 0.03f;
+                rec.from.y += rec.from.h * 0.03f;
+                rec.from.w *= 0.94f;
+                rec.from.h *= 0.94f;
+                return rec;
+            };
+            std::vector<RoundlyMotionPlanRecord> mixedRecords;
+            mixedRecords.push_back(makeMove(101u, RoundlyShapeRect{ 10.0f, 4.0f, 40.0f, 40.0f, 12.0f, 4.0f }));
+            if (oldTokenFirst) {
+                mixedRecords.push_back(makeAppear(102u, 60.0f));
+                mixedRecords.push_back(makeAppear(103u, 50.0f));
+            } else {
+                mixedRecords.push_back(makeAppear(103u, 50.0f));
+                mixedRecords.push_back(makeAppear(102u, 60.0f));
+            }
+
+            TapMotionPlanState mixedState(7u);
+            MotionSampler mixedSampler;
+            submitPlan(mixedState, mixedSampler, 1u, 1000u, initialRecords);
+            submitPlan(mixedState, mixedSampler, 2u, 2000u, removalRecords);
+            submitPlan(mixedState, mixedSampler, 3u, 2040u, repeatedARecords, 1u);
+            submitPlan(mixedState, mixedSampler, 4u, 2045u, mixedRecords);
+
+            const MotionSample mixedSample = mixedSampler.sample(2045u);
+            CHECK(mixedSample.count == 3u);
+            CHECK(sampledByToken(mixedSample, 101u) != nullptr);
+            const MotionSampledShape* oldTokenAppear = sampledByToken(mixedSample, 102u);
+            const MotionSampledShape* newTokenAppear = sampledByToken(mixedSample, 103u);
+            CHECK(oldTokenAppear != nullptr && newTokenAppear != nullptr);
+            if (oldTokenAppear != nullptr) {
+                CHECK(oldTokenAppear->action == static_cast<uint32_t>(MotionAction::Appear));
+                CHECK(oldTokenAppear->carriedPresence);
+                CHECK(std::fabs(oldTokenAppear->fromPresence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(oldTokenAppear->presence - 0.5f) < 1e-5f);
+            }
+            if (newTokenAppear != nullptr) {
+                CHECK(newTokenAppear->action == static_cast<uint32_t>(MotionAction::Appear));
+                CHECK(!newTokenAppear->carriedPresence);
+                CHECK(std::fabs(newTokenAppear->fromPresence) < 1e-5f);
+                CHECK(std::fabs(newTokenAppear->presence) < 1e-5f);
+            }
+            const auto mixedVisual = tap_t1_visual_shapes_with_removals(snapshotMixed, mixedSample);
+            CHECK(mixedVisual.size() == 3u);
+            VisualUpdateParams mixedVp{};
+            mixedVp.clipRects = clipsFor(mixedVisual);
+            CHECK(apply_motion_sample_to_t1_local_states(
+                mixedVp, mixedSample, mixedVisual, { 101u, 102u, 103u }));
+            CHECK(mixedVp.localShapeStates.size() == 3u);
+            if (mixedVp.localShapeStates.size() == 3u) {
+                CHECK(mixedVp.localShapeStates[0].presence == 1.0f && mixedVp.localShapeStates[0].scale == 1.0f);
+                CHECK(std::fabs(mixedVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
+                CHECK(std::fabs(mixedVp.localShapeStates[1].scale - 0.98f) < 1e-4f);
+                CHECK(std::fabs(mixedVp.localShapeStates[2].presence) < 1e-5f);
+                CHECK(std::fabs(mixedVp.localShapeStates[2].scale - kT1PresenceScaleFrom) < 1e-4f);
+            }
+            // The fresh new-token Appear is not a local hit target at acceptance.
+            for (const auto& shape : snapshotMixed.shapes) {
+                if (shape.token != 103u) continue;
+                const MotionLocalTarget target = tap_local_target_for_shape(shape, mixedSample, true);
+                CHECK(!motion_hit_shape_is_target(target));
+            }
+            // No extra donor contour remains at 45/89/90 ms.
+            for (uint64_t qpc : { 2045u, 2089u, 2090u }) {
+                const MotionSample later = mixedSampler.sample(qpc);
+                CHECK(later.count == 3u);
+                CHECK(tap_t1_visual_shapes_with_removals(snapshotMixed, later).size() == 3u);
+            }
+        };
+        verifyExactCompeting(true);
+        verifyExactCompeting(false);
+    }
+
+    // R13-06: an unarranged burst cannot commit clip/HRGN/LayoutUpdate/motion target.
+    {
+        TapLayoutCommitGate gate;
+        TapLayoutCommitInput invalid{};
+        invalid.hasUnarrangedElement = true;
+        for (float offset : { 438.0f, 601.0f, 655.0f, 709.0f, 438.0f }) {
+            const auto decision = gate.observe(makeFrame(3u, offset), invalid);
+            CHECK(!decision.accepted && !decision.hasCommitted);
+            CHECK(decision.refreshDelayMs >= 16u && decision.refreshDelayMs <= 40u);
+        }
+
+        TapLayoutCommitInput valid{};
+        const RoundlyLayoutFrame settled = makeFrame(3u, 438.0f);
+        const auto firstStable = gate.observe(settled, valid);
+        CHECK(!firstStable.accepted && !firstStable.hasCommitted);
+        const auto secondStable = gate.observe(settled, valid);
+        CHECK(secondStable.accepted && secondStable.changed && secondStable.hasCommitted);
+        CHECK(tap_layout_frames_equal(secondStable.committedFrame, settled));
+
+        const RoundlyLayoutFrame next = makeFrame(3u, 482.0f);
+        CHECK(!gate.observe(next, valid).accepted);
+        const auto committedNext = gate.observe(next, valid);
+        CHECK(committedNext.accepted && committedNext.changed);
+        CHECK(tap_layout_frames_equal(committedNext.committedFrame, next));
+        const auto rejectedAfterCommit = gate.observe(makeFrame(3u, 709.0f), invalid);
+        CHECK(!rejectedAfterCommit.accepted && rejectedAfterCommit.hasCommitted);
+        CHECK(tap_layout_frames_equal(rejectedAfterCommit.committedFrame, next));
+        CHECK(gate.observe(next, valid, &next).accepted);
+
+        // R13-06B: persistent invalid boxes stop after eight rejects and keep the last valid frame.
+        TapLayoutCommitInput invalidBoxes{};
+        invalidBoxes.allVisibleBoxesValid = false;
+        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
+            const auto bounded = gate.observe(makeFrame(3u, 709.0f + static_cast<float>(i)), invalidBoxes, &next);
+            CHECK(!bounded.accepted && bounded.hasCommitted);
+            CHECK(tap_layout_frames_equal(bounded.committedFrame, next));
+            if (i + 1u < TapLayoutCommitGate::kMaxConsecutiveRejects) {
+                CHECK(!bounded.stopRefresh && bounded.refreshDelayMs == 24u);
+            } else {
+                CHECK(bounded.stopRefresh && bounded.usedFallback && bounded.refreshDelayMs == 0u);
+            }
+        }
+        const auto fallbackCheckpoint = gate.checkpoint();
+        CHECK(fallbackCheckpoint.hasCommitted && tap_layout_frames_equal(fallbackCheckpoint.committedFrame, next));
+        CHECK(gate.observe(next, valid, &next).accepted);
+
+        // R13-06C: the fallback frame becomes the gate's internal committed frame.
+        // A new target still needs two valid observations after the stopped window.
+        TapLayoutCommitGate fallbackGate;
+        const auto fallbackBase = makeFrame(3u, 438.0f);
+        CHECK(!fallbackGate.observe(fallbackBase, valid).accepted);
+        CHECK(fallbackGate.observe(fallbackBase, valid).accepted);
+        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
+            const auto bounded = fallbackGate.observe(
+                makeFrame(3u, 709.0f + static_cast<float>(i)), invalidBoxes, &fallbackBase);
+            CHECK(!bounded.accepted);
+        }
+        CHECK(fallbackGate.checkpoint().hasCommitted &&
+              tap_layout_frames_equal(fallbackGate.checkpoint().committedFrame, fallbackBase));
+        const auto fallbackTarget = makeFrame(3u, 520.0f);
+        const auto fallbackFirst = fallbackGate.observe(fallbackTarget, valid, &fallbackBase);
+        CHECK(!fallbackFirst.accepted && !fallbackFirst.stopRefresh && fallbackFirst.consecutiveRejects == 0u);
+        const auto fallbackSecond = fallbackGate.observe(fallbackTarget, valid, &fallbackBase);
+        CHECK(fallbackSecond.accepted && fallbackSecond.changed);
+        CHECK(tap_layout_frames_equal(fallbackSecond.committedFrame, fallbackTarget));
+
+        // R13-06C production burst: six unarranged frames, one solver stabilization
+        // frame, then two valid frames. The first valid candidate must not consume
+        // the eighth rejection and stop the refresh before agreement completes.
+        TapLayoutCommitGate productionGate;
+        TapLayoutCommitInput unarranged{};
+        unarranged.hasUnarrangedElement = true;
+        for (uint32_t i = 0; i < 6u; ++i) {
+            const auto rejected = productionGate.observe(makeFrame(3u, 438.0f + static_cast<float>(i)), unarranged);
+            CHECK(!rejected.accepted && rejected.consecutiveRejects == i + 1u && !rejected.stopRefresh);
+        }
+        TapLayoutCommitInput stabilization{};
+        stabilization.needStabilizationCheck = true;
+        const auto solverReject = productionGate.observe(makeFrame(3u, 500.0f), stabilization);
+        CHECK(!solverReject.accepted && solverReject.consecutiveRejects == 7u && !solverReject.stopRefresh);
+        const auto productionTarget = makeFrame(3u, 544.0f);
+        const auto productionFirst = productionGate.observe(productionTarget, valid);
+        CHECK(!productionFirst.accepted && productionFirst.consecutiveRejects == 7u && !productionFirst.stopRefresh);
+        const auto productionSecond = productionGate.observe(productionTarget, valid);
+        CHECK(productionSecond.accepted && productionSecond.changed && productionSecond.consecutiveRejects == 0u);
+        CHECK(tap_layout_frames_equal(productionSecond.committedFrame, productionTarget));
+
+        // R13-06D: seven invalid observations leave one bounded window. The first
+        // valid candidate is free and the second matching valid frame commits.
+        TapLayoutCommitGate sevenInvalidGate;
+        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects - 1u; ++i) {
+            const auto rejected = sevenInvalidGate.observe(
+                makeFrame(3u, 709.0f + static_cast<float>(i)), invalidBoxes, &fallbackBase);
+            CHECK(!rejected.accepted && !rejected.stopRefresh);
+        }
+        const auto sevenFirst = sevenInvalidGate.observe(productionTarget, valid, &fallbackBase);
+        CHECK(!sevenFirst.accepted && !sevenFirst.stopRefresh);
+        CHECK(sevenFirst.consecutiveRejects == TapLayoutCommitGate::kMaxConsecutiveRejects - 1u);
+        const auto sevenSecond = sevenInvalidGate.observe(productionTarget, valid, &fallbackBase);
+        CHECK(sevenSecond.accepted && sevenSecond.changed && sevenSecond.consecutiveRejects == 0u);
+
+        // R13-06C: fallback without a prior commit is not a permanent block either.
+        TapLayoutCommitGate noCommitFallbackGate;
+        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
+            const auto bounded = noCommitFallbackGate.observe(makeFrame(3u, 709.0f), invalidBoxes);
+            CHECK(!bounded.accepted && !bounded.hasCommitted);
+        }
+        const auto noCommitFirst = noCommitFallbackGate.observe(productionTarget, valid);
+        CHECK(!noCommitFirst.accepted && !noCommitFirst.stopRefresh);
+        const auto noCommitSecond = noCommitFallbackGate.observe(productionTarget, valid);
+        CHECK(noCommitSecond.accepted && noCommitSecond.changed && noCommitSecond.hasCommitted);
+
+        // A solver/layout frame that changes on every refresh is bounded by the same fallback.
+        TapLayoutCommitGate jitterGate;
+        const auto jitterBase = makeFrame(3u, 438.0f);
+        CHECK(!jitterGate.observe(jitterBase, valid).accepted);
+        CHECK(jitterGate.observe(jitterBase, valid).accepted);
+        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
+            const auto jitter = jitterGate.observe(makeFrame(3u, 482.0f + static_cast<float>(i)), valid, &jitterBase);
+            CHECK(!jitter.accepted);
+            if (i + 1u == TapLayoutCommitGate::kMaxConsecutiveRejects) {
+                CHECK(jitter.stopRefresh && jitter.usedFallback && jitter.refreshDelayMs == 0u);
+                CHECK(tap_layout_frames_equal(jitter.committedFrame, jitterBase));
+            }
+        }
+        // The stopped window preserves its last candidate, so the next external
+        // observation can complete the second agreeing frame.
+        const auto jitterLast = makeFrame(3u, 482.0f + static_cast<float>(TapLayoutCommitGate::kMaxConsecutiveRejects - 1u));
+        const auto jitterResumed = jitterGate.observe(jitterLast, valid, &jitterBase);
+        CHECK(jitterResumed.accepted && jitterResumed.changed);
+        CHECK(tap_layout_frames_equal(jitterResumed.committedFrame, jitterLast));
+
+        // The committed target is the only source for the single post-stabilization plan.
+        auto readyOld = readyFor(settled, 100u);
+        auto readyNext = readyFor(next, 100u);
+        const auto oldSnapshot = make_tap_layout_snapshot(settled, readyOld, 1001u, false);
+        const auto nextSnapshot = make_tap_layout_snapshot(next, readyNext, 1001u, false);
+        const auto records = build_tap_layout_motion_records(&oldSnapshot, nextSnapshot, 1001u, true);
+        CHECK(records.size() == next.shapeCount);
+        for (const auto& record : records) {
+            CHECK(motion_shape_rect_equal(record.from, record.to));
+        }
+        CHECK(tap_layout_snapshots_equal(nextSnapshot, nextSnapshot));
+        CHECK(tap_should_emit_layout_motion_plan(&oldSnapshot, nextSnapshot, false));
+        CHECK(!tap_should_emit_layout_motion_plan(&nextSnapshot, nextSnapshot, false));
+    }
+
+    // R13-06: 44 px compact recenter is safe only with static external geometry.
+    {
+        auto makeVerticalFrame = [](float appsY, float systemY) {
+            RoundlyLayoutFrame frame{};
+            frame.protocolVersion = kProtocolVersion;
+            frame.monitorIndex = 1001u;
+            frame.edge = static_cast<uint32_t>(TaskbarEdge::Left);
+            frame.dpi = 96u;
+            frame.widthPx = 96u;
+            frame.heightPx = 1800u;
+            frame.shapeCount = 3u;
+            frame.shapes[0] = RoundlyShapeRect{ 10.0f, 462.0f, 76.0f, 76.0f, 38.0f, 4.0f, 1u, kShapeFlagIsland };
+            frame.shapes[1] = RoundlyShapeRect{ 10.0f, appsY, 76.0f, 340.0f, 18.0f, 3.8f, 2u, kShapeFlagIsland };
+            frame.shapes[2] = RoundlyShapeRect{ 10.0f, systemY, 76.0f, 440.0f, 18.0f, 3.8f, 3u, kShapeFlagIsland };
+            return frame;
+        };
+        auto readyForVertical = [](const RoundlyLayoutFrame& frame) {
+            std::vector<TapMotionElement> ready;
+            for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                const auto& shape = frame.shapes[i];
+                TapMotionElement element{};
+                element.token = 300u + i;
+                element.role = tap_motion_role_for_group(shape.groupId);
+                element.to = anim_sync::RectF{ shape.x, shape.y, shape.w, shape.h };
+                ready.push_back(element);
+            }
+            return ready;
+        };
+
+        const auto frameF = makeVerticalFrame(510.0f, 960.0f);
+        const auto frameC = makeVerticalFrame(554.0f, 916.0f);
+        const auto snapshotF = make_tap_layout_snapshot(frameF, readyForVertical(frameF), 1001u, false);
+        const auto snapshotC = make_tap_layout_snapshot(frameC, readyForVertical(frameC), 1001u, false);
+        const auto morphRecords = build_tap_layout_motion_records(&snapshotF, snapshotC, 1001u);
+        const auto staticRecords = build_tap_layout_motion_records(&snapshotF, snapshotC, 1001u, true);
+        const std::vector<anim_sync::RectF> protectedBoxes{
+            { 24.0f, 478.0f, 45.0f, 45.0f },
+            { 15.0f, 569.0f, 50.0f, 47.0f },
+            { 20.0f, 652.0f, 45.0f, 49.0f },
+            { 20.0f, 744.0f, 45.0f, 47.0f },
+            { 18.0f, 824.0f, 49.0f, 63.0f },
+            { 20.0f, 941.0f, 45.0f, 21.0f }
+        };
+        CHECK(!tap_motion_plan_covers_protected_boxes(morphRecords, 160u, frameC, protectedBoxes));
+        CHECK(tap_motion_plan_covers_protected_boxes(staticRecords, 160u, frameC, protectedBoxes));
+        for (const auto& record : staticRecords) {
+            CHECK(motion_shape_rect_equal(record.from, record.to));
+        }
+
+        // R13-07F: visible elements parked far offscreen (XAML recycle pool) are not
+        // part of the taskbar layout and must not fail protected-span coverage.
+        {
+            MeasuredElement realEl{};
+            realEl.kind = TaskbarElementKind::AppButton;
+            realEl.visible = true;
+            realEl.content = Box{ 24.0f, 478.0f, 45.0f, 45.0f };
+            MeasuredElement ghostEl{};
+            ghostEl.kind = TaskbarElementKind::AppButton;
+            ghostEl.visible = true;
+            ghostEl.content = Box{ -20080.0f, -20080.0f, 48.0f, 48.0f };
+            ghostEl.chrome = Box{ -20096.0f, -20088.0f, 96.0f, 88.0f };
+            MeasuredElement slidingEl{};
+            slidingEl.kind = TaskbarElementKind::AppButton;
+            slidingEl.visible = true;
+            slidingEl.content = Box{ -14.0f, 859.0f, 76.0f, 76.0f }; // Win11 native slide-in
+            MeasuredElement showDesktop{};
+            showDesktop.kind = TaskbarElementKind::ShowDesktop;
+            showDesktop.visible = true;
+            showDesktop.x = 0.0f;
+            showDesktop.y = 1792.0f;
+            showDesktop.w = 96.0f;
+            showDesktop.h = 8.0f;
+            MeasuredElement gapEl{};
+            gapEl.kind = TaskbarElementKind::AppButton;
+            gapEl.visible = true;
+            gapEl.content = Box{ 20.0f, 540.0f, 40.0f, 10.0f }; // on-window, between islands
+            const std::vector<MeasuredElement> coverageElements{ realEl, ghostEl, slidingEl, showDesktop, gapEl };
+            const auto filteredBoxes = tap_collect_protected_boxes(coverageElements, &frameC);
+            CHECK(filteredBoxes.size() == 2u);
+            if (filteredBoxes.size() == 2u) {
+                CHECK(std::fabs(filteredBoxes[0].x - 24.0f) < 1e-4f &&
+                      std::fabs(filteredBoxes[0].y - 478.0f) < 1e-4f);
+                CHECK(std::fabs(filteredBoxes[1].x - 20.0f) < 1e-4f &&
+                      std::fabs(filteredBoxes[1].y - 540.0f) < 1e-4f);
+            }
+            CHECK(tap_collect_protected_boxes(coverageElements, nullptr).size() == 5u);
+        }
+
+        // R13-06B: coverage must use the actual token-bearing plan. A tokenless island
+        // is absent from that plan even though synthetic static records would cover it.
+        auto readyMissingSystem = readyForVertical(frameC);
+        readyMissingSystem.pop_back();
+        const auto missingSnapshot = make_tap_layout_snapshot(
+            frameC, readyMissingSystem, 1001u, false);
+        const auto actualMissingRecords = build_tap_layout_motion_records(
+            nullptr, missingSnapshot, 1001u, true);
+        CHECK(tap_layout_snapshot_has_tokenless_shape(missingSnapshot));
+        CHECK(actualMissingRecords.size() + 1u == frameC.shapeCount);
+        CHECK(!tap_motion_plan_covers_protected_boxes(
+            actualMissingRecords, kMotionAppearDurationMs, frameC, protectedBoxes));
+
+        RoundlyMotionPlanHeader header{};
+        header.monitorKey = 1001u;
+        header.epoch = 1u;
+        header.generation = 1u;
+        header.durationMs = 160u;
+        header.count = static_cast<uint32_t>(staticRecords.size());
+        header.transitionId = 1u;
+        header.startQpc = 1000u;
+        MotionSampler sampler;
+        CHECK(sampler.submit(header, staticRecords.data(), 1000u, 1000u, true));
+        for (uint32_t ms = 0; ms <= 160u; ++ms) {
+            const auto sample = sampler.sample(1000u + ms);
+            CHECK(tap_motion_sample_covers_protected_boxes(sample, frameC, protectedBoxes));
+        }
+    }
+
+    // R13-06: a new TAP generation starts from the committed target, not a 3 ms sample.
+    {
+        RoundlyMotionPlanHeader header{};
+        header.monitorKey = 1001u;
+        header.epoch = 1u;
+        header.generation = 1u;
+        header.durationMs = 160u;
+        header.count = 1u;
+        header.transitionId = 1u;
+        header.startQpc = 1000u;
+        RoundlyMotionPlanRecord first{};
+        first.token = 501u;
+        first.role = static_cast<uint32_t>(MotionRole::AppButton);
+        first.action = static_cast<uint32_t>(MotionAction::Move);
+        first.from = RoundlyShapeRect{ 10.0f, 10.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        first.to = RoundlyShapeRect{ 10.0f, 110.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        MotionSampler sampler;
+        CHECK(sampler.submit(header, &first, 1000u, 1000u, true));
+        const MotionSample intermediate = sampler.sample(1003u);
+        CHECK(intermediate.shapes[0].shape.y > first.from.y && intermediate.shapes[0].shape.y < first.to.y);
+
+        header.generation = 2u;
+        header.transitionId = 2u;
+        header.startQpc = 1003u;
+        RoundlyMotionPlanRecord second = first;
+        second.from = first.to;
+        second.to = RoundlyShapeRect{ 10.0f, 210.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+        CHECK(sampler.submit(header, &second, 1003u, 1000u, true));
+        const MotionSample retargeted = sampler.sample(1003u);
+        CHECK(retargeted.shapes[0].from.y == first.to.y);
+        CHECK(retargeted.shapes[0].shape.y == first.to.y);
+        CHECK(retargeted.shapes[0].shape.y != intermediate.shapes[0].shape.y);
+    }
+
+    // R13-06C: an all-static TAP plan is still a barrier when every record has
+    // from == to. It must snap an in-flight prior plan to the committed silhouette.
+    {
+        RoundlyMotionPlanHeader header{};
+        header.monitorKey = 1001u;
+        header.epoch = 1u;
+        header.generation = 1u;
+        header.durationMs = 160u;
+        header.count = 2u;
+        header.transitionId = 21u;
+        header.startQpc = 1000u;
+        RoundlyMotionPlanRecord priorRecords[2]{};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            priorRecords[i].token = 601u + i;
+            priorRecords[i].role = i == 0u
+                ? static_cast<uint32_t>(MotionRole::AppButton)
+                : static_cast<uint32_t>(MotionRole::SystemTray);
+            priorRecords[i].action = static_cast<uint32_t>(MotionAction::Move);
+            priorRecords[i].from = RoundlyShapeRect{
+                10.0f, 10.0f + static_cast<float>(i) * 300.0f, 48.0f, 48.0f, 24.0f, 4.0f, 2u, 0u };
+            priorRecords[i].to = priorRecords[i].from;
+            priorRecords[i].to.y += 100.0f;
+        }
+        MotionSampler sampler;
+        CHECK(sampler.submit(header, priorRecords, 1000u, 1000u, true));
+        const auto intermediate = sampler.sample(1003u);
+        CHECK(intermediate.shapes[0].shape.y > priorRecords[0].from.y &&
+              intermediate.shapes[0].shape.y < priorRecords[0].to.y);
+
+        RoundlyMotionPlanRecord staticRecords[2]{};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            staticRecords[i] = priorRecords[i];
+            staticRecords[i].from = priorRecords[i].to;
+            staticRecords[i].to = priorRecords[i].to;
+        }
+        header.generation = 2u;
+        header.transitionId = 22u;
+        header.startQpc = 1003u;
+        CHECK(sampler.submit(header, staticRecords, 1003u, 1000u, true));
+        for (uint32_t offset : { 0u, 80u, 160u }) {
+            const auto sample = sampler.sample(1003u + offset);
+            for (uint32_t i = 0; i < 2u; ++i) {
+                CHECK(motion_shape_rect_equal(sample.shapes[i].shape, staticRecords[i].to));
+            }
+        }
+    }
+
+    // First-frame FITCHECK still reports Docked continuity and empty active circles.
+    {
+        anim_sync::FirstFrameInput in{};
+        in.structuralTransition = true;
+        in.dockedContinuityViolation = true;
+        auto decision = anim_sync::evaluate_first_frame_entry(in);
+        CHECK(decision.checkRequired && !decision.passed && decision.emptyActiveCircleViolation);
+        in = {};
+        in.structuralTransition = true;
+        in.glyphVisible = true;
+        decision = anim_sync::evaluate_first_frame_entry(in);
+        CHECK(decision.passed);
     }
 }
 
@@ -5253,7 +7664,12 @@ int wmain(int argc, wchar_t** argv) {
 
     test_fix_live2_tap_config_gate();
     test_v12_motion_adapter();
+    test_v13_motion_adapter();
+    test_v13_outbound_released_survival();
     test_v12_motion_composition_tree();
+#if defined(ROUNDLY_TAP_HAS_D3_MOTION_HOOK)
+    run_composition_motion_cases();
+#endif
 
     std::printf("\nroundly_tap_tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -62,6 +62,25 @@ public static class PresetCatalog
         return u * u * y0 + 2.0f * u * t * ctrl + t * t * y1;
     }
 
+    private static float FiniteClamp(float value, float lo, float hi, float fallback)
+        => float.IsFinite(value) ? Math.Clamp(value, lo, hi) : fallback;
+
+    // v1.3 liquid-glass (D1): mirror of normalize_liquid_render_optics in roundly_presets.h.
+    // Keeps custom/preview/old render copies finite and inside preset ranges without touching
+    // stored snapshots, codec IDs or migration detection.
+    public static GlassMaterialParams NormalizeLiquidRenderOptics(in GlassMaterialParams material)
+    {
+        GlassMaterialParams m = material;
+        if (m.Material == (uint)MaterialKind.LiquidGlassIos26 ||
+            m.Material == (uint)MaterialKind.LiquidGlassIos27)
+        {
+            m.EdgeWidth = FiniteClamp(m.EdgeWidth, 8.0f, 12.0f, 10.0f);
+            m.SpecularSharpness = FiniteClamp(m.SpecularSharpness, 14.0f, 24.0f, 19.0f);
+            m.Dispersion = FiniteClamp(m.Dispersion, 0.0f, 0.55f, 0.0f);
+        }
+        return m;
+    }
+
     // Continuous quadratic frost curve matching roundly_presets.h across 0..100:
     // blur: 1.2 -> 4.5 -> 10.0; refraction: 1.00 -> 0.72 -> 0.32;
     // tintOpacity: 0.08 -> 0.18 -> 0.38; dispersion: 0.55 -> 0.30 -> 0.08; saturation: 1.08 -> 1.03 -> 1.00.
@@ -72,7 +91,7 @@ public static class PresetCatalog
         byte clampedLevel = frostLevel0To100 > 100 ? (byte)100 : frostLevel0To100;
         float f = clampedLevel / 100.0f;
 
-        return new GlassMaterialParams
+        return NormalizeLiquidRenderOptics(new GlassMaterialParams
         {
             Material = (uint)(clampedLevel >= 50 ? MaterialKind.LiquidGlassIos27 : MaterialKind.LiquidGlassIos26),
             PreferredTier = preferredTier,
@@ -93,7 +112,7 @@ public static class PresetCatalog
             LightDirX = -0.52f,
             LightDirY = -0.85f,
             AeroReflections = 0u
-        };
+        });
     }
 
     public static MaterialId MaterialIdFromKind(MaterialKind kind) => kind switch

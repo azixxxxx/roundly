@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -1400,6 +1401,8 @@ internal static partial class Program
             Check(!bridge.SetEdge(3u), "Unbound SetEdge must return false");
             Check(!bridge.SetMonitor(0u), "Unbound SetMonitor must return false");
             Check(!bridge.SetDpi(96u), "Unbound SetDpi must return false");
+            Check(!bridge.UpdatePointer(PreviewPointerPhase.Move, 12f, 34f), "Unbound UpdatePointer must return false");
+            Check(!bridge.TickMotion(out bool unboundNeedsFrame) && !unboundNeedsFrame, "Unbound TickMotion must return false");
             var dummyAp = new RoundlyMonitorAppearancePayload { Version = 1u, SizeBytes = 244u };
             Check(!bridge.SetAppearance(in dummyAp), "Unbound SetAppearance must return false");
             Check(!bridge.ReloadBackdrop(out bool ready) && !ready, "Unbound ReloadBackdrop must return false");
@@ -1428,6 +1431,12 @@ internal static partial class Program
                         "roundly_render_core.dll missing RoundlyPreview_UpdateConfig export");
                     Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_RenderFrame", out nint rndPtr) && rndPtr != nint.Zero,
                         "roundly_render_core.dll missing RoundlyPreview_RenderFrame export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_UpdateCursor", out nint cursorPtr) && cursorPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_UpdateCursor export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_UpdatePointer", out nint pointerPtr) && pointerPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_UpdatePointer export");
+                    Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_TickMotion", out nint tickPtr) && tickPtr != nint.Zero,
+                        "roundly_render_core.dll missing RoundlyPreview_TickMotion export");
                     Check(NativeLibrary.TryGetExport(mod, "RoundlyPreview_Destroy", out nint destroyPtr) && destroyPtr != nint.Zero,
                         "roundly_render_core.dll missing RoundlyPreview_Destroy export");
 
@@ -1435,8 +1444,45 @@ internal static partial class Program
                     var fnSetScale = (delegate* unmanaged[Stdcall]<nint, float, float, int>)setScalePtr;
                     var fnSetEdge = (delegate* unmanaged[Stdcall]<nint, uint, int>)setEdgePtr;
                     var fnUpdateCfg = (delegate* unmanaged[Stdcall]<nint, RoundlyConfigSnapshot*, int>)updPtr;
+                    var fnUpdatePointer = (delegate* unmanaged[Stdcall]<nint, uint, float, float, int>)pointerPtr;
+                    var fnTickMotion = (delegate* unmanaged[Stdcall]<nint, uint*, int>)tickPtr;
                     var fnRenderFrame = (delegate* unmanaged[Stdcall]<nint, float*, int>)rndPtr;
                     var fnDestroy = (delegate* unmanaged[Stdcall]<nint, void>)destroyPtr;
+
+                    nint fallbackHandle = fnCreate(320u, 88u);
+                    Check(fallbackHandle != nint.Zero, "Fallback-compatible preview create failed");
+                    if (fallbackHandle != nint.Zero)
+                    {
+                        using var fallbackBridge = new RenderPreviewBridge();
+                        FieldInfo fnUpdatePointerField = typeof(RenderPreviewBridge).GetField(
+                            "_fnUpdatePointer", BindingFlags.NonPublic | BindingFlags.Static)!;
+                        FieldInfo fnTickMotionField = typeof(RenderPreviewBridge).GetField(
+                            "_fnTickMotion", BindingFlags.NonPublic | BindingFlags.Static)!;
+                        FieldInfo handleField = typeof(RenderPreviewBridge).GetField(
+                            "_previewHandle", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                        FieldInfo boundField = typeof(RenderPreviewBridge).GetField(
+                            "_isBound", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                        nint savedUpdatePointer = (nint)fnUpdatePointerField.GetValue(null)!;
+                        nint savedTickMotion = (nint)fnTickMotionField.GetValue(null)!;
+                        try
+                        {
+                            fnUpdatePointerField.SetValue(null, nint.Zero);
+                            fnTickMotionField.SetValue(null, nint.Zero);
+                            handleField.SetValue(fallbackBridge, fallbackHandle);
+                            boundField.SetValue(fallbackBridge, true);
+                            Check(fallbackBridge.UpdatePointer(PreviewPointerPhase.Down, 24f, 40f),
+                                "Old DLL fallback must preserve UpdateCursor without EntryPointNotFoundException");
+                            Check(!fallbackBridge.TickMotion(out _), "Old DLL fallback must not report native motion support");
+                        }
+                        finally
+                        {
+                            handleField.SetValue(fallbackBridge, nint.Zero);
+                            boundField.SetValue(fallbackBridge, false);
+                            fnUpdatePointerField.SetValue(null, savedUpdatePointer);
+                            fnTickMotionField.SetValue(null, savedTickMotion);
+                            fnDestroy(fallbackHandle);
+                        }
+                    }
 
                     RoundlyConfigSnapshot prevCfg = PresetCatalog.MakeDefaultConfig();
                     nint h = fnCreate(320u, 88u);
@@ -1447,6 +1493,16 @@ internal static partial class Program
                         Check(fnSetEdge(h, 3u) >= 0, "SetEdge failed");
                         Check(fnSetEdge(h, 4u) < 0, "SetEdge(4) should reject invalid edge");
                         Check(fnUpdateCfg(h, &prevCfg) >= 0, "UpdateConfig failed");
+                        Check(fnUpdatePointer(nint.Zero, 1u, 1f, 2f) < 0, "UpdatePointer(null) must fail");
+                        Check(fnTickMotion(nint.Zero, null) < 0, "TickMotion(null handle) must fail");
+                        Check(fnTickMotion(h, null) < 0, "TickMotion(null output) must fail");
+                        Check(fnUpdatePointer(h, 99u, 1f, 2f) < 0, "UpdatePointer must reject invalid phase");
+                        Check(fnUpdatePointer(h, 1u, 24f, 40f) >= 0, "UpdatePointer(Move) failed");
+                        uint needsFrame = 0u;
+                        Check(fnTickMotion(h, &needsFrame) >= 0, "TickMotion failed");
+                        Check(fnUpdatePointer(h, 2u, 24f, 40f) >= 0, "UpdatePointer(Down) failed");
+                        Check(fnUpdatePointer(h, 3u, 24f, 40f) >= 0, "UpdatePointer(Up) failed");
+                        Check(fnUpdatePointer(h, 5u, 24f, 40f) >= 0, "UpdatePointer(Cancel) failed");
 
                         if (NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetMonitor", out nint pMon) &&
                             NativeLibrary.TryGetExport(mod, "RoundlyPreview_SetDpi", out nint pDpi) &&
@@ -2230,6 +2286,8 @@ internal static partial class Program
                 "U15 animations disabled must block preview pointer frames");
             Check(!AppearancePage.IsPreviewMotionAllowed(true, true, (uint)DynamicStateId.BatterySaver, false, true),
                 "U15 battery saver must block preview pointer frames");
+            Check(!AppearancePage.IsPreviewMotionAllowed(true, true, (uint)DynamicStateId.FullscreenApp, false, true),
+                "U15 fullscreen must block preview pointer frames");
             Check(!AppearancePage.IsPreviewMotionAllowed(true, true, 0u, true, true),
                 "U15 safe mode must block preview pointer frames");
             Check(!AppearancePage.IsPreviewMotionAllowed(true, true, 0u, false, false),
@@ -2239,7 +2297,7 @@ internal static partial class Program
             Check(appearanceCs.Contains("_pointerFrameQueued", StringComparison.Ordinal) &&
                   appearanceCs.Contains("QueuePointerPreviewFrame", StringComparison.Ordinal) &&
                   appearanceCs.Contains("DispatcherQueuePriority.Low", StringComparison.Ordinal),
-                "U15 pointer moves must coalesce to one frame");
+                "U15 old-DLL pointer fallback must coalesce cursor frames");
         }
 
         // U16: text scale change invalidates card column layout.
@@ -2398,6 +2456,38 @@ internal static partial class Program
         Check(ptrRoundTrip.XPx == 24.0f && ptrRoundTrip.Qpc == 987654u, "Pointer byte round-trip failed");
     }
 
+    private static void TestGpuDataAndPreviewContracts(string repoRoot)
+    {
+        Console.WriteLine("[TEST] v1.3 packed GPU flags, raw layers and preview lifecycle contracts...");
+        string header = File.ReadAllText(Path.Combine(repoRoot, "src", "render", "glass_renderer.h"));
+        string renderer = File.ReadAllText(Path.Combine(repoRoot, "src", "render", "glass_renderer.cpp"));
+        string api = File.ReadAllText(Path.Combine(repoRoot, "src", "shared", "roundly_render_api.h"));
+        string bridge = File.ReadAllText(Path.Combine(repoRoot, "src", "settings", "Interop", "RenderPreviewBridge.cs"));
+        string page = File.ReadAllText(Path.Combine(repoRoot, "src", "settings", "Pages", "AppearancePage.xaml.cs"));
+        string xaml = File.ReadAllText(Path.Combine(repoRoot, "src", "settings", "Pages", "AppearancePage.xaml"));
+
+        Check(header.Contains("uint32_t packedFlags;", StringComparison.Ordinal), "GPU flags must remain uint32_t");
+        Check(header.Contains("offsetof(GlassShapeGpu, packedFlags) == 28", StringComparison.Ordinal), "packedFlags offset must stay 28");
+        Check(header.Contains("const ShapeVisualState* visualStates", StringComparison.Ordinal), "SetShapes must accept parallel visual states");
+        Check(renderer.Contains("wireFlags & 0xFFu", StringComparison.Ordinal), "Wire high flag bits must be rejected");
+        Check(renderer.Contains("std::stable_sort", StringComparison.Ordinal), "Shape groups must use stable_sort");
+        Check(renderer.Contains("m_suppressGpuTiming = true", StringComparison.Ordinal), "Raw layer capture must bypass GPU timing");
+        Check(renderer.Contains("m_material = make_material_clear()", StringComparison.Ordinal), "Raw layer capture must bypass lighting");
+        Check(api.Contains("RoundlyPreview_UpdatePointer", StringComparison.Ordinal) &&
+            api.Contains("RoundlyPreview_TickMotion", StringComparison.Ordinal), "Compatible preview motion exports missing");
+        Check(bridge.Contains("SupportsPointerMotionApi", StringComparison.Ordinal), "Bridge must detect both motion exports before use");
+        Check(bridge.Contains("Old DLL: preserve cursor tracking only", StringComparison.Ordinal), "Old DLL fallback must not synthesize press");
+        Check(xaml.Contains("PointerPressed=\"PreviewHostGrid_PointerPressed\"", StringComparison.Ordinal) &&
+            xaml.Contains("PointerCaptureLost=\"PreviewHostGrid_PointerCaptureLost\"", StringComparison.Ordinal), "Preview pointer lifecycle events missing");
+        Check(page.Contains("CompositionTarget.Rendering += PreviewCompositionTarget_Rendering", StringComparison.Ordinal) &&
+            page.Contains("CompositionTarget.Rendering -= PreviewCompositionTarget_Rendering", StringComparison.Ordinal), "Preview Rendering handler must subscribe and unsubscribe symmetrically");
+        Check(page.Contains("StopPreviewRendering();", StringComparison.Ordinal) &&
+            page.Contains("TeardownPreview();", StringComparison.Ordinal), "Unloaded must stop preview rendering");
+        Check(!page.Contains("PointerCaptureLost += PreviewHostGrid_PointerCaptureLost", StringComparison.Ordinal), "XAML lifecycle handlers must not be double-attached");
+        Check((uint)PreviewPointerPhase.Down == 2u && (uint)PreviewPointerPhase.Up == 3u &&
+            (uint)PreviewPointerPhase.CaptureLost == 6u, "Preview pointer phase values must match native MotionPointerPhase");
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -2407,6 +2497,7 @@ internal static partial class Program
         TestZeroCyrillicInSourceAndMaterialFirstUi(repoRoot);
         TestAbi19StructsAndMaterialCatalog();
         TestMotionWireMirrorLayouts();
+        TestGpuDataAndPreviewContracts(repoRoot);
         TestMaterialFirstJsonFixturesParity(repoRoot);
         TestMaterialCardNonTruncationAndThumbnails(repoRoot);
         TestApplyMaterialAndLayoutSelection();

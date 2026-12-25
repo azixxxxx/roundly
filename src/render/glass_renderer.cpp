@@ -1,5 +1,6 @@
 #include "glass_renderer.h"
 #include "roundly_glass_embedded.h"
+#include "roundly_motion.h"
 #include "roundly_visual_constants.h"
 
 #ifndef NDEBUG
@@ -1278,6 +1279,24 @@ void GlassRenderer::Shutdown() {
     m_deviceLost = false;
     m_deviceRemovedReason = S_OK;
     m_idleGpuReleased = false;
+    m_shapesSource.clear();
+    m_shapeSourceIndices.clear();
+    m_visualStates.clear();
+    m_shapesGpu.clear();
+    m_previewHoverTransitions.clear();
+    m_previewPressTransitions.clear();
+    m_shapesDirty = true;
+    m_shapeMaxHover = 0.0f;
+    m_shapeMaxPress = 0.0f;
+    m_pointerPositionValid = false;
+    m_pointerPositionOverride = false;
+    m_previewHoverTarget = -1;
+    m_previewPressTarget = -1;
+    m_previewMotionDirty = false;
+    m_suppressGpuTiming = false;
+    m_motionOptics[0] = m_motionOptics[1] = m_motionOptics[2] = m_motionOptics[3] = 0.0f;
+    m_motionHover = m_motionPress = 0.0f;
+    m_externalGlintActive = true;
 }
 
 HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
@@ -1411,12 +1430,30 @@ void GlassRenderer::SetMaterial(const GlassMaterialParams& material) {
              std::fabs(material.tintOpacity - defMat.tintOpacity) > 0.025f);
         m_customOverride = customTintDiff;
     }
+    // Normalize only the render copy. Wire snapshots and migration inputs remain untouched.
+    m_material = roundly::normalize_liquid_render_optics(m_material);
     RecomputeLocalAppearance();
 }
 
 void GlassRenderer::SetCursor(float x, float y) {
     m_cursorX = x;
     m_cursorY = y;
+    m_pointerPositionValid = std::isfinite(x) && std::isfinite(y);
+    m_pointerPositionOverride = true;
+}
+
+void GlassRenderer::SetPointerPosition(float x, float y, bool valid) noexcept {
+    m_cursorX = x;
+    m_cursorY = y;
+    m_pointerPositionValid = valid && std::isfinite(x) && std::isfinite(y);
+    m_pointerPositionOverride = true;
+}
+
+void GlassRenderer::ClearPointerPosition() noexcept {
+    m_cursorX = 0.0f;
+    m_cursorY = 0.0f;
+    m_pointerPositionValid = false;
+    m_pointerPositionOverride = true;
 }
 
 void GlassRenderer::SetDpi(uint32_t dpi) noexcept {
@@ -1432,36 +1469,88 @@ void GlassRenderer::SetDpi(uint32_t dpi) noexcept {
     }
 }
 
+uint32_t GlassRenderer::PackShapeFlags(uint32_t wireFlags, const ShapeVisualState& state) noexcept {
+    const auto unitByte = [](float value) noexcept {
+        const float finite = std::isfinite(value) ? value : 0.0f;
+        return static_cast<uint32_t>(std::lround(std::clamp(finite, 0.0f, 1.0f) * 255.0f));
+    };
+    const float presence = std::isfinite(state.presence) ? std::clamp(state.presence, 0.0f, 1.0f) : 1.0f;
+    const uint32_t wireLow = wireFlags & 0xFFu;
+    const uint32_t presenceByte = static_cast<uint32_t>(std::lround((1.0f - presence) * 255.0f));
+    return wireLow | (presenceByte << 8u) | (unitByte(state.hover) << 16u) | (unitByte(state.press) << 24u);
+}
+
+void GlassRenderer::ApplyShapeVisualStates() noexcept {
+    m_shapeMaxHover = 0.0f;
+    m_shapeMaxPress = 0.0f;
+    if (m_visualStates.empty()) {
+        m_visualStates.resize(m_shapesSource.size(), ShapeVisualState{});
+    }
+    for (size_t i = 0; i < m_shapesSource.size(); ++i) {
+        ShapeVisualState& state = m_visualStates[i];
+        state.presence = std::isfinite(state.presence) ? std::clamp(state.presence, 0.0f, 1.0f) : 1.0f;
+        state.hover = std::isfinite(state.hover) ? std::clamp(state.hover, 0.0f, 1.0f) : 0.0f;
+        state.press = std::isfinite(state.press) ? std::clamp(state.press, 0.0f, 1.0f) : 0.0f;
+        if (state.presence > 0.0001f) {
+            m_shapeMaxHover = std::max(m_shapeMaxHover, state.hover);
+            m_shapeMaxPress = std::max(m_shapeMaxPress, state.press);
+        }
+    }
+    for (size_t gpuIndex = 0; gpuIndex < m_shapesGpu.size() && gpuIndex < m_shapeSourceIndices.size(); ++gpuIndex) {
+        const uint32_t sourceIndex = m_shapeSourceIndices[gpuIndex];
+        if (sourceIndex < m_visualStates.size()) {
+            m_shapesGpu[gpuIndex].packedFlags = PackShapeFlags(m_shapesSource[sourceIndex].flags, m_visualStates[sourceIndex]);
+        }
+    }
+    m_shapesDirty = true;
+}
+
 void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
+    SetShapes(shapes, count, nullptr);
+}
+
+void GlassRenderer::SetShapes(
+    const RoundlyShapeRect* shapes,
+    uint32_t count,
+    const ShapeVisualState* visualStates) {
     const uint32_t clamped = std::min(count, kMaxShapes);
     m_shapesGpu.clear();
     m_shapesGpu.reserve(clamped);
+    m_shapesSource.clear();
+    m_shapeSourceIndices.clear();
+    m_shapeSourceIndices.reserve(clamped);
+    m_visualStates.clear();
+    if (shapes && clamped > 0) {
+        m_shapesSource.assign(shapes, shapes + clamped);
+        m_visualStates.resize(clamped, ShapeVisualState{});
+        if (visualStates) {
+            std::copy_n(visualStates, clamped, m_visualStates.begin());
+        }
+    }
 
     const auto smoothstepf = [](float edge0, float edge1, float x) noexcept {
         const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
         return t * t * (3.0f - 2.0f * t);
     };
 
-    if (shapes && clamped > 0) {
-        // Stable-sort by groupId so contiguous runs in HLSL evalSceneSdf smooth-min accurately per island group.
-        // Fixed stack buffer avoids per-frame heap allocation; skip sort when already ordered (common case).
-        uint32_t indices[kMaxShapes]{};
+    if (!m_shapesSource.empty()) {
+        // Stable group ordering preserves source order inside each island and keeps visual-state indices aligned.
+        m_shapeSourceIndices.resize(m_shapesSource.size());
         bool alreadyOrdered = true;
-        for (uint32_t i = 0; i < clamped; ++i) {
-            indices[i] = i;
-            if (i > 0 && shapes[i].groupId < shapes[i - 1u].groupId) {
+        for (uint32_t i = 0; i < m_shapesSource.size(); ++i) {
+            m_shapeSourceIndices[i] = i;
+            if (i > 0 && m_shapesSource[i].groupId < m_shapesSource[i - 1u].groupId) {
                 alreadyOrdered = false;
             }
         }
         if (!alreadyOrdered) {
-            std::stable_sort(indices, indices + clamped, [&](uint32_t a, uint32_t b) {
-                return shapes[a].groupId < shapes[b].groupId;
+            std::stable_sort(m_shapeSourceIndices.begin(), m_shapeSourceIndices.end(), [&](uint32_t a, uint32_t b) {
+                return m_shapesSource[a].groupId < m_shapesSource[b].groupId;
             });
         }
 
-        for (uint32_t i = 0; i < clamped; ++i) {
-            const uint32_t idx = indices[i];
-            const RoundlyShapeRect& s = shapes[idx];
+        for (const uint32_t idx : m_shapeSourceIndices) {
+            const RoundlyShapeRect& s = m_shapesSource[idx];
             const float fullW = std::max(s.w, 1.0f);
             const float fullH = std::max(s.h, 1.0f);
             const float halfW = std::max(fullW * 0.5f, 0.5f);
@@ -1479,7 +1568,7 @@ void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
             g.cornerRadius = clampedR;
             g.squircleExp = expVal;
             g.groupId = static_cast<float>(s.groupId);
-            g.flags = static_cast<float>(s.flags);
+            g.packedFlags = PackShapeFlags(s.flags, m_visualStates[idx]);
             g.center[0] = s.x + halfW;
             g.center[1] = s.y + halfH;
             g.innerHalf[0] = halfW - clampedR;
@@ -1495,14 +1584,29 @@ void GlassRenderer::SetShapes(const RoundlyShapeRect* shapes, uint32_t count) {
         }
     }
 
-    m_shapesDirty = true;
+    ApplyShapeVisualStates();
+    m_previewHoverTransitions.resize(m_shapesSource.size());
+    m_previewPressTransitions.resize(m_shapesSource.size());
+    if (m_previewHoverTarget >= static_cast<int32_t>(m_shapesSource.size())) m_previewHoverTarget = -1;
+    if (m_previewPressTarget >= static_cast<int32_t>(m_shapesSource.size())) m_previewPressTarget = -1;
+}
+
+void GlassRenderer::UpdateShapeVisualStates(const ShapeVisualState* visualStates, uint32_t count) {
+    if (!visualStates || count == 0u || count > m_visualStates.size()) {
+        return;
+    }
+    std::copy_n(visualStates, count, m_visualStates.begin());
+    ApplyShapeVisualStates();
 }
 
 void GlassRenderer::SetLayoutFrame(const RoundlyLayoutFrame& frame) {
     m_hasPreviewConfig = false;
     m_dpi = (frame.dpi > 0) ? frame.dpi : 96u;
-    m_cursorX = frame.cursorX;
-    m_cursorY = frame.cursorY;
+    if (!m_pointerPositionOverride) {
+        m_cursorX = frame.cursorX;
+        m_cursorY = frame.cursorY;
+        m_pointerPositionValid = std::isfinite(frame.cursorX) && std::isfinite(frame.cursorY);
+    }
     SetShapes(frame.shapes, frame.shapeCount);
 }
 
@@ -1520,7 +1624,7 @@ void GlassRenderer::SetPreviewEdge(TaskbarEdge edge) {
 void GlassRenderer::SetConfigForPreview(const RoundlyConfigSnapshot& cfg) {
     m_previewConfig = cfg;
     m_hasPreviewConfig = true;
-    m_material = cfg.baseMaterial;
+    m_material = roundly::normalize_liquid_render_optics(cfg.baseMaterial);
     const DecodedMaterialCode dm = roundly::decode_material_code(cfg.activePresetIndex);
     m_adaptiveColor = dm.adaptiveWallpaperColor;
     m_customOverride = (dm.variant == roundly::kVariantCustom);
@@ -1534,7 +1638,7 @@ void GlassRenderer::SetConfigForPreview(const RoundlyConfigSnapshot& cfg) {
 void GlassRenderer::SetConfigForInitial(const RoundlyConfigSnapshot& cfg) {
     m_previewConfig = cfg;
     m_hasPreviewConfig = false;
-    m_material = cfg.baseMaterial;
+    m_material = roundly::normalize_liquid_render_optics(cfg.baseMaterial);
     const DecodedMaterialCode dm = roundly::decode_material_code(cfg.activePresetIndex);
     m_adaptiveColor = dm.adaptiveWallpaperColor;
     m_customOverride = (dm.variant == roundly::kVariantCustom);
@@ -1569,8 +1673,8 @@ void GlassRenderer::ClearAppearance() noexcept {
 }
 
 void GlassRenderer::SetMotionOptics(float hover, float press, float parallaxDip, bool shaderGlintEnabled) noexcept {
-    m_motionOptics[0] = std::clamp(hover, 0.0f, 1.0f);
-    m_motionOptics[1] = std::clamp(press, 0.0f, 1.0f);
+    m_motionOptics[0] = std::isfinite(hover) ? std::clamp(hover, 0.0f, 1.0f) : 0.0f;
+    m_motionOptics[1] = std::isfinite(press) ? std::clamp(press, 0.0f, 1.0f) : 0.0f;
     m_motionOptics[2] = std::max(0.0f, std::isfinite(parallaxDip) ? parallaxDip : 0.0f);
     m_motionOptics[3] = shaderGlintEnabled ? 1.0f : 0.0f;
 }
@@ -1585,7 +1689,177 @@ void GlassRenderer::SetMotionPointer(bool hovered, bool pressed) noexcept {
 
 void GlassRenderer::SetExternalGlintActive(bool active) noexcept {
     m_externalGlintActive = active;
-    SetMotionPointer(m_motionHover > 0.5f, m_motionPress > 0.5f);
+    // Ownership changes only shader-glint permission. Continuous hover/press/parallax stay untouched.
+    m_motionOptics[3] = active ? 0.0f : 1.0f;
+}
+
+int GlassRenderer::HitTestShape(float xPx, float yPx) const noexcept {
+    if (!std::isfinite(xPx) || !std::isfinite(yPx)) {
+        return -1;
+    }
+    for (size_t i = m_shapesSource.size(); i-- > 0u;) {
+        const RoundlyShapeRect& s = m_shapesSource[i];
+        if (i < m_visualStates.size() && m_visualStates[i].presence <= 0.0001f) {
+            continue;
+        }
+        const float halfW = std::max(s.w * 0.5f, 0.5f);
+        const float halfH = std::max(s.h * 0.5f, 0.5f);
+        const float radius = std::clamp(s.cornerRadius, 0.0f, std::min(halfW, halfH));
+        const float qx = std::fabs(xPx - (s.x + halfW)) - (halfW - radius);
+        const float qy = std::fabs(yPx - (s.y + halfH)) - (halfH - radius);
+        const float outside = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) - radius;
+        if (outside <= 0.0f) {
+            return static_cast<int>(i);
+        }
+        const float exponent = std::clamp(s.squircleExp, 2.0f, 16.0f);
+        if (exponent > 2.01f && qx > 0.0f && qy > 0.0f) {
+            const float nx = qx / std::max(radius, 0.5f);
+            const float ny = qy / std::max(radius, 0.5f);
+            if (std::pow(nx, exponent) + std::pow(ny, exponent) <= 1.0f) {
+                return static_cast<int>(i);
+            }
+        }
+    }
+    return -1;
+}
+
+void GlassRenderer::BeginPreviewValueTransition(
+    size_t index,
+    bool hover,
+    float target,
+    uint64_t nowQpc,
+    uint32_t durationMs) noexcept {
+    if (index >= m_visualStates.size()) {
+        return;
+    }
+    auto& transitions = hover ? m_previewHoverTransitions : m_previewPressTransitions;
+    if (transitions.size() != m_visualStates.size()) {
+        transitions.resize(m_visualStates.size());
+    }
+    float& value = hover ? m_visualStates[index].hover : m_visualStates[index].press;
+    PreviewValueTransition& transition = transitions[index];
+    if (transition.active && transition.target == target) {
+        return;
+    }
+    transition.from = value;
+    transition.target = target;
+    transition.startQpc = nowQpc;
+    transition.durationMs = durationMs;
+    transition.active = std::fabs(target - value) > 0.0001f;
+    m_previewMotionDirty = true;
+}
+
+void GlassRenderer::ResetPreviewPointerMotion() noexcept {
+    for (auto& state : m_visualStates) {
+        state.hover = 0.0f;
+        state.press = 0.0f;
+    }
+    for (auto& transition : m_previewHoverTransitions) transition.active = false;
+    for (auto& transition : m_previewPressTransitions) transition.active = false;
+    m_previewHoverTarget = -1;
+    m_previewPressTarget = -1;
+    m_previewMotionDirty = false;
+    SetMotionOptics(0.0f, 0.0f, 0.0f, !m_externalGlintActive);
+    ApplyShapeVisualStates();
+}
+
+bool GlassRenderer::SetPreviewPointerPhase(uint32_t phase, float xPx, float yPx, uint64_t nowQpc) noexcept {
+    if (phase >= static_cast<uint32_t>(roundly::MotionPointerPhase::Count)) {
+        return false;
+    }
+    const auto typed = static_cast<roundly::MotionPointerPhase>(phase);
+    if (typed == roundly::MotionPointerPhase::None ||
+        typed == roundly::MotionPointerPhase::Cancel ||
+        typed == roundly::MotionPointerPhase::CaptureLost) {
+        ResetPreviewPointerMotion();
+        SetPointerPosition(xPx, yPx, false);
+        return true;
+    }
+
+    SetPointerPosition(xPx, yPx, typed != roundly::MotionPointerPhase::Leave);
+    const int hit = HitTestShape(xPx, yPx);
+    if (typed == roundly::MotionPointerPhase::Down) {
+        if (hit >= 0) {
+            if (m_previewPressTarget >= 0 && m_previewPressTarget != hit) {
+                BeginPreviewValueTransition(static_cast<size_t>(m_previewPressTarget), false, 0.0f, nowQpc, 130u);
+            }
+            m_previewPressTarget = hit;
+            BeginPreviewValueTransition(static_cast<size_t>(hit), false, 1.0f, nowQpc,
+                roundly::kMotionPressDurationMs);
+        }
+    } else if (typed == roundly::MotionPointerPhase::Up) {
+        if (m_previewPressTarget >= 0) {
+            const size_t index = static_cast<size_t>(m_previewPressTarget);
+            if (index < m_previewPressTransitions.size() && index < m_visualStates.size()) {
+                const auto& transition = m_previewPressTransitions[index];
+                if (transition.active && transition.target == 1.0f && m_visualStates[index].press < 0.05f) {
+                    // Preserve a visible short impulse when Down and Up arrive before the first sampled tick.
+                    m_visualStates[index].press = 0.35f;
+                }
+            }
+            BeginPreviewValueTransition(static_cast<size_t>(m_previewPressTarget), false, 0.0f, nowQpc, 130u);
+        }
+        m_previewPressTarget = -1;
+        } else if (typed == roundly::MotionPointerPhase::Leave) {
+        if (m_previewPressTarget >= 0) {
+            BeginPreviewValueTransition(static_cast<size_t>(m_previewPressTarget), false, 0.0f, nowQpc, 130u);
+        }
+        m_previewPressTarget = -1;
+        }
+
+    if (hit != m_previewHoverTarget) {
+        if (m_previewHoverTarget >= 0) {
+            BeginPreviewValueTransition(static_cast<size_t>(m_previewHoverTarget), true, 0.0f, nowQpc,
+                roundly::kMotionHoverExitDefaultMs);
+        }
+        m_previewHoverTarget = hit;
+        if (hit >= 0) {
+            BeginPreviewValueTransition(static_cast<size_t>(hit), true, 1.0f, nowQpc,
+                static_cast<uint32_t>(roundly::kMotionHoverPeriodDefaultMs));
+        }
+    }
+    m_previewMotionDirty = true;
+    return true;
+}
+
+bool GlassRenderer::TickPreviewPointerMotion(uint64_t nowQpc) noexcept {
+    bool anyActive = false;
+    bool changed = m_previewMotionDirty;
+    const auto tickOne = [&](ShapeVisualState& state, PreviewValueTransition& transition, bool hover) {
+        if (!transition.active) {
+            return;
+        }
+        anyActive = true;
+        const long double elapsed = nowQpc > transition.startQpc
+            ? static_cast<long double>(nowQpc - transition.startQpc) * 1000.0L /
+                static_cast<long double>(std::max<uint32_t>(1u, transition.durationMs))
+            : 0.0L;
+        float t = elapsed >= 1.0L ? 1.0f : static_cast<float>(elapsed);
+        t = roundly::motion_clamp01(t);
+        const float eased = hover && transition.target > transition.from
+            ? roundly::motion_spring_response(t * static_cast<float>(transition.durationMs), roundly::MotionHoverSpring{})
+            : roundly::motion_ease_out_cubic(t);
+        float& value = hover ? state.hover : state.press;
+        value = roundly::motion_lerp(transition.from, transition.target, eased);
+        if (t >= 1.0f) {
+            value = transition.target;
+            transition.active = false;
+        } else {
+            changed = true;
+        }
+    };
+    for (size_t i = 0; i < m_visualStates.size(); ++i) {
+        if (i < m_previewHoverTransitions.size()) tickOne(m_visualStates[i], m_previewHoverTransitions[i], true);
+        if (i < m_previewPressTransitions.size()) tickOne(m_visualStates[i], m_previewPressTransitions[i], false);
+    }
+    if (changed || anyActive) {
+        ApplyShapeVisualStates();
+        const roundly::LiquidMotionOptics optics = roundly::compute_liquid_motion_optics(
+            m_shapeMaxHover, m_shapeMaxPress, m_externalGlintActive);
+        SetMotionOptics(optics.hover, optics.press, optics.parallaxDip, optics.shaderGlintEnabled > 0.5f);
+    }
+    m_previewMotionDirty = false;
+    return anyActive || changed;
 }
 
 void GlassRenderer::BuildPreviewShapes(
@@ -2130,7 +2404,7 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
 
     const uint32_t slotIdx = static_cast<uint32_t>(m_frameCounter % kQuerySlots);
     QuerySlot& slot = m_queries[slotIdx];
-    if (slot.inFlight) {
+    if (!m_suppressGpuTiming && slot.inFlight) {
         double ms = 0.0;
         if (CollectQuerySlot(slot, ms, m_syncGpuQueries)) {
             m_lastGpuMs = static_cast<float>(ms);
@@ -2166,8 +2440,8 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         const float dpiScale = static_cast<float>(m_dpi > 0 ? m_dpi : 96u) / 96.0f;
         p->viewportSize[0] = static_cast<float>(m_width);
         p->viewportSize[1] = static_cast<float>(m_height);
-        p->cursorPos[0] = m_cursorX;
-        p->cursorPos[1] = m_cursorY;
+        p->cursorPos[0] = m_pointerPositionValid ? m_cursorX : -10000.0f;
+        p->cursorPos[1] = m_pointerPositionValid ? m_cursorY : -10000.0f;
         p->shapeCount = static_cast<int32_t>(m_shapesGpu.size());
         p->materialKind = static_cast<int32_t>(m_material.material);
         p->refraction = m_material.refraction;
@@ -2260,7 +2534,7 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     m_context->RSSetViewports(1, &vp);
     m_context->ClearRenderTargetView(m_rtv.get(), clearCol);
 
-    const bool recordTiming = !slot.inFlight;
+    const bool recordTiming = !m_suppressGpuTiming && !slot.inFlight;
     if (recordTiming) {
         m_context->Begin(slot.disjoint.get());
         m_context->End(slot.start.get());
@@ -2313,7 +2587,7 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     }
 
     // Only block on first-frame timestamp readback when synchronous GPU queries were explicitly requested.
-    if (m_syncGpuQueries && !m_hasValidGpuMs && outGpuMs != nullptr && slot.inFlight) {
+    if (m_syncGpuQueries && !m_suppressGpuTiming && !m_hasValidGpuMs && outGpuMs != nullptr && slot.inFlight) {
         double ms = 0.0;
         if (CollectQuerySlot(slot, ms, true)) {
             m_lastGpuMs = static_cast<float>(ms);
@@ -2382,9 +2656,29 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     }
 
     winrt::com_ptr<ID3D11RenderTargetView> savedRtv = m_rtv;
+    const GlassMaterialParams savedMaterial = m_material;
+    const roundly::ResolvedMaterialAppearance savedAppearance = m_resolvedAppearance;
+    const bool savedPreviewConfig = m_hasPreviewConfig;
+    const bool savedSuppressGpuTiming = m_suppressGpuTiming;
+    const uint64_t savedFrameCounter = m_frameCounter;
     m_rtv = snapshotRtv;
+    // Capture the visible raw backdrop blend. Reusing the lit frame here would apply optics twice.
+    m_material = make_material_clear();
+    m_resolvedAppearance = savedAppearance;
+    m_resolvedAppearance.tintOpacity = 0.0f;
+    m_resolvedAppearance.flags &= ~(roundly::kAppearanceDisabled | roundly::kAppearanceHighContrast |
+        roundly::kAppearanceTransparencyOff);
+    m_hasPreviewConfig = true;
+    m_suppressGpuTiming = true;
+    m_context->Flush();
     hr = RenderFrame(nullptr, false);
+    m_context->Flush();
     m_rtv = savedRtv;
+    m_material = savedMaterial;
+    m_resolvedAppearance = savedAppearance;
+    m_hasPreviewConfig = savedPreviewConfig;
+    m_suppressGpuTiming = savedSuppressGpuTiming;
+    m_frameCounter = savedFrameCounter;
     if (FAILED(hr)) {
         return hr;
     }
