@@ -141,12 +141,12 @@ internal static partial class Program
             Check(StringsService.Get("AppearanceAdaptiveTitle.Text") == "Wallpaper-Adaptive Color", "en-US Adaptive title mismatch");
 
             StringsService.CultureOverride = "ru-RU";
-            Check(StringsService.Get("MainWindow_Title") == "Roundly - Настройки панели задач", "ru-RU MainWindow_Title mismatch");
-            Check(StringsService.Get("NavAppearance.Content") == "Оформление", "ru-RU NavAppearance.Content mismatch");
-            Check(StringsService.Get("NavBehavior.Content") == "Поведение", "ru-RU NavBehavior.Content mismatch");
-            Check(StringsService.Get("NavApp.Content") == "Приложение", "ru-RU NavApp.Content mismatch");
-            Check(StringsService.Get("AppearanceMaterialSectionTitle.Text") == "Материал", "ru-RU Material header mismatch");
-            Check(StringsService.Get("AppearanceAdaptiveTitle.Text") == "Адаптивный цвет по обоям", "ru-RU Adaptive title mismatch");
+            Check(StringsService.Get("MainWindow_Title") == "Roundly - \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043f\u0430\u043d\u0435\u043b\u0438 \u0437\u0430\u0434\u0430\u0447", "ru-RU MainWindow_Title mismatch");
+            Check(StringsService.Get("NavAppearance.Content") == "\u041e\u0444\u043e\u0440\u043c\u043b\u0435\u043d\u0438\u0435", "ru-RU NavAppearance.Content mismatch");
+            Check(StringsService.Get("NavBehavior.Content") == "\u041f\u043e\u0432\u0435\u0434\u0435\u043d\u0438\u0435", "ru-RU NavBehavior.Content mismatch");
+            Check(StringsService.Get("NavApp.Content") == "\u041f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435", "ru-RU NavApp.Content mismatch");
+            Check(StringsService.Get("AppearanceMaterialSectionTitle.Text") == "\u041c\u0430\u0442\u0435\u0440\u0438\u0430\u043b", "ru-RU Material header mismatch");
+            Check(StringsService.Get("AppearanceAdaptiveTitle.Text") == "\u0410\u0434\u0430\u043f\u0442\u0438\u0432\u043d\u044b\u0439 \u0446\u0432\u0435\u0442 \u043f\u043e \u043e\u0431\u043e\u044f\u043c", "ru-RU Adaptive title mismatch");
 
             Check(StringsService.GetForCulture("NavBehavior.Content", "de-DE") == "Behavior", "Unsupported culture did not fall back to en-US");
         }
@@ -2488,6 +2488,296 @@ internal static partial class Program
             (uint)PreviewPointerPhase.CaptureLost == 6u, "Preview pointer phase values must match native MotionPointerPhase");
     }
 
+    private static void TestRound13SettingsCraft(string repoRoot)
+    {
+        Console.WriteLine("[TEST] R13 Settings craft: MotionProfile codec, normalized rule refraction, light readout math, preview controls & consumer copy...");
+
+        string settingsDir = Path.Combine(repoRoot, "src", "settings");
+        string enPath = Path.Combine(settingsDir, "Strings", "en-US", "Resources.resw");
+        string ruPath = Path.Combine(settingsDir, "Strings", "ru-RU", "Resources.resw");
+        var enResw = ReadResw(enPath);
+        var ruResw = ReadResw(ruPath);
+        string appearanceXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml"), Encoding.UTF8);
+        string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
+        string behaviorXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "BehaviorPage.xaml"), Encoding.UTF8);
+        string behaviorCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "BehaviorPage.xaml.cs"), Encoding.UTF8);
+
+        // --- MotionProfile codec (Schema v4 bits 19..20) ---
+        Check(PresetCodec.SanitizeMotionProfile(0u) == MotionProfile.Fluid, "Motion 0 -> Fluid");
+        Check(PresetCodec.SanitizeMotionProfile(1u) == MotionProfile.Calm, "Motion 1 -> Calm");
+        Check(PresetCodec.SanitizeMotionProfile(2u) == MotionProfile.Instant, "Motion 2 -> Instant");
+        Check(PresetCodec.SanitizeMotionProfile(3u) == MotionProfile.Fluid, "Motion reserved 3 -> Fluid");
+        Check(PresetCodec.SanitizeMotionProfile(0xFFu) == MotionProfile.Fluid, "Motion masked reserved -> Fluid");
+        Check(PresetCodec.PresetMotionProfileShift == 19, "PresetMotionProfileShift != 19");
+        Check(PresetCodec.PresetMotionProfileMask == 0x00180000u, "PresetMotionProfileMask != 0x00180000");
+        Check(PresetCodec.PresetReservedMask == 0x00E00000u, "PresetReservedMask != 0x00E00000");
+        Check((PresetCodec.PresetMotionProfileMask & PresetCodec.PresetReservedMask) == 0u, "Motion bits overlap reserved mask");
+
+        uint fluidMica = PresetCodec.EncodeSchema4(MaterialId.Mica);
+        uint calmMica = PresetCodec.EncodeSchema4(MaterialId.Mica, PresetCodec.VariantDefault, CompactDockPref.ThemeDefault, false, MotionProfile.Calm);
+        uint instantMica = PresetCodec.EncodeSchema4(MaterialId.Mica, PresetCodec.VariantDefault, CompactDockPref.ThemeDefault, false, MotionProfile.Instant);
+        uint reservedMica = PresetCodec.EncodeSchema4(MaterialId.Mica, PresetCodec.VariantDefault, CompactDockPref.ThemeDefault, false, (MotionProfile)3u);
+        Check(fluidMica == 0x04000008u, $"Fluid Mica golden 0x{fluidMica:X8}");
+        Check(calmMica == 0x04080008u, $"Calm Mica golden 0x{calmMica:X8}");
+        Check(instantMica == 0x04100008u, $"Instant Mica golden 0x{instantMica:X8}");
+        Check(reservedMica == fluidMica, "Reserved motion bits must encode as Fluid");
+
+        foreach (MotionProfile profile in new[] { MotionProfile.Fluid, MotionProfile.Calm, MotionProfile.Instant })
+        {
+            uint code = PresetCodec.EncodeSchema4(MaterialId.Acrylic, 0x42u, CompactDockPref.ExplicitOn, true, profile);
+            DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(code);
+            Check(d.Valid && !d.IsFutureSchema && d.Schema == 4u && d.MaterialId == MaterialId.Acrylic &&
+                  d.Variant == 0x42u && d.CompactPref == CompactDockPref.ExplicitOn &&
+                  d.AdaptiveWallpaperColor && d.MotionProfile == profile,
+                $"Motion round-trip failed for {profile}");
+            Check(PresetCodec.GetMotionProfile(code) == profile, $"GetMotionProfile failed for {profile}");
+            Check(PresetCodec.WithMotionProfile(code, profile) == code, $"WithMotionProfile idempotent failed for {profile}");
+        }
+
+        uint baseCode = PresetCodec.EncodeSchema4(MaterialId.Acrylic, 0x42u, CompactDockPref.ExplicitOn, true, MotionProfile.Instant);
+        uint wm = PresetCodec.WithMaterial(baseCode, MaterialId.Mica, 7u);
+        Check(PresetCodec.GetMotionProfile(wm) == MotionProfile.Instant && PresetCodec.GetMaterialId(wm) == MaterialId.Mica && PresetCodec.GetVariant(wm) == 7u,
+            "WithMaterial must preserve MotionProfile");
+        uint wc = PresetCodec.WithCompactPref(baseCode, CompactDockPref.ExplicitOff);
+        Check(PresetCodec.GetMotionProfile(wc) == MotionProfile.Instant && PresetCodec.GetCompactPref(wc) == CompactDockPref.ExplicitOff,
+            "WithCompactPref must preserve MotionProfile");
+        uint wa = PresetCodec.WithAdaptiveWallpaperColor(baseCode, false);
+        Check(PresetCodec.GetMotionProfile(wa) == MotionProfile.Instant && !PresetCodec.GetAdaptiveWallpaperColor(wa),
+            "WithAdaptiveWallpaperColor must preserve MotionProfile");
+        uint changed = PresetCodec.WithMotionProfile(baseCode, MotionProfile.Calm);
+        Check(PresetCodec.GetMotionProfile(changed) == MotionProfile.Calm &&
+              PresetCodec.GetMaterialId(changed) == MaterialId.Acrylic &&
+              PresetCodec.GetVariant(changed) == 0x42u &&
+              PresetCodec.GetCompactPref(changed) == CompactDockPref.ExplicitOn &&
+              PresetCodec.GetAdaptiveWallpaperColor(changed),
+            "WithMotionProfile must preserve all other fields");
+
+        uint rawReserved = 0x04180008u;
+        Check(PresetCodec.GetMotionProfile(rawReserved) == MotionProfile.Fluid, "Raw reserved motion bits must sanitize to Fluid");
+
+        uint futureCode = 0x05080008u;
+        DecodedMaterialCode futureDecoded = PresetCodec.DecodeMaterialCode(futureCode);
+        Check(futureDecoded.IsFutureSchema && futureDecoded.MotionProfile == MotionProfile.Calm, "Future schema must decode MotionProfile");
+        Check(PresetCodec.WithMotionProfile(futureCode, MotionProfile.Instant) == futureCode &&
+              PresetCodec.WithMaterial(futureCode, MaterialId.Mica) == futureCode &&
+              PresetCodec.WithCompactPref(futureCode, CompactDockPref.ExplicitOn) == futureCode &&
+              PresetCodec.WithAdaptiveWallpaperColor(futureCode, true) == futureCode,
+            "Future schema code must be preserved untouched");
+
+        Check(PresetCodec.GetMotionProfile(0x03000005u) == MotionProfile.Fluid, "Legacy V3 must decode Fluid");
+        Check(PresetCodec.GetMotionProfile(0x00000000u) == MotionProfile.Fluid, "Legacy 0 must decode Fluid");
+
+        RoundlyConfigSnapshot motionCfg = PresetCatalog.MakeMaterialConfig(
+            MaterialId.LiquidGlass, LayoutMode.Islands, 35u, CompactDockPref.ThemeDefault, false, MotionProfile.Calm);
+        Check(PresetCodec.GetMotionProfile(motionCfg.ActivePresetIndex) == MotionProfile.Calm, "MakeMaterialConfig must encode MotionProfile");
+        PresetCatalog.ApplyMaterialSelection(ref motionCfg, MaterialId.Mica);
+        Check(PresetCodec.GetMotionProfile(motionCfg.ActivePresetIndex) == MotionProfile.Calm &&
+              PresetCodec.GetMaterialId(motionCfg.ActivePresetIndex) == MaterialId.Mica,
+            "ApplyMaterialSelection must preserve MotionProfile");
+        RoundlyConfigSnapshot applied = AppStateService.ApplyMaterialSelection(motionCfg, MaterialId.Acrylic);
+        Check(PresetCodec.GetMotionProfile(applied.ActivePresetIndex) == MotionProfile.Calm,
+            "AppStateService.ApplyMaterialSelection must preserve MotionProfile");
+
+        RoundlyConfigSnapshot v4Mig = motionCfg;
+        bool v4Changed = PresetCatalog.MigrateConfigSnapshot(ref v4Mig);
+        Check(!v4Changed && PresetCodec.GetMotionProfile(v4Mig.ActivePresetIndex) == MotionProfile.Calm,
+            "Schema 4 migration must preserve MotionProfile and stay idempotent");
+        Check(RoundlyConfigValidator.IsValid(in v4Mig), "Validator must accept MotionProfile bits");
+
+        RoundlyConfigSnapshot legacyMig = PresetCatalog.MakeMaterialConfig(MaterialId.LiquidGlass, LayoutMode.Islands);
+        legacyMig.ActivePresetIndex = 0x00000000u;
+        PresetCatalog.MigrateConfigSnapshot(ref legacyMig);
+        Check(PresetCodec.GetMotionProfile(legacyMig.ActivePresetIndex) == MotionProfile.Fluid,
+            "Legacy migration must default MotionProfile to Fluid");
+        Check(Unsafe.SizeOf<RoundlyConfigSnapshot>() == 1804, "RoundlyConfigSnapshot ABI size must remain 1804");
+
+        // --- RuleRefractionSlider normalized range ---
+        Match ruleRefraction = Regex.Match(behaviorXaml, @"<Slider\s+x:Name=""RuleRefractionSlider""[^>]*/>");
+        Check(ruleRefraction.Success, "RuleRefractionSlider not found in BehaviorPage.xaml");
+        Check(ruleRefraction.Value.Contains("Maximum=\"1.0\"", StringComparison.Ordinal) &&
+              ruleRefraction.Value.Contains("StepFrequency=\"0.01\"", StringComparison.Ordinal),
+            "RuleRefractionSlider must use normalized 0..1.0 range with 0.01 step");
+        Check(!behaviorXaml.Contains("x:Name=\"RuleRefractionSlider\" Minimum=\"0\" Maximum=\"40\"", StringComparison.Ordinal),
+            "RuleRefractionSlider must not use legacy 0..40 range");
+        Check(behaviorCs.Contains("Math.Clamp(mat.Refraction, 0f, 1f)", StringComparison.Ordinal),
+            "BehaviorPage must clamp rule refraction to 0..1");
+        Check(behaviorCs.Contains("RuleRefractionText.Text = $\"{mat.Refraction:F2}\"", StringComparison.Ordinal) &&
+              behaviorCs.Contains("RuleRefractionText.Text = $\"{RuleRefractionSlider.Value:F2}\"", StringComparison.Ordinal),
+            "BehaviorPage must format rule refraction with F2");
+        Check(appearanceCs.Contains("RefractionValueText.Text = $\"{m.Refraction:F2}\"", StringComparison.Ordinal) &&
+              appearanceCs.Contains("RefractionValueText.Text = $\"{v:F2}\"", StringComparison.Ordinal),
+            "AppearancePage must format refraction readouts with F2");
+
+        // --- Light direction azimuth/elevation math & readout ---
+        Check(LightDirectionPadMath.DefaultDirX == -0.52f && LightDirectionPadMath.DefaultDirY == -0.85f,
+            "Default light direction constants mismatch");
+        var (azTop, elTop) = LightDirectionPadMath.ToAzimuthElevation(0f, -1f);
+        Check(Math.Abs(azTop) < 1e-4 && Math.Abs(elTop) < 1e-4, $"Top light expected 0/0, got {azTop}/{elTop}");
+        var (azRight, _) = LightDirectionPadMath.ToAzimuthElevation(1f, 0f);
+        Check(Math.Abs(azRight - 90.0) < 1e-4, $"Right light azimuth {azRight}");
+        var (azBottom, _) = LightDirectionPadMath.ToAzimuthElevation(0f, 1f);
+        Check(Math.Abs(azBottom - 180.0) < 1e-4, $"Bottom light azimuth {azBottom}");
+        var (azLeft, _) = LightDirectionPadMath.ToAzimuthElevation(-1f, 0f);
+        Check(Math.Abs(azLeft - 270.0) < 1e-4, $"Left light azimuth {azLeft}");
+        var (azCenter, elCenter) = LightDirectionPadMath.ToAzimuthElevation(0f, 0f);
+        Check(Math.Abs(azCenter) < 1e-6 && Math.Abs(elCenter - 90.0) < 1e-4, $"Center light expected 0/90, got {azCenter}/{elCenter}");
+        var (azDefault, elDefault) = LightDirectionPadMath.ToAzimuthElevation(LightDirectionPadMath.DefaultDirX, LightDirectionPadMath.DefaultDirY);
+        Check(Math.Abs(azDefault - 328.52) < 0.5 && Math.Abs(elDefault - 4.83) < 0.5,
+            $"Default light angles unexpected: {azDefault:F2}/{elDefault:F2}");
+        var (azClamped, elClamped) = LightDirectionPadMath.ToAzimuthElevation(float.NaN, 5f);
+        Check(Math.Abs(azClamped - 180.0) < 1e-4 && Math.Abs(elClamped) < 1e-4,
+            $"Clamped light angles unexpected: {azClamped}/{elClamped}");
+
+        Check(!appearanceXaml.Contains("LightDirXBox", StringComparison.Ordinal) &&
+              !appearanceXaml.Contains("LightDirYBox", StringComparison.Ordinal),
+            "AppearancePage.xaml must remove LightDirXBox/LightDirYBox spinboxes");
+        Check(!appearanceCs.Contains("LightDirXBox", StringComparison.Ordinal) &&
+              !appearanceCs.Contains("LightDirYBox", StringComparison.Ordinal) &&
+              !appearanceCs.Contains("LightDirBox_ValueChanged", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs must remove LightDirBox handlers");
+        Check(appearanceXaml.Contains("x:Name=\"LightDirAzimuthText\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"LightDirElevationText\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"LightDirResetBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("Click=\"LightDirResetBtn_Click\"", StringComparison.Ordinal),
+            "AppearancePage.xaml missing light direction readout/reset controls");
+        Check(appearanceCs.Contains("LightDirectionPadMath.ToAzimuthElevation(", StringComparison.Ordinal) &&
+              appearanceCs.Contains("LightDirectionPadMath.DefaultDirX", StringComparison.Ordinal) &&
+              appearanceCs.Contains("LightDirectionPadMath.DefaultDirY", StringComparison.Ordinal) &&
+              appearanceCs.Contains("private void LightDirResetBtn_Click", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs must wire light readout math and reset handler");
+
+        // --- Motion & Feel selector + preview controls ---
+        Check(appearanceXaml.Contains("x:Name=\"MotionFluidBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"MotionCalmBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"MotionInstantBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("Click=\"MotionProfileBtn_Click\"", StringComparison.Ordinal),
+            "AppearancePage.xaml missing Motion & Feel segmented controls");
+        Check(appearanceCs.Contains("private void MotionProfileBtn_Click", StringComparison.Ordinal) &&
+              appearanceCs.Contains("PresetCodec.WithMotionProfile(", StringComparison.Ordinal) &&
+              appearanceCs.Contains("_previewBridge?.UpdateConfig(in updated)", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs must update ActivePresetIndex, preview bridge and push config on motion selection");
+
+        Check(appearanceXaml.Contains("x:Name=\"PreviewSplitBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"PreviewSplitOverlay\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"PreviewAppsMinusBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"PreviewAppsPlusBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"PreviewAppCountText\"", StringComparison.Ordinal),
+            "AppearancePage.xaml missing interactive preview controls");
+        Check(Regex.IsMatch(appearanceXaml, @"<Grid\s+x:Name=""PreviewSplitOverlay""[^>]*IsHitTestVisible=""False"""),
+            "PreviewSplitOverlay must be non-interactive (IsHitTestVisible=False)");
+        Check(appearanceCs.Contains("private void PreviewSplitBtn_Click", StringComparison.Ordinal) &&
+              appearanceCs.Contains("private void PreviewAppsMinusBtn_Click", StringComparison.Ordinal) &&
+              appearanceCs.Contains("private void PreviewAppsPlusBtn_Click", StringComparison.Ordinal) &&
+              appearanceCs.Contains("PreviewAppCountMath.Step(", StringComparison.Ordinal) &&
+              appearanceCs.Contains("TickMotion(", StringComparison.Ordinal),
+            "AppearancePage.xaml.cs missing preview split/app count handlers or motion tick");
+        Check(PreviewAppCountMath.DefaultCount == 5 && PreviewAppCountMath.Clamp(0) == 2 && PreviewAppCountMath.Clamp(99) == 8,
+            "PreviewAppCountMath clamp/default mismatch");
+        Check(PreviewAppCountMath.Step(5, 1) == 6 && PreviewAppCountMath.Step(8, 1) == 8 &&
+              PreviewAppCountMath.Step(2, -1) == 2 && PreviewAppCountMath.Step(2, -1) == PreviewAppCountMath.MinCount,
+            "PreviewAppCountMath step mismatch");
+
+        foreach (string key in new[] { "PreviewSplitToggle", "PreviewAppsFewer", "PreviewAppsMore", "AppearanceLightReset.Content" })
+        {
+            Check(enResw.ContainsKey(key) && ruResw.ContainsKey(key), $"Missing resw key {key}");
+            Check(appearanceCs.Contains($"StringsService.Get(\"{key}\")", StringComparison.Ordinal),
+                $"AppearancePage.xaml.cs must localize tooltip/automation for {key}");
+        }
+
+        // --- Tabular numeral alignment on live slider readouts ---
+        string[] appearanceReadouts =
+        [
+            "CustomThicknessValueText", "QuickRoundnessValueText", "IslandGapValueText",
+            "OuterMarginEdgeValueText", "OuterMarginEndsValueText", "SquircleExpValueText",
+            "StartRadiusValueText", "AppRadiusValueText", "TrayRadiusValueText", "NotifRadiusValueText",
+            "QuickOpacityValueText", "QuickBlurValueText", "RefractionValueText", "EdgeWidthValueText",
+            "DispersionValueText", "SmoothKValueText", "QuickSpecularValueText", "SaturationValueText",
+            "RimDarkeningValueText", "SpecularSharpnessValueText", "FresnelValueText",
+            "LiquidFrostValueText", "MaterialDensityValueText",
+            "LightDirAzimuthText", "LightDirElevationText"
+        ];
+        foreach (string name in appearanceReadouts)
+        {
+            Match m = Regex.Match(appearanceXaml, $@"<TextBlock\b[^>]*x:Name=""{name}""[^>]*/>");
+            Check(m.Success && m.Value.Contains("Typography.NumeralAlignment=\"Tabular\"", StringComparison.Ordinal),
+                $"{name} must use Typography.NumeralAlignment=Tabular");
+        }
+        string[] behaviorReadouts =
+        [
+            "RuleRefractionText", "RuleBlurText", "RuleTintOpacityText", "RuleSpecularText", "RuleRimText",
+            "RuleOuterMarginText", "RuleOuterMarginEndsText", "RuleIslandGapText"
+        ];
+        foreach (string name in behaviorReadouts)
+        {
+            Match m = Regex.Match(behaviorXaml, $@"<TextBlock\b[^>]*x:Name=""{name}""[^>]*/>");
+            Check(m.Success && m.Value.Contains("Typography.NumeralAlignment=\"Tabular\"", StringComparison.Ordinal),
+                $"{name} must use Typography.NumeralAlignment=Tabular");
+        }
+
+        // --- Consumer-facing copy: no raw T0/T1/T2 or shader jargon ---
+        Check(enResw["TierItemAuto.Content"] == "Auto (Recommended)", "TierItemAuto copy mismatch");
+        Check(enResw["TierItemT0.Content"] == "Battery Saver", "TierItemT0 copy mismatch");
+        Check(enResw["TierItemT1.Content"] == "Balanced", "TierItemT1 copy mismatch");
+        Check(enResw["TierItemT2.Content"] == "Optical GPU", "TierItemT2 copy mismatch");
+        Check(enResw["MaterialTierLabel.Text"] == "Quality Mode" && enResw["RulesTierLabel.Text"] == "Quality Mode",
+            "Tier labels must be renamed to Quality Mode");
+        Check(enResw["MaterialSmoothKLabel.Text"] == "Liquid Coalescence", "SmoothK label must be renamed to Liquid Coalescence");
+        Check(enResw["AppearanceMotionTitle.Text"] == "Motion & Feel", "Motion card title mismatch");
+
+        foreach (var (lang, map) in new[] { ("en-US", enResw), ("ru-RU", ruResw) })
+        {
+            foreach (var kv in map)
+            {
+                Check(!Regex.IsMatch(kv.Value, @"(?<![A-Za-z0-9])T[012](?![A-Za-z0-9])"),
+                    $"Raw T0/T1/T2 jargon in {lang}[{kv.Key}]: {kv.Value}");
+                Check(!kv.Value.Contains("smooth-min", StringComparison.OrdinalIgnoreCase) &&
+                      !kv.Value.Contains("SmoothK", StringComparison.Ordinal) &&
+                      !kv.Value.Contains("HostBackdrop", StringComparison.OrdinalIgnoreCase) &&
+                      !kv.Value.Contains("Baked Exact", StringComparison.OrdinalIgnoreCase) &&
+                      !kv.Value.Contains("Tier", StringComparison.OrdinalIgnoreCase),
+                    $"Technical jargon in {lang}[{kv.Key}]: {kv.Value}");
+            }
+        }
+
+        foreach (string banned in new[]
+        {
+            "Text=\"T2\"", "(T0)", "(T1)", "(T2)", "smooth-min", "Rendering Engine",
+            "Minimal / Battery", "Standard Composition", "High Quality Shader", "Liquid Blend"
+        })
+        {
+            Check(!appearanceXaml.Contains(banned, StringComparison.OrdinalIgnoreCase),
+                $"AppearancePage.xaml still exposes technical copy: {banned}");
+            Check(!behaviorXaml.Contains(banned, StringComparison.OrdinalIgnoreCase),
+                $"BehaviorPage.xaml still exposes technical copy: {banned}");
+        }
+
+        // --- Carbon High review regressions ---
+        int splitIdx = appearanceXaml.IndexOf("x:Name=\"PreviewSplitOverlay\"", StringComparison.Ordinal);
+        int fallbackIdx = appearanceXaml.IndexOf("x:Name=\"FallbackPreviewLayer\"", StringComparison.Ordinal);
+        int nativeIconIdx = appearanceXaml.IndexOf("x:Name=\"NativePreviewIconCanvas\"", StringComparison.Ordinal);
+        Check(splitIdx > 0 && splitIdx < fallbackIdx && splitIdx < nativeIconIdx,
+            "PreviewSplitOverlay must render behind FallbackPreviewLayer and NativePreviewIconCanvas");
+        Check(appearanceXaml.Contains("x:Name=\"PreviewToolsPill\"", StringComparison.Ordinal),
+            "Second preview floating pill must be named PreviewToolsPill for edge/hint collision avoidance");
+        foreach (string lbl in new[] { "RefractionLabel", "EdgeWidthLabel", "DispersionLabel", "SmoothKLabel" })
+        {
+            Match rowMatch = Regex.Match(appearanceXaml, $@"<Grid Grid\.Column=""0"" ColumnSpacing=""6"">[\s\S]*?x:Name=""{lbl}""[\s\S]*?</Grid>");
+            Check(rowMatch.Success, $"{lbl} must sit inside a Grid (not horizontal StackPanel) so TextTrimming works");
+        }
+
+        var circlesCfg = PresetCatalog.MakeMaterialConfig(MaterialId.LiquidGlass, LayoutMode.IndividualElements);
+        var c2 = PreviewShapeLayoutHelper.ComputeFromDip(in circlesCfg, TaskbarEdge.Bottom, 520f, 260f, requestedAppCount: 2);
+        var c5 = PreviewShapeLayoutHelper.ComputeFromDip(in circlesCfg, TaskbarEdge.Bottom, 520f, 260f, requestedAppCount: 5);
+        Check(c2.AppOrbRects.Count == 2 && c5.AppOrbRects.Count == 5,
+            $"Circles preview must honor requestedAppCount (got {c2.AppOrbRects.Count} and {c5.AppOrbRects.Count})");
+        var cVertNative = PreviewShapeLayoutHelper.ComputeFromDip(in circlesCfg, TaskbarEdge.Left, 260f, 520f, requestedAppCount: null);
+        Check(cVertNative.AppOrbRects.Count <= 3,
+            $"Native vertical Circles preview must match glass_renderer desiredMax=3 (got {cVertNative.AppOrbRects.Count})");
+        Check(appearanceCs.Contains("nativeCirclesFixedCount = !useFallback && mode == LayoutMode.IndividualElements", StringComparison.Ordinal) &&
+              appearanceCs.Contains("StopPreviewPulseStoryboard()", StringComparison.Ordinal),
+            "AppearancePage must sync native Circles icon count with D3D11 orbs and stop active pulse storyboard on Instant/disabled motion");
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -2512,6 +2802,7 @@ internal static partial class Program
         TestFix1AppStatePersistence();
         TestFix2IpcValidation();
         TestFix10SettingsResponsivenessAndAccessibility(repoRoot);
+        TestRound13SettingsCraft(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

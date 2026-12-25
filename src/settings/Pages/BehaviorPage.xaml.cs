@@ -469,7 +469,7 @@ public sealed partial class BehaviorPage : Page
                 : mat.PreferredTier;
             SelectComboByTag(RuleTierCombo, uiTier);
 
-            RuleRefractionSlider.Value = Math.Clamp(mat.Refraction, 0f, 40f);
+            RuleRefractionSlider.Value = Math.Clamp(mat.Refraction, 0f, 1f);
             RuleBlurSlider.Value = Math.Clamp(mat.Blur, 0f, 32f);
             RuleTintOpacitySlider.Value = Math.Clamp(mat.TintOpacity, 0f, 1f);
             RuleSpecularSlider.Value = Math.Clamp(mat.SpecularIntensity, 0f, 1f);
@@ -484,7 +484,7 @@ public sealed partial class BehaviorPage : Page
             RuleClickThroughIconsSwitch.IsOn = lay.ClickThroughBetweenIcons != 0;
             RuleFittsSwitch.IsOn = lay.FittsEdgeExtend != 0;
 
-            RuleRefractionText.Text = $"{mat.Refraction:F1}";
+            RuleRefractionText.Text = $"{mat.Refraction:F2}";
             RuleBlurText.Text = $"{mat.Blur:F1}";
             RuleTintOpacityText.Text = $"{mat.TintOpacity:P0}";
             RuleSpecularText.Text = $"{mat.SpecularIntensity:F2}";
@@ -625,7 +625,7 @@ public sealed partial class BehaviorPage : Page
     private void RuleSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_suppressUiEvents || !IsLoaded) return;
-        RuleRefractionText.Text = $"{RuleRefractionSlider.Value:F1}";
+        RuleRefractionText.Text = $"{RuleRefractionSlider.Value:F2}";
         RuleBlurText.Text = $"{RuleBlurSlider.Value:F1}";
         RuleTintOpacityText.Text = $"{RuleTintOpacitySlider.Value:P0}";
         RuleSpecularText.Text = $"{RuleSpecularSlider.Value:F2}";

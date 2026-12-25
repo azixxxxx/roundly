@@ -85,19 +85,19 @@
     <value>Acrylic</value>
   </data>
   <data name="MaterialTierLabel.Text" xml:space="preserve">
-    <value>Preferred Render Tier</value>
+    <value>Quality Mode</value>
   </data>
   <data name="MaterialTierAuto.Content" xml:space="preserve">
     <value>Auto</value>
   </data>
   <data name="MaterialTierT0.Content" xml:space="preserve">
-    <value>T0 - Static</value>
+    <value>Battery Saver</value>
   </data>
   <data name="MaterialTierT1.Content" xml:space="preserve">
-    <value>T1 - Composition Live</value>
+    <value>Balanced</value>
   </data>
   <data name="MaterialTierT2.Content" xml:space="preserve">
-    <value>T2 - Baked Exact</value>
+    <value>Optical GPU</value>
   </data>
   <data name="MaterialResetDefaultsBtn.Content" xml:space="preserve">
     <value>Reset Defaults</value>
@@ -121,7 +121,7 @@
     <value>Color Saturation</value>
   </data>
   <data name="MaterialSmoothKLabel.Text" xml:space="preserve">
-    <value>Metaball Smoothing (SmoothK)</value>
+    <value>Liquid Coalescence</value>
   </data>
   <data name="MaterialTintSection.Text" xml:space="preserve">
     <value>Tint &amp; Edge</value>
@@ -423,19 +423,19 @@
     <value>Acrylic</value>
   </data>
   <data name="RulesTierCombo.Header" xml:space="preserve">
-    <value>Render Tier</value>
+    <value>Quality Mode</value>
   </data>
   <data name="RulesTierAuto.Content" xml:space="preserve">
     <value>Auto</value>
   </data>
   <data name="RulesTierT0.Content" xml:space="preserve">
-    <value>T0 - Static</value>
+    <value>Battery Saver</value>
   </data>
   <data name="RulesTierT1.Content" xml:space="preserve">
-    <value>T1 - Composition Live</value>
+    <value>Balanced</value>
   </data>
   <data name="RulesTierT2.Content" xml:space="preserve">
-    <value>T2 - Baked Exact</value>
+    <value>Optical GPU</value>
   </data>
   <data name="RulesRefractionLabel.Text" xml:space="preserve">
     <value>Refraction</value>
@@ -556,7 +556,7 @@
     <value>- ms</value>
   </data>
   <data name="SystemTierInitial.Text" xml:space="preserve">
-    <value>Active Tier: -</value>
+    <value>Quality mode: -</value>
   </data>
   <data name="SystemStateCardLabel.Text" xml:space="preserve">
     <value>Active State</value>
@@ -704,7 +704,7 @@
     <value>{0:F2} ms</value>
   </data>
   <data name="System_ActiveTierPrefix" xml:space="preserve">
-    <value>Active Tier: {0}</value>
+    <value>Quality mode: {0}</value>
   </data>
   <data name="System_TaskbarEdgePrefix" xml:space="preserve">
     <value>Taskbar Edge: {0}</value>
@@ -983,13 +983,13 @@
     <value>Auto</value>
   </data>
   <data name="Enum_Tier_T0" xml:space="preserve">
-    <value>T0 - Static</value>
+    <value>Battery Saver</value>
   </data>
   <data name="Enum_Tier_T1" xml:space="preserve">
-    <value>T1 - Composition Live</value>
+    <value>Balanced</value>
   </data>
   <data name="Enum_Tier_T2" xml:space="preserve">
-    <value>T2 - Baked Exact</value>
+    <value>Optical GPU</value>
   </data>
   <data name="Enum_State_0" xml:space="preserve">
     <value>Desktop</value>
@@ -1283,7 +1283,7 @@
     <value>On</value>
   </data>
   <data name="RulesTierLabel.Text" xml:space="preserve">
-    <value>Rendering Engine</value>
+    <value>Quality Mode</value>
   </data>
   <data name="ShapeCapsule.Content" xml:space="preserve">
     <value>Capsule</value>
@@ -1352,16 +1352,16 @@
     <value>Auto (Recommended)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>T0 - Minimal / Battery</value>
+    <value>Battery Saver</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>T1 - Standard Composition</value>
+    <value>Balanced</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>T2 - High Quality Shader</value>
+    <value>Optical GPU</value>
   </data>
   <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
-    <value>Shader material demo (live dynamic wallpaper uses HostBackdrop T1)</value>
+    <value>Shader material demo (live dynamic wallpaper uses standard composition)</value>
   </data>
   <data name="PreviewEdgeLeft.Content" xml:space="preserve">
     <value>Left</value>
@@ -1376,10 +1376,10 @@
     <value>Bottom</value>
   </data>
   <data name="Preview_BadgeHardware" xml:space="preserve">
-    <value>Hardware GPU</value>
+    <value>Hardware preview</value>
   </data>
   <data name="Preview_BadgeFallback" xml:space="preserve">
-    <value>XAML fallback</value>
+    <value>Software preview</value>
   </data>
   <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
     <value>Glass Frost</value>
@@ -1502,28 +1502,28 @@
     <value>Liquid Glass</value>
   </data>
   <data name="AppearanceT2OnlyHint.Text" xml:space="preserve">
-    <value>Active render tier is not T2. Refraction, edge width, dispersion, and smooth-min apply when T2 shader tier is active.</value>
+    <value>Refraction, edge width, dispersion, and liquid coalescence apply in the Optical GPU quality mode.</value>
   </data>
   <data name="AppearanceT2Badge.Text" xml:space="preserve">
-    <value>T2</value>
+    <value>Optical GPU</value>
   </data>
   <data name="AppearanceRenderEngineHeader.Text" xml:space="preserve">
     <value>Render engine</value>
   </data>
   <data name="AppearanceActiveEngineLabel.Text" xml:space="preserve">
-    <value>Live active render tier</value>
+    <value>Active quality mode</value>
   </data>
   <data name="Appearance_EngineOfflineHint" xml:space="preserve">
-    <value>Start roundlyd to inspect live desktop tier telemetry.</value>
+    <value>Start the Roundly background service to see the live quality mode.</value>
   </data>
   <data name="Appearance_EngineLiveWallpaperHint" xml:space="preserve">
-    <value>Live wallpaper detected: desktop uses HostBackdrop T1.</value>
+    <value>Live wallpaper detected: the desktop uses balanced composition.</value>
   </data>
   <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
     <value>Last frame GPU time: {0:F2} ms</value>
   </data>
   <data name="Appearance_MetaTierT0" xml:space="preserve">
-    <value>T0 Static</value>
+    <value>Battery Saver</value>
   </data>
   <data name="Material_Desc_Acrylic" xml:space="preserve">
     <value>Frosted Windows 11 Acrylic with subtle surface grain.</value>
@@ -1595,7 +1595,7 @@
     <value>WinUI&#160;3 Blur</value>
   </data>
   <data name="Appearance_MetaTierT2" xml:space="preserve">
-    <value>T2 Optical</value>
+    <value>Optical GPU</value>
   </data>
   <data name="AppearanceMaterialDensityTitle.Text" xml:space="preserve">
     <value>Material Density</value>
@@ -1607,7 +1607,7 @@
     <value>Solid Backdrop</value>
   </data>
   <data name="Appearance_MetaTierT1" xml:space="preserve">
-    <value>T1 Composition</value>
+    <value>Balanced</value>
   </data>
   <data name="MatCardLiquidLabel.Text" xml:space="preserve">
     <value>Liquid Glass</value>
@@ -1653,5 +1653,44 @@
   </data>
   <data name="Appearance_AdaptiveSourceAccent" xml:space="preserve">
     <value>System accent color</value>
+  </data>
+  <data name="AppearanceMotionTitle.Text" xml:space="preserve">
+    <value>Motion &amp; Feel</value>
+  </data>
+  <data name="AppearanceMotionFluid.Content" xml:space="preserve">
+    <value>Fluid</value>
+  </data>
+  <data name="AppearanceMotionCalm.Content" xml:space="preserve">
+    <value>Calm</value>
+  </data>
+  <data name="AppearanceMotionInstant.Content" xml:space="preserve">
+    <value>Instant</value>
+  </data>
+  <data name="AppearanceMotionStatusFluid" xml:space="preserve">
+    <value>Fluid transitions with soft gliding animations.</value>
+  </data>
+  <data name="AppearanceMotionStatusCalm" xml:space="preserve">
+    <value>Calm, restrained transitions with reduced motion.</value>
+  </data>
+  <data name="AppearanceMotionStatusInstant" xml:space="preserve">
+    <value>Instant response with no transition animation.</value>
+  </data>
+  <data name="AppearanceLightAzimuthLabel.Text" xml:space="preserve">
+    <value>Azimuth</value>
+  </data>
+  <data name="AppearanceLightElevationLabel.Text" xml:space="preserve">
+    <value>Elevation</value>
+  </data>
+  <data name="AppearanceLightReset.Content" xml:space="preserve">
+    <value>Reset</value>
+  </data>
+  <data name="PreviewSplitToggle" xml:space="preserve">
+    <value>Split light and dark comparison</value>
+  </data>
+  <data name="PreviewAppsFewer" xml:space="preserve">
+    <value>Fewer preview apps</value>
+  </data>
+  <data name="PreviewAppsMore" xml:space="preserve">
+    <value>More preview apps</value>
   </data>
 </root>

@@ -66,12 +66,12 @@
                             </StackPanel>
 
                             <StackPanel x:Name="RuleTierComboGroup" Grid.Row="0" Grid.Column="1" Spacing="4">
-                                <TextBlock x:Uid="RulesTierLabel" Text="Rendering Engine" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Uid="RulesTierLabel" Text="Quality Mode" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <ComboBox x:Name="RuleTierCombo" HorizontalAlignment="Stretch" SelectionChanged="RuleControl_Changed">
                                     <ComboBoxItem x:Uid="TierItemAuto" Content="Auto (Recommended)" Tag="0" />
-                                    <ComboBoxItem x:Uid="TierItemT0" Content="Minimal / Battery" Tag="1" />
-                                    <ComboBoxItem x:Uid="TierItemT1" Content="Standard Composition" Tag="2" />
-                                    <ComboBoxItem x:Uid="TierItemT2" Content="High Quality Shader" Tag="3" />
+                                    <ComboBoxItem x:Uid="TierItemT0" Content="Battery Saver" Tag="1" />
+                                    <ComboBoxItem x:Uid="TierItemT1" Content="Balanced" Tag="2" />
+                                    <ComboBoxItem x:Uid="TierItemT2" Content="Optical GPU" Tag="3" />
                                 </ComboBox>
                             </StackPanel>
 
@@ -124,9 +124,9 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="MaterialRefractionLabel" Grid.Column="0" Text="Refraction" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleRefractionText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleRefractionText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
-                                        <Slider x:Name="RuleRefractionSlider" Minimum="0" Maximum="40" StepFrequency="0.5" ValueChanged="RuleSlider_ValueChanged" />
+                                        <Slider x:Name="RuleRefractionSlider" Minimum="0" Maximum="1.0" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
                                     <StackPanel>
                                         <Grid ColumnSpacing="8">
@@ -135,7 +135,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="MaterialBlurLabel" Grid.Column="0" Text="Blur" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleBlurText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleBlurText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleBlurSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
@@ -146,7 +146,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="MaterialTintOpacityLabel" Grid.Column="0" Text="Tint strength" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleTintOpacityText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleTintOpacityText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleTintOpacitySlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
@@ -157,7 +157,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="MaterialSpecularIntensityLabel" Grid.Column="0" Text="Glass highlight" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleSpecularText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleSpecularText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleSpecularSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
@@ -168,7 +168,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="MaterialRimDarkeningLabel" Grid.Column="0" Text="Rim Darkening" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleRimText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleRimText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleRimSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
@@ -193,7 +193,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="LayoutOuterMarginEdgeLabel" Grid.Column="0" Text="Screen Edge Margin" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleOuterMarginText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleOuterMarginText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleOuterMarginSlider" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
@@ -204,7 +204,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="LayoutOuterMarginEndsLabel" Grid.Column="0" Text="Side Margin" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleOuterMarginEndsText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleOuterMarginEndsText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleOuterMarginEndsSlider" Minimum="0" Maximum="64" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
@@ -215,7 +215,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock x:Uid="LayoutIslandGapLabel" Grid.Column="0" Text="Island Gap" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleIslandGapText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock x:Name="RuleIslandGapText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
                                         </Grid>
                                         <Slider x:Name="RuleIslandGapSlider" Minimum="0" Maximum="32" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
                                     </StackPanel>
