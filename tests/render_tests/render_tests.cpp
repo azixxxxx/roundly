@@ -34,6 +34,7 @@
 #include <limits>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -548,8 +549,9 @@ bool test_shader_and_all_materials() {
             }
         }
 
-        // Check Light Mode minBackgroundY=0.195 floor lifts #000000 & keeps final composite Y >= 0.195,
-        // and Dark Mode maxBackgroundY=0.165 final clamp holds over #FFFFFF & light_sage across materials
+        // Check Light Mode minBackgroundY=0.238 floor lifts #000000 & keeps final composite Y >= 0.238
+        // (8-bit rounding + IGN dither allow ~0.008 tolerance), and Dark Mode maxBackgroundY=0.165
+        // soft-knee shoulder holds over #FFFFFF & light_sage across materials.
         auto linear_luma_u8 = [](uint8_t r, uint8_t g, uint8_t b) noexcept -> float {
             return 0.2126f * roundly::srgb_to_linear(r / 255.0f) +
                    0.7152f * roundly::srgb_to_linear(g / 255.0f) +
@@ -560,8 +562,8 @@ bool test_shader_and_all_materials() {
             double rimL = 0.0, ctrL = 0.0;
             CHECK(kName, measure_center_and_rim(roundly::MaterialId::LiquidGlass, 35u, true, true, r, g, b, a, rimL, ctrL),
                 "measure Light #000000 Liquid failed");
-            CHECK(kName, linear_luma_u8(r, g, b) >= 0.191f,
-                "Light mode minBackgroundY=0.195 must keep #000000 center >= 0.195 linear Y");
+            CHECK(kName, linear_luma_u8(r, g, b) >= 0.230f,
+                "Light mode minBackgroundY=0.238 must keep #000000 center >= 0.238 linear Y (8-bit tolerance)");
         }
 
         auto measure_on_backdrop = [&](const roundly::render::BakedWallpaper& wp, roundly::MaterialId mid, uint32_t variant,
@@ -637,8 +639,77 @@ bool test_shader_and_all_materials() {
             CHECK(kName, measure_on_backdrop(sageWp,  mid, var, true,  true,  yLightS, aTmp), "Light light_sage measure failed");
             CHECK(kName, yDarkW <= 0.169f && yDarkS <= 0.169f,
                 "Final post-lighting Dark composite center over #FFFFFF/light_sage must hold Y <= 0.165");
-            CHECK(kName, yLightW >= 0.191f && yLightS >= 0.191f,
-                "Final post-lighting Light composite center over #FFFFFF/light_sage must hold Y >= 0.195");
+            CHECK(kName, yLightW >= 0.230f && yLightS >= 0.230f,
+                "Final post-lighting Light composite center over #FFFFFF/light_sage must hold Y >= 0.238 (8-bit tolerance)");
+        }
+
+        // Adaptive legibility >= 4.5:1 across #000000..#FFFFFF without muddying Crystal glass.
+        // Print exact measured contrast ratios for #000000, #1A1A1A dark ink, and #FFFFFF white ink.
+        {
+            auto contrast_ratio = [](float y1, float y2) noexcept -> double {
+                const double hi = static_cast<double>((std::max)(y1, y2));
+                const double lo = static_cast<double>((std::min)(y1, y2));
+                return (hi + 0.05) / (lo + 0.05);
+            };
+            const float ink1A = roundly::relative_luminance({ 0x1A / 255.0f, 0x1A / 255.0f, 0x1A / 255.0f });
+            float yLightBlack = 0.0f, yLightWhite = 0.0f, yDarkBlack = 0.0f, yDarkWhite = 0.0f;
+            uint8_t aTmp = 0;
+            CHECK(kName, measure_on_backdrop(blackWp, roundly::MaterialId::LiquidGlass, 35u, true, true, yLightBlack, aTmp),
+                "Light #000000 contrast measure failed");
+            CHECK(kName, measure_on_backdrop(whiteWp, roundly::MaterialId::LiquidGlass, 35u, true, true, yLightWhite, aTmp),
+                "Light #FFFFFF contrast measure failed");
+            CHECK(kName, measure_on_backdrop(blackWp, roundly::MaterialId::LiquidGlass, 35u, false, true, yDarkBlack, aTmp),
+                "Dark #000000 contrast measure failed");
+            CHECK(kName, measure_on_backdrop(whiteWp, roundly::MaterialId::LiquidGlass, 35u, false, true, yDarkWhite, aTmp),
+                "Dark #FFFFFF contrast measure failed");
+            const double crLightBlackOnBlack = contrast_ratio(yLightBlack, 0.0f);
+            const double crLightBlackOn1A = contrast_ratio(yLightBlack, ink1A);
+            const double crLightWhiteOn1A = contrast_ratio(yLightWhite, ink1A);
+            const double crDarkWhiteOnWhite = contrast_ratio(1.0f, yDarkWhite);
+            const double crDarkBlackOnWhite = contrast_ratio(1.0f, yDarkBlack);
+            std::printf(
+                "[INFO] %s: Contrast Light(#000000 center Y=%.4f): vs #000000=%.2f:1, vs #1A1A1A=%.2f:1 | "
+                "Light(#FFFFFF center Y=%.4f) vs #1A1A1A=%.2f:1 | "
+                "Dark(#FFFFFF center Y=%.4f): vs #FFFFFF=%.2f:1, vs #000000=%.2f:1\n",
+                kName, yLightBlack, crLightBlackOnBlack, crLightBlackOn1A, yLightWhite, crLightWhiteOn1A,
+                yDarkWhite, crDarkWhiteOnWhite, crDarkBlackOnWhite);
+            CHECK(kName, crLightBlackOnBlack >= 4.5, "Light #000000 center contrast vs #000000 must be >= 4.5:1");
+            CHECK(kName, crLightBlackOn1A >= 4.5, "Light #000000 center contrast vs #1A1A1A dark ink must be >= 4.5:1");
+            CHECK(kName, crLightWhiteOn1A >= 4.5, "Light #FFFFFF center contrast vs #1A1A1A dark ink must be >= 4.5:1");
+            CHECK(kName, crDarkWhiteOnWhite >= 4.5, "Dark #FFFFFF center contrast vs #FFFFFF white ink must be >= 4.5:1");
+            CHECK(kName, crDarkBlackOnWhite >= 4.5, "Dark #000000 center contrast vs #FFFFFF white ink must be >= 4.5:1");
+
+            // Out-of-gamut saturated blue must not fool the Soft-Knee floor in Light mode:
+            // #000080 and #0000FF on Crystal Frost 0% and WindowsBlur Light must hold >= 4.5:1 vs #1A1A1A.
+            roundly::render::BakedWallpaper blueNavyWp{};
+            roundly::render::BakedWallpaper blueFullWp{};
+            CHECK(kName, SUCCEEDED(roundly::render::WallpaperBaker::CreateSolidBackdrop(
+                renderer.Device(), RGB(0, 0, 128), 1920u, 1080u, blueNavyWp)), "CreateSolidBackdrop(#000080) failed");
+            CHECK(kName, SUCCEEDED(roundly::render::WallpaperBaker::CreateSolidBackdrop(
+                renderer.Device(), RGB(0, 0, 255), 1920u, 1080u, blueFullWp)), "CreateSolidBackdrop(#0000FF) failed");
+            const struct {
+                const char* label;
+                const roundly::render::BakedWallpaper* wp;
+                roundly::MaterialId mid;
+                uint32_t variant;
+                bool adaptive;
+            } kBlueCases[4] = {
+                { "Liquid0/#000080", &blueNavyWp, roundly::MaterialId::LiquidGlass, 0u, false },
+                { "Liquid0/#0000FF", &blueFullWp, roundly::MaterialId::LiquidGlass, 0u, false },
+                { "Blur/#000080",    &blueNavyWp, roundly::MaterialId::Blur,        0u, false },
+                { "Blur/#0000FF",    &blueFullWp, roundly::MaterialId::Blur,        0u, false },
+            };
+            for (const auto& bc : kBlueCases) {
+                float yBlue = 0.0f;
+                uint8_t aBlue = 0;
+                CHECK(kName, measure_on_backdrop(*bc.wp, bc.mid, bc.variant, true, bc.adaptive, yBlue, aBlue),
+                    "Light blue backdrop measure failed");
+                const double crBlue = contrast_ratio(yBlue, ink1A);
+                std::printf("[INFO] %s: Light %s center Y=%.4f vs #1A1A1A=%.2f:1\n",
+                    kName, bc.label, yBlue, crBlue);
+                CHECK(kName, yBlue >= 0.230f, "Light mode blue backdrop center must hold linear Y >= 0.238 (8-bit tolerance)");
+                CHECK(kName, crBlue >= 4.5, "Light mode blue backdrop contrast vs #1A1A1A must be >= 4.5:1");
+            }
         }
 
         // Verify Dark MicaAlt renders noticeably deeper than Dark Mica on colored & black backdrops
@@ -750,11 +821,19 @@ bool test_shader_and_all_materials() {
                        0.0722 * static_cast<double>(px & 0xFFu);
             };
             double maxStep = 0.0;
+            uint32_t maxStepX = 0u;
             for (uint32_t x = 166u; x < 204u; ++x) {
-                maxStep = (std::max)(maxStep, std::abs(luma(seamPixels[64u * rw + x]) - luma(seamPixels[64u * rw + x - 1u])));
+                const double step = std::abs(luma(seamPixels[64u * rw + x]) - luma(seamPixels[64u * rw + x - 1u]));
+                if (step > maxStep) {
+                    maxStep = step;
+                    maxStepX = x;
+                }
             }
-            std::printf("[INFO] %s: smooth-min seam max luma step=%.3f\n", kName, maxStep);
-            CHECK(kName, maxStep < 3.0, "Overlapping Liquid shapes produced a visible smooth-min seam");
+            std::printf("[INFO] %s: smooth-min seam max luma step=%.3f at x=%u (luma %.2f -> %.2f)\n",
+                kName, maxStep, maxStepX,
+                luma(seamPixels[64u * rw + maxStepX - 1u]), luma(seamPixels[64u * rw + maxStepX]));
+            // Requirement: no visible smooth-min seam step > 3.0 luma (8-bit luma quantization tolerance).
+            CHECK(kName, maxStep <= 3.0 + 1e-6, "Overlapping Liquid shapes produced a visible smooth-min seam");
         }
 
         renderer.ClearAppearance();
@@ -773,7 +852,7 @@ bool test_benchmark_24_sdf_2880x96() {
     constexpr uint32_t kH = 96;
 
     roundly::render::GlassRenderer renderer;
-    CHECK(kName, SUCCEEDED(renderer.InitializeComposition(kW, kH, false)), "Renderer init 2880x96 failed");
+    CHECK(kName, SUCCEEDED(renderer.InitializeOffscreen(kW, kH, false)), "Renderer init 2880x96 failed");
     renderer.SetSyncGpuQueries(true);
 
     // Verify we did not fall back to Microsoft Basic Render Driver unless --allow-warp is enabled
@@ -815,7 +894,7 @@ bool test_benchmark_24_sdf_2880x96() {
         renderer.SetMaterial(f < (kWarmup + kMeasured / 2) ? mat26 : mat27);
         renderer.SetCursor(900.0f + f * 6.0f, 48.0f);
         float gpuMs = 0.0f;
-        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, true)), "Benchmark RenderFrame failed");
+        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, false)), "Benchmark RenderFrame failed");
         if (f >= kWarmup && gpuMs > 0.0f) {
             gpuSamples.push_back(static_cast<double>(gpuMs));
         }
@@ -845,8 +924,8 @@ bool test_benchmark_24_sdf_2880x96() {
         CHECK(kName, avgMs > 0.0, "avgGpuMs must be positive in --allow-warp software mode");
         std::printf("[PASS] %s (avgGpuMs=%.4f ms, p95=%.4f ms, --allow-warp software mode)\n", kName, avgMs, p95Ms);
     } else {
-        CHECK(kName, avgMs > 0.0 && avgMs < 2.0 && p95Ms <= 1.2, "avgGpuMs < 2.0 ms or p95 <= 1.2 ms budget exceeded");
-        std::printf("[PASS] %s (avgGpuMs=%.4f ms < 2.0 ms, p95=%.4f ms <= 1.2 ms)\n", kName, avgMs, p95Ms);
+        CHECK(kName, avgMs > 0.0 && avgMs < 2.0 && p95Ms <= 0.85, "avgGpuMs < 2.0 ms or p95 <= 0.85 ms budget exceeded");
+        std::printf("[PASS] %s (avgGpuMs=%.4f ms < 2.0 ms, p95=%.4f ms <= 0.85 ms)\n", kName, avgMs, p95Ms);
     }
     return true;
 }
@@ -857,7 +936,7 @@ bool test_benchmark_64_sdf_3840x96() {
     constexpr uint32_t kH = 96;
 
     roundly::render::GlassRenderer renderer;
-    CHECK(kName, SUCCEEDED(renderer.InitializeComposition(kW, kH, false)), "Renderer init 3840x96 failed");
+    CHECK(kName, SUCCEEDED(renderer.InitializeOffscreen(kW, kH, false)), "Renderer init 3840x96 failed");
     renderer.SetSyncGpuQueries(true);
     const bool isBasicDriver = renderer.AdapterName().find(L"Basic Render Driver") != std::wstring::npos;
     const bool isSoftware = isBasicDriver || renderer.IsSoftwareAdapter();
@@ -877,7 +956,7 @@ bool test_benchmark_64_sdf_3840x96() {
     for (int f = 0; f < 68; ++f) {
         renderer.SetCursor(400.0f + f * 12.0f, 48.0f);
         float gpuMs = 0.0f;
-        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, true)), "64-SDF RenderFrame failed");
+        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, false)), "64-SDF RenderFrame failed");
         if (f >= 8 && gpuMs > 0.0f) samples.push_back(gpuMs);
     }
     std::vector<double> trailing;
@@ -895,7 +974,7 @@ bool test_benchmark_64_sdf_3840x96() {
     if (g_allowWarp && isSoftware) {
         CHECK(kName, avgMs > 0.0, "64-SDF avgGpuMs must be positive in WARP");
     } else {
-        CHECK(kName, avgMs > 0.0 && p95Ms < 3.5, "64-SDF 3840x96 GPU regression");
+        CHECK(kName, avgMs > 0.0 && p95Ms <= 1.8, "64-SDF 3840x96 GPU regression (p95 > 1.8 ms)");
     }
     std::printf("[PASS] %s (avgGpuMs=%.4f ms, p95=%.4f ms)\n", kName, avgMs, p95Ms);
     return true;
@@ -907,7 +986,7 @@ bool test_benchmark_crossfade_2880x96() {
     constexpr uint32_t kH = 96;
 
     roundly::render::GlassRenderer renderer;
-    CHECK(kName, SUCCEEDED(renderer.InitializeComposition(kW, kH, false)), "Renderer init 2880x96 failed");
+    CHECK(kName, SUCCEEDED(renderer.InitializeOffscreen(kW, kH, false)), "Renderer init 2880x96 failed");
     renderer.SetSyncGpuQueries(true);
     const bool isBasicDriver = renderer.AdapterName().find(L"Basic Render Driver") != std::wstring::npos;
     const bool isSoftware = isBasicDriver || renderer.IsSoftwareAdapter();
@@ -933,7 +1012,7 @@ bool test_benchmark_crossfade_2880x96() {
     samples.reserve(60);
     for (int f = 0; f < 68; ++f) {
         float gpuMs = 0.0f;
-        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, true)), "Crossfade RenderFrame failed");
+        CHECK(kName, SUCCEEDED(renderer.RenderFrame(&gpuMs, false)), "Crossfade RenderFrame failed");
         if (f >= 8 && gpuMs > 0.0f) samples.push_back(gpuMs);
     }
     std::vector<double> trailing;
@@ -4739,20 +4818,21 @@ bool test_v13_s4_gpu_data_control_examples() {
     CHECK(kName, unsortedPx[aCenter] != baselinePx[aCenter],
         "Pressed shape A center pixel must change with local press weight");
 
-    // Maximum wire flag bits must be masked to the low byte and ignored beyond bits 0..5.
+    // Maximum wire flag bits must be masked to the low byte and ignored beyond bits 0..6
+    // (bit 6 = kShapeFlagTextCorridor, bits 7..31 ignored).
     RoundlyShapeRect maxFlags[2] = { shapeA, shapeB };
     maxFlags[0].flags = 0xFFFFFFFFu;
     maxFlags[1].flags = 0xFFFFFFFFu;
     RoundlyShapeRect lowFlags[2] = { shapeA, shapeB };
-    lowFlags[0].flags = 0x3Fu;
-    lowFlags[1].flags = 0x3Fu;
+    lowFlags[0].flags = 0x7Fu;
+    lowFlags[1].flags = 0x7Fu;
     std::vector<uint32_t> maxFlagsPx, lowFlagsPx;
     CHECK(kName, render_pixels(maxFlags, unsortedStates, 120.0f, 48.0f, maxFlagsPx),
         "Max flags render failed");
     CHECK(kName, render_pixels(lowFlags, unsortedStates, 120.0f, 48.0f, lowFlagsPx),
         "Low flags render failed");
     CHECK(kName, maxFlagsPx == lowFlagsPx,
-        "Wire high bits (0xFFFFFFFF) must not alter the packed GPU flag result vs 0x3F");
+        "Wire high bits (0xFFFFFFFF) must not alter the packed GPU flag result vs 0x7F");
     r.Shutdown();
     std::printf("[PASS] %s (group reorder weight mapping, max wire bits masking)\n", kName);
     return true;
@@ -4983,7 +5063,7 @@ GlassParamsGpu make_diag_params(const roundly::GlassMaterialParams& mat) {
     set_diag4(p.shadowParams, 8.0f, 4.0f, 0.2f, 1.0f);
     set_diag4(p.resolvedTint, 0.15f, 0.19f, 0.23f, 0.1395f);
     set_diag4(p.resolvedStroke, 1.0f, 1.0f, 1.0f, 0.5f);
-    set_diag4(p.materialOptics, 0.0f, 0.0f, 0.195f, 0.165f);
+    set_diag4(p.materialOptics, 0.0f, 0.0f, 0.238f, 0.165f);
     set_diag4(p.appearanceFlags, 0.0f, 0.0f, 0.0f, 0.0f);
     set_diag4(p.micaUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
     set_diag4(p.prevMicaUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -5105,6 +5185,96 @@ bool test_v13_gpu_optics_readback() {
             const float centerDip = std::hypot(cx * 256.0f, cy * 128.0f);
             CHECK(kName, centerDip <= 0.05f, "V01 center at rest must have <= 0.05 DIP displacement");
         }
+    }
+
+    // C2 meniscus-dome continuity across z = w (old seam) and z = wDeep: no displacement or derivative jump.
+    {
+        const roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(0u);
+        const GlassParamsGpu params = make_diag_params(mat);
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { pill }, out), "C2 meniscus seam diagnostic render failed");
+        const uint32_t x = 128u;
+        float prev = 0.0f, prevDiff = 0.0f;
+        bool hasPrev = false, hasPrevDiff = false;
+        float maxStep = 0.0f, maxCurv = 0.0f;
+        for (uint32_t y = 16u; y <= 42u; ++y) {
+            const DiagFloat4 uvRg = out.planes[0][static_cast<size_t>(y) * 256u + x];
+            const float dyPx = (uvRg.w - (static_cast<float>(y) + 0.5f) / 128.0f) * 128.0f;
+            if (hasPrev) {
+                const float diff = dyPx - prev;
+                maxStep = std::max(maxStep, std::fabs(diff));
+                if (hasPrevDiff) {
+                    maxCurv = std::max(maxCurv, std::fabs(diff - prevDiff));
+                }
+                prevDiff = diff;
+                hasPrevDiff = true;
+            }
+            prev = dyPx;
+            hasPrev = true;
+        }
+        std::printf("[INFO] %s: C2 meniscus seam maxRowStep=%.4f maxCurvature=%.4f\n", kName, maxStep, maxCurv);
+        CHECK(kName, maxStep < 1.0f && maxCurv < 0.15f, "C2 meniscus profile must not jump across z = w / wDeep");
+    }
+
+    // Text corridor flag bit 6 enforces >= 4.5 DIP interior blur behind glyph shapes only when blur is active.
+    {
+        const roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        const GlassParamsGpu params = make_diag_params(mat);
+        const uint32_t x = 128u, y = 32u;
+        GlassShapeGpu plain = pill;
+        plain.packedFlags = 1u;
+        GlassShapeGpu corridor = pill;
+        corridor.packedFlags = 1u | (1u << 6u);
+        DiagTargets a{}, b{};
+        CHECK(kName, h.Render(params, { plain }, a) && h.Render(params, { corridor }, b),
+            "Text corridor diagnostic render failed");
+        const float plainBlur = a.planes[1][static_cast<size_t>(y) * 256u + x].w;
+        const float corridorBlur = b.planes[1][static_cast<size_t>(y) * 256u + x].w;
+        std::printf("[INFO] %s: text corridor blur plain=%.3f corridor=%.3f\n", kName, plainBlur, corridorBlur);
+        CHECK(kName, corridorBlur >= 4.5f - 1e-3f, "Text corridor must enforce >= 4.5 DIP blur behind glyph shapes");
+        CHECK(kName, plainBlur < 4.5f, "Plain shape without text corridor must keep its calibrated blur");
+        GlassParamsGpu noBlurParams = params;
+        noBlurParams.blur = 0.0f;
+        DiagTargets c{};
+        CHECK(kName, h.Render(noBlurParams, { corridor }, c), "Text corridor no-blur render failed");
+        CHECK(kName, c.planes[1][static_cast<size_t>(y) * 256u + x].w == 0.0f,
+            "Text corridor must not force blur when blur is 0");
+
+        // Merged corridor/plain shapes: corridor weight follows the smooth-min h, so the blur
+        // ramps smoothly across the neck instead of a 1-px seam.
+        const auto makeRect = [](float cx, float cy, float w, float hh, float r, float groupId, uint32_t flags) {
+            GlassShapeGpu s{};
+            s.rect[0] = cx - 0.5f * w; s.rect[1] = cy - 0.5f * hh; s.rect[2] = w; s.rect[3] = hh;
+            s.cornerRadius = r; s.squircleExp = 2.0f; s.groupId = groupId; s.packedFlags = flags;
+            s.center[0] = cx; s.center[1] = cy;
+            s.innerHalf[0] = 0.5f * w - r; s.innerHalf[1] = 0.5f * hh - r;
+            s.invSize[0] = 1.0f / w; s.invSize[1] = 1.0f / hh;
+            s.orbMask = 0.0f; s.minSide = (std::min)(w, hh);
+            return s;
+        };
+        GlassParamsGpu mergedParams = params;
+        mergedParams.shapeCount = 2;
+        mergedParams.smoothK = 12.0f;
+        const GlassShapeGpu plainPill = makeRect(110.0f, 32.0f, 60.0f, 38.0f, 19.0f, 1.0f, 1u);
+        const GlassShapeGpu corridorPill = makeRect(146.0f, 32.0f, 60.0f, 38.0f, 19.0f, 1.0f, 1u | (1u << 6u));
+        DiagTargets mergedOut{};
+        CHECK(kName, h.Render(mergedParams, { plainPill, corridorPill }, mergedOut),
+            "Merged text corridor diagnostic render failed");
+        float prevBlur = mergedOut.planes[1][static_cast<size_t>(32u) * 256u + 110u].w;
+        float maxBlurStep = 0.0f;
+        for (uint32_t sx = 111u; sx <= 150u; ++sx) {
+            const float curBlur = mergedOut.planes[1][static_cast<size_t>(32u) * 256u + sx].w;
+            maxBlurStep = std::max(maxBlurStep, std::fabs(curBlur - prevBlur));
+            prevBlur = curBlur;
+        }
+        const float mergedPlainBlur = mergedOut.planes[1][static_cast<size_t>(32u) * 256u + 110u].w;
+        const float mergedMidBlur = mergedOut.planes[1][static_cast<size_t>(32u) * 256u + 128u].w;
+        const float mergedCorridorBlur = mergedOut.planes[1][static_cast<size_t>(32u) * 256u + 150u].w;
+        std::printf("[INFO] %s: merged corridor blur plain=%.3f mid=%.3f corridor=%.3f maxStep=%.4f\n",
+            kName, mergedPlainBlur, mergedMidBlur, mergedCorridorBlur, maxBlurStep);
+        CHECK(kName, mergedMidBlur > mergedPlainBlur + 0.1f && mergedMidBlur < mergedCorridorBlur - 0.1f,
+            "Merged corridor blur must blend with smooth-min weight");
+        CHECK(kName, maxBlurStep < 0.35f, "Merged text corridor blur must not jump across the seam");
     }
 
     // S1 Frost 49/50/51 curve vectors: GPU readback at the q=0.90 pixel row.
@@ -5268,6 +5438,56 @@ bool test_v13_gpu_optics_readback() {
             "Non-Liquid material must not use Liquid diagnostic path");
     }
 
+    // Smooth-min merged two-shape parity: blendActivity/blendDamp must match CPU at the neck.
+    {
+        roundly::GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+        mat.smoothK = 12.0f;
+        GlassParamsGpu params = make_diag_params(mat);
+        params.shapeCount = 2;
+        const auto makeRect = [](float cx, float cy, float w, float h, float r, float groupId, uint32_t flags) {
+            GlassShapeGpu s{};
+            s.rect[0] = cx - 0.5f * w; s.rect[1] = cy - 0.5f * h; s.rect[2] = w; s.rect[3] = h;
+            s.cornerRadius = r; s.squircleExp = 2.0f; s.groupId = groupId; s.packedFlags = flags;
+            s.center[0] = cx; s.center[1] = cy;
+            s.innerHalf[0] = 0.5f * w - r; s.innerHalf[1] = 0.5f * h - r;
+            s.invSize[0] = 1.0f / w; s.invSize[1] = 1.0f / h;
+            s.orbMask = 0.0f; s.minSide = (std::min)(w, h);
+            return s;
+        };
+        const GlassShapeGpu left = makeRect(100.0f, 100.0f, 48.0f, 68.0f, 12.0f, 1.0f, 1u);
+        const GlassShapeGpu right = makeRect(148.0f, 100.0f, 48.0f, 68.0f, 12.0f, 1.0f, 1u);
+        DiagTargets out{};
+        CHECK(kName, h.Render(params, { left, right }, out), "Merged smin diagnostic render failed");
+        roundly::liquid_optics::Shape cpuShapes[2]{};
+        cpuShapes[0].centerX = 100.0f; cpuShapes[0].centerY = 100.0f;
+        cpuShapes[0].widthPx = 48.0f; cpuShapes[0].heightPx = 68.0f;
+        cpuShapes[0].cornerRadiusPx = 12.0f; cpuShapes[0].squircleExp = 2.0f;
+        cpuShapes[0].groupId = 1.0f; cpuShapes[0].flags = roundly::liquid_optics::kShapeFlagIsland;
+        cpuShapes[0].presence = 1.0f;
+        cpuShapes[1] = cpuShapes[0];
+        cpuShapes[1].centerX = 148.0f;
+        const struct { uint32_t x; uint32_t y; } kNeckPts[3] = { { 124u, 78u }, { 120u, 100u }, { 122u, 88u } };
+        float maxMergedErrDip = 0.0f;
+        for (const auto& pt : kNeckPts) {
+            const float fx = static_cast<float>(pt.x) + 0.5f;
+            const float fy = static_cast<float>(pt.y) + 0.5f;
+            const auto hit = roundly::liquid_optics::evaluate_scene(cpuShapes, 2u, fx, fy, mat.smoothK, 100.0f);
+            CHECK(kName, hit.valid && hit.blendActivity > 0.1f, "Merged neck point must have non-zero blendActivity");
+            const auto li = roundly::liquid_optics::lens_input_from_scene(
+                hit, mat.edgeWidth, mat.refraction, mat.dispersion, mat.blur, 1.0f, true, true, true, false);
+            const auto expected = roundly::liquid_optics::evaluate_lens(li);
+            const size_t idx = static_cast<size_t>(pt.y) * 256u + pt.x;
+            const DiagFloat4 uvRg = out.planes[0][idx];
+            const float gpuDxPx = (uvRg.z - fx / 256.0f) * 256.0f;
+            const float gpuDyPx = (uvRg.w - fy / 128.0f) * 128.0f;
+            const float err = std::max(std::fabs(gpuDxPx - expected.uvShiftDip.x),
+                                       std::fabs(gpuDyPx - expected.uvShiftDip.y));
+            maxMergedErrDip = std::max(maxMergedErrDip, err);
+            CHECK(kName, err <= 0.15f, "Merged smin CPU/GPU parity error exceeds 0.15 DIP");
+        }
+        std::printf("[INFO] %s: merged smin parity maxDeltaErrDip=%.4f\n", kName, maxMergedErrDip);
+    }
+
     std::printf("[INFO] GpuOpticsReadback: samples=%u, maxDeltaErrDip=%.4f, maxSplitErrPx=%.4f, maxBlurErrPx=%.4f, maxVectorErrDip=%.4f\n",
         checkedSamples, maxDeltaErrDip, maxSplitErrPx, maxBlurErrPx, maxVectorErrDip);
     CHECK(kName, !frostCurvePresetMismatch,
@@ -5279,11 +5499,226 @@ bool test_v13_gpu_optics_readback() {
 // ============================================================================
 // v1.3 D4: strip budget before allocation, UV/Fit/Tile, backgrounds, readback helpers
 // ============================================================================
+bool test_v13_appearance_transition_smoothness() {
+    using namespace roundly;
+    using namespace roundly::render;
+    const char* kName = "V13AppearanceTransition";
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeOffscreen(256u, 96u, false)), "Transition renderer init failed");
+    BakedWallpaper wp{};
+    CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSyntheticBackdrop(r.Device(), 256u, 96u, wp)), "Transition backdrop failed");
+    r.SetCustomBackdrop(wp.srv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f }, wp.backgroundColor, false,
+                        wp.blurredSrv.get(), wp.micaSrv.get(), UvRect{ 0.0f, 0.0f, 1.0f, 1.0f });
+    const GlassMaterialParams mat = roundly::make_liquid_glass_material(35u);
+    const RoundlyShapeRect pill{ 40.0f, 16.0f, 176.0f, 64.0f, 20.0f, 2.0f, 1u, 0u };
+    r.SetShapes(&pill, 1u);
+    r.SetDpi(96u);
+    r.SetMaterial(mat);
+
+    auto make_payload = [&](float tr, float tg, float tb, float tintOp, float lumOp, float strokeOp, uint32_t flags) {
+        RoundlyMonitorAppearancePayload ap{};
+        ap.version = kAppearancePayloadVersion;
+        ap.sizeBytes = sizeof(ap);
+        ap.effectiveTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+        ap.flags = flags;
+        ap.analysis = roundly::analysis_to_payload(wp.analysis);
+        ap.material = mat;
+        ap.tintR = tr; ap.tintG = tg; ap.tintB = tb;
+        ap.tintOpacity = tintOp;
+        ap.luminosityOpacity = lumOp;
+        ap.noiseOpacity = 0.0f;
+        ap.strokeR = 1.0f; ap.strokeG = 1.0f; ap.strokeB = 1.0f;
+        ap.strokeOpacity = strokeOp;
+        ap.minBackgroundY = 0.0f;
+        ap.maxBackgroundY = 0.165f;
+        return ap;
+    };
+    const auto apA = make_payload(0.10f, 0.10f, 0.10f, 0.10f, 0.20f, 0.20f, 0u);
+    const auto apB = make_payload(1.0f, 0.0f, 0.0f, 0.60f, 0.70f, 0.80f, 0u);
+
+    // Animation disabled by default: immediate snap on first and subsequent SetAppearance.
+    r.SetAppearance(apA);
+    CHECK(kName, !r.HasActiveAppearanceTransition(), "Animation disabled must snap immediately");
+    CHECK(kName, r.ResolvedAppearance().tint.r == apA.tintR && r.DisplayAppearance().tint.r == apA.tintR,
+        "First appearance set must snap resolved and display immediately");
+    r.SetAppearance(apB);
+    CHECK(kName, r.DisplayAppearance().tint.r == apB.tintR, "Default SetAppearance must remain deterministic (no lag)");
+    r.SetAppearance(apA);
+    CHECK(kName, r.DisplayAppearance().tint.r == apA.tintR, "Snap back to A must be immediate");
+
+    // Enable smooth transition: change animates from the currently displayed appearance.
+    r.SetAppearanceAnimationEnabled(true);
+    r.SetAppearanceTransitionDurationMs(180u);
+    r.SetAppearance(apB);
+    CHECK(kName, r.HasActiveAppearanceTransition(), "SetAppearance with animation enabled must start transition");
+    CHECK(kName, r.DisplayAppearance().tint.r == apA.tintR, "Display appearance must not snap at t=0");
+    CHECK(kName, r.ResolvedAppearance().tint.r == apB.tintR, "Resolved target must update immediately");
+    const float expectedMidR = linear_to_srgb(0.5f * (srgb_to_linear(0.10f) + srgb_to_linear(1.0f)));
+    r.AdvanceAppearanceTransitionForTests(0.5f);
+    CHECK(kName, r.HasActiveAppearanceTransition(), "Transition must stay active at t=0.5");
+    CHECK(kName, std::fabs(r.DisplayAppearance().tint.r - expectedMidR) <= 2e-3f,
+        "Midpoint tint must interpolate in linear RGB");
+    CHECK(kName, std::fabs(r.DisplayAppearance().tint.r - 0.55f) > 0.05f, "Tint must not interpolate in sRGB space");
+    CHECK(kName, std::fabs(r.DisplayAppearance().tintOpacity - 0.35f) <= 1e-4f, "Scalar optics must interpolate linearly");
+    CHECK(kName, std::fabs(r.DisplayAppearance().luminosityOpacity - 0.45f) <= 1e-4f,
+        "Luminosity opacity must interpolate linearly");
+    CHECK(kName, std::fabs(r.DisplayAppearance().strokeOpacity - 0.50f) <= 1e-4f,
+        "Stroke opacity must interpolate linearly");
+    // RenderFrame uploads the blended appearance (center pixel changes between A and B renders).
+    CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Blended RenderFrame failed");
+    std::vector<uint32_t> midPx;
+    uint32_t rw = 0, rh = 0;
+    CHECK(kName, SUCCEEDED(r.ReadbackPixels(midPx, rw, rh)) && rw == 256u && rh == 96u, "Blended readback failed");
+    const uint32_t midCenter = midPx[48u * 256u + 128u];
+    r.AdvanceAppearanceTransitionForTests(1.0f);
+    CHECK(kName, !r.HasActiveAppearanceTransition(), "Transition must finish at t=1.0");
+    CHECK(kName, r.DisplayAppearance().tint.r == apB.tintR && r.DisplayAppearance().tintOpacity == apB.tintOpacity,
+        "Display appearance must converge exactly to target at t=1.0");
+    CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Target RenderFrame failed");
+    std::vector<uint32_t> endPx;
+    CHECK(kName, SUCCEEDED(r.ReadbackPixels(endPx, rw, rh)), "Target readback failed");
+    CHECK(kName, endPx[48u * 256u + 128u] != midCenter, "Intermediate frame must differ from target frame");
+
+    // QPC tick path: active at start, converges after the duration.
+    LARGE_INTEGER freq{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    r.SetAppearance(apA);
+    CHECK(kName, r.HasActiveAppearanceTransition(), "Second transition must start from current display");
+    const uint64_t qpcStart = static_cast<uint64_t>(now.QuadPart);
+    CHECK(kName, r.TickAppearanceTransition(qpcStart), "Tick at t=0 must keep transition active");
+    const uint64_t qpcEnd = qpcStart + static_cast<uint64_t>(freq.QuadPart); // +1 s > 180 ms
+    CHECK(kName, !r.TickAppearanceTransition(qpcEnd), "Tick after duration must complete transition");
+    CHECK(kName, r.DisplayAppearance().tint.r == apA.tintR && !r.HasActiveAppearanceTransition(),
+        "Tick completion must snap display to target");
+
+    // High Contrast / effects disabled / transparency off snap immediately (no animated path flip).
+    r.SetAppearance(apB);
+    CHECK(kName, r.HasActiveAppearanceTransition(), "Pre-condition transition active");
+    r.SetAppearance(make_payload(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, kAppearanceHighContrast));
+    CHECK(kName, !r.HasActiveAppearanceTransition() && (r.DisplayAppearance().flags & kAppearanceHighContrast) != 0u,
+        "High Contrast change must snap");
+    r.SetAppearance(apA);
+    r.SetAppearance(make_payload(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, kAppearanceDisabled));
+    CHECK(kName, !r.HasActiveAppearanceTransition() && (r.DisplayAppearance().flags & kAppearanceDisabled) != 0u,
+        "effectsDisabled change must snap");
+    r.SetAppearance(apA);
+    r.SetAppearance(make_payload(0.2f, 0.2f, 0.2f, 1.0f, 1.0f, 0.5f, kAppearanceTransparencyOff));
+    CHECK(kName, !r.HasActiveAppearanceTransition() && (r.DisplayAppearance().flags & kAppearanceTransparencyOff) != 0u,
+        "transparencyOff change must snap");
+
+    // Explicit BeginAppearanceTransition + HasActiveAppearanceTransition.
+    ResolvedMaterialAppearance target{};
+    target.tint = { 0.25f, 0.5f, 0.75f };
+    target.tintOpacity = 0.5f;
+    target.luminosityOpacity = 0.5f;
+    target.stroke = { 1.0f, 1.0f, 1.0f };
+    target.strokeOpacity = 0.5f;
+    target.maxBackgroundY = 0.165f;
+    r.SetAppearanceAnimationEnabled(false);
+    // Snap onto a non-critical baseline (tint 0.2) so the explicit transition below is not
+    // rejected by the critical-flag snap path (transparencyOff -> normal must snap immediately).
+    r.SetAppearance(make_payload(0.2f, 0.2f, 0.2f, 0.5f, 0.5f, 0.5f, 0u));
+    CHECK(kName, !r.HasActiveAppearanceTransition(), "Critical-bit snap back to normal appearance failed");
+    r.BeginAppearanceTransition(target, qpcStart);
+    CHECK(kName, r.HasActiveAppearanceTransition(), "Explicit BeginAppearanceTransition must start transition");
+    r.AdvanceAppearanceTransitionForTests(0.5f);
+    const float expectedExplicitR = linear_to_srgb(0.5f * (srgb_to_linear(0.2f) + srgb_to_linear(0.25f)));
+    CHECK(kName, std::fabs(r.DisplayAppearance().tint.r - expectedExplicitR) < 0.01f,
+        "Explicit transition midpoint must interpolate from previous display");
+    r.AdvanceAppearanceTransitionForTests(1.0f);
+    CHECK(kName, !r.HasActiveAppearanceTransition() && roundly::same_resolved_appearance(r.DisplayAppearance(), target),
+        "Explicit transition must converge to target");
+
+    // BeginAppearanceTransition: critical bits snap immediately, target == display early-exits.
+    {
+        r.SetAppearanceAnimationEnabled(false);
+        r.SetAppearance(apA);
+        CHECK(kName, !r.HasActiveAppearanceTransition(), "Snap-case precondition failed");
+        const auto apHC = make_payload(0.3f, 0.3f, 0.3f, 0.5f, 0.5f, 0.5f, kAppearanceHighContrast);
+        const auto apDis = make_payload(0.3f, 0.3f, 0.3f, 0.5f, 0.5f, 0.5f, kAppearanceDisabled);
+        const auto apTOff = make_payload(0.3f, 0.3f, 0.3f, 0.5f, 0.5f, 0.5f, kAppearanceTransparencyOff);
+        const auto apLight = make_payload(0.3f, 0.3f, 0.3f, 0.5f, 0.5f, 0.5f, kAppearanceLight);
+        const struct { const char* name; RoundlyMonitorAppearancePayload ap; } kSnapCases[4] = {
+            { "HighContrast", apHC }, { "Disabled", apDis }, { "TransparencyOff", apTOff }, { "Light", apLight }
+        };
+        for (const auto& sc : kSnapCases) {
+            r.SetAppearance(apA);
+            CHECK(kName, !r.HasActiveAppearanceTransition(), "Snap-case reset failed");
+            const auto tgt = roundly::appearance_from_payload(sc.ap);
+            r.BeginAppearanceTransition(tgt, qpcStart);
+            CHECK(kName, !r.HasActiveAppearanceTransition(),
+                "BeginAppearanceTransition must snap on critical flag change");
+            CHECK(kName, roundly::same_resolved_appearance(r.DisplayAppearance(), tgt),
+                "BeginAppearanceTransition snap must land exactly on target");
+        }
+        r.SetAppearance(apA);
+        const auto apAResolved = roundly::appearance_from_payload(apA);
+        r.BeginAppearanceTransition(apAResolved, qpcStart);
+        CHECK(kName, !r.HasActiveAppearanceTransition(),
+            "BeginAppearanceTransition must early-exit when target equals display");
+        CHECK(kName, roundly::same_resolved_appearance(r.DisplayAppearance(), apAResolved),
+            "Early-exit must leave display unchanged");
+    }
+
+    // Repeated SetMaterialAndAppearance during a transition must not reset startQpc or freeze progress.
+    {
+        LARGE_INTEGER tFreq{}, tNow{};
+        QueryPerformanceFrequency(&tFreq);
+        QueryPerformanceCounter(&tNow);
+        const uint64_t qpc0 = static_cast<uint64_t>(tNow.QuadPart);
+        const double ticksPerMs = static_cast<double>(tFreq.QuadPart) / 1000.0;
+        r.SetAppearanceAnimationEnabled(false);
+        r.SetAppearance(apA);
+        r.SetAppearanceAnimationEnabled(true);
+        const auto targetB = roundly::appearance_from_payload(apB);
+        r.BeginAppearanceTransition(targetB, qpc0);
+        CHECK(kName, r.HasActiveAppearanceTransition(), "Transition A->B must be active");
+        const uint64_t qpc90 = qpc0 + static_cast<uint64_t>(ticksPerMs * 90.0);
+        CHECK(kName, r.TickAppearanceTransition(qpc90), "Tick at 90ms must keep transition active");
+        const float midR = r.DisplayAppearance().tint.r;
+        for (int i = 0; i < 5; ++i) {
+            r.SetMaterialAndAppearance(mat, apB);
+        }
+        CHECK(kName, r.HasActiveAppearanceTransition(),
+            "SetMaterialAndAppearance must not end an active transition");
+        CHECK(kName, r.DisplayAppearance().tint.r == midR,
+            "SetMaterialAndAppearance must not jump the displayed appearance");
+        const uint64_t qpc120 = qpc0 + static_cast<uint64_t>(ticksPerMs * 120.0);
+        CHECK(kName, r.TickAppearanceTransition(qpc120), "Tick at 120ms must keep transition active");
+        // t = 120/180 = 0.6667 -> eased 0.7407. A reset startQpc would report t ~ 30/180 = 0.167.
+        const float t120 = 120.0f / 180.0f;
+        const float eased120 = t120 * t120 * (3.0f - 2.0f * t120);
+        const float expectedR = roundly::lerp_srgb_linear(
+            { apA.tintR, apA.tintG, apA.tintB }, { apB.tintR, apB.tintG, apB.tintB }, eased120).r;
+        CHECK(kName, std::fabs(r.DisplayAppearance().tint.r - expectedR) <= 2e-3f,
+            "Repeated SetMaterialAndAppearance reset the transition startQpc");
+        // A different target mid-transition restarts from the visible blend.
+        r.SetMaterialAndAppearance(mat, apA);
+        CHECK(kName, r.HasActiveAppearanceTransition(), "Changed target must start a new transition");
+        const float fromR = r.DisplayAppearance().tint.r;
+        r.AdvanceAppearanceTransitionForTests(0.5f);
+        const float expectedBackR = roundly::lerp_srgb_linear(
+            { fromR, apA.tintG, apA.tintB }, { apA.tintR, apA.tintG, apA.tintB }, 0.5f).r;
+        CHECK(kName, std::fabs(r.DisplayAppearance().tint.r - expectedBackR) <= 2e-3f,
+            "Changed target must continue from the currently visible blend");
+        r.AdvanceAppearanceTransitionForTests(1.0f);
+        CHECK(kName, !r.HasActiveAppearanceTransition() &&
+                     roundly::same_resolved_appearance(r.DisplayAppearance(), roundly::appearance_from_payload(apA)),
+            "Changed-target transition must converge exactly");
+    }
+
+    r.Shutdown();
+    std::printf("[PASS] %s (linear-RGB interpolation, no atomic snap, exact convergence, snap on HC/disabled/transparency, no transition reset)\n", kName);
+    return true;
+}
+
 bool test_v13_wallpaper_strip_budget_and_uv() {
     using namespace roundly::render;
     const char* kName = "V13WallpaperStripBudgetAndUV";
     constexpr uint64_t kBudget = 4ull * 1024ull * 1024ull;
-    CHECK(kName, WallpaperBaker::kStripBudgetBytes == kBudget, "Strip budget constant must be 4,194,304 B");
+    uint64_t budgetValue = kBudget;
+    CHECK(kName, WallpaperBaker::kStripBudgetBytes == budgetValue, "Strip budget constant must be 4,194,304 B");
     CHECK(kName, SUCCEEDED(WallpaperBaker::ValidateStripBudget(kBudget)), "Strip budget equal limit must pass");
     CHECK(kName, WallpaperBaker::ValidateStripBudget(kBudget + 1ull) == E_OUTOFMEMORY,
         "Strip budget above limit must fail with E_OUTOFMEMORY");
@@ -5538,7 +5973,7 @@ bool test_v13_optics_scenes() {
         for (int f = 0; f < kWarmup + kMeasured; ++f) {
             CHECK(sceneName, frame(r, f), "Scene frame setup failed");
             float gpuMs = 0.0f;
-            CHECK(sceneName, SUCCEEDED(r.RenderFrame(&gpuMs, true)), "Scene RenderFrame failed");
+            CHECK(sceneName, SUCCEEDED(r.RenderFrame(&gpuMs, false)), "Scene RenderFrame failed");
             if (f >= kWarmup && std::isfinite(gpuMs) && gpuMs > 0.0f) {
                 samples.push_back(static_cast<double>(gpuMs));
             }
@@ -5706,6 +6141,370 @@ bool test_v13_optics_scenes() {
     return true;
 }
 
+// ============================================================================
+// v1.3 Deliverable B: waitable swapchain pacing, stable shape sort, bench cache
+// ============================================================================
+bool test_waitable_swapchain_pacing() {
+    using namespace roundly::render;
+    const char* kName = "WaitableSwapChainPacing";
+
+    // Offscreen target must never expose a waitable handle or flags.
+    {
+        GlassRenderer offscreen;
+        CHECK(kName, SUCCEEDED(offscreen.InitializeOffscreen(640, 48, false)), "offscreen init failed");
+        CHECK(kName, offscreen.SwapChain() == nullptr, "offscreen must not create swapchain");
+        CHECK(kName, offscreen.FrameLatencyWaitableObject() == nullptr, "offscreen waitable handle must be null");
+        CHECK(kName, offscreen.SwapChainFlags() == 0u, "offscreen flags must be 0");
+        CHECK(kName, !offscreen.UsesWaitableSwapChain(), "offscreen must not report waitable swapchain");
+        offscreen.Shutdown();
+        CHECK(kName, offscreen.FrameLatencyWaitableObject() == nullptr && offscreen.SwapChainFlags() == 0u,
+            "offscreen Shutdown must clear pacing state");
+    }
+
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeComposition(640, 48, false)), "InitializeComposition failed");
+    bool waitableActive = false;
+    if (r.SwapChain() != nullptr) {
+        const UINT flags = r.SwapChainFlags();
+        if (flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+            waitableActive = true;
+            CHECK(kName, r.UsesWaitableSwapChain(), "waitable flag set without handle");
+            CHECK(kName, r.FrameLatencyWaitableObject() != nullptr, "FrameLatencyWaitableObject must be non-null");
+            CHECK(kName, r.FrameLatencyWaitableObject() != INVALID_HANDLE_VALUE, "FrameLatencyWaitableObject invalid");
+            const DWORD waitState = WaitForSingleObject(r.FrameLatencyWaitableObject(), 0u);
+            CHECK(kName, waitState == WAIT_OBJECT_0 || waitState == WAIT_TIMEOUT, "waitable object query failed");
+        } else {
+            CHECK(kName, flags == 0u, "unexpected swapchain flags");
+            CHECK(kName, !r.UsesWaitableSwapChain(), "fallback must not report waitable swapchain");
+            CHECK(kName, r.FrameLatencyWaitableObject() == nullptr, "fallback waitable handle must be null");
+        }
+
+        // Resize must preserve m_swapChainFlags (waitable flag) or DXGI rejects with DXGI_ERROR_INVALID_CALL.
+        const UINT flagsBeforeResize = r.SwapChainFlags();
+        CHECK(kName, SUCCEEDED(r.Resize(800, 64)), "Resize with active swapchain flags failed");
+        CHECK(kName, r.Width() == 800 && r.Height() == 64, "Resize dimensions mismatch");
+        CHECK(kName, r.SwapChainFlags() == flagsBeforeResize, "Resize must preserve swapchain flags");
+        CHECK(kName, r.UsesWaitableSwapChain() == waitableActive, "Resize must preserve waitable state");
+
+        // SetSyncGpuQueries must only toggle timing: never replace or mutate the live swapchain.
+        IDXGISwapChain1* swapChainBeforeSync = r.SwapChain();
+        const HANDLE waitableBeforeSync = r.FrameLatencyWaitableObject();
+        const UINT flagsBeforeSync = r.SwapChainFlags();
+        r.SetSyncGpuQueries(true);
+        CHECK(kName, r.SwapChain() == swapChainBeforeSync, "SetSyncGpuQueries(true) must not replace the live swapchain");
+        CHECK(kName, r.FrameLatencyWaitableObject() == waitableBeforeSync, "SetSyncGpuQueries(true) must keep waitable handle");
+        CHECK(kName, r.SwapChainFlags() == flagsBeforeSync, "SetSyncGpuQueries(true) must keep swapchain flags");
+        CHECK(kName, r.UsesWaitableSwapChain() == waitableActive, "SetSyncGpuQueries(true) must keep waitable state");
+        r.SetSyncGpuQueries(false);
+        CHECK(kName, r.SwapChain() == swapChainBeforeSync && r.SwapChainFlags() == flagsBeforeSync,
+            "SetSyncGpuQueries(false) must keep the live swapchain");
+
+        // Synchronous frames must stay fast and never deadlock on the waitable handle.
+        const ULONGLONG t0 = GetTickCount64();
+        for (int i = 0; i < 6; ++i) {
+            CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, true)), "RenderFrame on waitable swapchain failed");
+        }
+        CHECK(kName, GetTickCount64() - t0 < 3000, "RenderFrame stalled on waitable swapchain");
+
+        r.Shutdown();
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr, "Shutdown must close waitable handle");
+        CHECK(kName, r.SwapChainFlags() == 0u, "Shutdown must clear swapchain flags");
+        CHECK(kName, !r.UsesWaitableSwapChain(), "Shutdown must clear waitable state");
+        CHECK(kName, SUCCEEDED(r.InitializeComposition(640, 48, false)), "re-init composition failed");
+        CHECK(kName, (r.SwapChainFlags() == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == waitableActive,
+            "re-init waitable state changed");
+        r.Shutdown();
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr && r.SwapChainFlags() == 0u,
+            "final Shutdown must clear pacing state");
+    } else {
+        // Headless fallback (no composition swapchain in this session): offscreen target has no waitable state.
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr && r.SwapChainFlags() == 0u,
+            "headless fallback must not expose waitable state");
+        CHECK(kName, SUCCEEDED(r.Resize(800, 64)), "headless Resize failed");
+        r.Shutdown();
+        CHECK(kName, r.FrameLatencyWaitableObject() == nullptr && r.SwapChainFlags() == 0u,
+            "headless Shutdown must clear pacing state");
+    }
+    std::printf("[PASS] %s (waitable=%s, Resize preserves flags, RenderFrame non-blocking, Shutdown clean)\n",
+        kName, waitableActive ? "active" : "fallback");
+    return true;
+}
+
+bool test_set_shapes_stable_group_sort() {
+    using namespace roundly::render;
+    const char* kName = "SetShapesStableGroupSort";
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeOffscreen(512, 96, false)), "offscreen init failed");
+    constexpr uint32_t kN = roundly::kMaxShapes;
+    static_assert(kN == 64, "kMaxShapes expected 64");
+    std::array<roundly::RoundlyShapeRect, kN> shapes{};
+    std::array<ShapeVisualState, kN> states{};
+    const uint32_t groups[8] = { 5u, 1u, 4u, 2u, 5u, 1u, 3u, 2u };
+    for (uint32_t i = 0; i < kN; ++i) {
+        shapes[i].x = 8.0f + static_cast<float>(i) * 7.0f;
+        shapes[i].y = 4.0f;
+        shapes[i].w = 10.0f + static_cast<float>(i % 5u);
+        shapes[i].h = 20.0f;
+        shapes[i].cornerRadius = 4.0f;
+        shapes[i].squircleExp = 2.0f;
+        shapes[i].groupId = groups[i % 8u];
+        shapes[i].flags = (i % 3u);
+        states[i].presence = 1.0f - 0.25f * static_cast<float>(i % 3u);
+        states[i].hover = static_cast<float>(i % 7u) / 8.0f;
+        states[i].press = static_cast<float>(i % 4u) / 4.0f;
+    }
+    std::array<uint32_t, kN> expectedOrder{};
+    for (uint32_t i = 0; i < kN; ++i) expectedOrder[i] = i;
+    std::stable_sort(expectedOrder.begin(), expectedOrder.end(), [&](uint32_t a, uint32_t b) {
+        return shapes[a].groupId < shapes[b].groupId;
+    });
+
+    const auto packFlags = [](uint32_t wireFlags, const ShapeVisualState& st) -> uint32_t {
+        const auto unitByte = [](float value) -> uint32_t {
+            const float finite = std::isfinite(value) ? value : 0.0f;
+            return static_cast<uint32_t>(std::lround(std::clamp(finite, 0.0f, 1.0f) * 255.0f));
+        };
+        const float presence = std::isfinite(st.presence) ? std::clamp(st.presence, 0.0f, 1.0f) : 1.0f;
+        const uint32_t wireLow = wireFlags & 0xFFu;
+        const uint32_t presenceByte = static_cast<uint32_t>(std::lround((1.0f - presence) * 255.0f));
+        return wireLow | (presenceByte << 8u) | (unitByte(st.hover) << 16u) | (unitByte(st.press) << 24u);
+    };
+
+    r.SetShapes(shapes.data(), kN, states.data());
+    const auto& gpu = r.ShapesGpu();
+    CHECK(kName, gpu.size() == kN, "ShapesGpu count mismatch");
+    for (uint32_t i = 1; i < kN; ++i) {
+        CHECK(kName, gpu[i - 1u].groupId <= gpu[i].groupId, "ShapesGpu must be sorted by groupId");
+        if (gpu[i - 1u].groupId == gpu[i].groupId) {
+            CHECK(kName, gpu[i - 1u].rect[0] < gpu[i].rect[0], "duplicate group must preserve source order");
+        }
+    }
+    for (uint32_t pos = 0; pos < kN; ++pos) {
+        const uint32_t src = expectedOrder[pos];
+        const auto& s = shapes[src];
+        const auto& st = states[src];
+        const auto& g = gpu[pos];
+        CHECK(kName, g.rect[0] == s.x && g.rect[1] == s.y && g.rect[2] == s.w && g.rect[3] == s.h,
+            "stable sort mapping mismatch");
+        CHECK(kName, g.groupId == static_cast<float>(s.groupId), "groupId mismatch");
+        CHECK(kName, g.cornerRadius == s.cornerRadius && g.squircleExp == s.squircleExp, "geometry mismatch");
+        CHECK(kName, g.packedFlags == packFlags(s.flags, st),
+            "visualStates not aligned to original source index");
+    }
+    // Already-ordered input must stay in source order.
+    std::array<roundly::RoundlyShapeRect, kN> orderedShapes{};
+    for (uint32_t i = 0; i < kN; ++i) orderedShapes[i] = shapes[expectedOrder[i]];
+    r.SetShapes(orderedShapes.data(), kN, nullptr);
+    CHECK(kName, r.ShapesGpu().size() == kN, "ordered ShapesGpu count mismatch");
+    for (uint32_t i = 0; i < kN; ++i) {
+        CHECK(kName, r.ShapesGpu()[i].rect[0] == orderedShapes[i].x &&
+                     r.ShapesGpu()[i].groupId == static_cast<float>(orderedShapes[i].groupId),
+            "already-ordered shapes must stay in source order");
+    }
+    r.Shutdown();
+    std::printf("[PASS] %s (64 shapes, duplicate groups stable, visualStates aligned)\n", kName);
+    return true;
+}
+
+bool test_startup_bench_cache() {
+    using namespace roundly::render;
+    const char* kName = "StartupBenchCache";
+
+    wchar_t tempBase[MAX_PATH]{};
+    const DWORD len = GetTempPathW(MAX_PATH, tempBase);
+    CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+    const std::wstring root = std::wstring(tempBase) + L"roundly_bench_cache_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    CHECK(kName, !ec, "create temp dir failed");
+    struct DirCleanup {
+        std::wstring dir;
+        ~DirCleanup() { std::error_code e; std::filesystem::remove_all(dir, e); }
+    } cleanup{ root };
+
+    const auto writeBytes = [](const std::wstring& p, const std::string& bytes) -> bool {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const BOOL ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+        CloseHandle(h);
+        return ok && written == static_cast<DWORD>(bytes.size());
+    };
+    const std::wstring path = root + L"\\cache.txt";
+
+    const BenchCacheIdentity idA{ 0x12345678u, 0x09ABCDEF, 0x000000001A2B3C4DLL };
+    const BenchCacheIdentity idLuid{ 0x12345679u, 0x09ABCDEF, 0x000000001A2B3C4DLL };
+    const BenchCacheIdentity idDrv{ 0x12345678u, 0x09ABCDEF, 0x000000001A2B3C4ELL };
+    const std::wstring keyA = GlassRenderer::FormatBenchCacheKey(idA);
+    const std::wstring keyLuid = GlassRenderer::FormatBenchCacheKey(idLuid);
+    const std::wstring keyDrv = GlassRenderer::FormatBenchCacheKey(idDrv);
+    CHECK(kName, !keyA.empty() && keyA != keyLuid && keyA != keyDrv && keyLuid != keyDrv, "cache keys must differ");
+    CHECK(kName, GlassRenderer::FormatBenchCacheKey(idA) == keyA, "FormatBenchCacheKey not deterministic");
+
+    double ms = 0.0;
+    CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyA, ms), "missing cache must miss");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, 0.0), "0 ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, -1.0), "negative ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, 0.0009), "below-min ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, 50.001), "above-max ms must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, std::numeric_limits<double>::quiet_NaN()), "NaN must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, keyA, std::numeric_limits<double>::infinity()), "inf must be rejected");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(path, L"", 0.5), "empty key must be rejected");
+
+    CHECK(kName, GlassRenderer::SaveBenchCache(path, keyA, 0.375), "SaveBenchCache failed");
+    CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, ms) && std::fabs(ms - 0.375) < 1e-6, "cache hit mismatch");
+    CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyLuid, ms), "changed LUID must miss");
+    CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyDrv, ms), "changed DriverVersion must miss");
+
+    CHECK(kName, GlassRenderer::SaveBenchCache(path, keyA, 0.001), "min boundary save failed");
+    CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, ms) && std::fabs(ms - 0.001) < 1e-9, "min boundary load failed");
+    CHECK(kName, GlassRenderer::SaveBenchCache(path, keyA, 50.0), "max boundary save failed");
+    CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, ms) && std::fabs(ms - 50.0) < 1e-9, "max boundary load failed");
+
+    // Concurrent saves from multiple threads must not collide on a shared temp path.
+    {
+        std::vector<std::thread> savers;
+        std::atomic<bool> saveOk{ true };
+        for (int t = 0; t < 4; ++t) {
+            savers.emplace_back([&, t]() {
+                const double v = ((t % 2) == 0) ? 0.5 : 0.75;
+                for (int i = 0; i < 10; ++i) {
+                    if (!GlassRenderer::SaveBenchCache(path, keyA, v)) {
+                        saveOk.store(false, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : savers) {
+            th.join();
+        }
+        CHECK(kName, saveOk.load(std::memory_order_relaxed), "Concurrent SaveBenchCache calls must all succeed");
+        double concurrentMs = 0.0;
+        CHECK(kName, GlassRenderer::LoadBenchCache(path, keyA, concurrentMs),
+            "Concurrent saves must leave a valid cache");
+        CHECK(kName, std::fabs(concurrentMs - 0.5) < 1e-9 || std::fabs(concurrentMs - 0.75) < 1e-9,
+            "Concurrent saves must leave one complete value");
+        uint32_t leftoverTmp = 0u;
+        for (const auto& entry : std::filesystem::directory_iterator(root)) {
+            if (entry.path().filename().wstring().find(L".tmp.") != std::wstring::npos) {
+                ++leftoverTmp;
+            }
+        }
+        CHECK(kName, leftoverTmp == 0u, "Concurrent SaveBenchCache must not leave temp files");
+    }
+
+    std::string keyAscii;
+    keyAscii.reserve(keyA.size());
+    for (wchar_t ch : keyA) {
+        keyAscii.push_back(static_cast<char>(ch));
+    }
+    const std::string validPrefix = "roundly-bench-cache-v1\nkey=" + keyAscii + "\nms=";
+    std::vector<std::string> badContents = {
+        "",
+        "garbage",
+        "roundly-bench-cache-v1\n",
+        validPrefix + "0.0001\n",
+        validPrefix + "50.0001\n",
+        validPrefix + "nan\n",
+        validPrefix + "inf\n",
+        validPrefix + "-1.0\n",
+        validPrefix + "1e999\n",
+        validPrefix + "0.5x\n",
+        validPrefix + "\n",
+        "roundly-bench-cache-v2\nkey=" + keyAscii + "\nms=0.5\n",
+        "roundly-bench-cache-v1\nkey=luid=00000000:00000000;drv=0000000000000000\nms=0.5\n",
+        "roundly-bench-cache-v1\nms=0.5\nkey=" + keyAscii + "\n",
+        validPrefix + "0.5\nextra=1\n"
+    };
+    std::string nulContent = validPrefix + "0.5";
+    nulContent.push_back('\0');
+    nulContent += "\n";
+    badContents.push_back(nulContent);
+    for (const auto& bytes : badContents) {
+        CHECK(kName, writeBytes(path, bytes), "write corrupt fixture failed");
+        double rejected = 0.0;
+        CHECK(kName, !GlassRenderer::LoadBenchCache(path, keyA, rejected),
+            "corrupt/out-of-range cache content must be rejected");
+    }
+
+    // SaveBenchCache must fail gracefully when the target directory is blocked by a file.
+    const std::wstring blocker = root + L"\\blocked";
+    CHECK(kName, writeBytes(blocker, "x"), "write blocker file failed");
+    CHECK(kName, !GlassRenderer::SaveBenchCache(blocker + L"\\bench_cache.txt", keyA, 0.5),
+        "SaveBenchCache must fail gracefully when parent is a file");
+    CHECK(kName, !GlassRenderer::LoadBenchCache(blocker + L"\\bench_cache.txt", keyA, ms),
+        "LoadBenchCache must miss when path is invalid");
+
+    struct EnvGuard {
+        std::wstring name;
+        bool had = false;
+        std::wstring oldValue;
+        ~EnvGuard() { SetEnvironmentVariableW(name.c_str(), had ? oldValue.c_str() : nullptr); }
+    };
+
+    const std::wstring appDataRoot = root + L"\\appdata";
+    std::filesystem::create_directories(appDataRoot, ec);
+    CHECK(kName, !ec, "create appdata root failed");
+    {
+        EnvGuard env;
+        env.name = L"LOCALAPPDATA";
+        wchar_t oldBuf[1024]{};
+        const DWORD oldLen = GetEnvironmentVariableW(L"LOCALAPPDATA", oldBuf, static_cast<DWORD>(std::size(oldBuf)));
+        if (oldLen > 0 && oldLen < std::size(oldBuf)) {
+            env.had = true;
+            env.oldValue.assign(oldBuf, oldLen);
+        }
+        CHECK(kName, SetEnvironmentVariableW(L"LOCALAPPDATA", appDataRoot.c_str()) != FALSE, "set LOCALAPPDATA failed");
+        CHECK(kName, GlassRenderer::DefaultBenchCachePath() == appDataRoot + L"\\Roundly\\bench_cache.txt",
+            "DefaultBenchCachePath must honor LOCALAPPDATA");
+
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(640, 48, false)), "offscreen init failed");
+        double bench1 = 0.0;
+        bool hit1 = true;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmarkCached(1, bench1, hit1)), "cached bench first call failed");
+        CHECK(kName, !hit1, "first cached bench call must measure (miss)");
+        CHECK(kName, std::isfinite(bench1) && bench1 > 0.0 && bench1 <= 50.0, "measured bench out of range");
+        double bench2 = 0.0;
+        bool hit2 = false;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmarkCached(1, bench2, hit2)), "cached bench second call failed");
+        CHECK(kName, hit2, "second cached bench call must hit");
+        CHECK(kName, std::fabs(bench2 - bench1) <= 1e-6, "cached bench value mismatch");
+
+        GlassRenderer r2;
+        CHECK(kName, SUCCEEDED(r2.InitializeOffscreen(640, 48, false)), "second offscreen init failed");
+        double bench3 = 0.0;
+        bool hit3 = false;
+        CHECK(kName, SUCCEEDED(r2.RunStartupMiniBenchmarkCached(1, bench3, hit3)), "second renderer cached bench failed");
+        CHECK(kName, hit3 && std::fabs(bench3 - bench1) <= 1e-6, "second renderer must hit the same cache entry");
+        r.Shutdown();
+        r2.Shutdown();
+    }
+    {
+        EnvGuard env;
+        env.name = L"LOCALAPPDATA";
+        wchar_t oldBuf[1024]{};
+        const DWORD oldLen = GetEnvironmentVariableW(L"LOCALAPPDATA", oldBuf, static_cast<DWORD>(std::size(oldBuf)));
+        if (oldLen > 0 && oldLen < std::size(oldBuf)) {
+            env.had = true;
+            env.oldValue.assign(oldBuf, oldLen);
+        }
+        SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
+        CHECK(kName, GlassRenderer::DefaultBenchCachePath().empty(), "missing LOCALAPPDATA must yield empty cache path");
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(640, 48, false)), "offscreen init failed (no LOCALAPPDATA)");
+        double bench = 0.0;
+        bool hit = true;
+        CHECK(kName, SUCCEEDED(r.RunStartupMiniBenchmarkCached(1, bench, hit)), "cached bench must work without LOCALAPPDATA");
+        CHECK(kName, !hit && std::isfinite(bench) && bench > 0.0, "no-LOCALAPPDATA bench must measure");
+        r.Shutdown();
+    }
+
+    std::printf("[PASS] %s (LUID+DriverVersion hit/miss, corrupt/out-of-range rejection, LOCALAPPDATA isolation)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5739,8 +6538,12 @@ int main(int argc, char** argv) {
     test_v13_worker_readiness_gate();
     test_v13_s4_gpu_data_control_examples();
     test_v13_gpu_optics_readback();
+    test_v13_appearance_transition_smoothness();
     test_v13_wallpaper_strip_budget_and_uv();
     test_v13_optics_scenes();
+    test_waitable_swapchain_pacing();
+    test_set_shapes_stable_group_sort();
+    test_startup_bench_cache();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

@@ -14,7 +14,9 @@
     "blurCenterBase": 0.62,
     "blurCenterFog": 0.38,
     "blurRingBase": 0.21,
-    "blurRingFog": 0.53
+    "blurRingFog": 0.53,
+    "meniscusDepthMaxDip": 24.0,
+    "meniscusRadiusFactor": 0.92
   },
   "frostCurve": [
     {
@@ -1448,10 +1450,10 @@
         "wDip": 11.4912,
         "tDip": 9.31,
         "deltaDip": {
-          "q25": 0.576185,
-          "q50": 1.185496,
-          "q75": 2.755857,
-          "q90": 4.441797
+          "q25": 0.636075,
+          "q50": 1.827199,
+          "q75": 3.883837,
+          "q90": 5.244983
         },
         "splitPxAtQ90": 0.85,
         "blurCenterPx": 0.744,
@@ -1470,10 +1472,10 @@
         "wDip": 10.62936,
         "tDip": 8.716075,
         "deltaDip": {
-          "q25": 0.440497,
-          "q50": 0.855688,
-          "q75": 1.985183,
-          "q90": 3.315346
+          "q25": 0.486283,
+          "q50": 1.396904,
+          "q75": 2.969215,
+          "q90": 4.009818
         },
         "splitPxAtQ90": 0.576084,
         "blurCenterPx": 2.03298,
@@ -1492,10 +1494,10 @@
         "wDip": 10.26,
         "tDip": 8.4132,
         "deltaDip": {
-          "q25": 0.374114,
-          "q50": 0.713555,
-          "q75": 1.639311,
-          "q90": 2.783486
+          "q25": 0.413,
+          "q50": 1.18639,
+          "q75": 2.521754,
+          "q90": 3.405538
         },
         "splitPxAtQ90": 0.46301,
         "blurCenterPx": 2.916667,
@@ -1514,10 +1516,10 @@
         "wDip": 9.0288,
         "tDip": 7.403616,
         "deltaDip": {
-          "q25": 0.076245,
-          "q50": 0.142895,
-          "q75": 0.300279,
-          "q90": 0.542199
+          "q25": 0.08417,
+          "q50": 0.241787,
+          "q75": 0.513935,
+          "q90": 0.694051
         },
         "splitPxAtQ90": 0.0,
         "blurCenterPx": 10.0,
@@ -1573,36 +1575,36 @@
     "current": {
       "sectionsEvaluated": 480.0,
       "samplesPerSection": 1001.0,
-      "maxDerivative": 0.889546,
+      "maxDerivative": 0.659239,
       "argmax": {
-        "R": 22.0,
-        "dpi": 1.0,
+        "R": 8.0,
+        "dpi": 1.25,
         "e": 1.0,
         "H": 0.0,
         "P": 0.0,
-        "q": 1.0,
-        "channel": "delta"
+        "q": 0.597,
+        "channel": "B"
       },
-      "maxDeltaDerivative": 0.889546,
-      "maxRDerivative": 0.889546,
-      "maxBDerivative": 0.889546
+      "maxDeltaDerivative": 0.493867,
+      "maxRDerivative": 0.493867,
+      "maxBDerivative": 0.659239
     },
     "legacy": {
       "sectionsEvaluated": 480.0,
       "samplesPerSection": 1001.0,
-      "maxDerivative": 0.975709,
+      "maxDerivative": 0.687455,
       "argmax": {
-        "R": 19.0,
-        "dpi": 1.0,
+        "R": 8.0,
+        "dpi": 1.5,
         "e": 0.0,
         "H": 0.0,
         "P": 0.0,
-        "q": 1.0,
-        "channel": "delta"
+        "q": 0.632,
+        "channel": "B"
       },
-      "maxDeltaDerivative": 0.975709,
-      "maxRDerivative": 0.975709,
-      "maxBDerivative": 0.975709
+      "maxDeltaDerivative": 0.493867,
+      "maxRDerivative": 0.493867,
+      "maxBDerivative": 0.687455
     }
   },
   "opticsSamples": [
@@ -1645,40 +1647,40 @@
           0.0
         ],
         "slope": [
-          1.898046,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.884721,
+          0.928972,
           0.0,
-          0.466122
+          0.370151
         ],
         "deltaDip": [
-          -4.441797,
+          -5.244983,
           0.0
         ],
-        "deltaLengthDip": 4.441797,
+        "deltaLengthDip": 5.244983,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -4.441797,
+          -5.244983,
           0.0
         ],
         "blurPx": 0.252,
         "splitPx": 0.85,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -4.016797,
+          -4.819983,
           0.0
         ],
         "gSampleShiftDip": [
-          -4.441797,
+          -5.244983,
           0.0
         ],
         "bSampleShiftDip": [
-          -4.866797,
+          -5.669983,
           0.0
         ]
       }
@@ -1722,40 +1724,40 @@
           0.0
         ],
         "slope": [
-          0.191588,
+          0.211687,
           0.0
         ],
         "normal": [
-          0.188165,
+          0.207097,
           0.0,
-          0.982137
+          0.97832
         ],
         "deltaDip": [
-          -0.440497,
+          -0.486283,
           0.0
         ],
-        "deltaLengthDip": 0.440497,
+        "deltaLengthDip": 0.486283,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -0.440497,
+          -0.486283,
           0.0
         ],
         "blurPx": 2.03298,
         "splitPx": 0.0,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -0.440497,
+          -0.486283,
           0.0
         ],
         "gSampleShiftDip": [
-          -0.440497,
+          -0.486283,
           0.0
         ],
         "bSampleShiftDip": [
-          -0.440497,
+          -0.486283,
           0.0
         ]
       }
@@ -1799,40 +1801,40 @@
           0.0
         ],
         "slope": [
-          0.376331,
+          0.630187,
           0.0
         ],
         "normal": [
-          0.352216,
+          0.533151,
           0.0,
-          0.935919
+          0.84602
         ],
         "deltaDip": [
-          -0.855688,
+          -1.396904,
           0.0
         ],
-        "deltaLengthDip": 0.855688,
+        "deltaLengthDip": 1.396904,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -0.855688,
+          -1.396904,
           0.0
         ],
         "blurPx": 2.03298,
         "splitPx": 0.0,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -0.855688,
+          -1.396904,
           0.0
         ],
         "gSampleShiftDip": [
-          -0.855688,
+          -1.396904,
           0.0
         ],
         "bSampleShiftDip": [
-          -0.855688,
+          -1.396904,
           0.0
         ]
       }
@@ -1876,40 +1878,40 @@
           0.0
         ],
         "slope": [
-          0.934276,
+          1.557251,
           0.0
         ],
         "normal": [
-          0.682686,
+          0.841446,
           0.0,
-          0.730712
+          0.540341
         ],
         "deltaDip": [
-          -1.985183,
+          -2.969215,
           0.0
         ],
-        "deltaLengthDip": 1.985183,
+        "deltaLengthDip": 2.969215,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -1.985183,
+          -2.969215,
           0.0
         ],
         "blurPx": 1.144775,
         "splitPx": 0.367518,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -1.801424,
+          -2.785456,
           0.0
         ],
         "gSampleShiftDip": [
-          -1.985183,
+          -2.969215,
           0.0
         ],
         "bSampleShiftDip": [
-          -2.168943,
+          -3.152974,
           0.0
         ]
       }
@@ -1953,40 +1955,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.576084,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -3.027304,
+          -3.721777,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.603388,
+          -4.29786,
           0.0
         ]
       }
@@ -2030,40 +2032,40 @@
           0.0
         ],
         "slope": [
-          1.797756,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.8739,
+          0.928972,
           0.0,
-          0.486106
+          0.370151
         ],
         "deltaDip": [
-          -2.783486,
+          -3.405538,
           0.0
         ],
-        "deltaLengthDip": 2.783486,
+        "deltaLengthDip": 3.405538,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -2.783486,
+          -3.405538,
           0.0
         ],
         "blurPx": 1.121667,
         "splitPx": 0.46301,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -2.551982,
+          -3.174033,
           0.0
         ],
         "gSampleShiftDip": [
-          -2.783486,
+          -3.405538,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.014991,
+          -3.637043,
           0.0
         ]
       }
@@ -2107,40 +2109,40 @@
           0.0
         ],
         "slope": [
-          1.681215,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.859455,
+          0.928972,
           0.0,
-          0.511211
+          0.370151
         ],
         "deltaDip": [
-          -0.542199,
+          -0.694051,
           0.0
         ],
-        "deltaLengthDip": 0.542199,
+        "deltaLengthDip": 0.694051,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -0.542199,
+          -0.694051,
           0.0
         ],
         "blurPx": 7.4,
         "splitPx": 0.0,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -0.542199,
+          -0.694051,
           0.0
         ],
         "gSampleShiftDip": [
-          -0.542199,
+          -0.694051,
           0.0
         ],
         "bSampleShiftDip": [
-          -0.542199,
+          -0.694051,
           0.0
         ]
       }
@@ -2261,40 +2263,40 @@
           0.0
         ],
         "slope": [
-          -1.829392,
+          -2.509709,
           0.0
         ],
         "normal": [
-          -0.877462,
+          -0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          3.315346,
+          4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          3.315346,
+          4.009818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.576084,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          3.027304,
+          3.721777,
           0.0
         ],
         "gSampleShiftDip": [
-          3.315346,
+          4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          3.603388,
+          4.29786,
           0.0
         ]
       }
@@ -2338,40 +2340,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "blurPx": 1.37718,
         "splitPx": 0.576084,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -3.171325,
+          -3.865798,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.459367,
+          -4.153839,
           0.0
         ]
       }
@@ -2415,40 +2417,40 @@
           0.0
         ],
         "slope": [
-          1.856531,
+          2.536848,
           0.0
         ],
         "normal": [
-          0.880406,
+          0.930329,
           0.0,
-          0.474221
+          0.366726
         ],
         "deltaDip": [
-          -3.347455,
+          -4.033343,
           0.0
         ],
-        "deltaLengthDip": 3.347455,
+        "deltaLengthDip": 4.033343,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.347455,
+          -4.033343,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.576084,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -3.059413,
+          -3.745301,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.347455,
+          -4.033343,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.635497,
+          -4.321385,
           0.0
         ]
       }
@@ -2492,40 +2494,40 @@
           0.0
         ],
         "slope": [
-          1.417276,
+          1.988742,
           0.0
         ],
         "normal": [
-          0.817085,
+          0.893413,
           0.0,
-          0.576518
+          0.449235
         ],
         "deltaDip": [
-          -2.107261,
+          -2.658563,
           0.0
         ],
-        "deltaLengthDip": 2.107261,
+        "deltaLengthDip": 2.658563,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -2.107261,
+          -2.658563,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.403259,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -1.905632,
+          -2.456934,
           0.0
         ],
         "gSampleShiftDip": [
-          -2.107261,
+          -2.658563,
           0.0
         ],
         "bSampleShiftDip": [
-          -2.30889,
+          -2.860193,
           0.0
         ]
       }
@@ -2569,40 +2571,40 @@
           0.0
         ],
         "slope": [
-          1.444416,
+          2.015882,
           0.0
         ],
         "normal": [
-          0.822187,
+          0.895834,
           0.0,
-          0.569218
+          0.444388
         ],
         "deltaDip": [
-          -2.137009,
+          -2.681198,
           0.0
         ],
-        "deltaLengthDip": 2.137009,
+        "deltaLengthDip": 2.681198,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -2.137009,
+          -2.681198,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.403259,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -1.93538,
+          -2.479569,
           0.0
         ],
         "gSampleShiftDip": [
-          -2.137009,
+          -2.681198,
           0.0
         ],
         "bSampleShiftDip": [
-          -2.338639,
+          -2.882827,
           0.0
         ]
       }
@@ -2647,13 +2649,13 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
           -0.0,
@@ -2725,40 +2727,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.6,
           0.0
         ],
         "uvShiftDip": [
-          -2.715346,
+          -3.409818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.576084,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -2.427304,
+          -3.121777,
           0.0
         ],
         "gSampleShiftDip": [
-          -2.715346,
+          -3.409818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.003388,
+          -3.69786,
           0.0
         ]
       }
@@ -2803,40 +2805,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.0,
         "rgbEnabled": false,
         "rSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ]
       }
@@ -2881,40 +2883,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.0,
         "rgbEnabled": false,
         "rSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ]
       }
@@ -2960,40 +2962,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.0,
         "rgbEnabled": false,
         "rSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ]
       }
@@ -3039,40 +3041,40 @@
           0.0
         ],
         "slope": [
-          1.829392,
+          2.509709,
           0.0
         ],
         "normal": [
-          0.877462,
+          0.928972,
           0.0,
-          0.479647
+          0.370151
         ],
         "deltaDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
-        "deltaLengthDip": 3.315346,
+        "deltaLengthDip": 4.009818,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "blurPx": 0.68859,
         "splitPx": 0.576084,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -3.027304,
+          -3.721777,
           0.0
         ],
         "gSampleShiftDip": [
-          -3.315346,
+          -4.009818,
           0.0
         ],
         "bSampleShiftDip": [
-          -3.603388,
+          -4.29786,
           0.0
         ]
       }
@@ -3296,40 +3298,40 @@
           0.0
         ],
         "slope": [
-          0.350476,
+          0.568402,
           0.0
         ],
         "normal": [
-          0.330751,
+          0.494154,
           0.0,
-          0.943718
+          0.869374
         ],
         "deltaDip": [
-          -0.798465,
+          -1.26899,
           0.0
         ],
-        "deltaLengthDip": 0.798465,
+        "deltaLengthDip": 1.26899,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -0.798465,
+          -1.26899,
           0.0
         ],
         "blurPx": 2.03298,
         "splitPx": 0.0,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -0.798465,
+          -1.26899,
           0.0
         ],
         "gSampleShiftDip": [
-          -0.798465,
+          -1.26899,
           0.0
         ],
         "bSampleShiftDip": [
-          -0.798465,
+          -1.26899,
           0.0
         ]
       }
@@ -3358,7 +3360,7 @@
       ],
       "smoothK": 0.0,
       "hit": {
-        "dPx": -6.272077938642145,
+        "dPx": -6.272078,
         "grad": [
           0.7071067811865476,
           0.7071067811865476
@@ -3397,41 +3399,41 @@
           0.707107
         ],
         "slope": [
-          0.480158,
-          0.480158
+          0.834638,
+          0.834638
         ],
         "normal": [
-          0.397231,
-          0.397231,
-          0.827294
+          0.539517,
+          0.539517,
+          0.646408
         ],
         "deltaDip": [
-          -1.057928,
-          -1.057928
+          -1.703085,
+          -1.703085
         ],
-        "deltaLengthDip": 1.496136,
+        "deltaLengthDip": 2.408526,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -1.057928,
-          -1.057928
+          -1.703085,
+          -1.703085
         ],
         "blurPx": 1.632107,
         "splitPx": 0.188264,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -0.991367,
-          -0.991367
+          -1.636524,
+          -1.636524
         ],
         "gSampleShiftDip": [
-          -1.057928,
-          -1.057928
+          -1.703085,
+          -1.703085
         ],
         "bSampleShiftDip": [
-          -1.124489,
-          -1.124489
+          -1.769646,
+          -1.769646
         ]
       }
     },
@@ -3560,7 +3562,7 @@
       ],
       "smoothK": 0.0,
       "hit": {
-        "dPx": -2.012534540399663,
+        "dPx": -2.012535,
         "grad": [
           0.7071067811865476,
           0.7071067811865476
@@ -3599,41 +3601,41 @@
           0.707107
         ],
         "slope": [
-          1.270382,
-          1.270382
+          1.758705,
+          1.758705
         ],
         "normal": [
-          0.617846,
-          0.617846,
-          0.486347
+          0.656065,
+          0.656065,
+          0.373039
         ],
         "deltaDip": [
-          -2.316468,
-          -2.316468
+          -2.821413,
+          -2.821413
         ],
-        "deltaLengthDip": 3.275981,
+        "deltaLengthDip": 3.990081,
         "parallaxDip": [
           0.0,
           0.0
         ],
         "uvShiftDip": [
-          -2.316468,
-          -2.316468
+          -2.821413,
+          -2.821413
         ],
         "blurPx": 0.68859,
         "splitPx": 0.574996,
         "rgbEnabled": true,
         "rSampleShiftDip": [
-          -2.113176,
-          -2.113176
+          -2.618122,
+          -2.618122
         ],
         "gSampleShiftDip": [
-          -2.316468,
-          -2.316468
+          -2.821413,
+          -2.821413
         ],
         "bSampleShiftDip": [
-          -2.51976,
-          -2.51976
+          -3.024705,
+          -3.024705
         ]
       }
     },
@@ -3959,7 +3961,7 @@
           0.259762
         ],
         "strokeOpacity": 0.26,
-        "minBackgroundY": 0.195,
+        "minBackgroundY": 0.238,
         "maxBackgroundY": 1.0,
         "flags": 2.0
       }
@@ -4015,7 +4017,7 @@
           0.259762
         ],
         "strokeOpacity": 0.2789,
-        "minBackgroundY": 0.195,
+        "minBackgroundY": 0.238,
         "maxBackgroundY": 1.0,
         "flags": 2.0
       }
@@ -4071,7 +4073,7 @@
           0.259762
         ],
         "strokeOpacity": 0.29,
-        "minBackgroundY": 0.195,
+        "minBackgroundY": 0.238,
         "maxBackgroundY": 1.0,
         "flags": 2.0
       }
@@ -4127,7 +4129,7 @@
           0.259762
         ],
         "strokeOpacity": 0.34,
-        "minBackgroundY": 0.195,
+        "minBackgroundY": 0.238,
         "maxBackgroundY": 1.0,
         "flags": 2.0
       }
@@ -4356,7 +4358,7 @@
           0.259762
         ],
         "strokeOpacity": 0.2789,
-        "minBackgroundY": 0.195,
+        "minBackgroundY": 0.238,
         "maxBackgroundY": 1.0,
         "flags": 10.0
       }
@@ -4385,7 +4387,7 @@
           0.0
         ],
         "strokeOpacity": 1.0,
-        "minBackgroundY": 0.195,
+        "minBackgroundY": 0.238,
         "maxBackgroundY": 1.0,
         "flags": 6.0
       }

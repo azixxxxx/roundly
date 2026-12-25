@@ -7,9 +7,14 @@
 #include <d3dcompiler.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
 #include <memory>
 #include <mutex>
@@ -42,6 +47,12 @@ std::atomic<int> g_testCreateRtvFailCount{ 0 };
 std::atomic<HRESULT> g_testPresentHr{ S_OK };
 std::atomic<int> g_testPresentFailCount{ 0 };
 std::atomic<uint32_t> g_testQueryTimeoutMs{ 250u };
+std::atomic<uint64_t> g_benchCacheTempSeq{ 0u };
+
+uint32_t appearance_critical_bits(const roundly::ResolvedMaterialAppearance& a) noexcept {
+    return a.flags & (roundly::kAppearanceHighContrast | roundly::kAppearanceDisabled |
+                      roundly::kAppearanceTransparencyOff | roundly::kAppearanceLight);
+}
 
 HRESULT take_test_fault(std::atomic<HRESULT>& hr, std::atomic<int>& count) noexcept {
     int c = count.load(std::memory_order_acquire);
@@ -341,6 +352,132 @@ UvRect compute_aspect_fitted_uv(
         }
     }
     return out;
+}
+
+template <typename CreateFn>
+HRESULT create_swapchain_with_frame_latency(
+    DXGI_SWAP_CHAIN_DESC1 desc,
+    CreateFn&& createFn,
+    winrt::com_ptr<IDXGISwapChain1>& outSwapChain,
+    HANDLE& outWaitable,
+    UINT& outFlags) {
+    outSwapChain = nullptr;
+    outWaitable = nullptr;
+    outFlags = 0u;
+
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    winrt::com_ptr<IDXGISwapChain1> swapChain;
+    HRESULT hr = createFn(desc, swapChain);
+    if (SUCCEEDED(hr) && swapChain) {
+        winrt::com_ptr<IDXGISwapChain2> swapChain2 = swapChain.try_as<IDXGISwapChain2>();
+        if (swapChain2 && SUCCEEDED(swapChain2->SetMaximumFrameLatency(1))) {
+            HANDLE waitable = swapChain2->GetFrameLatencyWaitableObject();
+            if (waitable && waitable != INVALID_HANDLE_VALUE) {
+                outSwapChain = std::move(swapChain);
+                outWaitable = waitable;
+                outFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                return S_OK;
+            }
+        }
+        swapChain = nullptr;
+    }
+
+    // Graceful fallback: non-waitable swapchain when the driver/session rejects the flag.
+    desc.Flags = 0u;
+    winrt::com_ptr<IDXGISwapChain1> fallback;
+    hr = createFn(desc, fallback);
+    outSwapChain = std::move(fallback);
+    outWaitable = nullptr;
+    outFlags = 0u;
+    return hr;
+}
+
+bool query_adapter_bench_identity(IDXGIAdapter1* adapter, BenchCacheIdentity& out) {
+    out = {};
+    if (!adapter) return false;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) return false;
+    out.luidLow = desc.AdapterLuid.LowPart;
+    out.luidHigh = desc.AdapterLuid.HighPart;
+    LARGE_INTEGER umd{};
+    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
+        out.driverVersion = static_cast<int64_t>(umd.QuadPart);
+    } else {
+        out.driverVersion = 0;
+    }
+    return true;
+}
+
+bool parse_bench_ms_token(const std::string& token, double& outMs) {
+    outMs = 0.0;
+    if (token.empty() || token.size() > 64) return false;
+    for (char c : token) {
+        if (!((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')) {
+            return false;
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    const double value = std::strtod(token.c_str(), &end);
+    if (errno != 0 || end != token.c_str() + token.size()) return false;
+    if (!std::isfinite(value)) return false;
+    if (value < 0.001 || value > 50.0) return false;
+    outMs = value;
+    return true;
+}
+
+bool read_small_text_file(const std::wstring& path, std::string& out) {
+    out.clear();
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = false;
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart <= 512) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) != FALSE &&
+             read == static_cast<DWORD>(out.size());
+        if (ok) out.resize(read);
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+bool ensure_parent_directories(const std::wstring& filePath) {
+    const size_t pos = filePath.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return true;
+    std::wstring dir = filePath.substr(0, pos);
+    if (dir.empty()) return false;
+    for (wchar_t& ch : dir) {
+        if (ch == L'/') ch = L'\\';
+    }
+    size_t start = 0;
+    if (dir.size() >= 2 && dir[1] == L':') start = 2;
+    for (size_t i = start; i <= dir.size(); ++i) {
+        if (i == dir.size() || dir[i] == L'\\') {
+            const std::wstring sub = dir.substr(0, i);
+            if (!sub.empty() && sub.back() != L':') {
+                if (!CreateDirectoryW(sub.c_str(), nullptr)) {
+                    const DWORD err = GetLastError();
+                    if (err != ERROR_ALREADY_EXISTS) {
+                        const DWORD attr = GetFileAttributesW(sub.c_str());
+                        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 } // namespace
@@ -721,7 +858,14 @@ HRESULT GlassRenderer::InitializeComposition(uint32_t widthPx, uint32_t heightPx
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    hr = factory2->CreateSwapChainForComposition(m_device.get(), &scd, nullptr, m_swapChain.put());
+    hr = create_swapchain_with_frame_latency(
+        scd,
+        [&](const DXGI_SWAP_CHAIN_DESC1& desc, winrt::com_ptr<IDXGISwapChain1>& out) {
+            return factory2->CreateSwapChainForComposition(m_device.get(), &desc, nullptr, out.put());
+        },
+        m_swapChain,
+        m_frameLatencyWaitableObject,
+        m_swapChainFlags);
     if (SUCCEEDED(hr)) {
         m_mode = RenderTargetMode::CompositionSwapChain;
         m_width = widthPx;
@@ -729,6 +873,8 @@ HRESULT GlassRenderer::InitializeComposition(uint32_t widthPx, uint32_t heightPx
         hr = CreateRenderTargetViewFromSwapChain();
     } else {
         // Headless fallback if composition swapchain cannot be created in current session
+        m_frameLatencyWaitableObject = nullptr;
+        m_swapChainFlags = 0u;
         m_mode = RenderTargetMode::OffscreenTexture;
         m_width = widthPx;
         m_height = heightPx;
@@ -781,8 +927,15 @@ HRESULT GlassRenderer::InitializeForSurfaceHandle(
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    hr = factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
-        m_device.get(), dcompSurfaceHandle, &scd, nullptr, m_swapChain.put());
+    hr = create_swapchain_with_frame_latency(
+        scd,
+        [&](const DXGI_SWAP_CHAIN_DESC1& desc, winrt::com_ptr<IDXGISwapChain1>& out) {
+            return factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
+                m_device.get(), dcompSurfaceHandle, &desc, nullptr, out.put());
+        },
+        m_swapChain,
+        m_frameLatencyWaitableObject,
+        m_swapChainFlags);
     if (FAILED(hr)) return hr;
 
     m_mode = RenderTargetMode::SurfaceHandleSwapChain;
@@ -865,8 +1018,15 @@ HRESULT GlassRenderer::InitializeWithSharedDevice(
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    hr = factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
-        m_device.get(), dcompSurfaceHandle, &scd, nullptr, m_swapChain.put());
+    hr = create_swapchain_with_frame_latency(
+        scd,
+        [&](const DXGI_SWAP_CHAIN_DESC1& desc, winrt::com_ptr<IDXGISwapChain1>& out) {
+            return factoryMedia->CreateSwapChainForCompositionSurfaceHandle(
+                m_device.get(), dcompSurfaceHandle, &desc, nullptr, out.put());
+        },
+        m_swapChain,
+        m_frameLatencyWaitableObject,
+        m_swapChainFlags);
     if (FAILED(hr)) return hr;
 
     m_mode = RenderTargetMode::SurfaceHandleSwapChain;
@@ -985,6 +1145,11 @@ RenderTier GlassRenderer::EvaluateAutoTierPolicy(const AutoTierInput& in) noexce
     return RenderTier::T2_BakedExact;
 }
 
+void GlassRenderer::SetSyncGpuQueries(bool enabled) {
+    // Timing only: never replace or mutate the live composition swapchain here.
+    m_syncGpuQueries = enabled;
+}
+
 HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outAvgGpuMs) {
     outAvgGpuMs = 0.0;
     if (!m_device || !m_context || !m_rtv) return E_UNEXPECTED;
@@ -996,6 +1161,10 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     const bool savedHasDaemonAppearance = m_hasDaemonAppearance;
     const auto savedDaemonAppearance = m_daemonAppearance;
     const bool savedCustomOverride = m_customOverride;
+    const auto savedResolvedAppearance = m_resolvedAppearance;
+    const auto savedDisplayAppearance = m_displayAppearance;
+    const bool savedHasDisplayAppearance = m_hasDisplayAppearance;
+    const auto savedAppearanceTransition = m_appearanceTransition;
     const float w = static_cast<float>(std::max(64u, m_width));
     const float h = static_cast<float>(std::max(16u, m_height));
 
@@ -1065,6 +1234,10 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
     m_daemonAppearance = savedDaemonAppearance;
     m_customOverride = savedCustomOverride;
     RecomputeLocalAppearance();
+    m_resolvedAppearance = savedResolvedAppearance;
+    m_displayAppearance = savedDisplayAppearance;
+    m_hasDisplayAppearance = savedHasDisplayAppearance;
+    m_appearanceTransition = savedAppearanceTransition;
 
     if (FAILED(hr)) {
         RecordIfDeviceLost(hr);
@@ -1076,6 +1249,203 @@ HRESULT GlassRenderer::RunStartupMiniBenchmark(uint32_t frameCount, double& outA
         outAvgGpuMs = positive[positive.size() / 2];
     }
     return S_OK;
+}
+
+bool GlassRenderer::QueryBenchCacheIdentity(BenchCacheIdentity& outIdentity) const {
+    if (query_adapter_bench_identity(m_adapter.get(), outIdentity)) {
+        return true;
+    }
+    if (!m_device) {
+        return false;
+    }
+    winrt::com_ptr<IDXGIDevice> dxgiDev = m_device.try_as<IDXGIDevice>();
+    if (!dxgiDev) {
+        return false;
+    }
+    winrt::com_ptr<IDXGIAdapter> baseAdapter;
+    if (FAILED(dxgiDev->GetAdapter(baseAdapter.put())) || !baseAdapter) {
+        return false;
+    }
+    winrt::com_ptr<IDXGIAdapter1> adapter1;
+    if (FAILED(baseAdapter->QueryInterface(IID_PPV_ARGS(adapter1.put()))) || !adapter1) {
+        return false;
+    }
+    return query_adapter_bench_identity(adapter1.get(), outIdentity);
+}
+
+std::wstring GlassRenderer::DefaultBenchCachePath() {
+    wchar_t buf[1024]{};
+    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) {
+        return {};
+    }
+    std::wstring base(buf, len);
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    if (base.empty()) {
+        return {};
+    }
+    return base + L"\\Roundly\\bench_cache.txt";
+}
+
+std::wstring GlassRenderer::FormatBenchCacheKey(const BenchCacheIdentity& identity) {
+    wchar_t buf[128]{};
+    std::swprintf(
+        buf,
+        std::size(buf),
+        L"luid=%08X:%08X;drv=%016llX",
+        static_cast<unsigned>(identity.luidLow),
+        static_cast<unsigned>(static_cast<uint32_t>(identity.luidHigh)),
+        static_cast<unsigned long long>(identity.driverVersion));
+    return std::wstring(buf);
+}
+
+bool GlassRenderer::LoadBenchCache(const std::wstring& path, const std::wstring& expectedKey, double& outAvgGpuMs) {
+    outAvgGpuMs = 0.0;
+    if (path.empty() || expectedKey.empty()) {
+        return false;
+    }
+    std::string content;
+    if (!read_small_text_file(path, content)) {
+        return false;
+    }
+    if (content.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        const size_t nl = content.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            lines.push_back(std::move(line));
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if (lines.size() != 3u) {
+        return false;
+    }
+    if (lines[0] != "roundly-bench-cache-v1") {
+        return false;
+    }
+    if (lines[1].compare(0, 4, "key=") != 0 || lines[2].compare(0, 3, "ms=") != 0) {
+        return false;
+    }
+    std::string expectedAscii;
+    expectedAscii.reserve(expectedKey.size());
+    for (wchar_t ch : expectedKey) {
+        if (ch < 0x20 || ch > 0x7E) {
+            return false;
+        }
+        expectedAscii.push_back(static_cast<char>(ch));
+    }
+    if (lines[1].substr(4) != expectedAscii) {
+        return false;
+    }
+    double parsed = 0.0;
+    if (!parse_bench_ms_token(lines[2].substr(3), parsed)) {
+        return false;
+    }
+    outAvgGpuMs = parsed;
+    return true;
+}
+
+bool GlassRenderer::SaveBenchCache(const std::wstring& path, const std::wstring& key, double avgGpuMs) {
+    if (path.empty() || key.empty()) {
+        return false;
+    }
+    if (!std::isfinite(avgGpuMs) || avgGpuMs < 0.001 || avgGpuMs > 50.0) {
+        return false;
+    }
+    std::string keyAscii;
+    keyAscii.reserve(key.size());
+    for (wchar_t ch : key) {
+        if (ch < 0x20 || ch > 0x7E) {
+            return false;
+        }
+        keyAscii.push_back(static_cast<char>(ch));
+    }
+    if (!ensure_parent_directories(path)) {
+        return false;
+    }
+    char valueBuf[48]{};
+    std::snprintf(valueBuf, sizeof(valueBuf), "%.6f", avgGpuMs);
+    std::string content;
+    content.reserve(128u);
+    content += "roundly-bench-cache-v1\nkey=";
+    content += keyAscii;
+    content += "\nms=";
+    content += valueBuf;
+    content += "\n";
+
+    const uint64_t seq = g_benchCacheTempSeq.fetch_add(1u, std::memory_order_relaxed);
+    const std::wstring tmpPath = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+        std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(seq);
+    HANDLE h = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    if (ok && written == static_cast<DWORD>(content.size())) {
+        FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+    if (!ok || written != static_cast<DWORD>(content.size())) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    bool moved = false;
+    for (int attempt = 0; attempt < 16 && !moved; ++attempt) {
+        moved = MoveFileExW(
+            tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (!moved) {
+            SwitchToThread();
+        }
+    }
+    if (!moved) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+HRESULT GlassRenderer::RunStartupMiniBenchmarkCached(uint32_t frameCount, double& outAvgGpuMs, bool& outCacheHit) {
+    outAvgGpuMs = 0.0;
+    outCacheHit = false;
+    const std::wstring path = DefaultBenchCachePath();
+    std::wstring key;
+    BenchCacheIdentity identity{};
+    const bool haveKey = !path.empty() && QueryBenchCacheIdentity(identity);
+    if (haveKey) {
+        key = FormatBenchCacheKey(identity);
+        double cached = 0.0;
+        if (LoadBenchCache(path, key, cached)) {
+            outAvgGpuMs = cached;
+            outCacheHit = true;
+            return S_OK;
+        }
+    }
+    const HRESULT hr = RunStartupMiniBenchmark(frameCount, outAvgGpuMs);
+    if (SUCCEEDED(hr) && haveKey && std::isfinite(outAvgGpuMs) &&
+        outAvgGpuMs >= 0.001 && outAvgGpuMs <= 50.0) {
+        SaveBenchCache(path, key, outAvgGpuMs);
+    }
+    return hr;
 }
 
 void GlassRenderer::mark_surface_counted() noexcept {
@@ -1256,6 +1626,11 @@ void GlassRenderer::Shutdown() {
     m_hasDaemonAppearance = false;
     m_daemonAppearance = {};
     m_resolvedAppearance = {};
+    m_displayAppearance = {};
+    m_hasDisplayAppearance = false;
+    m_animateAppearance = false;
+    m_appearanceTransitionDurationMs = 180u;
+    m_appearanceTransition = {};
     m_sampler = nullptr;
     m_shapeSrv = nullptr;
     m_shapeBuffer = nullptr;
@@ -1264,6 +1639,11 @@ void GlassRenderer::Shutdown() {
     m_vs = nullptr;
     m_rtv = nullptr;
     m_offscreenTex = nullptr;
+    if (m_frameLatencyWaitableObject) {
+        CloseHandle(m_frameLatencyWaitableObject);
+        m_frameLatencyWaitableObject = nullptr;
+    }
+    m_swapChainFlags = 0u;
     m_swapChain = nullptr;
     m_context = nullptr;
     m_device = nullptr;
@@ -1346,7 +1726,7 @@ HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
         const HRESULT forcedResize = take_test_fault(g_testResizeBuffersHr, g_testResizeBuffersFailCount);
         HRESULT hr = forcedResize;
         if (SUCCEEDED(hr)) {
-            hr = m_swapChain->ResizeBuffers(2, widthPx, heightPx, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            hr = m_swapChain->ResizeBuffers(2, widthPx, heightPx, DXGI_FORMAT_B8G8R8A8_UNORM, m_swapChainFlags);
         }
         if (FAILED(hr)) {
             RecordIfDeviceLost(hr);
@@ -1401,23 +1781,58 @@ HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
     return S_OK;
 }
 
-void GlassRenderer::RecomputeLocalAppearance() noexcept {
-    if (m_hasDaemonAppearance) {
-        m_resolvedAppearance = roundly::appearance_from_payload(m_daemonAppearance);
-        return;
-    }
-    roundly::AppearanceContext ctx{};
-    ctx.systemLight = m_systemLight;
-    ctx.adaptiveWallpaperColor = m_adaptiveColor;
-    ctx.customOverride = m_customOverride;
-    ctx.transparencyEnabled = true;
-    ctx.surfaceReady = (m_activeBackdropSrv != nullptr);
-    m_resolvedAppearance = roundly::resolve_material_appearance(m_material, m_wallpaper.analysis, ctx);
+uint64_t GlassRenderer::NowQpc() noexcept {
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    return static_cast<uint64_t>(counter.QuadPart);
 }
 
-void GlassRenderer::SetMaterial(const GlassMaterialParams& material) {
+void GlassRenderer::CommitResolvedAppearance(const roundly::ResolvedMaterialAppearance& next, bool allowAnimate) noexcept {
+    const bool snap = !m_hasDisplayAppearance || !allowAnimate || !m_animateAppearance ||
+        m_appearanceTransitionDurationMs == 0u ||
+        appearance_critical_bits(m_displayAppearance) != appearance_critical_bits(next) ||
+        appearance_critical_bits(m_resolvedAppearance) != appearance_critical_bits(next);
+    const bool targetUnchanged = m_hasDisplayAppearance && roundly::same_resolved_appearance(m_resolvedAppearance, next);
+    m_resolvedAppearance = next;
+    if (snap) {
+        m_displayAppearance = next;
+        m_hasDisplayAppearance = true;
+        m_appearanceTransition = {};
+        return;
+    }
+    if (m_appearanceTransition.active) {
+        if (roundly::same_resolved_appearance(m_appearanceTransition.target, next)) {
+            return;
+        }
+        // Continue from the currently visible blend instead of jumping back to the old start.
+    } else if (targetUnchanged) {
+        return;
+    }
+    m_appearanceTransition.from = m_displayAppearance;
+    m_appearanceTransition.target = next;
+    m_appearanceTransition.startQpc = NowQpc();
+    m_appearanceTransition.durationMs = m_appearanceTransitionDurationMs;
+    m_appearanceTransition.active = true;
+}
+
+void GlassRenderer::RecomputeLocalAppearance() noexcept {
+    roundly::ResolvedMaterialAppearance next{};
+    if (m_hasDaemonAppearance) {
+        next = roundly::appearance_from_payload(m_daemonAppearance);
+    } else {
+        roundly::AppearanceContext ctx{};
+        ctx.systemLight = m_systemLight;
+        ctx.adaptiveWallpaperColor = m_adaptiveColor;
+        ctx.customOverride = m_customOverride;
+        ctx.transparencyEnabled = true;
+        ctx.surfaceReady = (m_activeBackdropSrv != nullptr);
+        next = roundly::resolve_material_appearance(m_material, m_wallpaper.analysis, ctx);
+    }
+    CommitResolvedAppearance(next, true);
+}
+
+void GlassRenderer::ApplyMaterialAndNormalize(const GlassMaterialParams& material) noexcept {
     m_material = material;
-    m_hasDaemonAppearance = false;
     if (!m_hasPreviewConfig) {
         const MaterialId mid = material_id_from_kind(static_cast<MaterialKind>(material.material));
         const GlassMaterialParams defMat = make_material(mid);
@@ -1432,7 +1847,30 @@ void GlassRenderer::SetMaterial(const GlassMaterialParams& material) {
     }
     // Normalize only the render copy. Wire snapshots and migration inputs remain untouched.
     m_material = roundly::normalize_liquid_render_optics(m_material);
+}
+
+void GlassRenderer::SetMaterial(const GlassMaterialParams& material) {
+    m_hasDaemonAppearance = false;
+    ApplyMaterialAndNormalize(material);
     RecomputeLocalAppearance();
+}
+
+void GlassRenderer::SetMaterialAndAppearance(
+    const GlassMaterialParams& material,
+    const RoundlyMonitorAppearancePayload& appearance) noexcept {
+    if (!roundly::is_valid_monitor_appearance_payload(appearance)) {
+        m_hasDaemonAppearance = false;
+        ApplyMaterialAndNormalize(material);
+        RecomputeLocalAppearance();
+        return;
+    }
+    ApplyMaterialAndNormalize(material);
+    m_daemonAppearance = appearance;
+    m_hasDaemonAppearance = true;
+    m_systemLight = ((appearance.flags & roundly::kAppearanceLight) != 0u);
+    m_adaptiveColor = ((appearance.flags & roundly::kAppearanceAdaptive) != 0u);
+    m_customOverride = ((appearance.flags & roundly::kAppearanceCustom) != 0u);
+    CommitResolvedAppearance(roundly::appearance_from_payload(appearance), true);
 }
 
 void GlassRenderer::SetCursor(float x, float y) {
@@ -1535,18 +1973,32 @@ void GlassRenderer::SetShapes(
 
     if (!m_shapesSource.empty()) {
         // Stable group ordering preserves source order inside each island and keeps visual-state indices aligned.
+        // Stack-only insertion sort (<= kMaxShapes) replaces std::stable_sort here so the hot shape
+        // path performs zero heap allocations while preserving tie order.
         m_shapeSourceIndices.resize(m_shapesSource.size());
+        const uint32_t shapeCount = static_cast<uint32_t>(m_shapesSource.size());
+        std::array<uint32_t, kMaxShapes> order{};
         bool alreadyOrdered = true;
-        for (uint32_t i = 0; i < m_shapesSource.size(); ++i) {
-            m_shapeSourceIndices[i] = i;
+        for (uint32_t i = 0; i < shapeCount; ++i) {
+            order[i] = i;
             if (i > 0 && m_shapesSource[i].groupId < m_shapesSource[i - 1u].groupId) {
                 alreadyOrdered = false;
             }
         }
         if (!alreadyOrdered) {
-            std::stable_sort(m_shapeSourceIndices.begin(), m_shapeSourceIndices.end(), [&](uint32_t a, uint32_t b) {
-                return m_shapesSource[a].groupId < m_shapesSource[b].groupId;
-            });
+            for (uint32_t i = 1; i < shapeCount; ++i) {
+                const uint32_t idx = order[i];
+                const uint32_t keyGroup = m_shapesSource[idx].groupId;
+                uint32_t j = i;
+                while (j > 0 && m_shapesSource[order[j - 1u]].groupId > keyGroup) {
+                    order[j] = order[j - 1u];
+                    --j;
+                }
+                order[j] = idx;
+            }
+        }
+        for (uint32_t i = 0; i < shapeCount; ++i) {
+            m_shapeSourceIndices[i] = order[i];
         }
 
         for (const uint32_t idx : m_shapeSourceIndices) {
@@ -1663,13 +2115,91 @@ void GlassRenderer::SetAppearance(const RoundlyMonitorAppearancePayload& appeara
     m_systemLight = ((appearance.flags & roundly::kAppearanceLight) != 0u);
     m_adaptiveColor = ((appearance.flags & roundly::kAppearanceAdaptive) != 0u);
     m_customOverride = ((appearance.flags & roundly::kAppearanceCustom) != 0u);
-    m_resolvedAppearance = roundly::appearance_from_payload(appearance);
+    CommitResolvedAppearance(roundly::appearance_from_payload(appearance), true);
 }
 
 void GlassRenderer::ClearAppearance() noexcept {
     m_hasDaemonAppearance = false;
     m_daemonAppearance = {};
     RecomputeLocalAppearance();
+}
+
+void GlassRenderer::SetAppearanceAnimationEnabled(bool enabled) noexcept {
+    m_animateAppearance = enabled;
+    if (!enabled && m_appearanceTransition.active) {
+        m_displayAppearance = m_resolvedAppearance;
+        m_hasDisplayAppearance = true;
+        m_appearanceTransition = {};
+    }
+}
+
+void GlassRenderer::SetAppearanceTransitionDurationMs(uint32_t durationMs) noexcept {
+    m_appearanceTransitionDurationMs = durationMs;
+}
+
+void GlassRenderer::BeginAppearanceTransition(const roundly::ResolvedMaterialAppearance& target, uint64_t nowQpc) noexcept {
+    const bool snap = !m_hasDisplayAppearance || m_appearanceTransitionDurationMs == 0u ||
+        appearance_critical_bits(m_displayAppearance) != appearance_critical_bits(target) ||
+        appearance_critical_bits(m_resolvedAppearance) != appearance_critical_bits(target);
+    if (snap) {
+        m_systemLight = ((target.flags & roundly::kAppearanceLight) != 0u);
+        m_resolvedAppearance = target;
+        m_displayAppearance = target;
+        m_hasDisplayAppearance = true;
+        m_appearanceTransition = {};
+        return;
+    }
+    m_systemLight = ((target.flags & roundly::kAppearanceLight) != 0u);
+    m_resolvedAppearance = target;
+    if (roundly::same_resolved_appearance(m_displayAppearance, target)) {
+        m_appearanceTransition = {};
+        return;
+    }
+    if (m_appearanceTransition.active &&
+        roundly::same_resolved_appearance(m_appearanceTransition.target, target)) {
+        return;
+    }
+    m_appearanceTransition.from = m_displayAppearance;
+    m_appearanceTransition.target = target;
+    m_appearanceTransition.startQpc = nowQpc;
+    m_appearanceTransition.durationMs = m_appearanceTransitionDurationMs;
+    m_appearanceTransition.active = true;
+}
+
+bool GlassRenderer::TickAppearanceTransition(uint64_t nowQpc) noexcept {
+    if (!m_appearanceTransition.active) {
+        return false;
+    }
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const double freqD = (freq.QuadPart > 0) ? static_cast<double>(freq.QuadPart) : 1.0;
+    const double elapsedMs = (nowQpc > m_appearanceTransition.startQpc)
+        ? (static_cast<double>(nowQpc - m_appearanceTransition.startQpc) * 1000.0 / freqD)
+        : 0.0;
+    const double durationMs = static_cast<double>(m_appearanceTransition.durationMs);
+    if (durationMs <= 0.0 || elapsedMs >= durationMs) {
+        m_displayAppearance = m_appearanceTransition.target;
+        m_appearanceTransition = {};
+        return false;
+    }
+    const float t = static_cast<float>(elapsedMs / durationMs);
+    const float eased = t * t * (3.0f - 2.0f * t);
+    m_displayAppearance = roundly::lerp_resolved_appearance_linear(
+        m_appearanceTransition.from, m_appearanceTransition.target, eased);
+    return true;
+}
+
+void GlassRenderer::AdvanceAppearanceTransitionForTests(float t) noexcept {
+    if (!m_appearanceTransition.active) {
+        return;
+    }
+    const float k = std::isfinite(t) ? std::clamp(t, 0.0f, 1.0f) : 1.0f;
+    m_displayAppearance = roundly::lerp_resolved_appearance_linear(
+        m_appearanceTransition.from, m_appearanceTransition.target, k);
+    if (k >= 1.0f) {
+        m_displayAppearance = m_appearanceTransition.target;
+        m_appearanceTransition = {};
+    }
 }
 
 void GlassRenderer::SetMotionOptics(float hover, float press, float parallaxDip, bool shaderGlintEnabled) noexcept {
@@ -2319,7 +2849,9 @@ HRESULT GlassRenderer::PollQueryData(
             outTimedOut = true;
             return S_FALSE;
         }
-        Sleep(1);
+        // Yield without sleeping: a 1 ms Sleep lets the GPU queue drain and lets DVFS drop
+        // clocks mid-benchmark, which skews synchronous GPU timestamp measurements.
+        SwitchToThread();
     }
 }
 
@@ -2400,6 +2932,9 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
     }
     if (!m_device || !m_context || !m_rtv) {
         return E_UNEXPECTED;
+    }
+    if (m_appearanceTransition.active) {
+        TickAppearanceTransition(NowQpc());
     }
 
     const uint32_t slotIdx = static_cast<uint32_t>(m_frameCounter % kQuerySlots);
@@ -2485,25 +3020,27 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->shadowParams[2] = m_hasPreviewConfig ? 0.34f : 0.28f;
         p->shadowParams[3] = m_activeBlurredSrv ? 1.0f : 0.0f;
 
-        p->resolvedTint[0] = m_resolvedAppearance.tint.r;
-        p->resolvedTint[1] = m_resolvedAppearance.tint.g;
-        p->resolvedTint[2] = m_resolvedAppearance.tint.b;
-        p->resolvedTint[3] = m_resolvedAppearance.tintOpacity;
+        const roundly::ResolvedMaterialAppearance& shownAppearance =
+            m_hasDisplayAppearance ? m_displayAppearance : m_resolvedAppearance;
+        p->resolvedTint[0] = shownAppearance.tint.r;
+        p->resolvedTint[1] = shownAppearance.tint.g;
+        p->resolvedTint[2] = shownAppearance.tint.b;
+        p->resolvedTint[3] = shownAppearance.tintOpacity;
 
-        p->resolvedStroke[0] = m_resolvedAppearance.stroke.r;
-        p->resolvedStroke[1] = m_resolvedAppearance.stroke.g;
-        p->resolvedStroke[2] = m_resolvedAppearance.stroke.b;
-        p->resolvedStroke[3] = m_resolvedAppearance.strokeOpacity;
+        p->resolvedStroke[0] = shownAppearance.stroke.r;
+        p->resolvedStroke[1] = shownAppearance.stroke.g;
+        p->resolvedStroke[2] = shownAppearance.stroke.b;
+        p->resolvedStroke[3] = shownAppearance.strokeOpacity;
 
-        p->materialOptics[0] = m_resolvedAppearance.luminosityOpacity;
-        p->materialOptics[1] = m_resolvedAppearance.noiseOpacity;
-        p->materialOptics[2] = m_resolvedAppearance.minBackgroundY;
-        p->materialOptics[3] = m_resolvedAppearance.maxBackgroundY;
+        p->materialOptics[0] = shownAppearance.luminosityOpacity;
+        p->materialOptics[1] = shownAppearance.noiseOpacity;
+        p->materialOptics[2] = shownAppearance.minBackgroundY;
+        p->materialOptics[3] = shownAppearance.maxBackgroundY;
 
         const uint32_t prevFlagBits =
             (m_prevMicaSrv ? 1u : 0u) |
             (m_prevBlurredSrv ? 2u : 0u);
-        p->appearanceFlags[0] = static_cast<float>(m_resolvedAppearance.flags);
+        p->appearanceFlags[0] = static_cast<float>(shownAppearance.flags);
         p->appearanceFlags[1] = m_systemLight ? 1.0f : 0.0f;
         p->appearanceFlags[2] = m_activeMicaSrv ? 1.0f : 0.0f;
         p->appearanceFlags[3] = static_cast<float>(prevFlagBits);
@@ -2658,6 +3195,9 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     winrt::com_ptr<ID3D11RenderTargetView> savedRtv = m_rtv;
     const GlassMaterialParams savedMaterial = m_material;
     const roundly::ResolvedMaterialAppearance savedAppearance = m_resolvedAppearance;
+    const roundly::ResolvedMaterialAppearance savedDisplayAppearance = m_displayAppearance;
+    const bool savedHasDisplayAppearance = m_hasDisplayAppearance;
+    const AppearanceTransition savedAppearanceTransition = m_appearanceTransition;
     const bool savedPreviewConfig = m_hasPreviewConfig;
     const bool savedSuppressGpuTiming = m_suppressGpuTiming;
     const uint64_t savedFrameCounter = m_frameCounter;
@@ -2668,6 +3208,9 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     m_resolvedAppearance.tintOpacity = 0.0f;
     m_resolvedAppearance.flags &= ~(roundly::kAppearanceDisabled | roundly::kAppearanceHighContrast |
         roundly::kAppearanceTransparencyOff);
+    m_displayAppearance = m_resolvedAppearance;
+    m_hasDisplayAppearance = true;
+    m_appearanceTransition = {};
     m_hasPreviewConfig = true;
     m_suppressGpuTiming = true;
     m_context->Flush();
@@ -2676,6 +3219,9 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     m_rtv = savedRtv;
     m_material = savedMaterial;
     m_resolvedAppearance = savedAppearance;
+    m_displayAppearance = savedDisplayAppearance;
+    m_hasDisplayAppearance = savedHasDisplayAppearance;
+    m_appearanceTransition = savedAppearanceTransition;
     m_hasPreviewConfig = savedPreviewConfig;
     m_suppressGpuTiming = savedSuppressGpuTiming;
     m_frameCounter = savedFrameCounter;
