@@ -54,8 +54,10 @@ constexpr UINT kMsgRequestAttach  = WM_APP + 204;
 constexpr UINT kMsgQuitDaemon     = WM_APP + 205;
 constexpr UINT kMsgEnsureRender   = WM_APP + 206;
 constexpr UINT kMsgEvaluateRenderLifecycle = WM_APP + 207;
+constexpr UINT kMsgTruthWatchdogUpdate = WM_APP + 208;
 constexpr UINT_PTR kRenderRestartTimerId = 0x52454E44u; // "REND"
 constexpr UINT_PTR kRenderIdleStopTimerId = 0x5249444Cu; // "RIDL"
+constexpr UINT_PTR kTruthWatchdogTimerId = 0x54525554u; // "TRUT"
 
 std::atomic<HWND> g_consoleCtrlHwnd{ nullptr };
 
@@ -593,6 +595,7 @@ public:
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     coordinator_.on_explorer_session_changed();
+                    reset_surface_truth_state_locked();
                     if (explorer_pid_transition_requires_reattach(status_.explorerPid, newPid)) {
                         // D01: a new explorer PID invalidates any previous attach state immediately.
                         status_.tapAttached = 0;
@@ -602,6 +605,7 @@ public:
                     motionRouter_.note_peer_ready(MotionPeer::Tap);
                     pointerMailbox_.reset();
                 }
+                update_truth_watchdog_timer();
                 enqueue_motion_caps_if_needed();
                 tray_.on_taskbar_created();
                 if (hwnd_) PostMessageW(hwnd_, kMsgRequestAttach, 0, 0);
@@ -648,8 +652,12 @@ private:
         }
         if (msg == WM_POWERBROADCAST &&
             (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            coordinator_.on_explorer_session_changed();
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                coordinator_.on_explorer_session_changed();
+                reset_surface_truth_state_locked();
+            }
+            update_truth_watchdog_timer();
         }
         if (stateMonitor_.handle_window_message(msg, wParam, lParam)) {
             return 0;
@@ -674,6 +682,9 @@ private:
             case kMsgEvaluateRenderLifecycle:
                 evaluate_render_lifecycle();
                 return 0;
+            case kMsgTruthWatchdogUpdate:
+                apply_truth_watchdog_timer_state();
+                return 0;
             case kMsgQuitDaemon:
                 DestroyWindow(hwnd);
                 return 0;
@@ -684,6 +695,10 @@ private:
                 }
                 if (wParam == kRenderIdleStopTimerId) {
                     on_render_idle_timer();
+                    return 0;
+                }
+                if (wParam == kTruthWatchdogTimerId) {
+                    on_truth_watchdog_tick();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -762,7 +777,9 @@ private:
                 config_ = normalized;
                 status_.appliedRevision = config_.revision;
                 needsRender = compute_render_needed_locked();
+                reset_surface_truth_state_locked();
             }
+            update_truth_watchdog_timer();
             enqueue_effective_config_push();
             if (needsRender) {
                 request_render_recovery("SetConfig");
@@ -797,6 +814,13 @@ private:
             item.kind = DispatchKind::ForwardLayout;
             item.layout = frame;
             enqueue_dispatch(item);
+
+            // R14-W2: cache every valid layout frame so a started/restarted render worker
+            // always receives the full scene replay (independent of TAP layout dedup).
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                sceneCache_.note_layout_frame(frame);
+            }
 
             if (frame.monitorIndex != 0) {
                 bool needSync = false;
@@ -856,6 +880,7 @@ private:
                 attachTransition = !wasAttached || (explorerPid != 0 && prevPid != explorerPid);
                 if (attachTransition) {
                     coordinator_.on_explorer_session_changed();
+                    reset_surface_truth_state_locked();
                     motionRouter_.reset_connection();
                     pointerMailbox_.reset();
                     // A fresh or restarted TAP starts with the default disabled config, so the
@@ -866,6 +891,7 @@ private:
                 motionRouter_.note_peer_ready(MotionPeer::Tap);
             }
             if (attachTransition) {
+                update_truth_watchdog_timer();
                 enqueue_selector_profile_push();
                 enqueue_effective_config_push();
                 // D02: TAP readiness must not skip render worker readiness/recovery (early heartbeat path).
@@ -907,6 +933,15 @@ private:
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 act = coordinator_.on_tap_applied(appearance);
+                if (act.accepted) {
+                    // R14-W2: TAP Applied confirmation feeds the surface-truth watchdog
+                    // (converged when effectiveTier == desired && kAppearanceSurfaceReady).
+                    surfaceTruthWatchdog_.note_tap_applied(
+                        act.monitorKey,
+                        appearance.effectiveTier,
+                        (appearance.flags & kAppearanceSurfaceReady) != 0u,
+                        GetTickCount64());
+                }
                 if (act.accepted &&
                     (act.monitorKey == coordinator_.primary_monitor_key() ||
                      coordinator_.primary_monitor_key() == 0)) {
@@ -917,6 +952,7 @@ private:
                     }
                 }
             }
+            update_truth_watchdog_timer();
             if (act.rerouteMonitorToT2) {
                 roundly::log::global_logger().log(
                     roundly::log::LogLevel::Warn,
@@ -949,12 +985,19 @@ private:
         };
         h.onWallpaperAnalysisChanged = [this](const RoundlyWallpaperAnalysisChangedPayload& changed) {
             const bool removed = (changed.changeFlags & kWallpaperMonitorRemoved) != 0u;
+            const bool surfacePresented = (changed.changeFlags & kWallpaperSurfacePresented) != 0u;
+            // R14-W2: a pure surface-presented wakeup carries no wallpaper image/layout/
+            // live/device change: sync the presented surface but do NOT churn analysis.
+            const bool onlySurfacePresented =
+                surfacePresented && ((changed.changeFlags & ~kWallpaperSurfacePresented) == 0u);
             std::vector<uint32_t> targets;
             bool needConfigPush = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                if (!removed) {
+                if (!removed && !onlySurfacePresented) {
                     coordinator_.mark_analysis_dirty(changed.monitorKey, changed.generation);
+                }
+                if (!removed) {
                     // D04: expand wildcard key 0 into concrete known/analyzed monitor keys.
                     targets = coordinator_.analysis_sync_targets(changed.monitorKey);
                 } else {
@@ -965,29 +1008,43 @@ private:
                 }
                 // Render worker analysis event is a readiness signal for late-started worker.
                 motionRouter_.note_peer_ready(MotionPeer::Render);
-                needConfigPush = !effectiveConfigGate_.hasPushed;
+                needConfigPush = !onlySurfacePresented && !renderConfigGate_.hasPushed;
             }
-            {
-                std::lock_guard<std::mutex> lock(dispatchMutex_);
-                analysisRetryTracker_.cancel_for_monitor(changed.monitorKey, changed.monitorKey == 0);
+            if (!onlySurfacePresented) {
+                {
+                    std::lock_guard<std::mutex> lock(dispatchMutex_);
+                    analysisRetryTracker_.cancel_for_monitor(changed.monitorKey, changed.monitorKey == 0);
+                    for (uint32_t key : targets) {
+                        analysisRetryTracker_.cancel_for_monitor(key, changed.monitorKey == 0);
+                    }
+                }
                 for (uint32_t key : targets) {
-                    analysisRetryTracker_.cancel_for_monitor(key, changed.monitorKey == 0);
+                    DispatchItem item{};
+                    item.monitorKey = key;
+                    item.retryAttempt = 0;
+                    item.kind = removed
+                        ? DispatchKind::RemoveMonitorAppearance
+                        : DispatchKind::SyncMonitorAnalysis;
+                    enqueue_dispatch(item);
                 }
             }
-            for (uint32_t key : targets) {
-                DispatchItem item{};
-                item.monitorKey = key;
-                item.retryAttempt = 0;
-                item.kind = removed
-                    ? DispatchKind::RemoveMonitorAppearance
-                    : DispatchKind::SyncMonitorAnalysis;
-                enqueue_dispatch(item);
+            if (surfacePresented) {
+                // R14-W2: valid Present wakeup -> query the render worker
+                // (GetPresentedSurface) and forward PresentedSurface to TAP.
+                for (uint32_t key : targets) {
+                    DispatchItem item{};
+                    item.kind = DispatchKind::SyncPresentedSurface;
+                    item.monitorKey = key;
+                    enqueue_dispatch(item);
+                }
             }
             if (needConfigPush) {
                 enqueue_effective_config_push();
             }
-            enqueue_motion_caps_if_needed();
-            schedule_render_lifecycle_eval();
+            if (!onlySurfacePresented) {
+                enqueue_motion_caps_if_needed();
+                schedule_render_lifecycle_eval();
+            }
             return true;
         };
         h.onGetMonitorAppearance = [this](
@@ -1093,7 +1150,11 @@ private:
             MotionRouteDecision decision{};
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                decision = motionRouter_.route_surface_state(state, nowQpc, qpcHz_);
+                // R14-W2: Ready commits only after TAP Acks the forward, so a failed
+                // delivery never loses Ready permanently to DuplicateReady.
+                const bool requireDeliveryConfirm =
+                    static_cast<SurfaceStateKind>(state.state) == SurfaceStateKind::Ready;
+                decision = motionRouter_.route_surface_state(state, nowQpc, qpcHz_, requireDeliveryConfirm);
             }
             if (!decision.accepted) {
                 return false;
@@ -1355,6 +1416,20 @@ private:
                             targetServer);
                         const bool delivered = sent &&
                             respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                        if (kind == SurfaceStateKind::Ready && !toRender) {
+                            // R14-W2: commit the Ready only when TAP Acked the forward;
+                            // on failure roll back so a retry forwards cleanly.
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            if (delivered) {
+                                motionRouter_.confirm_surface_ready_delivered(
+                                    item.surfaceState.monitorKey,
+                                    item.surfaceState.transitionId);
+                            } else {
+                                motionRouter_.note_surface_ready_delivery_failed(
+                                    item.surfaceState.monitorKey,
+                                    item.surfaceState.transitionId);
+                            }
+                        }
                         if (!delivered) {
                             const MotionPeer peer = toRender ? MotionPeer::Render : MotionPeer::Tap;
                             handle_motion_delivery_failure(peer, "SurfaceState");
@@ -1427,7 +1502,6 @@ private:
                             }
                         };
                         pushDue(analysisRetryTracker_, DispatchKind::SyncMonitorAnalysis);
-                        pushDue(prepRetryTracker_, DispatchKind::PushMonitorAppearance);
 
                         if (dispatchStop_.load(std::memory_order_acquire) && dispatchQueue_.empty()) {
                             break;
@@ -1439,10 +1513,6 @@ private:
                         }
 
                         auto nextDue = analysisRetryTracker_.next_due_time(curEpoch);
-                        const auto prepDue = prepRetryTracker_.next_due_time(curEpoch);
-                        if (prepDue.has_value() && (!nextDue.has_value() || *prepDue < *nextDue)) {
-                            nextDue = prepDue;
-                        }
                         if (nextDue.has_value()) {
                             dispatchCv_.wait_until(lock, *nextDue);
                         } else {
@@ -1463,13 +1533,27 @@ private:
                         const bool renderActive = renderWorkerActive_.load(std::memory_order_acquire);
                         const bool renderSent = renderActive && outboundIpcPool_.request(kRenderPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Render);
                         const bool renderAck = renderSent && respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
-                        if (!renderAck) {
-                            // Worker not running/ready or refused: re-push config when it becomes ready.
+                        {
+                            // Track render config push state independently from effectiveConfigGate_
+                            // so a render-only push or failure never clobbers a pending TAP attach push.
                             std::lock_guard<std::mutex> lock(stateMutex_);
-                            effectiveConfigGate_.invalidate();
+                            if (renderAck) {
+                                renderConfigGate_.mark_pushed(item.config);
+                            } else {
+                                renderConfigGate_.invalidate();
+                            }
                         }
                         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
-                        outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Tap);
+                        if (!item.renderOnly) {
+                            const bool tapSent = outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::SetConfig, &item.config, sizeof(item.config), respHdr, respPayload, 500, IpcExpectedServer::Tap);
+                            const bool tapAck = tapSent && respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                            if (!tapAck) {
+                                std::lock_guard<std::mutex> lock(stateMutex_);
+                                if (status_.tapAttached != 0) {
+                                    effectiveConfigGate_.invalidate();
+                                }
+                            }
+                        }
                         break;
                     }
                     case DispatchKind::PushSelectorProfile:
@@ -1619,16 +1703,23 @@ private:
                         execute_push_monitor_appearance(item.monitorKey, epochAtDequeue, item.retryAttempt);
                         break;
                     }
+                    case DispatchKind::SyncPresentedSurface: {
+                        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) break;
+                        execute_sync_presented_surface(item.monitorKey, epochAtDequeue);
+                        break;
+                    }
                     case DispatchKind::RemoveMonitorAppearance: {
                         {
                             std::lock_guard<std::mutex> lock(dispatchMutex_);
                             analysisRetryTracker_.cancel_for_monitor(item.monitorKey, false);
-                            prepRetryTracker_.cancel_for_monitor(item.monitorKey, false);
                         }
                         {
                             std::lock_guard<std::mutex> lock(stateMutex_);
                             coordinator_.remove_monitor(item.monitorKey);
+                            sceneCache_.remove_monitor(item.monitorKey);
+                            surfaceTruthWatchdog_.remove_monitor(item.monitorKey);
                         }
+                        update_truth_watchdog_timer();
                         break;
                     }
                     case DispatchKind::RequestAndForwardSurface: {
@@ -1718,7 +1809,9 @@ private:
 
     struct PendingSurfaceOwnership {
         DWORD targetPid = 0;
-        RoundlySurfaceTransferPayload payload{};
+        RoundlySurfaceTransferPayload payload{};   // v1 wire shape (TransferSurfaceCancel form)
+        RoundlySurfaceTransferV2Payload payloadV2{};
+        bool isV2 = false;
     };
 
     bool close_remote_surface_handle(DWORD targetPid, uint64_t handleValue) noexcept {
@@ -1744,7 +1837,18 @@ private:
 
     // Cancel a two-phase transfer: TAP Ack means TAP released the handle; Error/transport failure
     // means daemon still owns the duplicated handle in targetPid and must close it exactly once.
-    void cancel_surface_transfer(const RoundlySurfaceTransferPayload& transfer, DWORD targetPid) noexcept {
+    void cancel_surface_transfer(const PendingSurfaceOwnership& pending) noexcept {
+        RoundlySurfaceTransferPayload cancelPayload = pending.payload;
+        if (pending.isV2) {
+            // TransferSurfaceCancel keeps the v1 24 B wire form; build it from the v2
+            // record (TAP matches on monitorIndex + surfaceHandleValue).
+            cancelPayload = RoundlySurfaceTransferPayload{};
+            cancelPayload.surfaceHandleValue = pending.payloadV2.surfaceHandleValue;
+            cancelPayload.widthPx = pending.payloadV2.widthPx;
+            cancelPayload.heightPx = pending.payloadV2.heightPx;
+            cancelPayload.monitorIndex = pending.payloadV2.key.monitorKey;
+            cancelPayload.reserved = pending.targetPid;
+        }
         RoundlyIpcHeader hdr{};
         std::vector<uint8_t> payload;
         bool tapReleased = false;
@@ -1753,8 +1857,8 @@ private:
             if (outboundIpcPool_.request(
                     kTapPipeName,
                     RoundlyIpcMsgType::TransferSurfaceCancel,
-                    &transfer,
-                    sizeof(transfer),
+                    &cancelPayload,
+                    sizeof(cancelPayload),
                     hdr,
                     payload,
                     300,
@@ -1767,7 +1871,7 @@ private:
             }
         }
         if (!tapReleased) {
-            close_remote_surface_handle(targetPid, transfer.surfaceHandleValue);
+            close_remote_surface_handle(pending.targetPid, cancelPayload.surfaceHandleValue);
         }
     }
 
@@ -1784,7 +1888,7 @@ private:
             }
         }
         if (had) {
-            cancel_surface_transfer(pending.payload, pending.targetPid);
+            cancel_surface_transfer(pending);
         }
     }
 
@@ -1800,7 +1904,7 @@ private:
             pendingSurfaceOwnership_.clear();
         }
         for (const auto& item : pending) {
-            cancel_surface_transfer(item.payload, item.targetPid);
+            cancel_surface_transfer(item);
         }
     }
 
@@ -1817,6 +1921,180 @@ private:
         cleanup_pending_surface_for_monitor(args.monitorKey);
 
         const RoundlySurfaceRequestPayload req = build_surface_request_payload(args);
+
+        // R14-W2 phase 1: prefer the Surface v2 transfer (msg 29). Fall back to the v1
+        // transfer (msg 8) ONLY when the render server explicitly returns Error.
+        bool v2Refused = false;
+        {
+            RoundlyIpcHeader v2Hdr{};
+            std::vector<uint8_t> v2RespPayload;
+            RoundlySurfaceTransferV2Payload v2{};
+            bool gotResponse = false;
+            bool gotV2 = false;
+            for (int attempt = 0;
+                 attempt < args.maxRetries &&
+                 !dispatchStop_.load(std::memory_order_acquire) &&
+                 resetEpoch_.load(std::memory_order_acquire) == args.epoch;
+                 ++attempt) {
+                if (renderWorkerActive_.load(std::memory_order_acquire) &&
+                    outboundIpcPool_.request(
+                        kRenderPipeName,
+                        RoundlyIpcMsgType::TransferSurfaceV2,
+                        &req,
+                        sizeof(req),
+                        v2Hdr,
+                        v2RespPayload,
+                        300,
+                        IpcExpectedServer::Render)) {
+                    gotResponse = true;
+                    break;
+                }
+                if (!WaitNamedPipeW(kRenderPipeName, 100)) {
+                    if (shutdownEvent_ && WaitForSingleObject(shutdownEvent_, 100) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                }
+            }
+            if (gotResponse) {
+                if (v2Hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
+                    // Legacy v1-only render server: fall back to the v1 transfer below.
+                    v2Refused = true;
+                } else {
+                    const bool typeOk =
+                        v2Hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) ||
+                        v2Hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+                    if (typeOk && v2RespPayload.size() == sizeof(RoundlySurfaceTransferV2Payload)) {
+                        std::memcpy(&v2, v2RespPayload.data(), sizeof(v2));
+                        if (is_valid_surface_transfer_v2_payload(v2) && v2.targetPid == args.targetPid) {
+                            gotV2 = true;
+                        } else {
+                            roundly::log::global_logger().log(
+                                roundly::log::LogLevel::Warn,
+                                "daemon",
+                                "Surface v2 transfer returned an invalid payload (stage=InvalidV2Payload, monitor=" +
+                                    std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
+                                    ", rev=" + std::to_string(args.configRevision) + ", serial=" +
+                                    std::to_string(args.serial) + ")");
+                        }
+                    } else {
+                        roundly::log::global_logger().log(
+                            roundly::log::LogLevel::Warn,
+                            "daemon",
+                            "Surface v2 transfer returned an unexpected response (stage=UnexpectedV2Response, monitor=" +
+                                std::to_string(args.monitorKey) + ", respType=" + std::to_string(v2Hdr.type) +
+                                ", payloadBytes=" + std::to_string(v2RespPayload.size()) + ")");
+                    }
+                }
+            }
+            if (gotV2) {
+                if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
+                    dispatchStop_.load(std::memory_order_acquire)) {
+                    close_remote_surface_handle(args.targetPid, v2.surfaceHandleValue);
+                    return false;
+                }
+                const uint32_t ownershipKey = (args.monitorKey != 0) ? args.monitorKey : v2.key.monitorKey;
+                PendingSurfaceOwnership pending{};
+                pending.targetPid = args.targetPid;
+                pending.isV2 = true;
+                pending.payloadV2 = v2;
+                pending.payload.surfaceHandleValue = v2.surfaceHandleValue;
+                pending.payload.widthPx = v2.widthPx;
+                pending.payload.heightPx = v2.heightPx;
+                pending.payload.monitorIndex = v2.key.monitorKey;
+                pending.payload.reserved = args.targetPid;
+                {
+                    std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+                    pendingSurfaceOwnership_[ownershipKey] = pending;
+                }
+
+                bool ack = false;
+                bool rejected = false;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
+                        dispatchStop_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    RoundlyIpcHeader tapHdr{};
+                    std::vector<uint8_t> tapPayload;
+                    const bool tapSent = outboundIpcPool_.request(
+                        kTapPipeName,
+                        RoundlyIpcMsgType::TransferSurfaceV2,
+                        &v2,
+                        sizeof(v2),
+                        tapHdr,
+                        tapPayload,
+                        500,
+                        IpcExpectedServer::Tap);
+                    if (tapSent) {
+                        if (tapHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                            ack = true;
+                            break;
+                        }
+                        if (tapHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
+                            rejected = true;
+                            roundly::log::global_logger().log(
+                                roundly::log::LogLevel::Error,
+                                "daemon",
+                                "Surface v2 transfer rejected on TAP (stage=TapSurfaceV2Rejection, monitor=" +
+                                    std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
+                                    ", rev=" + std::to_string(args.configRevision) + ", serial=" +
+                                    std::to_string(args.serial) +
+                                    ", handle=" + std::to_string(v2.surfaceHandleValue) +
+                                    ", err=" + format_ipc_error_text(tapPayload) + ")");
+                            break;
+                        }
+                    }
+                    if (attempt < 2) wait_ms_or_abort(shutdownEvent_, 50);
+                }
+                if (ack) {
+                    {
+                        std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+                        pendingSurfaceOwnership_.erase(ownershipKey);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        coordinator_.note_surface_v2_transferred(ownershipKey, v2.key);
+                        sceneCache_.note_transferred_key(ownershipKey, v2.key);
+                    }
+                    return true;
+                }
+                if (rejected) {
+                    {
+                        std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+                        pendingSurfaceOwnership_.erase(ownershipKey);
+                    }
+                    close_remote_surface_handle(args.targetPid, v2.surfaceHandleValue);
+                    return false;
+                }
+                if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
+                    dispatchStop_.load(std::memory_order_acquire)) {
+                    cleanup_pending_surface_for_monitor(ownershipKey);
+                    return false;
+                }
+                // Lost Ack is not a rejection: keep ownership pending for idempotent retry/cancel.
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    "Surface v2 transfer awaiting idempotent confirmation (stage=TapAckLost, monitor=" +
+                        std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
+                        ", rev=" + std::to_string(args.configRevision) + ", serial=" + std::to_string(args.serial) +
+                        ", handle=" + std::to_string(v2.surfaceHandleValue) + ")");
+                return false;
+            }
+        }
+
+        if (!v2Refused) {
+            roundly::log::global_logger().log(
+                roundly::log::LogLevel::Error,
+                "daemon",
+                "Surface v2 transfer failed (stage=RenderRequestTimeoutOrPipeError, monitor=" +
+                    std::to_string(args.monitorKey) + ", targetPid=" + std::to_string(args.targetPid) +
+                    ", rev=" + std::to_string(args.configRevision) + ", serial=" + std::to_string(args.serial) +
+                    ", lastErr=" + std::to_string(GetLastError()) + ")");
+            return false;
+        }
+
+        // R14-W2 phase 2 (fallback): legacy v1 transfer for servers that refused msg 29.
         RoundlyIpcHeader respHdr{};
         std::vector<uint8_t> respPayload;
         bool gotSurface = false;
@@ -1975,10 +2253,6 @@ private:
 
     void execute_push_monitor_appearance(uint32_t monitorKey, uint64_t epochAtDequeue, uint32_t retryAttempt = 0u) {
         if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
-        if (retryAttempt == 0u) {
-            std::lock_guard<std::mutex> lock(dispatchMutex_);
-            prepRetryTracker_.cancel_for_monitor(monitorKey, monitorKey == 0);
-        }
 
         MonitorRoutingDecision dec{};
         uint32_t targetPid = 0;
@@ -1993,6 +2267,8 @@ private:
             tapAttached = (status_.tapAttached != 0);
             safeOrConflict = (status_.safeModeActive != 0 || status_.conflictDetected != 0);
             if (dec.valid) {
+                // R14-W2: cache the latest resolved appearance for full-scene replay.
+                sceneCache_.note_appearance(dec.monitorKey, dec.payload);
                 if (dec.monitorKey == coordinator_.primary_monitor_key() ||
                     coordinator_.primary_monitor_key() == 0 ||
                     status_.activeRenderTier == static_cast<uint32_t>(RenderTier::Auto)) {
@@ -2002,7 +2278,18 @@ private:
                     status_.liveWallpaperDetected = 1u;
                 }
             }
+            // R14-W2: feed the surface-truth watchdog with the desired tier (T2/T3 only
+            // when TAP is attached, safe/conflict is clear, and the monitor needs render prep).
+            const uint32_t desiredTier =
+                (dec.valid && dec.needsRenderPrep && tapAttached && !safeOrConflict)
+                    ? dec.payload.effectiveTier
+                    : 0u;
+            surfaceTruthWatchdog_.note_desired_tier(
+                dec.valid ? dec.monitorKey : monitorKey,
+                desiredTier,
+                GetTickCount64());
         }
+        update_truth_watchdog_timer();
 
         if (!dec.valid || safeOrConflict) {
             return;
@@ -2017,6 +2304,34 @@ private:
             if (!renderActive) {
                 schedule_render_lifecycle_eval();
             }
+            if (renderActive) {
+                RoundlyConfigSnapshot cachedCfg{};
+                bool pushCachedCfg = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    if (sceneCache_.config(cachedCfg) && renderConfigGate_.should_push(cachedCfg)) {
+                        pushCachedCfg = true;
+                    }
+                }
+                if (pushCachedCfg) {
+                    RoundlyIpcHeader cfgHdr{};
+                    std::vector<uint8_t> cfgPayload;
+                    const bool cfgSent = outboundIpcPool_.request(
+                        kRenderPipeName,
+                        RoundlyIpcMsgType::SetConfig,
+                        &cachedCfg,
+                        sizeof(cachedCfg),
+                        cfgHdr,
+                        cfgPayload,
+                        500,
+                        IpcExpectedServer::Render);
+                    if (cfgSent && cfgHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        renderConfigGate_.mark_pushed(cachedCfg);
+                    }
+                    if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
+                }
+            }
             const bool prepSent = renderActive && outboundIpcPool_.request(
                 kRenderPipeName,
                 RoundlyIpcMsgType::SetMonitorAppearance,
@@ -2030,16 +2345,8 @@ private:
 
             const bool prepAck = prepSent && (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
             if (!prepAck) {
-                bool scheduledRetry = false;
-                // Retry at most once (50 ms) on transient pipe error (!prepSent); do not spin on explicit Error.
-                if (!prepSent && !dispatchStop_.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lock(dispatchMutex_);
-                    scheduledRetry = prepRetryTracker_.schedule_retry(
-                        dec.monitorKey,
-                        epochAtDequeue,
-                        retryAttempt + 1u,
-                        std::chrono::steady_clock::now());
-                }
+                // R14-W2: no local surrender; the SurfaceTruthWatchdog bounded backoff
+                // (100/250/500/1000/2000 ms) and recovery cycles own PrepareRender retries.
                 roundly::log::global_logger().log(
                     roundly::log::LogLevel::Warn,
                     "daemon",
@@ -2048,19 +2355,37 @@ private:
                         ", rev=" + std::to_string(dec.payload.configRevision) +
                         ", serial=" + std::to_string(dec.payload.serial) +
                         ", attempt=" + std::to_string(retryAttempt) +
-                        ", retryScheduled=" + std::to_string(scheduledRetry ? 1 : 0) +
                         ", sent=" + std::to_string(prepSent ? 1 : 0) +
                         ", respType=" + std::to_string(respHdr.type) +
-                        ", err=" + format_ipc_error_text(respPayload) + ")");
+                        ", err=" + format_ipc_error_text(respPayload) +
+                        "; surface-truth watchdog retry pending)");
                 return;
             }
             {
-                std::lock_guard<std::mutex> lock(dispatchMutex_);
-                prepRetryTracker_.cancel_for_monitor(dec.monitorKey, false);
-            }
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                motionRouter_.note_peer_ready(MotionPeer::Render);
+                RoundlyLayoutFrame cachedFrame{};
+                bool hasCachedFrame = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    motionRouter_.note_peer_ready(MotionPeer::Render);
+                    hasCachedFrame = sceneCache_.layout_frame(dec.monitorKey, cachedFrame);
+                    if (!hasCachedFrame && dec.monitorKey == coordinator_.primary_monitor_key()) {
+                        hasCachedFrame = sceneCache_.layout_frame(0u, cachedFrame);
+                    }
+                }
+                if (hasCachedFrame) {
+                    RoundlyIpcHeader layHdr{};
+                    std::vector<uint8_t> layPayload;
+                    outboundIpcPool_.request(
+                        kRenderPipeName,
+                        RoundlyIpcMsgType::LayoutUpdate,
+                        &cachedFrame,
+                        sizeof(cachedFrame),
+                        layHdr,
+                        layPayload,
+                        500,
+                        IpcExpectedServer::Render);
+                    if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
+                }
             }
             enqueue_motion_caps_if_needed();
             enqueue_refresh_render_status();
@@ -2086,6 +2411,9 @@ private:
                         std::to_string(dec.payload.configRevision) + ", serial=" +
                         std::to_string(dec.payload.serial) + ")");
             }
+            // R14-W2: right after PrepareRender / TransferSurfaceV2, sync the presented
+            // surface so TAP receives PresentedSurface for the fresh surface.
+            execute_sync_presented_surface(dec.monitorKey, epochAtDequeue);
             if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
         }
 
@@ -2103,12 +2431,124 @@ private:
         }
     }
 
+    // R14-W2: query the render worker for the latest presented surface (GetPresentedSurface,
+    // msg 30), reject stale/retired payloads, re-transfer the matching Surface v2 handle when
+    // the recorded key does not match, and forward PresentedSurface (msg 31) to TAP.
+    void execute_sync_presented_surface(uint32_t monitorKey, uint64_t epochAtDequeue) {
+        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
+        if (dispatchStop_.load(std::memory_order_acquire)) return;
+        if (!renderWorkerActive_.load(std::memory_order_acquire)) {
+            schedule_render_lifecycle_eval();
+            return;
+        }
+
+        RoundlyMonitorQueryPayload query{};
+        query.version = kAppearancePayloadVersion;
+        query.sizeBytes = sizeof(query);
+        query.monitorKey = monitorKey;
+
+        RoundlyIpcHeader respHdr{};
+        std::vector<uint8_t> respPayload;
+        const bool ok = outboundIpcPool_.request(
+            kRenderPipeName,
+            RoundlyIpcMsgType::GetPresentedSurface,
+            &query,
+            sizeof(query),
+            respHdr,
+            respPayload,
+            300,
+            IpcExpectedServer::Render);
+        if (!ok ||
+            respHdr.type != static_cast<uint32_t>(RoundlyIpcMsgType::Ack) ||
+            respPayload.size() != sizeof(RoundlyPresentedSurfacePayload)) {
+            // Not presented yet (Error NOT_PRESENTED) or worker unavailable: the
+            // surface-truth watchdog retries while the monitor stays unconverged.
+            return;
+        }
+        if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
+
+        RoundlyPresentedSurfacePayload pres{};
+        std::memcpy(&pres, respPayload.data(), sizeof(pres));
+        if (!is_valid_presented_surface_payload(pres)) {
+            return;
+        }
+
+        const uint32_t key = pres.key.monitorKey;
+        uint32_t targetPid = 0;
+        bool tapAttached = false;
+        SurfaceKey recordedKey{};
+        bool hasRecordedKey = false;
+        RoundlyPresentedSurfacePayload lastForwarded{};
+        bool hasLastForwarded = false;
+        uint64_t analysisEpoch = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            targetPid = status_.explorerPid;
+            tapAttached = (status_.tapAttached != 0);
+            hasRecordedKey = coordinator_.transferred_surface_key(key, recordedKey);
+            hasLastForwarded = coordinator_.forwarded_presented_surface(key, lastForwarded);
+            analysisEpoch = coordinator_.analysis_worker_epoch(key);
+        }
+
+        // Reject stale payloads: older generation/presentCount/configRevision than the last
+        // forwarded record, or a workerEpoch retired by a newer analysis epoch.
+        if (hasLastForwarded && is_presented_surface_stale(lastForwarded, pres)) {
+            return;
+        }
+        if (analysisEpoch != 0u && pres.key.workerEpoch < analysisEpoch) {
+            return;
+        }
+
+        // Recorded transferred key mismatch (worker restarted or surface generation bumped
+        // on resize): re-transfer first so TAP receives the matching TransferSurfaceV2 handle.
+        if (targetPid != 0 && (!hasRecordedKey || !surface_keys_equal(recordedKey, pres.key))) {
+            SurfaceTransferArgs transferArgs{};
+            transferArgs.targetPid = targetPid;
+            transferArgs.monitorKey = key;
+            transferArgs.widthPx = pres.widthPx;
+            transferArgs.heightPx = pres.heightPx;
+            transferArgs.epoch = epochAtDequeue;
+            transferArgs.maxRetries = 3;
+            if (!transfer_surface_for_monitor(transferArgs)) {
+                return;
+            }
+            if (resetEpoch_.load(std::memory_order_acquire) != epochAtDequeue) return;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                hasRecordedKey = coordinator_.transferred_surface_key(key, recordedKey);
+            }
+            if (!hasRecordedKey || !surface_keys_equal(recordedKey, pres.key)) {
+                return;
+            }
+        }
+
+        if (!tapAttached || targetPid == 0) {
+            return;
+        }
+
+        RoundlyIpcHeader tapHdr{};
+        std::vector<uint8_t> tapPayload;
+        const bool sent = outboundIpcPool_.request(
+            kTapPipeName,
+            RoundlyIpcMsgType::PresentedSurface,
+            &pres,
+            sizeof(pres),
+            tapHdr,
+            tapPayload,
+            300,
+            IpcExpectedServer::Tap);
+        if (sent && tapHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            coordinator_.note_presented_surface_forwarded(key, pres);
+            sceneCache_.note_presented(key, pres);
+        }
+    }
+
     void stop_dispatch_worker() {
         {
             std::lock_guard<std::mutex> lock(dispatchMutex_);
             dispatchStop_.store(true, std::memory_order_release);
             analysisRetryTracker_.cancel_all();
-            prepRetryTracker_.cancel_all();
         }
         dispatchCv_.notify_all();
         if (dispatchWorker_.joinable()) {
@@ -2170,7 +2610,6 @@ private:
         {
             std::lock_guard<std::mutex> lock(dispatchMutex_);
             analysisRetryTracker_.cancel_all();
-            prepRetryTracker_.cancel_all();
         }
         dispatchCv_.notify_all();
     }
@@ -2282,6 +2721,242 @@ private:
         enqueue_dispatch(item);
     }
 
+    // R14-W2: reset the surface-truth watchdog and clear latched T1 fallbacks.
+    // Callers must hold stateMutex_.
+    void reset_surface_truth_state_locked() noexcept {
+        surfaceTruthWatchdog_.reset();
+        coordinator_.clear_all_t1_fallbacks();
+    }
+
+    // R14-W2: the 250 ms truth watchdog timer runs ONLY while at least one active monitor
+    // desires T2/T3 and has not yet converged; KillTimer stops it immediately otherwise
+    // (zero idle CPU when converged / disabled / SafeMode / T0 / T1 / latched fallback).
+    // UI-thread only: SetTimer/KillTimer with an HWND must run on the window's thread.
+    void apply_truth_watchdog_timer_state() {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        bool needed = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            needed = surfaceTruthWatchdog_.any_unconverged();
+        }
+        if (needed && !truthWatchdogTimerActive_ && hwnd_) {
+            if (SetTimer(hwnd_, kTruthWatchdogTimerId,
+                    static_cast<UINT>(SurfaceTruthWatchdog::kTickIntervalMs), nullptr) != 0) {
+                truthWatchdogTimerActive_ = true;
+            }
+        } else if (!needed && truthWatchdogTimerActive_ && hwnd_) {
+            KillTimer(hwnd_, kTruthWatchdogTimerId);
+            truthWatchdogTimerActive_ = false;
+        }
+    }
+
+    // Callable from any thread: marshals the arm/disarm decision to the window thread.
+    void update_truth_watchdog_timer() {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (hwnd_) {
+            PostMessageW(hwnd_, kMsgTruthWatchdogUpdate, 0, 0);
+        }
+    }
+
+    void on_truth_watchdog_tick() {
+        if (hwnd_ && truthWatchdogTimerActive_) {
+            KillTimer(hwnd_, kTruthWatchdogTimerId);
+            truthWatchdogTimerActive_ = false;
+        }
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        const uint64_t nowMs = GetTickCount64();
+        std::vector<SurfaceTruthWatchdog::TickAction> actions;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            actions = surfaceTruthWatchdog_.tick(nowMs);
+        }
+        for (const SurfaceTruthWatchdog::TickAction& action : actions) {
+            execute_truth_watchdog_action(action, nowMs);
+        }
+        apply_truth_watchdog_timer_state();
+    }
+
+    // R14-W2: force a fresh Surface v2 transfer for a monitor (invalidates the recorded
+    // transferred state first so the transfer is never skipped by dedup).
+    void force_surface_retransfer(uint32_t monitorKey) {
+        uint32_t targetPid = 0;
+        uint32_t widthPx = 0;
+        uint32_t heightPx = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            targetPid = status_.explorerPid;
+            coordinator_.mark_surface_transferred(monitorKey, false);
+            RoundlyLayoutFrame frame{};
+            if (sceneCache_.layout_frame(monitorKey, frame)) {
+                widthPx = frame.widthPx;
+                heightPx = frame.heightPx;
+            }
+        }
+        if (targetPid == 0) {
+            return;
+        }
+        DispatchItem item{};
+        item.kind = DispatchKind::RequestAndForwardSurface;
+        item.targetPid = targetPid;
+        item.monitorKey = monitorKey;
+        item.widthPx = widthPx;
+        item.heightPx = heightPx;
+        enqueue_dispatch(item);
+    }
+
+    // R14-W2 recovery cycle 2: restart the owned render worker (RenderRestartBudget
+    // permitting). Returns true when a restart was initiated; false for an unowned/adopted
+    // peer or an exhausted budget (caller then invalidates + full-replays instead).
+    bool restart_owned_render_worker_for_recovery(uint64_t nowMs) {
+        if (!render_is_owned_running()) {
+            return false;
+        }
+        if (!renderRestartBudget_.can_restart(nowMs) || !watchdogRestartBudget_.record_restart(nowMs)) {
+            return false;
+        }
+        if (hwnd_ && renderIdleTimerActive_) {
+            KillTimer(hwnd_, kRenderIdleStopTimerId);
+            renderIdleTimerActive_ = false;
+        }
+        renderLifecycle_.mark_intentional_stop_started();
+        outboundIpcPool_.invalidate(kRenderPipeName);
+        // clear_render_watch unregisters the wait first, so on_render_exited does not run
+        // for this intentional restart; consume the classification flag now.
+        clear_render_watch(true);
+        (void)renderLifecycle_.classify_exit();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            motionRouter_.note_delivery_failure(MotionPeer::Render);
+            // A restarted worker invalidates every DComp surface handle TAP holds.
+            for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+                if (key != 0u) {
+                    coordinator_.mark_surface_transferred(key, false);
+                }
+            }
+            renderConfigGate_.invalidate();
+        }
+        roundly::log::global_logger().log(
+            roundly::log::LogLevel::Warn,
+            "daemon",
+            "Surface truth watchdog recovery cycle 2: restarting owned render worker");
+        if (hwnd_) {
+            PostMessageW(hwnd_, kMsgEnsureRender, 0, 0);
+        }
+        return true;
+    }
+
+    void execute_truth_watchdog_action(const SurfaceTruthWatchdog::TickAction& action, uint64_t nowMs) {
+        const uint32_t key = action.monitorKey;
+        if (key == 0u) {
+            return;
+        }
+        switch (action.action) {
+            case SurfaceTruthWatchdog::Action::RetrySync: {
+                // Step a due backoff attempt: ensure the render worker is started, re-push
+                // config if TAP or Render lost an earlier SetConfig, sync missing analysis /
+                // PrepareRender, replay the cached layout frame, and run SyncPresentedSurface.
+                if (!renderWorkerActive_.load(std::memory_order_acquire) && hwnd_) {
+                    PostMessageW(hwnd_, kMsgEnsureRender, 0, 0);
+                }
+                bool needCfgRepush = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    needCfgRepush = (!effectiveConfigGate_.hasPushed && status_.tapAttached != 0) ||
+                                    !renderConfigGate_.hasPushed;
+                }
+                if (needCfgRepush) {
+                    enqueue_effective_config_push();
+                }
+                DispatchItem syncItem{};
+                syncItem.kind = DispatchKind::SyncMonitorAnalysis;
+                syncItem.monitorKey = key;
+                enqueue_dispatch(syncItem);
+
+                DispatchItem pushItem{};
+                pushItem.kind = DispatchKind::PushMonitorAppearance;
+                pushItem.monitorKey = key;
+                enqueue_dispatch(pushItem);
+
+                RoundlyLayoutFrame frame{};
+                bool hasFrame = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    hasFrame = sceneCache_.layout_frame(key, frame);
+                }
+                if (hasFrame) {
+                    DispatchItem layoutItem{};
+                    layoutItem.kind = DispatchKind::ForwardLayout;
+                    layoutItem.layout = frame;
+                    enqueue_dispatch(layoutItem);
+                }
+
+                DispatchItem presItem{};
+                presItem.kind = DispatchKind::SyncPresentedSurface;
+                presItem.monitorKey = key;
+                enqueue_dispatch(presItem);
+                break;
+            }
+            case SurfaceTruthWatchdog::Action::RecoveryReplay:
+            case SurfaceTruthWatchdog::Action::RecoveryFinal: {
+                // Full scene replay (SetConfig + PrepareRender + cached layouts) + force
+                // re-transfer + SyncPresentedSurface.
+                replay_effective_layout_all_monitors();
+                force_surface_retransfer(key);
+                DispatchItem presItem{};
+                presItem.kind = DispatchKind::SyncPresentedSurface;
+                presItem.monitorKey = key;
+                enqueue_dispatch(presItem);
+                break;
+            }
+            case SurfaceTruthWatchdog::Action::RecoveryRestart: {
+                if (!restart_owned_render_worker_for_recovery(nowMs)) {
+                    // Unowned/adopted peer or exhausted budget: invalidate the peer state
+                    // and force a full scene replay instead of a restart.
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        motionRouter_.note_delivery_failure(MotionPeer::Render);
+                        renderConfigGate_.invalidate();
+                    }
+                    outboundIpcPool_.invalidate(kRenderPipeName);
+                    replay_effective_layout_all_monitors();
+                }
+                force_surface_retransfer(key);
+                DispatchItem presItem{};
+                presItem.kind = DispatchKind::SyncPresentedSurface;
+                presItem.monitorKey = key;
+                enqueue_dispatch(presItem);
+                break;
+            }
+            case SurfaceTruthWatchdog::Action::FallbackT1: {
+                bool newlyLatched = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    newlyLatched = coordinator_.latch_t1_fallback(key);
+                    surfaceTruthWatchdog_.note_t1_fallback_latched(key);
+                    if (key == coordinator_.primary_monitor_key() ||
+                        coordinator_.primary_monitor_key() == 0) {
+                        status_.activeRenderTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+                    }
+                }
+                if (newlyLatched) {
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Warn,
+                        "daemon",
+                        "Surface truth watchdog exhausted 3 recovery cycles without TAP confirmation; latching honest T1 fallback (SurfaceUnavailable) on monitor=" +
+                            std::to_string(key));
+                    // Push SetMonitorAppearance(ApplyTap) with the latched T1 payload.
+                    DispatchItem pushItem{};
+                    pushItem.kind = DispatchKind::PushMonitorAppearance;
+                    pushItem.monitorKey = key;
+                    enqueue_dispatch(pushItem);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
     void stop_render_for_idle() {
         if (!renderOwned_ || !renderHandle_) return;
         if (hwnd_ && renderIdleTimerActive_) {
@@ -2306,7 +2981,7 @@ private:
                     coordinator_.mark_surface_transferred(key, false);
                 }
             }
-            effectiveConfigGate_.invalidate();
+            renderConfigGate_.invalidate();
         }
         roundly::log::global_logger().log(
             roundly::log::LogLevel::Info,
@@ -2334,7 +3009,7 @@ private:
             case RenderLifecycleController::LifecycleAction::StartRender:
                 ensure_render_helper_running();
                 if (renderWorkerActive_.load(std::memory_order_acquire)) {
-                    enqueue_effective_config_push();
+                    // Full scene replay (SetConfig + analysis/prep + cached layouts).
                     replay_effective_layout_all_monitors();
                 }
                 break;
@@ -2369,6 +3044,7 @@ private:
         bool hasPrimary = false;
         bool safeOrConflict = false;
         bool pushConfig = false;
+        bool pushRenderOnly = false;
         bool renderNeeded = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
@@ -2378,11 +3054,18 @@ private:
             effectiveSnap.enabled = (eff.enabled && !safeOrConflict) ? 1u : 0u;
             effectiveSnap.baseMaterial = eff.material;
             effectiveSnap.baseLayout = eff.layout;
-            // R12: dedupe repeated signals with unchanged effective style.
-            pushConfig = effectiveConfigGate_.should_push(effectiveSnap);
-            if (pushConfig) {
+            // R14-W2: cache the latest effective config for full-scene replay.
+            sceneCache_.note_config(effectiveSnap);
+            // R12/R14-W2: dedupe TAP pushes via effectiveConfigGate_ and Render pushes via
+            // renderConfigGate_ independently so render-worker restarts never drop a pending
+            // TAP attach push or spam duplicate SetConfig to an already-configured TAP.
+            const bool pushTap = effectiveConfigGate_.should_push(effectiveSnap);
+            if (pushTap) {
                 effectiveConfigGate_.mark_pushed(effectiveSnap);
             }
+            const bool pushRender = renderConfigGate_.should_push(effectiveSnap);
+            pushConfig = pushTap || pushRender;
+            pushRenderOnly = !pushTap && pushRender;
             monitorKeys = coordinator_.analyzed_monitor_keys();
             hasPrimary = coordinator_.has_analysis(0);
             renderNeeded = compute_render_needed_locked();
@@ -2391,6 +3074,7 @@ private:
             DispatchItem item{};
             item.kind = DispatchKind::PushConfig;
             item.config = effectiveSnap;
+            item.renderOnly = pushRenderOnly;
             enqueue_dispatch(item);
         }
 
@@ -2498,6 +3182,11 @@ private:
             needAttach = (status_.tapAttached == 0 && status_.safeModeActive == 0 && status_.conflictDetected == 0);
         }
 
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            reset_surface_truth_state_locked();
+        }
+        update_truth_watchdog_timer();
         enqueue_effective_config_push();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
@@ -2539,6 +3228,11 @@ private:
             status_.appliedRevision = config_.revision;
             needAttach = (status_.tapAttached == 0 && status_.safeModeActive == 0 && status_.conflictDetected == 0);
         }
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            reset_surface_truth_state_locked();
+        }
+        update_truth_watchdog_timer();
         enqueue_effective_config_push();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
@@ -2571,6 +3265,11 @@ private:
             status_.appliedRevision = config_.revision;
             needAttach = (status_.tapAttached == 0 && status_.safeModeActive == 0 && status_.conflictDetected == 0);
         }
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            reset_surface_truth_state_locked();
+        }
+        update_truth_watchdog_timer();
         enqueue_effective_config_push();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
@@ -2595,6 +3294,11 @@ private:
             config_ = next;
             status_.appliedRevision = config_.revision;
         }
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            reset_surface_truth_state_locked();
+        }
+        update_truth_watchdog_timer();
         enqueue_effective_config_push();
         if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
     }
@@ -2618,6 +3322,11 @@ private:
             needAttach = (config_.enabled != 0 && status_.tapAttached == 0 &&
                           status_.safeModeActive == 0 && status_.conflictDetected == 0);
         }
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            reset_surface_truth_state_locked();
+        }
+        update_truth_watchdog_timer();
         enqueue_effective_config_push();
         if (hwnd_) {
             PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
@@ -2648,6 +3357,7 @@ private:
             status_.appliedRevision = config_.revision;
             status_.activeRenderTier = static_cast<uint32_t>(RenderTier::Auto);
             coordinator_.reset_all(true);
+            reset_surface_truth_state_locked();
             commandEpoch = resetEpoch_.fetch_add(1, std::memory_order_acq_rel) + 1u;
             resetCommandEpoch_.store(commandEpoch, std::memory_order_release);
             disabledSnapshot = config_;
@@ -2655,8 +3365,11 @@ private:
             capsBackoff_.reset_all();
             pointerMailbox_.reset();
             effectiveConfigGate_.invalidate();
+            renderConfigGate_.invalidate();
+            sceneCache_.clear();
         }
         outboundIpcPool_.invalidate(kTapPipeName);
+        update_truth_watchdog_timer();
         schedule_render_lifecycle_eval();
         cleanup_all_pending_surface_ownership();
         DispatchItem item{};
@@ -2670,7 +3383,6 @@ private:
         {
             std::lock_guard<std::mutex> lock(dispatchMutex_);
             analysisRetryTracker_.cancel_all();
-            prepRetryTracker_.cancel_all();
             dispatchQueue_.clear();
             // Idempotent: repeated Reset replaces the pending reset command instead of stacking duplicates.
             dispatchQueue_.push_front(item);
@@ -2696,15 +3408,19 @@ private:
                 status_.safeModeActive = 0;
                 status_.activeRenderTier = static_cast<uint32_t>(RenderTier::Auto);
                 coordinator_.reset_all(true);
+                reset_surface_truth_state_locked();
                 motionRouter_.reset_all();
                 capsBackoff_.reset_all();
                 pointerMailbox_.reset();
                 effectiveConfigGate_.invalidate();
+                renderConfigGate_.invalidate();
+                sceneCache_.clear();
                 resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
             } else {
                 status_.safeModeActive = 1;
             }
         }
+        update_truth_watchdog_timer();
         if (!resetOk) {
             roundly::log::global_logger().log(
                 roundly::log::LogLevel::Error,
@@ -2828,11 +3544,13 @@ private:
                 coordinator_.on_explorer_session_changed();
                 motionRouter_.reset_connection();
             }
+            reset_surface_truth_state_locked();
             capsBackoff_.reset_all();
             pointerMailbox_.reset();
             effectiveConfigGate_.invalidate();
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
+        update_truth_watchdog_timer();
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
         outboundIpcPool_.invalidate(kTapPipeName);
@@ -2851,19 +3569,48 @@ private:
     }
 
     void replay_effective_layout_all_monitors() {
-        std::vector<uint32_t> syncKeys;
-        const bool renderNeeded = render_needed_now();
-        if (renderNeeded) {
+        // R14-W2: whenever a render worker starts, restarts (crash/device-lost/idle stop),
+        // or is recovered by the watchdog, it ALWAYS receives the full effective scene:
+        // (1) full effective SetConfig (renderConfigGate_ invalidated so render PushConfig
+        // is never skipped while TAP avoids redundant SetConfig churn), (2) SyncMonitorAnalysis
+        // / SetMonitorAppearance(PrepareRender), and (3) every cached RoundlyLayoutFrame
+        // (ForwardLayout) regardless of TAP's prior layout deduplication.
+        {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            for (uint32_t key : coordinator_.tracked_monitor_keys()) {
-                if (coordinator_.needs_analysis_sync(key)) {
-                    syncKeys.push_back(key);
+            renderConfigGate_.invalidate();
+        }
+        enqueue_effective_config_push();
+
+        std::vector<uint32_t> syncKeys;
+        std::vector<RoundlyLayoutFrame> cachedLayouts;
+        const bool renderNeeded = render_needed_now();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            for (uint32_t key : sceneCache_.monitors_with_layout()) {
+                RoundlyLayoutFrame frame{};
+                if (sceneCache_.layout_frame(key, frame)) {
+                    cachedLayouts.push_back(frame);
+                    if (frame.monitorIndex != 0u) {
+                        coordinator_.note_layout_frame(frame.monitorIndex, frame.widthPx, frame.heightPx);
+                    }
+                }
+            }
+            if (renderNeeded) {
+                for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+                    if (coordinator_.needs_analysis_sync(key)) {
+                        syncKeys.push_back(key);
+                    }
                 }
             }
         }
-        enqueue_effective_config_push();
         for (uint32_t key : syncKeys) {
             enqueue_sync_monitor_analysis_debounced(key);
+        }
+        for (const RoundlyLayoutFrame& frame : cachedLayouts) {
+            DispatchItem item{};
+            item.kind = DispatchKind::ForwardLayout;
+            item.layout = frame;
+            enqueue_dispatch(item);
         }
     }
 
@@ -2964,12 +3711,14 @@ private:
             canRestart = (status_.safeModeActive == 0 && status_.conflictDetected == 0 && config_.enabled != 0);
             status_.activeRenderTier = static_cast<uint32_t>(RenderTier::Auto);
             coordinator_.reset_all(true);
+            reset_surface_truth_state_locked();
             motionRouter_.reset_connection();
             capsBackoff_.reset_all();
             pointerMailbox_.reset();
-            effectiveConfigGate_.invalidate();
+            renderConfigGate_.invalidate();
             resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
+        update_truth_watchdog_timer();
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
         outboundIpcPool_.invalidate(kRenderPipeName);
@@ -2989,14 +3738,8 @@ private:
 
         ensure_render_helper_running();
         enqueue_motion_caps_if_needed();
-        bool hasAttachedTap = false;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            hasAttachedTap = (status_.tapAttached != 0 && status_.explorerPid != 0);
-        }
-        if (hasAttachedTap) {
-            enqueue_effective_config_push();
-        }
+        // Full scene replay pushes the effective config to render+TAP and re-sends every
+        // cached layout frame, so the explicit config push below is no longer needed.
         replay_effective_layout_all_monitors();
     }
 
@@ -3084,7 +3827,7 @@ private:
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 motionRouter_.note_peer_ready(MotionPeer::Render);
                 // A newly attached/restarted render worker starts from default config.
-                effectiveConfigGate_.invalidate();
+                renderConfigGate_.invalidate();
             }
             renderWorkerActive_.store(true, std::memory_order_release);
             renderLifecycle_.note_process_started();
@@ -3100,12 +3843,32 @@ private:
             return;
         }
 
+        uint64_t spawnEpoch = 1ull;
+        {
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            const uint64_t rawQpc = (qpc.QuadPart > 0) ? static_cast<uint64_t>(qpc.QuadPart) : 1ull;
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            uint64_t floor = nextSpawnedWorkerEpoch_;
+            for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+                const uint64_t seen = coordinator_.analysis_worker_epoch(key);
+                if (seen > floor) {
+                    floor = seen;
+                }
+            }
+            spawnEpoch = (rawQpc > floor) ? rawQpc : (floor + 1ull);
+            if (spawnEpoch == 0ull) {
+                spawnEpoch = 1ull;
+            }
+            nextSpawnedWorkerEpoch_ = spawnEpoch;
+        }
+
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        std::wstring cmdLine = L"\"" + renderExe + L"\"";
+        std::wstring cmdLine = L"\"" + renderExe + L"\" --worker-epoch " + std::to_wstring(spawnEpoch);
         std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
         cmdBuf.push_back(L'\0');
 
@@ -3136,7 +3899,7 @@ private:
                 renderLifecycle_.note_process_started();
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
-                    effectiveConfigGate_.invalidate();
+                    renderConfigGate_.invalidate();
                 }
                 enqueue_refresh_render_status();
                 enqueue_motion_caps_if_needed();
@@ -3195,6 +3958,7 @@ private:
                 // D01: explorer PID changed; previous attach state is stale.
                 status_.tapAttached = 0;
                 coordinator_.on_explorer_session_changed();
+                reset_surface_truth_state_locked();
             }
             status_.explorerPid = explorerPid;
             status_.conflictDetected = conflict.detected ? 1u : 0u;
@@ -3255,9 +4019,11 @@ private:
                         status_.tapAttached = 1;
                         status_.explorerPid = explorerPid;
                         coordinator_.on_explorer_session_changed();
+                        reset_surface_truth_state_locked();
                         // Reattached TAP starts disabled; force the effective config push below.
                         effectiveConfigGate_.reset_for_attach();
                     }
+                    update_truth_watchdog_timer();
                     tray_.update_state(build_tray_state());
                     enqueue_selector_profile_push();
                     enqueue_effective_config_push();
@@ -3383,6 +4149,10 @@ private:
             KillTimer(hwnd_, kRenderIdleStopTimerId);
             renderIdleTimerActive_ = false;
         }
+        if (truthWatchdogTimerActive_ && hwnd_) {
+            KillTimer(hwnd_, kTruthWatchdogTimerId);
+            truthWatchdogTimerActive_ = false;
+        }
         // Stop input/IPC/dispatch workers BEFORE try-mode teardown so no concurrent worker
         // push can race between ResetTaskbar and Detach.
         stateMonitor_.stop();
@@ -3464,11 +4234,16 @@ private:
     std::mutex stateMutex_;
     uint64_t daemonEpoch_ = 1;
     MonitorAppearanceCoordinator coordinator_;
+    // R14-W2: full-scene cache + surface-truth watchdog (both guarded by stateMutex_).
+    MonitorSceneCache sceneCache_;
+    SurfaceTruthWatchdog surfaceTruthWatchdog_;
     MotionRouter motionRouter_;
     CapsRetryBackoff capsBackoff_;
     MotionPointerMailbox pointerMailbox_;
     uint64_t qpcHz_ = kMotionQpcHzDefault;
     ConfigPushGate effectiveConfigGate_;
+    ConfigPushGate renderConfigGate_;
+    uint64_t nextSpawnedWorkerEpoch_ = 0ull;
     RoundlyConfigSnapshot config_{};
     RoundlyStatusSnapshot status_{};
     StateSignals lastSignals_{};
@@ -3483,10 +4258,12 @@ private:
     HANDLE renderWait_ = nullptr;
     bool renderOwned_ = false;
     RenderRestartBudget renderRestartBudget_;
+    RenderRestartBudget watchdogRestartBudget_;
     RenderLifecycleController renderLifecycle_;
     std::atomic<bool> renderWorkerActive_{ false };
     bool renderRetryTimerActive_ = false;
     bool renderIdleTimerActive_ = false;
+    bool truthWatchdogTimerActive_ = false;
     std::atomic<uint64_t> resetCommandEpoch_{ 0 };
     std::atomic<uint64_t> resetCompletedEpoch_{ 0 };
     std::atomic<bool> shuttingDown_{ false };
@@ -3495,7 +4272,6 @@ private:
     std::condition_variable dispatchCv_;
     DaemonDispatchQueue dispatchQueue_;
     MonitorAnalysisRetryTracker analysisRetryTracker_;
-    MonitorAnalysisRetryTracker prepRetryTracker_{ 1u, std::chrono::milliseconds(50) };
     std::atomic<bool> dispatchStop_{ false };
     std::atomic<uint64_t> resetEpoch_{ 0 };
     std::thread dispatchWorker_;

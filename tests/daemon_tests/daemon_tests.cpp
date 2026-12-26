@@ -6421,6 +6421,550 @@ void test_r13_modern_tray_menu() {
     }
 }
 
+// ============================================================================
+// R14-W2: Surface v2 daemon slice - scene cache, truth watchdog, ready confirm
+// ============================================================================
+void test_r14w2_surface_v2_daemon() {
+    std::printf("[TEST] R14-W2 Surface v2 daemon: scene cache, truth watchdog, ready confirm...\n");
+
+    const uint32_t kMon = 0x12FA5060u;
+    const uint32_t kT2 = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+    const uint32_t kT3 = static_cast<uint32_t>(RenderTier::T3_LiveExact);
+    const uint32_t kT1 = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+
+    auto makeAnalysis = [](uint32_t monKey, uint64_t epoch, uint64_t gen) {
+        RoundlyWallpaperAnalysisPayload p{};
+        p.version = kAppearancePayloadVersion;
+        p.sizeBytes = sizeof(p);
+        p.monitorKey = monKey;
+        p.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasMica;
+        p.workerEpoch = epoch;
+        p.generation = gen;
+        p.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+        p.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        return p;
+    };
+    auto makeLayoutFrame = [](uint32_t monKey, uint32_t w, uint32_t h) {
+        RoundlyLayoutFrame f{};
+        f.protocolVersion = kProtocolVersion;
+        f.monitorIndex = monKey;
+        f.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        f.dpi = 96u;
+        f.widthPx = w;
+        f.heightPx = h;
+        f.shapeCount = 1u;
+        f.shapes[0] = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        return f;
+    };
+    auto makeSurfaceKey = [](uint64_t epoch, uint32_t mon, uint64_t gen) {
+        SurfaceKey k{};
+        k.workerEpoch = epoch;
+        k.monitorKey = mon;
+        k.surfaceGeneration = gen;
+        return k;
+    };
+    auto makePresented = [](const SurfaceKey& key, uint64_t presentCount, uint32_t w, uint32_t h, uint32_t configRev) {
+        RoundlyPresentedSurfacePayload p{};
+        p.version = kSurfaceV2PayloadVersion;
+        p.sizeBytes = sizeof(p);
+        p.key = key;
+        p.flags = kPresentedSurfaceAllFlags;
+        p.presentCount = presentCount;
+        p.layoutSignature = 12345ull;
+        p.widthPx = w;
+        p.heightPx = h;
+        p.configRevision = configRev;
+        p.backdropSource = static_cast<uint32_t>(PresentedBackdropSource::Wallpaper);
+        return p;
+    };
+
+    // 1. MonitorSceneCache: full-scene {config, appearance, layout} record & replay.
+    {
+        MonitorSceneCache cache;
+        const RoundlyConfigSnapshot cfg = make_default_config();
+        cache.note_config(cfg);
+        RoundlyConfigSnapshot outCfg{};
+        CHECK(cache.config(outCfg));
+        CHECK(outCfg.activePresetIndex == cfg.activePresetIndex);
+
+        const RoundlyLayoutFrame f1 = makeLayoutFrame(kMon, 2560u, 48u);
+        cache.note_layout_frame(f1);
+        RoundlyLayoutFrame outFrame{};
+        CHECK(cache.layout_frame(kMon, outFrame));
+        CHECK(outFrame.widthPx == 2560u && outFrame.heightPx == 48u);
+        CHECK(outFrame.shapeCount == 1u);
+
+        // Latest resolved appearance is cached per monitor.
+        MonitorAppearanceCoordinator coord(7777u);
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 500u, 1u), true));
+        coord.note_layout_frame(kMon, 2560u, 48u);
+        RoundlyConfigSnapshot evalCfg = make_default_config();
+        evalCfg.revision = 7u;
+        StateSignals sig{};
+        sig.transparencyEnabled = true;
+        const MonitorRoutingDecision dec = coord.evaluate_monitor(kMon, evalCfg, sig, true);
+        CHECK(dec.valid && dec.needsRenderPrep);
+        cache.note_appearance(kMon, dec.payload);
+        RoundlyMonitorAppearancePayload outAp{};
+        CHECK(cache.appearance(kMon, outAp));
+        CHECK(outAp.serial == dec.payload.serial);
+
+        // Scenario #1 (late worker start): the cache retains the full scene so a worker
+        // that starts late still receives config + appearance + every cached layout frame.
+        const std::vector<uint32_t> replayKeys = cache.monitors_with_layout();
+        CHECK(replayKeys.size() == 1u && replayKeys[0] == kMon);
+
+        // Scenario #4 (worker restart with unchanged layout): TAP layout dedup would skip
+        // an identical frame, but the cache records every valid frame and replay
+        // enumerates it regardless of prior deduplication.
+        cache.note_layout_frame(f1);
+        CHECK(cache.monitors_with_layout().size() == 1u);
+        RoundlyLayoutFrame replayFrame{};
+        CHECK(cache.layout_frame(kMon, replayFrame));
+        CHECK(replayFrame.widthPx == 2560u && replayFrame.heightPx == 48u);
+
+        // Transferred SurfaceKey + forwarded PresentedSurface recording.
+        const SurfaceKey key = makeSurfaceKey(9001ull, kMon, 3ull);
+        cache.note_transferred_key(kMon, key);
+        SurfaceKey outKey{};
+        CHECK(cache.transferred_key(kMon, outKey));
+        CHECK(surface_keys_equal(outKey, key));
+        // Invalid keys are rejected and never clobber a valid record.
+        cache.note_transferred_key(kMon, SurfaceKey{});
+        CHECK(cache.transferred_key(kMon, outKey));
+        CHECK(surface_keys_equal(outKey, key));
+
+        const RoundlyPresentedSurfacePayload pres = makePresented(key, 5ull, 2560u, 48u, 7u);
+        cache.note_presented(kMon, pres);
+        RoundlyPresentedSurfacePayload outPres{};
+        CHECK(cache.presented(kMon, outPres));
+        CHECK(outPres.presentCount == 5ull);
+        cache.note_presented(kMon, RoundlyPresentedSurfacePayload{}); // invalid: rejected
+        CHECK(cache.presented(kMon, outPres));
+        CHECK(outPres.presentCount == 5ull);
+
+        // remove_monitor drops per-monitor records; the global config survives.
+        cache.remove_monitor(kMon);
+        CHECK(!cache.layout_frame(kMon, outFrame));
+        CHECK(cache.monitors_with_layout().empty());
+        CHECK(cache.config(outCfg));
+        cache.clear();
+        CHECK(!cache.config(outCfg));
+        CHECK(cache.monitor_count() == 0u);
+
+        // Bounded capacity: never grows past kMaxMonitors.
+        for (uint32_t i = 0u; i < MonitorSceneCache::kMaxMonitors + 4u; ++i) {
+            cache.note_layout_frame(makeLayoutFrame(1000u + i, 100u, 100u));
+        }
+        CHECK(cache.monitor_count() <= MonitorSceneCache::kMaxMonitors);
+    }
+
+    // 2. SurfaceTruthWatchdog: bounded backoff (100/250/500/1000/2000 ms), > 1.5 s
+    //    recovery escalation, 3 failed cycles -> honest T1 fallback.
+    {
+        SurfaceTruthWatchdog wd;
+        const uint64_t t0 = 100000ull;
+        CHECK(!wd.any_unconverged());
+
+        wd.note_desired_tier(kMon, kT2, t0);
+        CHECK(wd.any_unconverged());
+        CHECK(wd.monitor_unconverged(kMon));
+        CHECK(!wd.converged(kMon));
+
+        // Backoff due times: cumulative delays 100, 250, 500, 1000, 2000 ms
+        // -> attempts due at +100, +350, +850, +1850, +3850 ms from desire start.
+        CHECK(wd.tick(t0 + 99u).empty());
+        const auto a1 = wd.tick(t0 + 100u);
+        CHECK(a1.size() == 1u && a1[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+        CHECK(a1[0].monitorKey == kMon);
+        CHECK(wd.backoff_attempts(kMon) == 1u);
+        CHECK(wd.tick(t0 + 349u).empty());
+        const auto a2 = wd.tick(t0 + 350u);
+        CHECK(a2.size() == 1u && a2[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+        CHECK(wd.tick(t0 + 849u).empty());
+        const auto a3 = wd.tick(t0 + 850u);
+        CHECK(a3.size() == 1u && a3[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+        CHECK(wd.backoff_attempts(kMon) == 3u);
+
+        // > 1500 ms without TAP confirmation -> recovery cycle 1 (full scene replay).
+        CHECK(wd.tick(t0 + 1500u).empty()); // strictly greater than 1500 ms required
+        const auto c1 = wd.tick(t0 + 1501u);
+        CHECK(c1.size() == 1u && c1[0].action == SurfaceTruthWatchdog::Action::RecoveryReplay);
+        CHECK(c1[0].recoveryCycle == 1u);
+        CHECK(wd.recovery_cycles(kMon) == 1u);
+
+        // Backoff steps 4 and 5 still fire on the desire-anchored schedule.
+        const auto a4 = wd.tick(t0 + 1850u);
+        CHECK(a4.size() == 1u && a4[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+        CHECK(wd.backoff_attempts(kMon) == 4u);
+
+        // Another > 1500 ms window -> recovery cycle 2 (owned worker restart).
+        const auto c2 = wd.tick(t0 + 3002u);
+        CHECK(c2.size() == 1u && c2[0].action == SurfaceTruthWatchdog::Action::RecoveryRestart);
+        CHECK(c2[0].recoveryCycle == 2u);
+
+        const auto a5 = wd.tick(t0 + 3850u);
+        CHECK(a5.size() == 1u && a5[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+        CHECK(wd.backoff_attempts(kMon) == 5u);
+        // Bounded: the schedule never exceeds 5 attempts.
+        CHECK(wd.tick(t0 + 3900u).empty());
+
+        // 3rd > 1500 ms window -> recovery cycle 3 (final attempt).
+        const auto c3 = wd.tick(t0 + 4503u);
+        CHECK(c3.size() == 1u && c3[0].action == SurfaceTruthWatchdog::Action::RecoveryFinal);
+        CHECK(c3[0].recoveryCycle == 3u);
+        CHECK(wd.recovery_cycles(kMon) == 3u);
+
+        // 4th failed window -> honest T1 fallback; the watchdog stops immediately.
+        const auto fb = wd.tick(t0 + 6004u);
+        CHECK(fb.size() == 1u && fb[0].action == SurfaceTruthWatchdog::Action::FallbackT1);
+        CHECK(wd.t1_fallback_latched(kMon));
+        CHECK(!wd.any_unconverged());
+        CHECK(wd.tick(t0 + 99999u).empty());
+    }
+
+    // 3. Convergence: TAP Applied with matching tier + kAppearanceSurfaceReady stops the
+    //    watchdog immediately; a new failure after convergence gets a fresh budget.
+    {
+        SurfaceTruthWatchdog wd;
+        const uint64_t t0 = 200000ull;
+        wd.note_desired_tier(kMon, kT2, t0);
+        CHECK(wd.any_unconverged());
+
+        // Applied without surface-ready -> still unconverged.
+        wd.note_tap_applied(kMon, kT2, false, t0 + 10u);
+        CHECK(wd.any_unconverged());
+        // Applied with a mismatched tier -> still unconverged.
+        wd.note_tap_applied(kMon, kT1, true, t0 + 20u);
+        CHECK(wd.any_unconverged());
+        // Applied with matching tier + surface ready -> converged, zero idle timer.
+        wd.note_tap_applied(kMon, kT2, true, t0 + 30u);
+        CHECK(!wd.any_unconverged());
+        CHECK(wd.converged(kMon));
+        CHECK(wd.tick(t0 + 40u).empty());
+
+        // New failure after convergence -> fresh backoff + recovery budget.
+        wd.note_tap_applied(kMon, kT2, false, t0 + 50u);
+        CHECK(wd.any_unconverged());
+        CHECK(wd.recovery_cycles(kMon) == 0u);
+        CHECK(wd.backoff_attempts(kMon) == 0u);
+        const auto r1 = wd.tick(t0 + 150u);
+        CHECK(r1.size() == 1u && r1[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+
+        // Desire cleared (disabled / SafeMode / T0 / T1) -> watchdog stops.
+        wd.note_desired_tier(kMon, 0u, t0 + 160u);
+        CHECK(!wd.any_unconverged());
+        CHECK(wd.tick(t0 + 170u).empty());
+
+        // Re-desire starts a fresh phase with a fresh budget.
+        wd.note_desired_tier(kMon, kT3, t0 + 180u);
+        CHECK(wd.any_unconverged());
+        CHECK(wd.backoff_attempts(kMon) == 0u);
+        CHECK(wd.recovery_cycles(kMon) == 0u);
+
+        wd.remove_monitor(kMon);
+        CHECK(!wd.any_unconverged());
+
+        // reset() clears everything (SetConfig / reattach / power-resume path).
+        wd.note_desired_tier(kMon, kT2, t0 + 190u);
+        CHECK(wd.any_unconverged());
+        wd.reset();
+        CHECK(!wd.any_unconverged());
+    }
+
+    // 4. Honest T1 fallback latch: explicit non-None SurfaceUnavailable reason visible in
+    //    the resolved appearance; cleared on config change / explorer session change.
+    {
+        MonitorAppearanceCoordinator coord(8888u);
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 500u, 1u), true));
+        coord.note_layout_frame(kMon, 2560u, 48u);
+        RoundlyConfigSnapshot cfg = make_default_config();
+        cfg.revision = 7u;
+        StateSignals sig{};
+        sig.transparencyEnabled = true;
+
+        const MonitorRoutingDecision before = coord.evaluate_monitor(kMon, cfg, sig, true);
+        CHECK(before.valid && before.needsRenderPrep);
+        CHECK(before.payload.effectiveTier == kT2 || before.payload.effectiveTier == kT3);
+
+        // Latch the fallback (watchdog FallbackT1 action); idempotent on repeat.
+        CHECK(coord.latch_t1_fallback(kMon));
+        CHECK(coord.t1_fallback_latched(kMon));
+        CHECK(!coord.latch_t1_fallback(kMon));
+
+        // evaluate_monitor now routes to honest T1 with an explicit non-None reason.
+        const MonitorRoutingDecision after = coord.evaluate_monitor(kMon, cfg, sig, true);
+        CHECK(after.valid);
+        CHECK(!after.needsRenderPrep);
+        CHECK(!after.needSurfaceTransfer);
+        CHECK(after.payload.effectiveTier == kT1);
+        CHECK(after.payload.fallbackReason ==
+              static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable));
+        CHECK(after.payload.fallbackReason !=
+              static_cast<uint32_t>(AppearanceFallbackReason::None));
+        CHECK((after.payload.flags & kAppearanceSurfaceReady) == 0u);
+        CHECK(after.payload.phase == static_cast<uint32_t>(AppearancePhase::ApplyTap));
+
+        // Reset on config change (SetConfig path) restores T2/T3 routing.
+        coord.clear_all_t1_fallbacks();
+        CHECK(!coord.t1_fallback_latched(kMon));
+        const MonitorRoutingDecision recovered = coord.evaluate_monitor(kMon, cfg, sig, true);
+        CHECK(recovered.valid && recovered.needsRenderPrep);
+        CHECK(recovered.payload.effectiveTier == kT2 || recovered.payload.effectiveTier == kT3);
+
+        // Explorer reattach also clears the latch.
+        CHECK(coord.latch_t1_fallback(kMon));
+        coord.on_explorer_session_changed();
+        CHECK(!coord.t1_fallback_latched(kMon));
+    }
+
+    // 5. Scenario #3/#5: presented-surface tracking, stale rejection after resize /
+    //    generation bump, retired workerEpoch detection, watchdog-driven recovery.
+    {
+        MonitorAppearanceCoordinator coord(9999u);
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 500u, 1u), true));
+        coord.note_layout_frame(kMon, 2560u, 48u);
+
+        const SurfaceKey keyV1 = makeSurfaceKey(500ull, kMon, 1ull);
+        coord.note_surface_v2_transferred(kMon, keyV1);
+        SurfaceKey outKey{};
+        CHECK(coord.transferred_surface_key(kMon, outKey));
+        CHECK(surface_keys_equal(outKey, keyV1));
+
+        // First PresentedSurface forward recorded (scenario #3 happy path).
+        const RoundlyPresentedSurfacePayload pres1 = makePresented(keyV1, 1ull, 2560u, 48u, 7u);
+        coord.note_presented_surface_forwarded(kMon, pres1);
+        RoundlyPresentedSurfacePayload outPres{};
+        CHECK(coord.forwarded_presented_surface(kMon, outPres));
+        CHECK(outPres.presentCount == 1ull);
+
+        // Scenario #5: after a resize bumps the surface generation, an old-generation
+        // payload is stale and must be rejected.
+        const SurfaceKey keyV2 = makeSurfaceKey(500ull, kMon, 2ull);
+        const RoundlyPresentedSurfacePayload presGen2 = makePresented(keyV2, 1ull, 2560u, 48u, 7u);
+        coord.note_presented_surface_forwarded(kMon, presGen2);
+        const RoundlyPresentedSurfacePayload oldGen = makePresented(keyV1, 5ull, 2560u, 48u, 7u);
+        CHECK(is_presented_surface_stale(presGen2, oldGen));
+        CHECK(!is_presented_surface_stale(presGen2, presGen2));
+
+        // Lower presentCount on the same generation -> stale.
+        const RoundlyPresentedSurfacePayload presCount2 = makePresented(keyV2, 2ull, 2560u, 48u, 7u);
+        coord.note_presented_surface_forwarded(kMon, presCount2);
+        const RoundlyPresentedSurfacePayload olderCount = makePresented(keyV2, 1ull, 2560u, 48u, 7u);
+        CHECK(is_presented_surface_stale(presCount2, olderCount));
+        // Lower configRevision on the same generation+count -> stale.
+        const RoundlyPresentedSurfacePayload olderRev = makePresented(keyV2, 2ull, 2560u, 48u, 6u);
+        CHECK(is_presented_surface_stale(presCount2, olderRev));
+        // Different monitor key or different workerEpoch -> not suppressed by this check.
+        const RoundlyPresentedSurfacePayload otherMon =
+            makePresented(makeSurfaceKey(500ull, 0xABCDEF01u, 1ull), 1ull, 100u, 100u, 7u);
+        CHECK(!is_presented_surface_stale(presCount2, otherMon));
+        const RoundlyPresentedSurfacePayload otherEpoch =
+            makePresented(makeSurfaceKey(999ull, kMon, 2ull), 1ull, 2560u, 48u, 7u);
+        CHECK(!is_presented_surface_stale(presCount2, otherEpoch));
+
+        // Retired workerEpoch: a newer analysis epoch retires older presented payloads.
+        CHECK(coord.analysis_worker_epoch(kMon) == 500ull);
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon, 900ull, 1u), true));
+        CHECK(coord.analysis_worker_epoch(kMon) == 900ull);
+        CHECK(presGen2.key.workerEpoch < coord.analysis_worker_epoch(kMon));
+
+        // Scenario #3 recovery: while TAP never confirmed, the watchdog stays unconverged
+        // and its RetrySync action drives the SyncPresentedSurface re-query path.
+        SurfaceTruthWatchdog wd;
+        const uint64_t t0 = 300000ull;
+        wd.note_desired_tier(kMon, kT2, t0);
+        const auto actions = wd.tick(t0 + 100u);
+        CHECK(actions.size() == 1u && actions[0].action == SurfaceTruthWatchdog::Action::RetrySync);
+        CHECK(wd.any_unconverged());
+
+        // Invalidating the surface (resize / worker stop) drops the v2 records.
+        coord.mark_surface_transferred(kMon, false);
+        CHECK(!coord.transferred_surface_key(kMon, outKey));
+        CHECK(!coord.forwarded_presented_surface(kMon, outPres));
+    }
+
+    // 6. MotionRouter requireDeliveryConfirm: TAP delivery failure must NOT lose Ready.
+    {
+        const uint64_t hz = kMotionQpcHzDefault;
+        auto ms = [hz](uint32_t v) { return motion_ms_to_qpc(v, hz); };
+        const uint64_t t0 = 1000000u;
+
+        const RoundlyMotionCapsPayload all{ kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface };
+        auto makeRouter = [&]() {
+            MotionRouter router;
+            router.note_peer_caps(MotionPeer::Tap, true, all);
+            router.note_peer_caps(MotionPeer::Render, true, all);
+            return router;
+        };
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t bytes = motion_plan_wire_size(1u);
+        RoundlyMotionPlanHeader plan{};
+        plan.monitorKey = kMon;
+        plan.epoch = 1u;
+        plan.generation = 1u;
+        plan.durationMs = 160u;
+        plan.count = 1u;
+        plan.transitionId = 42u;
+        plan.startQpc = t0;
+        auto makeState = [&](SurfaceStateKind kind, uint64_t transitionId) {
+            RoundlySurfaceStatePayload s{};
+            s.monitorKey = kMon;
+            s.epoch = 1u;
+            s.generation = 1u;
+            s.transitionId = transitionId;
+            s.state = static_cast<uint32_t>(kind);
+            return s;
+        };
+
+        MotionRouter router = makeRouter();
+        CHECK(router.route_plan(plan, &rec, bytes, t0 + ms(1u), hz).accepted);
+        CHECK(router.route_surface_state(
+            makeState(SurfaceStateKind::Prepare, 42u), t0 + ms(10u), hz, true).accepted);
+
+        // Ready with requireDeliveryConfirm=true: accepted+forward but NOT yet committed.
+        const MotionRouteDecision r1 = router.route_surface_state(
+            makeState(SurfaceStateKind::Ready, 42u), t0 + ms(20u), hz, true);
+        CHECK(r1.accepted && r1.forward);
+        CHECK(!router.monitor_state(kMon).surfaceReady);
+        CHECK(router.monitor_state(kMon).readyDeliveryPending);
+        CHECK(router.monitor_state(kMon).pendingReadyTransitionId == 42u);
+        CHECK(router.monitor_state(kMon).hasPreparedSurface);
+
+        // Duplicate Prepare while Ready delivery is pending re-forwards (worker re-arms).
+        const MotionRouteDecision p2 = router.route_surface_state(
+            makeState(SurfaceStateKind::Prepare, 42u), t0 + ms(25u), hz, true);
+        CHECK(p2.accepted && p2.forward);
+
+        // TAP delivery failed -> retry of the same Ready forwards cleanly (no DuplicateReady).
+        router.note_surface_ready_delivery_failed(kMon, 42u);
+        CHECK(!router.monitor_state(kMon).readyDeliveryPending);
+        const MotionRouteDecision r2 = router.route_surface_state(
+            makeState(SurfaceStateKind::Ready, 42u), t0 + ms(30u), hz, true);
+        CHECK(r2.accepted && r2.forward);
+        CHECK(r2.reason == MotionRejectReason::None);
+        CHECK(router.monitor_state(kMon).readyDeliveryPending);
+
+        // Retry while still pending (before confirm) also forwards.
+        const MotionRouteDecision r3 = router.route_surface_state(
+            makeState(SurfaceStateKind::Ready, 42u), t0 + ms(40u), hz, true);
+        CHECK(r3.accepted && r3.forward);
+
+        // expire_prepared_surface must NOT wipe an in-flight unconfirmed Ready delivery,
+        // even if the prepare deadline elapses while TAP pipe delivery is completing.
+        CHECK(!router.expire_prepared_surface(kMon, t0 + ms(2000u), hz));
+        CHECK(router.monitor_state(kMon).readyDeliveryPending);
+
+        // TAP Acks -> confirm commits the surface as ready/in-use.
+        CHECK(router.confirm_surface_ready_delivered(kMon, 42u));
+        CHECK(router.monitor_state(kMon).surfaceReady);
+        CHECK(router.monitor_state(kMon).surfaceInUse);
+        CHECK(router.monitor_state(kMon).readyTransitionId == 42u);
+        CHECK(!router.monitor_state(kMon).readyDeliveryPending);
+        CHECK(!router.monitor_state(kMon).hasPreparedSurface);
+
+        // After confirmation, a duplicate Ready is rejected as DuplicateReady.
+        const MotionRouteDecision r4 = router.route_surface_state(
+            makeState(SurfaceStateKind::Ready, 42u), t0 + ms(50u), hz, true);
+        CHECK(!r4.accepted);
+        CHECK(r4.reason == MotionRejectReason::DuplicateReady);
+
+        // confirm is idempotent for an already-committed Ready.
+        CHECK(router.confirm_surface_ready_delivered(kMon, 42u));
+
+        // note_surface_ready_delivery_failed also rolls back an optimistically committed
+        // Ready (requireDeliveryConfirm == false) so retries forward cleanly.
+        MotionRouter router2 = makeRouter();
+        CHECK(router2.route_plan(plan, &rec, bytes, t0 + ms(1u), hz).accepted);
+        CHECK(router2.route_surface_state(
+            makeState(SurfaceStateKind::Prepare, 42u), t0 + ms(10u), hz).accepted);
+        const MotionRouteDecision o1 = router2.route_surface_state(
+            makeState(SurfaceStateKind::Ready, 42u), t0 + ms(20u), hz);
+        CHECK(o1.accepted && o1.forward);
+        CHECK(router2.monitor_state(kMon).surfaceReady);
+        router2.note_surface_ready_delivery_failed(kMon, 42u);
+        CHECK(!router2.monitor_state(kMon).surfaceReady);
+        const MotionRouteDecision o2 = router2.route_surface_state(
+            makeState(SurfaceStateKind::Ready, 42u), t0 + ms(30u), hz);
+        CHECK(o2.accepted && o2.forward);
+        CHECK(o2.reason == MotionRejectReason::None);
+        CHECK(router2.monitor_state(kMon).surfaceReady);
+    }
+
+    // 7. DispatchKind::SyncPresentedSurface is replaceable per monitorKey.
+    {
+        CHECK(DaemonDispatchQueue::is_replaceable(DispatchKind::SyncPresentedSurface));
+        DaemonDispatchQueue q;
+        DispatchItem a{};
+        a.kind = DispatchKind::SyncPresentedSurface;
+        a.monitorKey = kMon;
+        DispatchItem b = a;
+        b.monitorKey = kMon + 1u;
+        q.enqueue(a);
+        q.enqueue(b);
+        q.enqueue(a); // same kind+key: coalesced in place
+        CHECK(q.size() == 2u);
+        CHECK(q.contains(DispatchKind::SyncPresentedSurface, kMon));
+        CHECK(q.contains(DispatchKind::SyncPresentedSurface, kMon + 1u));
+
+        // PushConfig coalescing: a renderOnly push must NEVER downgrade an already-queued
+        // TAP+Render PushConfig (renderOnly=false), while a full push upgrades renderOnly=true.
+        DaemonDispatchQueue cfgQ;
+        DispatchItem fullPush{};
+        fullPush.kind = DispatchKind::PushConfig;
+        fullPush.config.revision = 10u;
+        fullPush.renderOnly = false;
+        DispatchItem renderOnlyPush = fullPush;
+        renderOnlyPush.config.revision = 11u;
+        renderOnlyPush.renderOnly = true;
+        cfgQ.enqueue(fullPush);
+        cfgQ.enqueue(renderOnlyPush);
+        CHECK(cfgQ.size() == 1u);
+        DispatchItem poppedCfg{};
+        CHECK(cfgQ.pop_front(poppedCfg));
+        CHECK(!poppedCfg.renderOnly && poppedCfg.config.revision == 11u);
+
+        cfgQ.enqueue(renderOnlyPush);
+        fullPush.config.revision = 12u;
+        cfgQ.enqueue(fullPush);
+        CHECK(cfgQ.pop_front(poppedCfg));
+        CHECK(!poppedCfg.renderOnly && poppedCfg.config.revision == 12u);
+    }
+
+    // 8. Surface v2 wire contract: built payloads pass the locked shared validators.
+    {
+        const SurfaceKey key = makeSurfaceKey(4242ull, kMon, 7ull);
+        CHECK(is_valid_surface_key(key));
+        CHECK(sizeof(RoundlySurfaceTransferV2Payload) == 60u);
+        CHECK(sizeof(RoundlyPresentedSurfacePayload) == 64u);
+
+        RoundlySurfaceTransferV2Payload tv2{};
+        tv2.version = kSurfaceV2PayloadVersion;
+        tv2.sizeBytes = sizeof(tv2);
+        tv2.key = key;
+        tv2.flags = 0u;
+        tv2.transferSerial = 1ull;
+        tv2.surfaceHandleValue = 0xDEADBEEFull;
+        tv2.targetPid = 1234u;
+        tv2.widthPx = 2560u;
+        tv2.heightPx = 48u;
+        CHECK(is_valid_surface_transfer_v2_payload(tv2));
+
+        const RoundlyPresentedSurfacePayload pres = makePresented(key, 3ull, 2560u, 48u, 7u);
+        CHECK(is_valid_presented_surface_payload(pres));
+        CHECK(are_surface_v2_records_compatible(key, 2560u, 48u, pres));
+        CHECK(!are_surface_v2_records_compatible(key, 1920u, 48u, pres));
+        CHECK(are_surface_v2_records_compatible(key, 2560u, 48u, pres, 2560u, 48u));
+        CHECK(!are_surface_v2_records_compatible(key, 2560u, 48u, pres, 1920u, 48u));
+    }
+}
+
 } // namespace
 
 void test_ipc_peer_role_offline() {
@@ -6536,6 +7080,7 @@ int main() {
     test_r13_persistent_ipc_pool();
     test_r13_lazy_render_and_try_mode();
     test_r13_modern_tray_menu();
+    test_r14w2_surface_v2_daemon();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -2,6 +2,7 @@
 #include <Windows.h>
 #include <CommCtrl.h>
 #include <DispatcherQueue.h>
+#include <dcomp.h>
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -133,6 +134,7 @@ bool tap_ipc_test_exchange(
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "dcomp.lib")
 #define private public
 #include "tap_site.cpp"
 #undef private
@@ -8082,6 +8084,837 @@ void test_r13_calm_physics_and_clean_motion() {
 }
 
 
+RoundlySurfaceTransferV2Payload make_v2_transfer_payload(
+    uint64_t epoch, uint32_t mon, uint64_t gen, uint64_t serial, uint64_t handle,
+    uint32_t w, uint32_t h) {
+    RoundlySurfaceTransferV2Payload p{};
+    p.version = kSurfaceV2PayloadVersion;
+    p.sizeBytes = sizeof(RoundlySurfaceTransferV2Payload);
+    p.key.workerEpoch = epoch;
+    p.key.monitorKey = mon;
+    p.key.surfaceGeneration = gen;
+    p.flags = kSurfaceTransferV2AllFlags;
+    p.transferSerial = serial;
+    p.surfaceHandleValue = handle;
+    p.targetPid = GetCurrentProcessId();
+    p.widthPx = w;
+    p.heightPx = h;
+    return p;
+}
+
+RoundlyPresentedSurfacePayload make_v2_presented_payload(
+    uint64_t epoch, uint32_t mon, uint64_t gen, uint64_t presentCount,
+    uint32_t w, uint32_t h, uint32_t configRev = 1u) {
+    RoundlyPresentedSurfacePayload p{};
+    p.version = kSurfaceV2PayloadVersion;
+    p.sizeBytes = sizeof(RoundlyPresentedSurfacePayload);
+    p.key.workerEpoch = epoch;
+    p.key.monitorKey = mon;
+    p.key.surfaceGeneration = gen;
+    p.flags = kPresentedSurfaceAllFlags;
+    p.presentCount = presentCount;
+    p.layoutSignature = 0x9E3779B97F4A7C15ull ^
+        (gen * 1315423911ull) ^ (static_cast<uint64_t>(w) << 16u) ^ static_cast<uint64_t>(h);
+    p.widthPx = w;
+    p.heightPx = h;
+    p.configRevision = configRev;
+    p.backdropSource = static_cast<uint32_t>(PresentedBackdropSource::Wallpaper);
+    return p;
+}
+
+HANDLE create_dcomp_surface_handle_for_test() {
+    HANDLE h = nullptr;
+    const HRESULT hr = DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &h);
+    return SUCCEEDED(hr) ? h : nullptr;
+}
+
+struct OneShotTapPipe {
+    HANDLE server = INVALID_HANDLE_VALUE;
+    HANDLE client = INVALID_HANDLE_VALUE;
+    std::wstring name;
+
+    bool open() {
+        static std::atomic<uint64_t> counter{ 0ull };
+        name = L"\\\\.\\pipe\\RoundlyTapV2Test_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(counter.fetch_add(1ull, std::memory_order_relaxed));
+        server = CreateNamedPipeW(name.c_str(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 8192, 8192, 0, nullptr);
+        if (server == INVALID_HANDLE_VALUE) return false;
+        client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+            OPEN_EXISTING, 0, nullptr);
+        if (client == INVALID_HANDLE_VALUE) {
+            close();
+            return false;
+        }
+        if (!ConnectNamedPipe(server, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    void close() {
+        if (server != INVALID_HANDLE_VALUE) {
+            CloseHandle(server);
+            server = INVALID_HANDLE_VALUE;
+        }
+        if (client != INVALID_HANDLE_VALUE) {
+            CloseHandle(client);
+            client = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    ~OneShotTapPipe() { close(); }
+};
+
+bool send_site_ipc_message(
+    RoundlyTapSite& site,
+    RoundlyIpcMsgType type,
+    const void* payload,
+    uint32_t payloadSize,
+    RoundlyIpcHeader& outHdr,
+    std::vector<uint8_t>& outPayload,
+    DWORD clientPid) {
+    OneShotTapPipe pipe;
+    if (!pipe.open()) return false;
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) return false;
+    RoundlyIpcHeader hdr{ kIpcMagic, kProtocolVersion, static_cast<uint32_t>(type), payloadSize };
+    std::vector<uint8_t> payloadVec(payloadSize);
+    if (payloadSize > 0 && payload != nullptr) {
+        std::memcpy(payloadVec.data(), payload, payloadSize);
+    }
+    site.handle_ipc_message(pipe.server, hdr, payloadVec, ioEvent, clientPid);
+    const bool ok = ipc_recv_message(pipe.client, outHdr, outPayload);
+    CloseHandle(ioEvent);
+    return ok;
+}
+
+VisualUpdateParams make_v2_tree_update_params(
+    float widthDips,
+    float heightDips,
+    bool useExternalSurface,
+    const winrt::Windows::UI::Composition::ICompositionSurface& surface,
+    bool externalPending,
+    bool animationsEnabled) {
+    VisualUpdateParams vp{};
+    vp.widthDips = widthDips;
+    vp.heightDips = heightDips;
+    vp.dpiScale = 1.0f;
+    vp.useExternalSurface = useExternalSurface;
+    vp.externalSurfacePending = externalPending;
+    vp.externalSurface = surface;
+    vp.materialKind = MaterialKind::LiquidGlassIos26;
+    vp.tintColor = winrt::Windows::UI::Color{ 90, 200, 220, 255 };
+    vp.tintOpacity = 0.2f;
+    vp.specularIntensity = 0.6f;
+    vp.strokeOpacity = 0.08f;
+    vp.hasResolvedAppearance = true;
+    vp.isDocked = true;
+    vp.animationsEnabled = animationsEnabled;
+    return vp;
+}
+
+void test_v13_surface_v2_tracker() {
+    std::printf("--- v1.3 Surface v2 tracker (arrival order, stale, handle reuse, epoch, cancel) ---\n");
+    const uint32_t mon = 1001u;
+
+    // Order A: TransferSurfaceV2 -> PresentedSurface, with duplicate/redundant/cancel checks.
+    {
+        TapSurfaceV2Tracker tracker;
+        CHECK(!tracker.has_monitor(mon));
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+        const auto tr = make_v2_transfer_payload(100ull, mon, 1ull, 1ull, 0x100ull, 1920u, 48u);
+        CHECK(is_valid_surface_transfer_v2_payload(tr));
+        const auto res = tracker.on_transfer_v2(tr, false);
+        CHECK(res.disposition == TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(res.stateChanged && res.epochChanged);
+        CHECK(tracker.has_monitor(mon));
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+        CHECK(tracker.mark_bound(mon, tr.key, tr.transferSerial,
+            tr.surfaceHandleValue, tr.widthPx, tr.heightPx));
+        // Scenario 7: bound handle without a valid Present stays on T1.
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+        const auto pr = make_v2_presented_payload(100ull, mon, 1ull, 1ull, 1920u, 48u);
+        CHECK(is_valid_presented_surface_payload(pr));
+        CHECK(tracker.on_presented(pr) == TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+        CHECK(tracker.is_ready_for_display(mon, 0u, 0u));
+        CHECK(!tracker.is_ready_for_display(mon, 2560u, 48u));
+        CHECK(tracker.on_presented(pr) == TapSurfaceV2PresentResult::Duplicate);
+
+        // Exact duplicate transfer serial is idempotent and never closes the candidate handle again.
+        const auto dup = tracker.on_transfer_v2(tr, true);
+        CHECK(dup.disposition == TapSurfaceV2TransferDisposition::DuplicateSameSerial);
+        CHECK(!dup.closeCandidate && !dup.closePreviousPending);
+
+        // Redundant new serial for the same bound key/dims with a live surface closes only the new handle.
+        const auto redundant = make_v2_transfer_payload(100ull, mon, 1ull, 2ull, 0x101ull, 1920u, 48u);
+        const auto rres = tracker.on_transfer_v2(redundant, true);
+        CHECK(rres.disposition == TapSurfaceV2TransferDisposition::RedundantNewHandle);
+        CHECK(rres.closeCandidate && !rres.stateChanged);
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+
+        // Cancel releases the owned bound surface once.
+        const auto cancel = tracker.on_cancel(mon, 0x100ull);
+        CHECK(cancel.owned && !cancel.closePendingHandle);
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+        CHECK(tracker.has_monitor(mon));
+        CHECK(!tracker.on_cancel(mon, 0x100ull).owned);
+    }
+
+    // Order B: PresentedSurface -> TransferSurfaceV2.
+    {
+        TapSurfaceV2Tracker tracker;
+        const auto pr = make_v2_presented_payload(200ull, mon, 1ull, 1ull, 1920u, 48u);
+        CHECK(tracker.on_presented(pr) == TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.has_monitor(mon));
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+        const auto tr = make_v2_transfer_payload(200ull, mon, 1ull, 1ull, 0x200ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(tr, false).disposition ==
+            TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, tr.key, tr.transferSerial,
+            tr.surfaceHandleValue, tr.widthPx, tr.heightPx));
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+    }
+
+    // Scenario 5: resize advances generation 1 -> 2; late PresentedSurface(gen=1) is stale.
+    {
+        TapSurfaceV2Tracker tracker;
+        const auto t1 = make_v2_transfer_payload(300ull, mon, 1ull, 1ull, 0x300ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(t1, false).disposition ==
+            TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t1.key, t1.transferSerial,
+            t1.surfaceHandleValue, t1.widthPx, t1.heightPx));
+        CHECK(tracker.on_presented(make_v2_presented_payload(300ull, mon, 1ull, 1ull, 1920u, 48u)) ==
+            TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+
+        const auto t2 = make_v2_transfer_payload(300ull, mon, 2ull, 2ull, 0x301ull, 2560u, 48u);
+        CHECK(tracker.on_transfer_v2(t2, true).disposition ==
+            TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t2.key, t2.transferSerial,
+            t2.surfaceHandleValue, t2.widthPx, t2.heightPx));
+        CHECK(!tracker.is_ready_for_display(mon, 2560u, 48u));
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+        CHECK(tracker.on_presented(make_v2_presented_payload(300ull, mon, 1ull, 2ull, 1920u, 48u)) ==
+            TapSurfaceV2PresentResult::RejectedStale);
+        CHECK(!tracker.is_ready_for_display(mon, 2560u, 48u));
+        CHECK(tracker.on_presented(make_v2_presented_payload(300ull, mon, 2ull, 1ull, 2560u, 48u)) ==
+            TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 2560u, 48u));
+        CHECK(tracker.on_presented(make_v2_presented_payload(300ull, mon, 2ull, 2ull, 2560u, 48u)) ==
+            TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.on_presented(make_v2_presented_payload(300ull, mon, 2ull, 1ull, 2560u, 48u)) ==
+            TapSurfaceV2PresentResult::RejectedStale);
+        const auto oldTransfer = make_v2_transfer_payload(300ull, mon, 1ull, 9ull, 0x399ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(oldTransfer, true).disposition ==
+            TapSurfaceV2TransferDisposition::RejectedStale);
+    }
+
+    // Scenario 6: Windows reuses the numeric HANDLE value after CloseHandle.
+    {
+        TapSurfaceV2Tracker tracker;
+        const uint64_t reusedHandle = 0x7FF0ull;
+        const auto t1 = make_v2_transfer_payload(400ull, mon, 1ull, 1ull, reusedHandle, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(t1, false).disposition ==
+            TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t1.key, t1.transferSerial,
+            t1.surfaceHandleValue, t1.widthPx, t1.heightPx));
+        CHECK(tracker.on_presented(make_v2_presented_payload(400ull, mon, 1ull, 1ull, 1920u, 48u)) ==
+            TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+
+        const auto t2 = make_v2_transfer_payload(400ull, mon, 2ull, 2ull, reusedHandle, 2560u, 48u);
+        const auto res2 = tracker.on_transfer_v2(t2, true);
+        CHECK(res2.disposition == TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t2.key, t2.transferSerial,
+            t2.surfaceHandleValue, t2.widthPx, t2.heightPx));
+        CHECK(tracker.on_presented(make_v2_presented_payload(400ull, mon, 2ull, 1ull, 2560u, 48u)) ==
+            TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 2560u, 48u));
+
+        // Same numeric HANDLE with a new workerEpoch is accepted as a new epoch.
+        const auto t3 = make_v2_transfer_payload(401ull, mon, 1ull, 1ull, reusedHandle, 1920u, 48u);
+        const auto res3 = tracker.on_transfer_v2(t3, true);
+        CHECK(res3.disposition == TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(res3.epochChanged);
+        CHECK(tracker.mark_bound(mon, t3.key, t3.transferSerial,
+            t3.surfaceHandleValue, t3.widthPx, t3.heightPx));
+        CHECK(tracker.on_presented(make_v2_presented_payload(401ull, mon, 1ull, 1ull, 1920u, 48u)) ==
+            TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+
+        // Late messages from the retired epoch are rejected.
+        CHECK(tracker.on_presented(make_v2_presented_payload(400ull, mon, 2ull, 9ull, 2560u, 48u)) ==
+            TapSurfaceV2PresentResult::RejectedStale);
+        const auto lateT = make_v2_transfer_payload(400ull, mon, 3ull, 3ull, 0x999ull, 2560u, 48u);
+        CHECK(tracker.on_transfer_v2(lateT, true).disposition ==
+            TapSurfaceV2TransferDisposition::RejectedStale);
+    }
+
+    // Retired workerEpoch ring is bounded.
+    {
+        TapSurfaceV2Tracker tracker;
+        const uint32_t m2 = 1002u;
+        for (uint64_t e = 1ull; e <= 20ull; ++e) {
+            const auto t = make_v2_transfer_payload(1000ull + e, m2, 1ull, e, 0x1000ull + e, 1920u, 48u);
+            CHECK(tracker.on_transfer_v2(t, false).disposition ==
+                TapSurfaceV2TransferDisposition::AcceptedPending);
+        }
+        CHECK(tracker.active_worker_epoch() == 1020ull);
+        const volatile size_t retiredCap = TapSurfaceV2Tracker::kRetiredEpochCapacity;
+        CHECK(retiredCap == 16u);
+        const auto recentRetired = make_v2_transfer_payload(1005ull, m2, 1ull, 98ull, 0x2001ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(recentRetired, false).disposition ==
+            TapSurfaceV2TransferDisposition::RejectedStale);
+        const auto evictedOld = make_v2_transfer_payload(1001ull, m2, 1ull, 99ull, 0x2000ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(evictedOld, false).disposition ==
+            TapSurfaceV2TransferDisposition::RejectedStale);
+    }
+
+    // Cancel of a pending transfer closes only the owned pending handle once.
+    {
+        TapSurfaceV2Tracker tracker;
+        const auto t = make_v2_transfer_payload(500ull, mon, 1ull, 1ull, 0x500ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(t, false).disposition ==
+            TapSurfaceV2TransferDisposition::AcceptedPending);
+        const auto c = tracker.on_cancel(mon, 0x500ull);
+        CHECK(c.owned && c.closePendingHandle && c.pendingHandleValue == 0x500ull);
+        CHECK(!tracker.on_cancel(mon, 0x500ull).owned);
+        CHECK(tracker.has_monitor(mon));
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+    }
+
+    // mark_bind_failed keeps the consumed transferSerial in acceptedTransfers so a lost-Ack
+    // retry of the already-closed handle hits DuplicateSameSerial (never double-closing),
+    // while a fresh recovery transfer with transferSerial + 1 is accepted cleanly.
+    {
+        TapSurfaceV2Tracker tracker;
+        const auto t1 = make_v2_transfer_payload(600ull, mon, 1ull, 1ull, 0x600ull, 1920u, 48u);
+        CHECK(tracker.on_transfer_v2(t1, false).disposition ==
+            TapSurfaceV2TransferDisposition::AcceptedPending);
+        tracker.mark_bind_failed(mon, t1.key, t1.transferSerial);
+        CHECK(!tracker.pending_transfer(mon));
+        const auto retrySameSerial = tracker.on_transfer_v2(t1, false);
+        CHECK(retrySameSerial.disposition == TapSurfaceV2TransferDisposition::DuplicateSameSerial);
+        CHECK(!retrySameSerial.closeCandidate && !retrySameSerial.closePreviousPending);
+        CHECK(!tracker.pending_transfer(mon));
+
+        // Cancel after bind failure still confirms single ownership release (owned=true once)
+        // so Daemon never runs DUPLICATE_CLOSE_SOURCE on a handle TAP already closed.
+        const auto cancelAfterFail = tracker.on_cancel(mon, 0x600ull);
+        CHECK(cancelAfterFail.owned && !cancelAfterFail.closePendingHandle &&
+              !cancelAfterFail.unbindActiveSurface);
+        CHECK(!tracker.on_cancel(mon, 0x600ull).owned);
+
+        const auto t2 = make_v2_transfer_payload(600ull, mon, 1ull, 2ull, 0x601ull, 1920u, 48u);
+        const auto retryNewSerial = tracker.on_transfer_v2(t2, false);
+        CHECK(retryNewSerial.disposition == TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t2.key, t2.transferSerial,
+            t2.surfaceHandleValue, t2.widthPx, t2.heightPx));
+    }
+}
+
+void test_v13_surface_v2_ttl_recovery() {
+    std::printf("--- v1.3 TTL self-healing (MotionChannel, StaticSurfacePlanGate, SourceSwitch) ---\n");
+    {
+        TapMotionChannel ch;
+        CHECK(ch.can_retry(1000u));
+        CHECK(ch.begin_negotiation(1000u));
+        const RoundlyMotionCapsPayload bad{};
+        for (uint32_t i = 0u; i < TapMotionChannel::kMaxNegotiationAttempts; ++i) {
+            if (i > 0u) CHECK(ch.begin_negotiation(1100u + i * 10u));
+            ch.on_caps_response(false, false, bad, 1200u + i * 10u);
+        }
+        CHECK(ch.attempts() == TapMotionChannel::kMaxNegotiationAttempts);
+        CHECK(ch.failed());
+        const uint64_t lastFailure =
+            1200u + (TapMotionChannel::kMaxNegotiationAttempts - 1u) * 10u;
+        CHECK(!ch.can_retry(lastFailure + TapMotionChannel::kFailureCooldownMs - 1u));
+        CHECK(!ch.begin_negotiation(lastFailure + TapMotionChannel::kFailureCooldownMs - 1u));
+        CHECK(ch.can_retry(lastFailure + TapMotionChannel::kFailureCooldownMs));
+        CHECK(ch.attempts() == 0u && !ch.failed());
+        CHECK(ch.begin_negotiation(lastFailure + TapMotionChannel::kFailureCooldownMs));
+        const RoundlyMotionCapsPayload good{ kMotionCapsVersion, kMotionCapsFlagPlan };
+        ch.on_caps_response(true, true, good, lastFailure + 3000u);
+        CHECK(ch.enabled() && ch.can_send_plan());
+    }
+    {
+        TapMotionChannel ch;
+        CHECK(ch.begin_negotiation(100u));
+        const RoundlyMotionCapsPayload good{ kMotionCapsVersion, kMotionCapsKnownFlags };
+        ch.on_caps_response(true, true, good, 110u);
+        CHECK(ch.enabled());
+        for (uint32_t i = 0u; i < TapMotionChannel::kMaxNegotiationAttempts; ++i) {
+            ch.on_send_failure(500u + i * 5u);
+        }
+        CHECK(ch.attempts() == TapMotionChannel::kMaxNegotiationAttempts);
+        const uint64_t lastFailure =
+            500u + (TapMotionChannel::kMaxNegotiationAttempts - 1u) * 5u;
+        CHECK(!ch.begin_negotiation(lastFailure + TapMotionChannel::kFailureCooldownMs - 1u));
+        CHECK(ch.begin_negotiation(lastFailure + TapMotionChannel::kFailureCooldownMs));
+    }
+    {
+        TapStaticSurfacePlanGate gate;
+        const uint32_t mon = 1002u;
+        for (uint32_t i = 0u; i < kTapStaticSurfacePlanRetryMaxAttempts; ++i) {
+            CHECK(gate.should_attempt(mon, 90u,
+                1000u + i * kTapStaticSurfacePlanRetryDelayMs, false));
+        }
+        const volatile uint64_t exhaustedAt =
+            1000u + (kTapStaticSurfacePlanRetryMaxAttempts - 1u) * kTapStaticSurfacePlanRetryDelayMs;
+        CHECK(exhaustedAt == 4500u);
+        CHECK(!gate.should_attempt(mon, 90u, exhaustedAt + 100u, false));
+        CHECK(!gate.should_attempt(mon, 90u,
+            exhaustedAt + TapStaticSurfacePlanGate::kLockoutTtlMs - 1u, false));
+        CHECK(gate.should_attempt(mon, 90u,
+            exhaustedAt + TapStaticSurfacePlanGate::kLockoutTtlMs, false));
+        CHECK(!gate.should_attempt(mon, 90u,
+            exhaustedAt + TapStaticSurfacePlanGate::kLockoutTtlMs + 100u, false));
+
+        TapStaticSurfacePlanGate gateNewSurface;
+        for (uint32_t i = 0u; i < kTapStaticSurfacePlanRetryMaxAttempts; ++i) {
+            CHECK(gateNewSurface.should_attempt(mon, 91u,
+                1000u + i * kTapStaticSurfacePlanRetryDelayMs, false));
+        }
+        CHECK(!gateNewSurface.should_attempt(mon, 91u, 10000u, false));
+        gateNewSurface.note_new_surface(mon);
+        CHECK(gateNewSurface.should_attempt(mon, 91u, 10000u, false));
+    }
+    {
+        TapSourceSwitchState sw;
+        CHECK(sw.begin_external(1001u, 7u, 3u, 100u, 1000u, 5u));
+        CHECK(sw.active());
+        CHECK(sw.fail(100u, 4500u, 9000u));
+        CHECK(sw.source.phase == SourceSwitchPhase::Failed);
+        CHECK(sw.failedAtMs == 4500u && sw.failedAtQpc == 9000u);
+        CHECK(!sw.expire_failed_if_due(4500u + TapSourceSwitchState::kFailedTtlMs - 1u, 0u));
+        CHECK(sw.source.phase == SourceSwitchPhase::Failed);
+        CHECK(sw.expire_failed_if_due(4500u + TapSourceSwitchState::kFailedTtlMs, 0u));
+        CHECK(sw.source.phase == SourceSwitchPhase::Idle);
+        CHECK(sw.target == T1SourceKind::InProcess);
+        CHECK(!sw.expire_failed_if_due(1000000u, 0u));
+
+        TapSourceSwitchState swQpc;
+        CHECK(swQpc.begin_external(1001u, 7u, 3u, 101u, 1000u, 5u));
+        CHECK(swQpc.fail(101u, 0u, 9000u));
+        const uint64_t hz = 1000u;
+        const uint64_t ttlTicks = motion_ms_to_qpc(TapSourceSwitchState::kFailedTtlMs, hz);
+        CHECK(!swQpc.expire_failed_if_due(0u, 9000u + ttlTicks - 1u, hz));
+        CHECK(swQpc.expire_failed_if_due(0u, 9000u + ttlTicks, hz));
+        CHECK(swQpc.source.phase == SourceSwitchPhase::Idle);
+    }
+}
+
+void test_v13_surface_v2_site_delivery() {
+    std::printf("--- v1.3 Surface v2 TAP delivery (invariant, scenarios 5/6/7, cancel) ---\n");
+    winrt::Windows::System::DispatcherQueueController dqc{ nullptr };
+    if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
+        DispatcherQueueOptions dqOpt{ sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+        HRESULT hrDqc = CreateDispatcherQueueController(
+            dqOpt, reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(winrt::put_abi(dqc)));
+        CHECK(SUCCEEDED(hrDqc) && dqc != nullptr);
+    }
+    winrt::Windows::UI::Composition::Compositor compositor;
+    const uint32_t mon = 1001u;
+    const uint32_t mon2 = compute_monitor_rect_key(RECT{ 0, 0, 2560, 1440 });
+
+    // Core invariant (TAP side): MotionCaps=0, MotionPlan=0, both arrival orders,
+    // with Animations Off and On, plus recovery from an armed/failed motion switch.
+    for (int variant = 0; variant < 4; ++variant) {
+        const int order = variant % 2;
+        const bool animationsEnabled = (variant >= 2);
+        auto site = std::make_unique<RoundlyTapSite>();
+        site->m_daemonPid = GetCurrentProcessId();
+        CHECK(!site->m_motionChannel.enabled());
+        CHECK(!site->m_motionChannel.can_send_plan());
+        HANDLE hSurf = create_dcomp_surface_handle_for_test();
+        CHECK(hSurf != nullptr);
+        if (!hSurf) continue;
+        const uint64_t epoch = 700ull + static_cast<uint64_t>(variant);
+        const auto transfer = make_v2_transfer_payload(epoch, mon, 1ull, 1ull,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hSurf)), 1920u, 48u);
+        const auto presented = make_v2_presented_payload(epoch, mon, 1ull, 1ull, 1920u, 48u);
+        RoundlyIpcHeader respH{};
+        std::vector<uint8_t> respP;
+        RoundlyTapSite::PersistentTreeSlot slot;
+        CHECK(slot.tree.ensure_initialized(compositor));
+        slot.monitorKey = mon;
+
+        if (order == 0) {
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &transfer, sizeof(transfer), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            site->bind_pending_external_surfaces(compositor);
+            CHECK(site->get_bound_surface_for_monitor(mon, true) != nullptr);
+            bool tracked = false;
+            CHECK(!site->query_surface_v2_readiness_ui(mon, 1920u, 48u, &tracked));
+            CHECK(tracked);
+            auto surf = site->get_bound_surface_for_monitor(mon, true);
+            uint64_t now = tap_qpc_now();
+            site->sync_persistent_tree_source_ui(slot, mon, true, surf, now, false);
+            VisualUpdateParams vpWait = make_v2_tree_update_params(1920.0f, 48.0f,
+                false, surf, true, animationsEnabled);
+            slot.tree.update(vpWait, now);
+            CHECK(slot.tree.active_source() == T1SourceKind::InProcess);
+            CHECK(!slot.tree.external_visible());
+
+            // Arm an old motion source switch that is still Preparing.
+            const uint64_t oldTid = next_anim_transition_id();
+            CHECK(slot.tree.begin_source_switch(mon, 1u, 1u, oldTid, tap_qpc_now(),
+                T1SourceKind::External));
+            CHECK(slot.tree.source_switch_active());
+
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+                &presented, sizeof(presented), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            bool tracked2 = false;
+            const bool useExt = site->query_surface_v2_readiness_ui(mon, 1920u, 48u, &tracked2);
+            CHECK(useExt && tracked2);
+            now = tap_qpc_now();
+            site->sync_persistent_tree_source_ui(slot, mon, true, surf, now, useExt);
+            VisualUpdateParams vpExt = make_v2_tree_update_params(1920.0f, 48.0f,
+                useExt, surf, !useExt, animationsEnabled);
+            slot.tree.update(vpExt, now);
+            CHECK(slot.tree.active_source() == T1SourceKind::External);
+            CHECK(slot.tree.external_visible());
+        } else {
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+                &presented, sizeof(presented), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            bool tracked = false;
+            CHECK(!site->query_surface_v2_readiness_ui(mon, 1920u, 48u, &tracked));
+            CHECK(tracked);
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &transfer, sizeof(transfer), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            site->bind_pending_external_surfaces(compositor);
+            CHECK(site->get_bound_surface_for_monitor(mon, true) != nullptr);
+            bool tracked2 = false;
+            const bool useExt = site->query_surface_v2_readiness_ui(mon, 1920u, 48u, &tracked2);
+            CHECK(useExt && tracked2);
+            auto surf = site->get_bound_surface_for_monitor(mon, true);
+            // A previously failed motion switch tombstone must not block Surface v2.
+            const uint64_t oldTid = next_anim_transition_id();
+            CHECK(slot.tree.begin_source_switch(mon, 1u, 1u, oldTid, tap_qpc_now(),
+                T1SourceKind::External));
+            CHECK(slot.tree.notify_source_failed(oldTid));
+            CHECK(slot.tree.source_switch_phase() == SourceSwitchPhase::Failed);
+            const uint64_t now = tap_qpc_now();
+            site->sync_persistent_tree_source_ui(slot, mon, true, surf, now, true);
+            VisualUpdateParams vpExt = make_v2_tree_update_params(1920.0f, 48.0f,
+                true, surf, false, animationsEnabled);
+            slot.tree.update(vpExt, now);
+            CHECK(slot.tree.active_source() == T1SourceKind::External);
+            CHECK(slot.tree.external_visible());
+        }
+        site->close_external_surface_handle();
+    }
+
+    // Scenarios 5/6/7 plus v2 cancel through the real RoundlyTapSite IPC handler.
+    {
+        auto site = std::make_unique<RoundlyTapSite>();
+        site->m_daemonPid = GetCurrentProcessId();
+        RoundlyIpcHeader respH{};
+        std::vector<uint8_t> respP;
+        RoundlyTapSite::PersistentTreeSlot slot;
+        CHECK(slot.tree.ensure_initialized(compositor));
+        slot.monitorKey = mon2;
+        bool tracked = false;
+
+        HANDLE h1 = create_dcomp_surface_handle_for_test();
+        CHECK(h1 != nullptr);
+        if (h1) {
+            const uint64_t h1Value = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h1));
+            const auto t1 = make_v2_transfer_payload(900ull, mon2, 1ull, 1ull, h1Value, 1920u, 48u);
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &t1, sizeof(t1), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &t1, sizeof(t1), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            DWORD hFlags = 0;
+            CHECK(GetHandleInformation(reinterpret_cast<HANDLE>(h1Value), &hFlags) != FALSE);
+
+            site->bind_pending_external_surfaces(compositor);
+            CHECK(site->get_bound_surface_for_monitor(mon2, true) != nullptr);
+            CHECK(GetHandleInformation(reinterpret_cast<HANDLE>(h1Value), &hFlags) == FALSE);
+            CHECK(!site->query_surface_v2_readiness_ui(mon2, 1920u, 48u, &tracked));
+            CHECK(tracked);
+
+            auto surf1 = site->get_bound_surface_for_monitor(mon2, true);
+            uint64_t now = tap_qpc_now();
+            site->sync_persistent_tree_source_ui(slot, mon2, true, surf1, now, false);
+            VisualUpdateParams vpWait = make_v2_tree_update_params(1920.0f, 48.0f,
+                false, surf1, true, false);
+            slot.tree.update(vpWait, now);
+            CHECK(!slot.tree.external_visible());
+
+            const auto p1 = make_v2_presented_payload(900ull, mon2, 1ull, 1ull, 1920u, 48u);
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+                &p1, sizeof(p1), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(site->query_surface_v2_readiness_ui(mon2, 1920u, 48u, &tracked));
+            now = tap_qpc_now();
+            site->sync_persistent_tree_source_ui(slot, mon2, true, surf1, now, true);
+            VisualUpdateParams vpExt = make_v2_tree_update_params(1920.0f, 48.0f,
+                true, surf1, false, false);
+            slot.tree.update(vpExt, now);
+            CHECK(slot.tree.external_visible());
+
+            // Redundant new serial for the same bound key closes only the newly duplicated handle.
+            HANDLE hRed = create_dcomp_surface_handle_for_test();
+            CHECK(hRed != nullptr);
+            if (hRed) {
+                const uint64_t hRedValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hRed));
+                const auto tRed = make_v2_transfer_payload(900ull, mon2, 1ull, 2ull,
+                    hRedValue, 1920u, 48u);
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                    &tRed, sizeof(tRed), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                DWORD redFlags = 0;
+                CHECK(GetHandleInformation(reinterpret_cast<HANDLE>(hRedValue), &redFlags) == FALSE);
+                CHECK(site->query_surface_v2_readiness_ui(mon2, 1920u, 48u, &tracked));
+            }
+
+            // Scenario 5: resize gen 1 -> 2; late PresentedSurface(gen=1) is rejected.
+            HANDLE h2 = create_dcomp_surface_handle_for_test();
+            CHECK(h2 != nullptr);
+            if (h2) {
+                const uint64_t h2Value = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h2));
+                const auto t2 = make_v2_transfer_payload(900ull, mon2, 2ull, 3ull,
+                    h2Value, 2560u, 48u);
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                    &t2, sizeof(t2), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                site->bind_pending_external_surfaces(compositor);
+                CHECK(site->get_bound_surface_for_monitor(mon2, true) != nullptr);
+                CHECK(!site->query_surface_v2_readiness_ui(mon2, 2560u, 48u, &tracked));
+                CHECK(!site->query_surface_v2_readiness_ui(mon2, 1920u, 48u, &tracked));
+
+                auto surf2 = site->get_bound_surface_for_monitor(mon2, true);
+                now = tap_qpc_now();
+                site->sync_persistent_tree_source_ui(slot, mon2, true, surf2, now, false);
+                VisualUpdateParams vpT1 = make_v2_tree_update_params(2560.0f, 48.0f,
+                    false, surf2, true, false);
+                slot.tree.update(vpT1, now);
+                CHECK(!slot.tree.external_visible());
+                CHECK(slot.tree.active_source() == T1SourceKind::InProcess);
+
+                const auto lateP1 = make_v2_presented_payload(900ull, mon2, 1ull, 2ull, 1920u, 48u);
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+                    &lateP1, sizeof(lateP1), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+                CHECK(!site->query_surface_v2_readiness_ui(mon2, 2560u, 48u, &tracked));
+
+                const auto p2 = make_v2_presented_payload(900ull, mon2, 2ull, 1ull, 2560u, 48u);
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+                    &p2, sizeof(p2), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                CHECK(site->query_surface_v2_readiness_ui(mon2, 2560u, 48u, &tracked));
+                now = tap_qpc_now();
+                site->sync_persistent_tree_source_ui(slot, mon2, true, surf2, now, true);
+                VisualUpdateParams vpExt2 = make_v2_tree_update_params(2560.0f, 48.0f,
+                    true, surf2, false, false);
+                slot.tree.update(vpExt2, now);
+                CHECK(slot.tree.external_visible());
+
+                RoundlySurfaceTransferPayload cancel{};
+                cancel.surfaceHandleValue = h2Value;
+                cancel.monitorIndex = mon2;
+                cancel.widthPx = 2560u;
+                cancel.heightPx = 48u;
+                cancel.reserved = GetCurrentProcessId();
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceCancel,
+                    &cancel, sizeof(cancel), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                CHECK(!site->query_surface_v2_readiness_ui(mon2, 2560u, 48u, &tracked));
+                CHECK(tracked);
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceCancel,
+                    &cancel, sizeof(cancel), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+                now = tap_qpc_now();
+                winrt::Windows::UI::Composition::ICompositionSurface nullSurface{ nullptr };
+                site->sync_persistent_tree_source_ui(slot, mon2, true, nullSurface, now, false);
+                VisualUpdateParams vpAfterCancel = make_v2_tree_update_params(2560.0f, 48.0f,
+                    false, nullSurface, false, false);
+                slot.tree.update(vpAfterCancel, now);
+                CHECK(!slot.tree.external_visible());
+                CHECK(slot.tree.active_source() == T1SourceKind::InProcess);
+            }
+        }
+        site->close_external_surface_handle();
+    }
+
+    // Real IPC handler: reused numeric HANDLE value with a new key/serial is never dropped as duplicate.
+    {
+        auto site = std::make_unique<RoundlyTapSite>();
+        site->m_daemonPid = GetCurrentProcessId();
+        const uint64_t reusedHandleValue = 0x000000000000A5A5ull;
+        const auto t1 = make_v2_transfer_payload(950ull, mon2, 1ull, 1ull,
+            reusedHandleValue, 1920u, 48u);
+        {
+            std::lock_guard<std::mutex> lock(site->m_surfaceMutex);
+            const auto r1 = site->m_surfaceV2Tracker.on_transfer_v2(t1, false);
+            CHECK(r1.disposition == TapSurfaceV2TransferDisposition::AcceptedPending);
+            CHECK(site->m_surfaceV2Tracker.mark_bound(mon2, t1.key, t1.transferSerial,
+                t1.surfaceHandleValue, t1.widthPx, t1.heightPx));
+        }
+        for (uint32_t i = 0u; i < kTapStaticSurfacePlanRetryMaxAttempts; ++i) {
+            CHECK(site->m_staticSurfacePlanGate.should_attempt(mon2, 12345ull,
+                1000u + i * kTapStaticSurfacePlanRetryDelayMs, false));
+        }
+        CHECK(!site->m_staticSurfacePlanGate.should_attempt(mon2, 12345ull, 10000u, false));
+
+        const auto t2 = make_v2_transfer_payload(950ull, mon2, 2ull, 2ull,
+            reusedHandleValue, 2560u, 48u);
+        RoundlyIpcHeader respH{};
+        std::vector<uint8_t> respP;
+        CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+            &t2, sizeof(t2), respH, respP, GetCurrentProcessId()));
+        CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+        {
+            std::lock_guard<std::mutex> lock(site->m_surfaceMutex);
+            SurfaceKey pendingKey{};
+            uint64_t pendingSerial = 0ull;
+            uint64_t pendingHandle = 0ull;
+            CHECK(site->m_surfaceV2Tracker.pending_transfer(
+                mon2, &pendingKey, &pendingSerial, &pendingHandle));
+            CHECK(pendingSerial == 2ull && pendingHandle == reusedHandleValue);
+            CHECK(pendingKey.surfaceGeneration == 2ull);
+        }
+        // Accepted v2 transfer resets the static-plan gate immediately (no lockout across surfaces).
+        CHECK(site->m_staticSurfacePlanGate.should_attempt(mon2, 12345ull, 10000u, false));
+
+        // Unauthorized daemon PID and malformed payloads are rejected.
+        RoundlyIpcHeader errH{};
+        std::vector<uint8_t> errP;
+        CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+            &t2, sizeof(t2), errH, errP, GetCurrentProcessId() + 1u));
+        CHECK(errH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+        auto badTransfer = t2;
+        badTransfer.version = 1u;
+        CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+            &badTransfer, sizeof(badTransfer), errH, errP, GetCurrentProcessId()));
+        CHECK(errH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+        auto badPresented = make_v2_presented_payload(950ull, mon2, 2ull, 1ull, 2560u, 48u);
+        badPresented.flags = kPresentedSurfaceFlagValid;
+        CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+            &badPresented, sizeof(badPresented), errH, errP, GetCurrentProcessId()));
+        CHECK(errH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+        CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+            &badPresented, sizeof(badPresented), errH, errP, GetCurrentProcessId() + 1u));
+        CHECK(errH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error));
+
+        {
+            std::lock_guard<std::mutex> lock(site->m_surfaceMutex);
+            // Remove the synthetic handle value so teardown never closes a reused numeric value.
+            site->m_pendingSurfacesByMonitor.erase(mon2);
+            site->m_pendingSurfaceBindingSerialByMonitor.erase(mon2);
+            site->m_surfaceV2Tracker.reset();
+        }
+    }
+
+    // Scenario 2: MotionCaps dropped / refused 5 times in a row -> Surface v2 still activates T2 (useExt=1).
+    // Plus Scenario 6 (v1 fallback): closed bound v1 HANDLE does not cause false-duplicate drop on next transfer.
+    {
+        auto site = std::make_unique<RoundlyTapSite>();
+        site->m_daemonPid = GetCurrentProcessId();
+        const RoundlyMotionCapsPayload emptyCaps{};
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            (void)site->m_motionChannel.begin_negotiation(1000u + i * 20u);
+            site->m_motionChannel.on_caps_response(false, false, emptyCaps, 1010u + i * 20u);
+        }
+        CHECK(site->m_motionChannel.failed());
+        CHECK(!site->m_motionChannel.enabled());
+        CHECK(!site->m_motionChannel.can_send_plan());
+        CHECK(!site->m_motionChannel.can_send_surface());
+
+        HANDLE hV2 = create_dcomp_surface_handle_for_test();
+        CHECK(hV2 != nullptr);
+        if (hV2) {
+            RoundlyIpcHeader respH{};
+            std::vector<uint8_t> respP;
+            const auto tr = make_v2_transfer_payload(980ull, mon2, 1ull, 1ull,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hV2)), 2560u, 48u);
+            const auto pr = make_v2_presented_payload(980ull, mon2, 1ull, 1ull, 2560u, 48u);
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &tr, sizeof(tr), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::PresentedSurface,
+                &pr, sizeof(pr), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+            site->bind_pending_external_surfaces(compositor);
+            auto surf = site->get_bound_surface_for_monitor(mon2, true);
+            CHECK(surf != nullptr);
+            bool tracked = false;
+            const bool useExt = site->query_surface_v2_readiness_ui(mon2, 2560u, 48u, &tracked);
+            CHECK(tracked && useExt);
+
+            RoundlyTapSite::PersistentTreeSlot slot;
+            CHECK(slot.tree.ensure_initialized(compositor));
+            slot.monitorKey = mon2;
+            const uint64_t now = tap_qpc_now();
+            site->sync_persistent_tree_source_ui(slot, mon2, true, surf, now, useExt);
+            VisualUpdateParams vpExt = make_v2_tree_update_params(2560.0f, 48.0f,
+                useExt, surf, false, false);
+            slot.tree.update(vpExt, now);
+            CHECK(slot.tree.active_source() == T1SourceKind::External);
+            CHECK(slot.tree.external_visible());
+        }
+        site->close_external_surface_handle();
+
+        // v1 TransferSurfaceHandle: after bind_pending_external_surfaces closes the Win32 HANDLE,
+        // a newly created surface (even if Windows reuses the numeric HANDLE slot) is accepted as a new binding.
+        HANDLE hv1a = create_dcomp_surface_handle_for_test();
+        CHECK(hv1a != nullptr);
+        if (hv1a) {
+            RoundlyIpcHeader respH{};
+            std::vector<uint8_t> respP;
+            RoundlySurfaceTransferPayload v1a{};
+            v1a.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hv1a));
+            v1a.widthPx = 1920u;
+            v1a.heightPx = 48u;
+            v1a.monitorIndex = mon;
+            v1a.reserved = GetCurrentProcessId();
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceHandle,
+                &v1a, sizeof(v1a), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            site->bind_pending_external_surfaces(compositor);
+            uint64_t serialA = 0u;
+            {
+                std::lock_guard<std::mutex> mlock(site->m_motionMutex);
+                serialA = site->m_surfaceBindingByMonitor[mon].serial();
+            }
+            CHECK(serialA == 1u);
+
+            HANDLE hv1b = create_dcomp_surface_handle_for_test();
+            CHECK(hv1b != nullptr);
+            if (hv1b) {
+                RoundlySurfaceTransferPayload v1b = v1a;
+                v1b.surfaceHandleValue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hv1b));
+                CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceHandle,
+                    &v1b, sizeof(v1b), respH, respP, GetCurrentProcessId()));
+                CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+                site->bind_pending_external_surfaces(compositor);
+                uint64_t serialB = 0u;
+                {
+                    std::lock_guard<std::mutex> mlock(site->m_motionMutex);
+                    serialB = site->m_surfaceBindingByMonitor[mon].serial();
+                }
+                CHECK(serialB == 2u);
+            }
+        }
+        site->close_external_surface_handle();
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -8121,6 +8954,9 @@ int wmain(int argc, wchar_t** argv) {
     test_v12_motion_adapter();
     test_v13_motion_adapter();
     test_v13_outbound_released_survival();
+    test_v13_surface_v2_tracker();
+    test_v13_surface_v2_ttl_recovery();
+    test_v13_surface_v2_site_delivery();
     test_v12_motion_composition_tree();
 #if defined(ROUNDLY_TAP_HAS_D3_MOTION_HOOK)
     run_composition_motion_cases();

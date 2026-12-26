@@ -4171,6 +4171,48 @@ public:
         return false;
     }
 
+    bool WaitForAnalysisFlag(uint32_t flag, uint32_t timeoutMs, uint64_t minEpoch = 0ull, uint64_t minGen = 0ull) {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for (const auto& event : events) {
+                    if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged) &&
+                        (event.changeFlags & flag) == flag &&
+                        event.workerEpoch >= minEpoch &&
+                        event.generation >= minGen) {
+                        return true;
+                    }
+                }
+            }
+            Sleep(10);
+        }
+        return false;
+    }
+
+    bool HasAnalysisFlag(uint32_t flag) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto& event : events) {
+            if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged) &&
+                (event.changeFlags & flag) == flag) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    size_t CountAnalysisFlag(uint32_t flag) {
+        std::lock_guard<std::mutex> lock(mtx);
+        size_t count = 0u;
+        for (const auto& event : events) {
+            if (event.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged) &&
+                (event.changeFlags & flag) == flag) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
     bool HasState(uint32_t state, uint64_t transitionId) {
         std::lock_guard<std::mutex> lock(mtx);
         for (const auto& st : states) {
@@ -4212,6 +4254,8 @@ private:
     struct ObservedEvent {
         uint32_t type = 0u;
         uint64_t generation = 0u;
+        uint32_t changeFlags = 0u;
+        uint64_t workerEpoch = 0ull;
         uint32_t state = 0u;
         uint64_t transitionId = 0u;
         ULONGLONG tick = 0u;
@@ -4251,14 +4295,14 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(mtx);
                         states.push_back(st);
-                        events.push_back({ hdr.type, 0u, st.state, st.transitionId, eventTick });
+                        events.push_back({ hdr.type, 0u, 0u, 0ull, st.state, st.transitionId, eventTick });
                     }
                 } else if (hdr.type == static_cast<uint32_t>(roundly::RoundlyIpcMsgType::WallpaperAnalysisChanged) &&
                            payload.size() == sizeof(roundly::RoundlyWallpaperAnalysisChangedPayload)) {
                     roundly::RoundlyWallpaperAnalysisChangedPayload analysis{};
                     std::memcpy(&analysis, payload.data(), sizeof(analysis));
                     std::lock_guard<std::mutex> lock(mtx);
-                    events.push_back({ hdr.type, analysis.generation, 0u, 0u, eventTick });
+                    events.push_back({ hdr.type, analysis.generation, analysis.changeFlags, analysis.workerEpoch, 0u, 0u, eventTick });
                 }
                 roundly::ipc_send_message(p, roundly::RoundlyIpcMsgType::Ack, nullptr, 0);
             }
@@ -6628,6 +6672,553 @@ bool test_startup_bench_cache() {
     return true;
 }
 
+bool test_r14_w2_surface_v2_tracker_and_worker() {
+    using namespace roundly;
+    const char* kName = "R14W2SurfaceV2TrackerAndWorker";
+
+    // 1. Pure unit checks for WorkerPresentedSurfaceTracker & source mapping.
+    {
+        CHECK(kName, worker_frame_source_to_presented_backdrop(WorkerFrameSource::Wallpaper) ==
+                         PresentedBackdropSource::Wallpaper, "Wallpaper mapping mismatch");
+        CHECK(kName, worker_frame_source_to_presented_backdrop(WorkerFrameSource::SolidFallback) ==
+                         PresentedBackdropSource::SolidFallback, "SolidFallback mapping mismatch");
+        CHECK(kName, worker_frame_source_to_presented_backdrop(WorkerFrameSource::WgcWindow) ==
+                         PresentedBackdropSource::LiveWindow, "WgcWindow mapping mismatch");
+        CHECK(kName, worker_frame_source_to_presented_backdrop(WorkerFrameSource::None) ==
+                         PresentedBackdropSource::None, "None must map to None");
+        CHECK(kName, worker_frame_source_to_presented_backdrop(WorkerFrameSource::Transparent) ==
+                         PresentedBackdropSource::None, "Transparent must map to None");
+        CHECK(kName, worker_frame_source_to_presented_backdrop(WorkerFrameSource::SyntheticFallback) ==
+                         PresentedBackdropSource::None, "SyntheticFallback must map to None");
+
+        WorkerReadyFrameSnapshot snap{};
+        snap.surfaceIdentity = 0x1234ull;
+        snap.layoutRevision = 1u;
+        snap.sourceGeneration = 2u;
+        snap.wallpaperGeneration = 2u;
+        snap.widthPx = 640u;
+        snap.heightPx = 48u;
+        snap.shapeCount = 1u;
+        snap.layoutGeometryValid = true;
+        snap.prepPending = false;
+        snap.hasBackdrop = true;
+        snap.hasBlurredBackdrop = true;
+        snap.source = WorkerFrameSource::Wallpaper;
+        CHECK(kName, snap.valid(), "Baseline valid snapshot must be valid");
+
+        WorkerPresentedSurfaceTracker tracker;
+        CHECK(kName, tracker.surface_generation() == 1ull && !tracker.has_presented(),
+            "Tracker must start at surfaceGeneration=1 unpresented");
+
+        // Present failure must not publish.
+        const auto failRes = tracker.on_present_result(
+            false, true, RenderTier::T2_BakedExact, snap, snap, 100ull, 64u, 0xABull, 1u);
+        CHECK(kName, !failRes.published && !failRes.shouldNotifyDaemon && !tracker.has_presented(),
+            "Failed present must not publish PresentedSurface");
+
+        // Disabled effects or T0/T1 tier must not publish.
+        CHECK(kName, !tracker.on_present_result(
+            true, false, RenderTier::T2_BakedExact, snap, snap, 100ull, 64u, 0xABull, 1u).published,
+            "Disabled effects must not publish");
+        CHECK(kName, !tracker.on_present_result(
+            true, true, RenderTier::T1_CompositionLive, snap, snap, 100ull, 64u, 0xABull, 1u).published,
+            "T1 tier must not publish");
+
+        // Snapshot mismatch across Present must not publish.
+        WorkerReadyFrameSnapshot snapChanged = snap;
+        snapChanged.layoutRevision = 2u;
+        CHECK(kName, !tracker.on_present_result(
+            true, true, RenderTier::T2_BakedExact, snap, snapChanged, 100ull, 64u, 0xABull, 1u).published,
+            "Changed snapshot across Present must not publish");
+
+        // Invalid SurfaceKey must not publish.
+        CHECK(kName, !tracker.on_present_result(
+            true, true, RenderTier::T2_BakedExact, snap, snap, 0ull, 64u, 0xABull, 1u).published,
+            "Zero workerEpoch must not publish");
+
+        // First valid Present publishes and notifies daemon.
+        const auto first = tracker.on_present_result(
+            true, true, RenderTier::T2_BakedExact, snap, snap, 100ull, 64u, 0xABull, 1u);
+        CHECK(kName, first.published && first.shouldNotifyDaemon && tracker.has_presented(),
+            "First valid Present must publish and notify daemon");
+        CHECK(kName, is_valid_presented_surface_payload(first.payload),
+            "Published payload must pass wire validation");
+        CHECK(kName, first.payload.key.workerEpoch == 100ull &&
+                     first.payload.key.monitorKey == 64u &&
+                     first.payload.key.surfaceGeneration == 1ull &&
+                     first.payload.presentCount == 1ull &&
+                     first.payload.backdropSource == static_cast<uint32_t>(PresentedBackdropSource::Wallpaper),
+            "First published payload fields mismatch");
+
+        // Subsequent frame on same (key, size, backdropSource) updates sticky snapshot without spamming daemon.
+        const auto second = tracker.on_present_result(
+            true, true, RenderTier::T2_BakedExact, snap, snap, 100ull, 64u, 0xCDull, 2u);
+        CHECK(kName, second.published && !second.shouldNotifyDaemon,
+            "Repeated frame on same key/size/source must not spam daemon");
+        CHECK(kName, tracker.latest().presentCount == 2ull &&
+                     tracker.latest().layoutSignature == 0xCDull &&
+                     tracker.latest().configRevision == 2u,
+            "Sticky snapshot must track latest presentCount/signature/revision");
+
+        // invalidate_without_bump clears sticky state but keeps presentCount monotonic on re-enable.
+        tracker.invalidate_without_bump();
+        CHECK(kName, !tracker.has_presented() && tracker.surface_generation() == 1ull,
+            "invalidate_without_bump must clear sticky state without bumping generation");
+        const auto afterClear = tracker.on_present_result(
+            true, true, RenderTier::T2_BakedExact, snap, snap, 100ull, 64u, 0xEFull, 3u);
+        CHECK(kName, afterClear.published && afterClear.shouldNotifyDaemon &&
+                     afterClear.payload.presentCount == 3ull &&
+                     afterClear.payload.key.surfaceGeneration == 1ull,
+            "Re-publish after invalidate_without_bump must notify with monotonic presentCount");
+
+        // Resize/reset bumps generation and resets presentCount to 0 until next valid Present.
+        const uint64_t nextGen = tracker.on_resize_or_reset();
+        CHECK(kName, nextGen == 2ull && tracker.surface_generation() == 2ull && !tracker.has_presented(),
+            "on_resize_or_reset must bump generation and clear sticky state");
+        WorkerReadyFrameSnapshot snapResized = snap;
+        snapResized.widthPx = 800u;
+        const auto postResize = tracker.on_present_result(
+            true, true, RenderTier::T2_BakedExact, snapResized, snapResized, 100ull, 64u, 0x11ull, 4u);
+        CHECK(kName, postResize.published && postResize.shouldNotifyDaemon &&
+                     postResize.payload.key.surfaceGeneration == 2ull &&
+                     postResize.payload.presentCount == 1ull &&
+                     postResize.payload.widthPx == 800u,
+            "Post-resize publish must emit generation 2 and presentCount 1");
+    }
+
+    if (GetFileAttributesW(ROUNDLY_RENDER_EXE_PATH) == INVALID_FILE_ATTRIBUTES) {
+        std::printf("[SKIP] %s worker IPC (render exe missing)\n", kName);
+        return true;
+    }
+
+    const auto makeAppearance = [](uint32_t tier, const GlassMaterialParams& mat) {
+        RoundlyMonitorAppearancePayload ap{};
+        ap.version = kAppearancePayloadVersion;
+        ap.sizeBytes = sizeof(ap);
+        ap.daemonEpoch = 133900000000000001ull;
+        ap.serial = 1ull;
+        ap.configRevision = 1u;
+        ap.activeState = static_cast<uint32_t>(DynamicStateId::Desktop);
+        ap.effectiveTier = tier;
+        ap.flags = kAppearanceApplied | kAppearanceTintApplied;
+        ap.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::None);
+        ap.phase = static_cast<uint32_t>(AppearancePhase::PrepareRender);
+        ap.analysis.version = kAppearancePayloadVersion;
+        ap.analysis.sizeBytes = sizeof(ap.analysis);
+        ap.analysis.flags = kAnalysisValid;
+        ap.material = mat;
+        ap.tintR = 0.2f; ap.tintG = 0.35f; ap.tintB = 0.55f; ap.tintOpacity = 0.25f;
+        ap.luminosityOpacity = 0.15f; ap.noiseOpacity = 0.02f;
+        ap.strokeR = 1.0f; ap.strokeG = 1.0f; ap.strokeB = 1.0f; ap.strokeOpacity = 0.35f;
+        ap.minBackgroundY = 0.0f; ap.maxBackgroundY = 1.0f;
+        return ap;
+    };
+    const auto makeLayout = [](uint32_t widthPx, uint32_t heightPx, float shapeX) {
+        RoundlyLayoutFrame frame{};
+        frame.protocolVersion = kProtocolVersion;
+        frame.monitorIndex = 0u;
+        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        frame.dpi = 96u;
+        frame.widthPx = widthPx;
+        frame.heightPx = heightPx;
+        frame.shapeCount = 1u;
+        frame.shapes[0] = { shapeX, 5.0f, 48.0f, 38.0f, 10.0f, 3.8f, 1u, 1u };
+        return frame;
+    };
+    const auto makeQuery = [](uint32_t monitorKey) {
+        RoundlyMonitorQueryPayload q{};
+        q.version = kAppearancePayloadVersion;
+        q.sizeBytes = static_cast<uint32_t>(sizeof(q));
+        q.monitorKey = monitorKey;
+        return q;
+    };
+
+    // 2. Core invariant + Scenarios #3 (idempotent re-query), #5 (resize bumps gen), #6 (unique transferSerial).
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "SurfaceV2 fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "SurfaceV2 test wallpaper failed");
+        Fix5TestWorker worker;
+        const std::wstring extra =
+            L"--tier t2 --monitor 1 --width 640 --height 48 --test-defer-initial-prep --test-surface-target"
+            L" --test-wallpaper-path \"" + wallpaper.path + L"\" --daemon-pipe \"" + fake.name + L"\"";
+        CHECK(kName, worker.Start(extra), "SurfaceV2 worker start failed");
+
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        RoundlyConfigSnapshot cfg = make_default_config();
+        cfg.enabled = 1u;
+        cfg.revision = 7u;
+        cfg.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "SurfaceV2 SetConfig failed");
+
+        const auto ap = makeAppearance(static_cast<uint32_t>(RenderTier::T2_BakedExact), cfg.baseMaterial);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::SetMonitorAppearance, &ap, sizeof(ap)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "SurfaceV2 SetMonitorAppearance failed");
+
+        const auto frame640 = makeLayout(640u, 48u, 100.0f);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::LayoutUpdate, &frame640, sizeof(frame640)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "SurfaceV2 LayoutUpdate(640x48) failed");
+
+        // Zero MotionCaps, zero MotionPlan, zero SurfaceState::Prepare!
+        RoundlySurfaceRequestPayload req{};
+        req.targetPid = GetCurrentProcessId();
+        req.monitorKey = 0u;
+        req.widthPx = 640u;
+        req.heightPx = 48u;
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                     payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+            "TransferSurfaceV2(1) failed");
+        RoundlySurfaceTransferV2Payload xfr1{};
+        std::memcpy(&xfr1, payload.data(), sizeof(xfr1));
+        CHECK(kName, is_valid_surface_transfer_v2_payload(xfr1) &&
+                     xfr1.key.surfaceGeneration == 1ull &&
+                     xfr1.transferSerial == 1ull &&
+                     xfr1.widthPx == 640u && xfr1.heightPx == 48u,
+            "TransferSurfaceV2(1) payload invalid");
+        CloseHandle(reinterpret_cast<HANDLE>(xfr1.surfaceHandleValue));
+
+        // Scenario #6: repeated TransferSurfaceV2 yields strictly higher transferSerial.
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                     payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+            "TransferSurfaceV2(2) failed");
+        RoundlySurfaceTransferV2Payload xfr2{};
+        std::memcpy(&xfr2, payload.data(), sizeof(xfr2));
+        CHECK(kName, is_valid_surface_transfer_v2_payload(xfr2) &&
+                     surface_keys_equal(xfr1.key, xfr2.key) &&
+                     xfr2.transferSerial > xfr1.transferSerial,
+            "TransferSurfaceV2(2) must preserve key and advance transferSerial");
+        CloseHandle(reinterpret_cast<HANDLE>(xfr2.surfaceHandleValue));
+
+        CHECK(kName, fake.WaitForAnalysisFlag(kWallpaperSurfacePresented, 2500u, xfr1.key.workerEpoch, 2u),
+            "Static T2 worker without motion protocol did not emit kWallpaperSurfacePresented");
+
+        const auto query = makeQuery(0u);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+                     payload.size() == sizeof(RoundlyPresentedSurfacePayload),
+            "GetPresentedSurface must return Ack + 64 B payload after static T2 present");
+        RoundlyPresentedSurfacePayload pres1{};
+        std::memcpy(&pres1, payload.data(), sizeof(pres1));
+        CHECK(kName, is_valid_presented_surface_payload(pres1) &&
+                     are_surface_v2_records_compatible(xfr1.key, xfr1.widthPx, xfr1.heightPx, pres1, 640u, 48u) &&
+                     pres1.layoutSignature == compute_layout_frame_surface_signature(frame640),
+            "PresentedSurface(1) must match TransferSurfaceV2 key and layout signature");
+
+        // Scenario #3: re-query over a brand new pipe connection returns the exact sticky snapshot.
+        {
+            HANDLE p2 = INVALID_HANDLE_VALUE;
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                if (WaitNamedPipeW(worker.pipeName.c_str(), 25)) {
+                    p2 = CreateFileW(worker.pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                    if (p2 != INVALID_HANDLE_VALUE) break;
+                }
+                Sleep(10);
+            }
+            CHECK(kName, p2 != INVALID_HANDLE_VALUE, "Second pipe connection for sticky re-query failed");
+            // Wait: current worker services one client connection at a time; close first pipe first.
+            CloseHandle(worker.pipe);
+            worker.pipe = INVALID_HANDLE_VALUE;
+            CloseHandle(p2);
+        }
+        {
+            HANDLE p2 = INVALID_HANDLE_VALUE;
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                if (WaitNamedPipeW(worker.pipeName.c_str(), 50)) {
+                    p2 = CreateFileW(worker.pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                    if (p2 != INVALID_HANDLE_VALUE) break;
+                }
+                Sleep(10);
+            }
+            CHECK(kName, p2 != INVALID_HANDLE_VALUE, "Reconnect pipe for sticky GetPresentedSurface failed");
+            worker.pipe = p2;
+            CHECK(kName, worker.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                         worker.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+                         payload.size() == sizeof(RoundlyPresentedSurfacePayload),
+                "Sticky GetPresentedSurface over fresh connection failed");
+            RoundlyPresentedSurfacePayload presSticky{};
+            std::memcpy(&presSticky, payload.data(), sizeof(presSticky));
+            CHECK(kName, surface_keys_equal(pres1.key, presSticky.key) &&
+                         pres1.presentCount == presSticky.presentCount &&
+                         pres1.layoutSignature == presSticky.layoutSignature &&
+                         pres1.widthPx == presSticky.widthPx &&
+                         pres1.heightPx == presSticky.heightPx,
+                "Sticky GetPresentedSurface must return identical payload across reconnect");
+        }
+
+        // Scenario #5: resize bumps surfaceGeneration (1 -> 2) and invalidates gen 1.
+        const auto frame800 = makeLayout(800u, 48u, 140.0f);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::LayoutUpdate, &frame800, sizeof(frame800)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "SurfaceV2 LayoutUpdate(800x48) resize failed");
+
+        req.widthPx = 800u;
+        req.heightPx = 48u;
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                     payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+            "TransferSurfaceV2 after resize failed");
+        RoundlySurfaceTransferV2Payload xfr3{};
+        std::memcpy(&xfr3, payload.data(), sizeof(xfr3));
+        CHECK(kName, is_valid_surface_transfer_v2_payload(xfr3) &&
+                     xfr3.key.workerEpoch == xfr1.key.workerEpoch &&
+                     xfr3.key.surfaceGeneration == 2ull &&
+                     xfr3.widthPx == 800u &&
+                     xfr3.transferSerial > xfr2.transferSerial,
+            "Resize must bump surfaceGeneration to 2 and keep unique transferSerial");
+        CloseHandle(reinterpret_cast<HANDLE>(xfr3.surfaceHandleValue));
+
+        bool gotGen2 = false;
+        const ULONGLONG resizeDeadline = GetTickCount64() + 2500u;
+        RoundlyPresentedSurfacePayload pres2{};
+        while (GetTickCount64() < resizeDeadline) {
+            if (worker.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                worker.Recv(hdr, payload) &&
+                hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+                payload.size() == sizeof(RoundlyPresentedSurfacePayload)) {
+                std::memcpy(&pres2, payload.data(), sizeof(pres2));
+                if (pres2.key.surfaceGeneration == 2ull && pres2.widthPx == 800u) {
+                    gotGen2 = true;
+                    break;
+                }
+            }
+            Sleep(25);
+        }
+        CHECK(kName, gotGen2 &&
+                     are_surface_v2_records_compatible(xfr3.key, xfr3.widthPx, xfr3.heightPx, pres2, 800u, 48u) &&
+                     pres2.layoutSignature == compute_layout_frame_surface_signature(frame800),
+            "Post-resize GetPresentedSurface must report generation 2 and 800x48 geometry");
+    }
+
+    // 3. Scenario #7: first Present failure stays NOT_PRESENTED until a subsequent valid Present succeeds.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "Scenario7 fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "Scenario7 test wallpaper failed");
+        Fix5TestWorker worker;
+        const std::wstring extra =
+            L"--tier t2 --monitor 1 --width 640 --height 48 --test-defer-initial-prep"
+            L" --test-first-present-failure --test-surface-target"
+            L" --test-wallpaper-path \"" + wallpaper.path + L"\" --daemon-pipe \"" + fake.name + L"\"";
+        CHECK(kName, worker.Start(extra), "Scenario7 worker start failed");
+
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        RoundlyConfigSnapshot cfg = make_default_config();
+        cfg.enabled = 1u;
+        cfg.revision = 1u;
+        cfg.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::SetConfig, &cfg, sizeof(cfg)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "Scenario7 SetConfig failed");
+
+        const auto ap = makeAppearance(static_cast<uint32_t>(RenderTier::T2_BakedExact), cfg.baseMaterial);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::SetMonitorAppearance, &ap, sizeof(ap)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "Scenario7 SetMonitorAppearance failed");
+
+        const auto frame1 = makeLayout(640u, 48u, 100.0f);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::LayoutUpdate, &frame1, sizeof(frame1)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "Scenario7 LayoutUpdate(1) failed");
+
+        // Wait for wallpaper prep to apply and the injected first Present failure to fire.
+        CHECK(kName, fake.WaitForAnalysisGen(2u, 2000u), "Scenario7 initial wallpaper prep did not apply");
+        Sleep(200u);
+
+        const auto query = makeQuery(0u);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error),
+            "Scenario7 GetPresentedSurface must return Error after failed first Present");
+        const std::string errText(payload.begin(), payload.end());
+        CHECK(kName, errText == "NOT_PRESENTED",
+            "Scenario7 Error payload must be NOT_PRESENTED");
+        CHECK(kName, !fake.HasAnalysisFlag(kWallpaperSurfacePresented),
+            "Scenario7 must emit zero kWallpaperSurfacePresented after failed first Present");
+
+        // Replaying the exact unchanged cached layout frame (as Daemon's truth watchdog does)
+        // triggers a clean valid Present and publishes PresentedSurface without needing resize/move.
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::LayoutUpdate, &frame1, sizeof(frame1)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "Scenario7 recovery unchanged LayoutUpdate(frame1) failed");
+        CHECK(kName, fake.WaitForAnalysisFlag(kWallpaperSurfacePresented, 2500u),
+            "Scenario7 recovery Present did not emit kWallpaperSurfacePresented");
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+                     payload.size() == sizeof(RoundlyPresentedSurfacePayload),
+            "Scenario7 GetPresentedSurface must return Ack after recovery Present");
+        RoundlyPresentedSurfacePayload presRec{};
+        std::memcpy(&presRec, payload.data(), sizeof(presRec));
+        CHECK(kName, is_valid_presented_surface_payload(presRec) &&
+                     presRec.layoutSignature == compute_layout_frame_surface_signature(frame1),
+            "Scenario7 recovery PresentedSurface payload mismatch");
+    }
+
+    // 4. Scenarios #1 (500 ms late worker start after static layout commit) &
+    //    #4 (mid-session worker kill/restart with unchanged layout replayed -> new workerEpoch).
+    {
+        // TAP committed static layout at t=0 while render worker was not running yet;
+        // 500 ms later the worker starts and receives the cached {config, appearance, layout} replay.
+        const auto cachedStaticFrame = makeLayout(640u, 48u, 112.0f);
+        const uint64_t expectedSig = compute_layout_frame_surface_signature(cachedStaticFrame);
+        RoundlyConfigSnapshot cachedCfg = make_default_config();
+        cachedCfg.enabled = 1u;
+        cachedCfg.revision = 9u;
+        cachedCfg.baseMaterial.preferredTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+        const auto cachedAp = makeAppearance(
+            static_cast<uint32_t>(RenderTier::T2_BakedExact), cachedCfg.baseMaterial);
+        Sleep(500u);
+
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "Scenario1/4 test wallpaper failed");
+        const auto query = makeQuery(0u);
+        uint64_t epoch1 = 0ull;
+
+        {
+            FakeDaemonPipe fake1;
+            CHECK(kName, fake1.Start(), "Scenario1 fake daemon start failed");
+            Fix5TestWorker worker1;
+            const std::wstring extra1 =
+                L"--tier t2 --monitor 1 --width 640 --height 48 --test-defer-initial-prep --test-surface-target"
+                L" --test-wallpaper-path \"" + wallpaper.path + L"\" --daemon-pipe \"" + fake1.name + L"\"";
+            CHECK(kName, worker1.Start(extra1), "Scenario1 late worker start failed");
+
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            CHECK(kName, worker1.Send(RoundlyIpcMsgType::SetConfig, &cachedCfg, sizeof(cachedCfg)) &&
+                         worker1.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                "Scenario1 replayed SetConfig failed");
+            CHECK(kName, worker1.Send(RoundlyIpcMsgType::SetMonitorAppearance, &cachedAp, sizeof(cachedAp)) &&
+                         worker1.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                "Scenario1 replayed SetMonitorAppearance failed");
+            CHECK(kName, worker1.Send(RoundlyIpcMsgType::LayoutUpdate, &cachedStaticFrame, sizeof(cachedStaticFrame)) &&
+                         worker1.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                "Scenario1 replayed LayoutUpdate failed");
+
+            RoundlySurfaceRequestPayload req{};
+            req.targetPid = GetCurrentProcessId();
+            req.monitorKey = 0u;
+            req.widthPx = 640u;
+            req.heightPx = 48u;
+            CHECK(kName, worker1.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                         worker1.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                         payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+                "Scenario1 TransferSurfaceV2 failed");
+            RoundlySurfaceTransferV2Payload xfr1{};
+            std::memcpy(&xfr1, payload.data(), sizeof(xfr1));
+            CloseHandle(reinterpret_cast<HANDLE>(xfr1.surfaceHandleValue));
+            epoch1 = xfr1.key.workerEpoch;
+            CHECK(kName, epoch1 != 0ull, "Scenario1 worker1 epoch must be non-zero");
+
+            CHECK(kName, fake1.WaitForAnalysisFlag(kWallpaperSurfacePresented, 2500u, epoch1, 2u),
+                "Scenario1 late worker did not publish PresentedSurface");
+            CHECK(kName, worker1.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                         worker1.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+                         payload.size() == sizeof(RoundlyPresentedSurfacePayload),
+                "Scenario1 GetPresentedSurface failed");
+            RoundlyPresentedSurfacePayload pres1{};
+            std::memcpy(&pres1, payload.data(), sizeof(pres1));
+            CHECK(kName, are_surface_v2_records_compatible(xfr1.key, xfr1.widthPx, xfr1.heightPx, pres1, 640u, 48u) &&
+                         pres1.layoutSignature == expectedSig,
+                "Scenario1 late worker PresentedSurface mismatch");
+
+            // Scenario #4: leaving scope terminates worker1 abruptly mid-session while layout stays unchanged.
+        }
+        Sleep(25u);
+
+        // Respawn worker2 with an explicit Daemon monotonic --worker-epoch floor and replay
+        // the exact unchanged cached {config, appearance, layout}.
+        const uint64_t daemonFloorEpoch = epoch1 + 1000000ull;
+        {
+            FakeDaemonPipe fake2;
+            CHECK(kName, fake2.Start(), "Scenario4 fake daemon start failed");
+            Fix5TestWorker worker2;
+            const std::wstring extra2 =
+                L"--tier t2 --monitor 1 --width 640 --height 48 --test-defer-initial-prep --test-surface-target"
+                L" --worker-epoch " + std::to_wstring(daemonFloorEpoch) +
+                L" --test-wallpaper-path \"" + wallpaper.path + L"\" --daemon-pipe \"" + fake2.name + L"\"";
+            CHECK(kName, worker2.Start(extra2), "Scenario4 restarted worker start failed");
+
+            RoundlyIpcHeader hdr{};
+            std::vector<uint8_t> payload;
+            CHECK(kName, worker2.Send(RoundlyIpcMsgType::SetConfig, &cachedCfg, sizeof(cachedCfg)) &&
+                         worker2.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                "Scenario4 replayed SetConfig failed");
+            CHECK(kName, worker2.Send(RoundlyIpcMsgType::SetMonitorAppearance, &cachedAp, sizeof(cachedAp)) &&
+                         worker2.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                "Scenario4 replayed SetMonitorAppearance failed");
+            CHECK(kName, worker2.Send(RoundlyIpcMsgType::LayoutUpdate, &cachedStaticFrame, sizeof(cachedStaticFrame)) &&
+                         worker2.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+                "Scenario4 replayed unchanged LayoutUpdate failed");
+
+            RoundlySurfaceRequestPayload req{};
+            req.targetPid = GetCurrentProcessId();
+            req.monitorKey = 0u;
+            req.widthPx = 640u;
+            req.heightPx = 48u;
+            CHECK(kName, worker2.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                         worker2.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                         payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+                "Scenario4 TransferSurfaceV2 failed");
+            RoundlySurfaceTransferV2Payload xfr2{};
+            std::memcpy(&xfr2, payload.data(), sizeof(xfr2));
+            CloseHandle(reinterpret_cast<HANDLE>(xfr2.surfaceHandleValue));
+            CHECK(kName, xfr2.key.workerEpoch >= daemonFloorEpoch &&
+                         xfr2.key.workerEpoch > epoch1 &&
+                         xfr2.key.surfaceGeneration == 1ull,
+                "Scenario4 restarted worker must honor --worker-epoch floor and advance workerEpoch monotonically");
+
+            CHECK(kName, fake2.WaitForAnalysisFlag(kWallpaperSurfacePresented, 2500u, xfr2.key.workerEpoch, 2u),
+                "Scenario4 restarted worker did not publish PresentedSurface on unchanged layout");
+            CHECK(kName, worker2.Send(RoundlyIpcMsgType::GetPresentedSurface, &query, sizeof(query)) &&
+                         worker2.Recv(hdr, payload) &&
+                         hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack) &&
+                         payload.size() == sizeof(RoundlyPresentedSurfacePayload),
+                "Scenario4 GetPresentedSurface failed");
+            RoundlyPresentedSurfacePayload pres2{};
+            std::memcpy(&pres2, payload.data(), sizeof(pres2));
+            CHECK(kName, are_surface_v2_records_compatible(xfr2.key, xfr2.widthPx, xfr2.heightPx, pres2, 640u, 48u) &&
+                         pres2.layoutSignature == expectedSig,
+                "Scenario4 restarted worker PresentedSurface mismatch");
+        }
+    }
+
+    std::printf("[PASS] %s (tracker unit checks, static T2 no-motion publish, sticky reconnect, resize gen 1->2, unique serial, failed first Present recovery, late-start & kill/restart replay)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6667,6 +7258,7 @@ int main(int argc, char** argv) {
     test_waitable_swapchain_pacing();
     test_set_shapes_stable_group_sort();
     test_startup_bench_cache();
+    test_r14_w2_surface_v2_tracker_and_worker();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

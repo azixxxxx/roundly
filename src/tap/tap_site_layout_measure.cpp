@@ -924,7 +924,12 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             : (ctx.prefTier == RenderTier::Auto ||
                ctx.prefTier == RenderTier::T2_BakedExact ||
                ctx.prefTier == RenderTier::T3_LiveExact));
-    ctx.prepareSurface = ctx.externalTierRequested &&
+    bool surfaceV2Tracked = false;
+    {
+        std::lock_guard<std::mutex> lock(m_surfaceMutex);
+        surfaceV2Tracked = m_surfaceV2Tracker.has_monitor(ctx.monitorKey);
+    }
+    ctx.prepareSurface = ctx.externalTierRequested && !surfaceV2Tracked &&
         get_bound_surface_for_monitor(ctx.monitorKey, ctx.isPrimary) != nullptr;
     const auto lastValidIt = m_lastValidLayoutByMonitor.find(ctx.monitorKey);
     const RoundlyLayoutFrame* fallbackFrame = lastValidIt == m_lastValidLayoutByMonitor.end()
@@ -945,7 +950,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     const uint32_t curLayoutMode = static_cast<uint32_t>(pass.mode);
     const bool transitionBypass = prevTrans.changed_from(
         pass.configRev, curLayoutMode);
-    if (ctx.prepareSurface && !unchangedFromCommitted && !transitionBypass) {
+    if (ctx.prepareSurface && !surfaceV2Tracked && !unchangedFromCommitted && !transitionBypass) {
         const auto coverageReadyElements = build_ready_motion_elements(
             ctx.rootH, ctx.bgCalcInput.elements, ctx.animReadyTokens);
         const auto coverageSnapshot = make_tap_layout_snapshot(
@@ -1038,7 +1043,8 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         maybe_emit_motion_plan(
             ctx.monitorKey, ctx.rootH, ctx.animTid, ctx.animNewTransition,
             ctx.layoutFrame, ctx.bgCalcInput.elements, ctx.animReadyTokens, pass.mode == LayoutMode::Docked,
-            ctx.externalTierRequested, ctx.prepareSurface, ctx.motionProfile);
+            ctx.externalTierRequested, surfaceV2Tracked ? false : ctx.prepareSurface,
+            ctx.motionProfile);
     }
 }
 

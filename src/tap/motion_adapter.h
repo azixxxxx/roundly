@@ -7,6 +7,7 @@
 // visual parameters. Used by tap_site.cpp and covered by tap_tests.
 
 #include "roundly_motion.h"
+#include "roundly_ipc.h"
 #include "anim_sync.h"
 #include "composition_tree.h"
 #include "hwnd_region.h"
@@ -783,9 +784,13 @@ struct TapReadyBinding {
 // External resets the Ready-gated switch so a later T2 request on the same
 // layout signature can emit a fresh static plan.
 struct TapSourceSwitchState {
+    static constexpr uint32_t kFailedTtlMs = 1500u;
+
     SourceSwitchState source{};
     T1SourceKind target = T1SourceKind::InProcess;
     uint64_t bindingSerial = 0u;
+    uint64_t failedAtMs = 0u;
+    uint64_t failedAtQpc = 0u;
 
     bool begin_external(
         uint32_t monitorKey,
@@ -794,6 +799,8 @@ struct TapSourceSwitchState {
         uint64_t transitionId,
         uint64_t nowQpc,
         uint64_t prepareBindingSerial) noexcept {
+        failedAtMs = 0u;
+        failedAtQpc = 0u;
         if (!source_switch_begin(source, monitorKey, epoch, generation, transitionId, nowQpc)) {
             depart_to_t1();
             return false;
@@ -807,17 +814,47 @@ struct TapSourceSwitchState {
         source = {};
         target = T1SourceKind::InProcess;
         bindingSerial = 0u;
+        failedAtMs = 0u;
+        failedAtQpc = 0u;
     }
 
-    bool fail(uint64_t transitionId) noexcept {
+    bool fail(uint64_t transitionId, uint64_t nowMs = 0u, uint64_t nowQpc = 0u) noexcept {
         if (transitionId != 0u && source.transitionId != transitionId) return false;
         // source_switch_on_failed intentionally rejects Settled. TAP still has
         // to tombstone a Failed for the already-active external transition.
+        bool failed = false;
         if (source.phase == SourceSwitchPhase::Settled && source.transitionId != 0u) {
             source.phase = SourceSwitchPhase::Failed;
-            return true;
+            failed = true;
+        } else {
+            failed = source_switch_on_failed(source, transitionId);
         }
-        return source_switch_on_failed(source, transitionId);
+        if (failed) {
+            failedAtMs = nowMs;
+            failedAtQpc = nowQpc;
+        }
+        return failed;
+    }
+
+    // A Failed tombstone must not become a permanent absorbing state. Once the
+    // finite TTL elapses, reset the switch state so a later Prepare can retry.
+    bool expire_failed_if_due(
+        uint64_t nowMs,
+        uint64_t nowQpc = 0u,
+        uint64_t qpcFrequency = tap_qpc_frequency()) noexcept {
+        if (source.phase != SourceSwitchPhase::Failed) return false;
+        bool due = false;
+        if (failedAtMs != 0u && nowMs != 0u &&
+            nowMs >= failedAtMs + static_cast<uint64_t>(kFailedTtlMs)) {
+            due = true;
+        }
+        if (!due && failedAtQpc != 0u && nowQpc != 0u && qpcFrequency != 0u &&
+            nowQpc >= failedAtQpc + motion_ms_to_qpc(kFailedTtlMs, qpcFrequency)) {
+            due = true;
+        }
+        if (!due) return false;
+        depart_to_t1();
+        return true;
     }
 
     bool blocks_static_plan() const noexcept {
@@ -1013,6 +1050,8 @@ inline bool tap_ready_matches_state(
 // This keeps TransferSurfaceHandle/ApplyTap time to arrive without Prepare/Ready spam.
 class TapStaticSurfacePlanGate {
 public:
+    static constexpr uint64_t kLockoutTtlMs = 8000ull;
+
     bool should_attempt(
         uint32_t monitorKey,
         uint64_t layoutSignature,
@@ -1032,14 +1071,38 @@ public:
             state.ready = false;
             state.attempts = 0u;
             state.nextAttemptMs = 0u;
+            state.exhaustedAtMs = 0u;
         }
         if (state.attempts >= kTapStaticSurfacePlanRetryMaxAttempts) {
-            return false;
+            if (state.exhaustedAtMs != 0u && nowMs >= state.exhaustedAtMs + kLockoutTtlMs) {
+                // Retry exhaustion is not absorbing: after the cooldown the gate
+                // reopens so a transient failure can self-heal.
+                state.attempts = 0u;
+                state.nextAttemptMs = 0u;
+                state.exhaustedAtMs = 0u;
+            } else {
+                return false;
+            }
         }
         if (state.attempts != 0u && nowMs < state.nextAttemptMs) return false;
         ++state.attempts;
         state.nextAttemptMs = nowMs + kTapStaticSurfacePlanRetryDelayMs;
+        if (state.attempts >= kTapStaticSurfacePlanRetryMaxAttempts) {
+            state.exhaustedAtMs = nowMs;
+        }
         return true;
+    }
+
+    void note_new_surface(uint32_t monitorKey) noexcept {
+        if (monitorKey == 0u) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = states_.find(monitorKey);
+        if (it == states_.end()) return;
+        State& state = it->second;
+        state.attempts = 0u;
+        state.nextAttemptMs = 0u;
+        state.exhaustedAtMs = 0u;
+        state.ready = false;
     }
 
     void note_ready(uint32_t monitorKey) noexcept {
@@ -1059,6 +1122,7 @@ private:
     struct State {
         uint64_t signature = 0u;
         uint64_t nextAttemptMs = 0u;
+        uint64_t exhaustedAtMs = 0u;
         uint32_t attempts = 0u;
         bool ready = false;
     };
@@ -1649,10 +1713,12 @@ private:
 };
 
 // Capability gate for TAP -> daemon motion traffic. Failures disable the channel until
-// the next explicit reconnect/attach signal; never retried per frame.
+// the next explicit reconnect/attach signal, with a finite cooldown so a transient
+// negotiation failure self-heals instead of becoming an absorbing lockout.
 class TapMotionChannel {
 public:
     static constexpr uint32_t kMaxNegotiationAttempts = 4u;
+    static constexpr uint64_t kFailureCooldownMs = 2000ull;
 
     void reset_for_reconnect() noexcept {
         enabled_ = false;
@@ -1660,10 +1726,14 @@ public:
         negotiating_ = false;
         flags_ = 0u;
         attempts_ = 0u;
+        lastFailureMs_ = 0u;
     }
 
-    bool begin_negotiation() noexcept {
-        if (enabled_ || negotiating_ || attempts_ >= kMaxNegotiationAttempts) return false;
+    bool begin_negotiation(uint64_t nowMs = 0u) noexcept {
+        if (enabled_ || negotiating_) return false;
+        if (attempts_ >= kMaxNegotiationAttempts) {
+            if (!recover_if_cooldown_elapsed(nowMs)) return false;
+        }
         failed_ = false;
         negotiating_ = true;
         return true;
@@ -1674,11 +1744,20 @@ public:
     bool enabled() const noexcept { return enabled_; }
     uint32_t flags() const noexcept { return flags_; }
     uint32_t attempts() const noexcept { return attempts_; }
-    bool can_retry() const noexcept {
-        return !enabled_ && !negotiating_ && attempts_ < kMaxNegotiationAttempts;
+    uint64_t last_failure_ms() const noexcept { return lastFailureMs_; }
+    bool can_retry(uint64_t nowMs = 0u) noexcept {
+        if (enabled_ || negotiating_) return false;
+        if (attempts_ >= kMaxNegotiationAttempts) {
+            return recover_if_cooldown_elapsed(nowMs);
+        }
+        return true;
     }
 
-    void on_caps_response(bool transportOk, bool validCaps, const RoundlyMotionCapsPayload& caps) noexcept {
+    void on_caps_response(
+        bool transportOk,
+        bool validCaps,
+        const RoundlyMotionCapsPayload& caps,
+        uint64_t nowMs = 0u) noexcept {
         negotiating_ = false;
         if (transportOk && validCaps && is_valid_motion_caps_payload(caps) &&
             (caps.flags & kMotionCapsKnownFlags) != 0u) {
@@ -1686,19 +1765,22 @@ public:
             failed_ = false;
             flags_ = caps.flags;
             attempts_ = 0u;
+            lastFailureMs_ = 0u;
             return;
         }
         enabled_ = false;
         failed_ = true;
         flags_ = 0u;
+        lastFailureMs_ = nowMs;
         if (attempts_ < kMaxNegotiationAttempts) ++attempts_;
     }
 
-    void on_send_failure() noexcept {
+    void on_send_failure(uint64_t nowMs = 0u) noexcept {
         enabled_ = false;
         failed_ = true;
         negotiating_ = false;
         flags_ = 0u;
+        lastFailureMs_ = nowMs;
         if (attempts_ < kMaxNegotiationAttempts) ++attempts_;
     }
 
@@ -1707,11 +1789,498 @@ public:
     bool can_send_surface() const noexcept { return enabled_ && (flags_ & kMotionCapsFlagSurface) != 0u; }
 
 private:
+    bool recover_if_cooldown_elapsed(uint64_t nowMs) noexcept {
+        if (nowMs == 0u || lastFailureMs_ == 0u) return false;
+        if (nowMs < lastFailureMs_ + kFailureCooldownMs) return false;
+        attempts_ = 0u;
+        failed_ = false;
+        lastFailureMs_ = 0u;
+        return true;
+    }
+
     bool enabled_ = false;
     bool failed_ = false;
     bool negotiating_ = false;
     uint32_t flags_ = 0u;
     uint32_t attempts_ = 0u;
+    uint64_t lastFailureMs_ = 0u;
+};
+
+// Surface v2 delivery state machine. Bound (TransferSurfaceV2) and presented
+// (PresentedSurface) records are tracked independently per monitor so the two
+// messages may arrive in any order. Dedup is strictly by
+// (workerEpoch, monitorKey, surfaceGeneration, transferSerial); a raw numeric
+// HANDLE is never used for identity because Windows reuses handle values after
+// CloseHandle. Readiness is independent of MotionCaps/MotionPlan/Animations.
+enum class TapSurfaceV2TransferDisposition : uint32_t {
+    AcceptedPending = 0u,
+    DuplicateSameSerial = 1u,
+    RedundantNewHandle = 2u,
+    RejectedStale = 3u,
+    RejectedInvalid = 4u
+};
+
+struct TapSurfaceV2TransferResult {
+    TapSurfaceV2TransferDisposition disposition = TapSurfaceV2TransferDisposition::RejectedInvalid;
+    bool closeCandidate = false;
+    bool closePreviousPending = false;
+    uint64_t previousPendingHandleValue = 0ull;
+    bool epochChanged = false;
+    bool stateChanged = false;
+};
+
+enum class TapSurfaceV2PresentResult : uint32_t {
+    Accepted = 0u,
+    Duplicate = 1u,
+    RejectedStale = 2u,
+    RejectedInvalid = 3u
+};
+
+struct TapSurfaceV2CancelResult {
+    bool owned = false;
+    bool closePendingHandle = false;
+    bool unbindActiveSurface = false;
+    uint64_t pendingHandleValue = 0ull;
+};
+
+class TapSurfaceV2Tracker {
+public:
+    static constexpr size_t kRetiredEpochCapacity = 16u;
+    static constexpr size_t kRecentTransferCapacity = 32u;
+    static constexpr size_t kClosedHandleCapacity = 32u;
+
+    void reset() noexcept {
+        activeWorkerEpoch_ = 0u;
+        retiredEpochs_.clear();
+        retiredEpochSet_.clear();
+        closedOwnedHandles_.clear();
+        monitors_.clear();
+    }
+
+    bool has_monitor(uint32_t monitorKey) const noexcept {
+        if (monitorKey == 0u) return false;
+        auto it = monitors_.find(monitorKey);
+        return it != monitors_.end() && it->second.tracked;
+    }
+
+    uint64_t active_worker_epoch() const noexcept { return activeWorkerEpoch_; }
+
+    bool bound_key(
+        uint32_t monitorKey,
+        SurfaceKey& outKey,
+        uint32_t* outWidthPx = nullptr,
+        uint32_t* outHeightPx = nullptr) const noexcept {
+        auto it = monitors_.find(monitorKey);
+        if (it == monitors_.end() || !it->second.tracked || it->second.epoch != activeWorkerEpoch_ ||
+            !it->second.hasBound) {
+            return false;
+        }
+        outKey = it->second.boundKey;
+        if (outWidthPx) *outWidthPx = it->second.boundWidthPx;
+        if (outHeightPx) *outHeightPx = it->second.boundHeightPx;
+        return true;
+    }
+
+    bool pending_transfer(
+        uint32_t monitorKey,
+        SurfaceKey* outKey = nullptr,
+        uint64_t* outTransferSerial = nullptr,
+        uint64_t* outHandleValue = nullptr,
+        uint32_t* outWidthPx = nullptr,
+        uint32_t* outHeightPx = nullptr) const noexcept {
+        auto it = monitors_.find(monitorKey);
+        if (it == monitors_.end() || !it->second.tracked || it->second.epoch != activeWorkerEpoch_ ||
+            !it->second.hasPendingTransfer) {
+            return false;
+        }
+        const MonitorState& s = it->second;
+        if (outKey) *outKey = s.pendingKey;
+        if (outTransferSerial) *outTransferSerial = s.pendingTransferSerial;
+        if (outHandleValue) *outHandleValue = s.pendingHandleValue;
+        if (outWidthPx) *outWidthPx = s.pendingWidthPx;
+        if (outHeightPx) *outHeightPx = s.pendingHeightPx;
+        return true;
+    }
+
+    bool has_presented(uint32_t monitorKey) const noexcept {
+        auto it = monitors_.find(monitorKey);
+        return it != monitors_.end() && it->second.tracked &&
+            it->second.epoch == activeWorkerEpoch_ && it->second.hasPresented;
+    }
+
+    bool is_ready_for_display(
+        uint32_t monitorKey,
+        uint32_t expectedWidthPx = 0u,
+        uint32_t expectedHeightPx = 0u) const noexcept {
+        if (monitorKey == 0u) return false;
+        auto it = monitors_.find(monitorKey);
+        if (it == monitors_.end()) return false;
+        const MonitorState& s = it->second;
+        if (!s.tracked || s.epoch != activeWorkerEpoch_ || !s.hasBound || !s.hasPresented) {
+            return false;
+        }
+        return are_surface_v2_records_compatible(
+            s.boundKey, s.boundWidthPx, s.boundHeightPx, s.presented,
+            expectedWidthPx, expectedHeightPx);
+    }
+
+    TapSurfaceV2TransferResult on_transfer_v2(
+        const RoundlySurfaceTransferV2Payload& p,
+        bool hasLiveBoundSurface) noexcept {
+        TapSurfaceV2TransferResult out{};
+        if (!is_valid_surface_transfer_v2_payload(p)) {
+            out.disposition = TapSurfaceV2TransferDisposition::RejectedInvalid;
+            return out;
+        }
+        const EpochAdmit admit = admit_epoch(p.key.workerEpoch);
+        if (admit == EpochAdmit::RejectedRetired || admit == EpochAdmit::RejectedStale) {
+            out.disposition = TapSurfaceV2TransferDisposition::RejectedStale;
+            return out;
+        }
+        out.epochChanged = (admit == EpochAdmit::AcceptedNew);
+        MonitorState& s = ensure_monitor(p.key.monitorKey);
+        const TransferTuple tuple{ p.key, p.transferSerial };
+        if (contains_tuple(s.acceptedTransfers, tuple)) {
+            out.disposition = TapSurfaceV2TransferDisposition::DuplicateSameSerial;
+            return out;
+        }
+        if (contains_tuple(s.staleTransfers, tuple)) {
+            out.disposition = TapSurfaceV2TransferDisposition::RejectedStale;
+            return out;
+        }
+        if (p.key.surfaceGeneration < s.highestKnownGeneration) {
+            record_tuple(s.staleTransfers, tuple);
+            out.disposition = TapSurfaceV2TransferDisposition::RejectedStale;
+            return out;
+        }
+        if (p.key.surfaceGeneration > s.highestKnownGeneration) {
+            s.highestKnownGeneration = p.key.surfaceGeneration;
+        }
+
+        if (s.hasBound && surface_keys_equal(s.boundKey, p.key) &&
+            s.boundWidthPx == p.widthPx && s.boundHeightPx == p.heightPx &&
+            hasLiveBoundSurface) {
+            record_tuple(s.acceptedTransfers, tuple);
+            out.disposition = TapSurfaceV2TransferDisposition::RedundantNewHandle;
+            const bool candidateIsPending =
+                s.hasPendingTransfer && s.pendingHandleValue == p.surfaceHandleValue;
+            out.closeCandidate = !candidateIsPending;
+            if (out.closeCandidate) {
+                record_closed_owned_handle(p.key.monitorKey, p.surfaceHandleValue);
+            }
+            out.stateChanged = false;
+            return out;
+        }
+
+        if (s.hasPendingTransfer && s.pendingHandleValue != 0ull &&
+            s.pendingHandleValue != p.surfaceHandleValue) {
+            out.closePreviousPending = true;
+            out.previousPendingHandleValue = s.pendingHandleValue;
+            record_closed_owned_handle(p.key.monitorKey, s.pendingHandleValue);
+        }
+        s.hasPendingTransfer = true;
+        s.pendingKey = p.key;
+        s.pendingTransferSerial = p.transferSerial;
+        s.pendingHandleValue = p.surfaceHandleValue;
+        s.pendingWidthPx = p.widthPx;
+        s.pendingHeightPx = p.heightPx;
+        record_tuple(s.acceptedTransfers, tuple);
+        out.disposition = TapSurfaceV2TransferDisposition::AcceptedPending;
+        out.stateChanged = true;
+        return out;
+    }
+
+    TapSurfaceV2PresentResult on_presented(
+        const RoundlyPresentedSurfacePayload& p,
+        bool* outEpochChanged = nullptr) noexcept {
+        if (outEpochChanged) *outEpochChanged = false;
+        if (!is_valid_presented_surface_payload(p)) {
+            return TapSurfaceV2PresentResult::RejectedInvalid;
+        }
+        const EpochAdmit admit = admit_epoch(p.key.workerEpoch);
+        if (admit == EpochAdmit::RejectedRetired || admit == EpochAdmit::RejectedStale) {
+            return TapSurfaceV2PresentResult::RejectedStale;
+        }
+        if (outEpochChanged) *outEpochChanged = (admit == EpochAdmit::AcceptedNew);
+        MonitorState& s = ensure_monitor(p.key.monitorKey);
+        if (p.key.surfaceGeneration < s.highestKnownGeneration) {
+            return TapSurfaceV2PresentResult::RejectedStale;
+        }
+        if (s.hasPresented) {
+            if (is_presented_surface_stale(s.presented, p)) {
+                return TapSurfaceV2PresentResult::RejectedStale;
+            }
+            if (surface_keys_equal(s.presented.key, p.key) &&
+                s.presented.presentCount == p.presentCount &&
+                s.presented.widthPx == p.widthPx &&
+                s.presented.heightPx == p.heightPx &&
+                s.presented.layoutSignature == p.layoutSignature &&
+                s.presented.configRevision == p.configRevision &&
+                s.presented.backdropSource == p.backdropSource &&
+                s.presented.flags == p.flags) {
+                return TapSurfaceV2PresentResult::Duplicate;
+            }
+        }
+        if (p.key.surfaceGeneration > s.highestKnownGeneration) {
+            s.highestKnownGeneration = p.key.surfaceGeneration;
+        }
+        s.hasPresented = true;
+        s.presented = p;
+        return TapSurfaceV2PresentResult::Accepted;
+    }
+
+    bool mark_bound(
+        uint32_t monitorKey,
+        const SurfaceKey& key,
+        uint64_t transferSerial,
+        uint64_t handleValue,
+        uint32_t widthPx,
+        uint32_t heightPx) noexcept {
+        auto it = monitors_.find(monitorKey);
+        if (it == monitors_.end()) return false;
+        MonitorState& s = it->second;
+        if (!s.tracked || s.epoch != activeWorkerEpoch_ || !s.hasPendingTransfer) return false;
+        if (!surface_keys_equal(s.pendingKey, key) ||
+            s.pendingTransferSerial != transferSerial ||
+            s.pendingHandleValue != handleValue) {
+            return false;
+        }
+        s.hasPendingTransfer = false;
+        s.pendingKey = {};
+        s.pendingTransferSerial = 0ull;
+        s.pendingHandleValue = 0ull;
+        s.pendingWidthPx = 0u;
+        s.pendingHeightPx = 0u;
+        if (s.hasBound && s.boundHandleValue != 0ull && s.boundHandleValue != handleValue) {
+            record_closed_owned_handle(monitorKey, s.boundHandleValue);
+        }
+        s.hasBound = true;
+        s.boundKey = key;
+        s.boundWidthPx = widthPx;
+        s.boundHeightPx = heightPx;
+        s.boundTransferSerial = transferSerial;
+        s.boundHandleValue = handleValue;
+        return true;
+    }
+
+    void mark_bind_failed(
+        uint32_t monitorKey,
+        const SurfaceKey& key,
+        uint64_t transferSerial) noexcept {
+        auto it = monitors_.find(monitorKey);
+        if (it == monitors_.end()) return;
+        MonitorState& s = it->second;
+        if (!s.hasPendingTransfer || !surface_keys_equal(s.pendingKey, key) ||
+            s.pendingTransferSerial != transferSerial) {
+            return;
+        }
+        const uint64_t closedHandle = s.pendingHandleValue;
+        s.hasPendingTransfer = false;
+        s.pendingKey = {};
+        s.pendingTransferSerial = 0ull;
+        s.pendingHandleValue = 0ull;
+        s.pendingWidthPx = 0u;
+        s.pendingHeightPx = 0u;
+        record_closed_owned_handle(monitorKey, closedHandle);
+        // Keep (key, transferSerial) in acceptedTransfers: bind_pending_external_surfaces
+        // closes the Win32 HANDLE on failure, so a lost-Ack retry of the exact same serial
+        // must hit DuplicateSameSerial (no double CloseHandle on a potentially reused value),
+        // while a new recovery transfer from Render advances transferSerial and binds cleanly.
+    }
+
+    TapSurfaceV2CancelResult on_cancel(uint32_t monitorKey, uint64_t handleValue) noexcept {
+        TapSurfaceV2CancelResult out{};
+        if (monitorKey == 0u || handleValue == 0ull) return out;
+        auto it = monitors_.find(monitorKey);
+        if (it != monitors_.end() && it->second.tracked &&
+            it->second.epoch == activeWorkerEpoch_) {
+            MonitorState& s = it->second;
+            const bool matchesPending = s.hasPendingTransfer && s.pendingHandleValue == handleValue;
+            const bool matchesBound = s.hasBound && s.boundHandleValue == handleValue;
+            if (matchesPending || matchesBound) {
+                out.owned = true;
+                if (matchesPending) {
+                    out.closePendingHandle = true;
+                    out.pendingHandleValue = s.pendingHandleValue;
+                    s.hasPendingTransfer = false;
+                    s.pendingKey = {};
+                    s.pendingTransferSerial = 0ull;
+                    s.pendingHandleValue = 0ull;
+                    s.pendingWidthPx = 0u;
+                    s.pendingHeightPx = 0u;
+                }
+                if (matchesBound) {
+                    out.unbindActiveSurface = true;
+                    s.hasBound = false;
+                    s.boundKey = {};
+                    s.boundWidthPx = 0u;
+                    s.boundHeightPx = 0u;
+                    s.boundTransferSerial = 0ull;
+                    s.boundHandleValue = 0ull;
+                    s.hasPresented = false;
+                    s.presented = {};
+                }
+                consume_closed_owned_handle(monitorKey, handleValue);
+                return out;
+            }
+        }
+        // Handle was already accepted and closed by TAP (bind failed, redundant serial, or
+        // superseded epoch): confirm single ownership release so Daemon never calls
+        // DUPLICATE_CLOSE_SOURCE on a potentially reused handle value in explorer.exe.
+        if (consume_closed_owned_handle(monitorKey, handleValue)) {
+            out.owned = true;
+        }
+        return out;
+    }
+
+private:
+    struct TransferTuple {
+        SurfaceKey key{};
+        uint64_t transferSerial = 0ull;
+    };
+
+    struct MonitorState {
+        bool tracked = false;
+        uint64_t epoch = 0ull;
+        uint64_t highestKnownGeneration = 0ull;
+
+        bool hasPendingTransfer = false;
+        SurfaceKey pendingKey{};
+        uint64_t pendingTransferSerial = 0ull;
+        uint64_t pendingHandleValue = 0ull;
+        uint32_t pendingWidthPx = 0u;
+        uint32_t pendingHeightPx = 0u;
+
+        bool hasBound = false;
+        SurfaceKey boundKey{};
+        uint32_t boundWidthPx = 0u;
+        uint32_t boundHeightPx = 0u;
+        uint64_t boundTransferSerial = 0ull;
+        uint64_t boundHandleValue = 0ull;
+
+        bool hasPresented = false;
+        RoundlyPresentedSurfacePayload presented{};
+
+        std::deque<TransferTuple> acceptedTransfers;
+        std::deque<TransferTuple> staleTransfers;
+    };
+
+    enum class EpochAdmit {
+        AcceptedSame = 0,
+        AcceptedNew = 1,
+        RejectedRetired = 2,
+        RejectedStale = 3
+    };
+
+    static bool tuples_equal(const TransferTuple& a, const TransferTuple& b) noexcept {
+        return a.transferSerial == b.transferSerial && surface_keys_equal(a.key, b.key);
+    }
+
+    static bool contains_tuple(const std::deque<TransferTuple>& list, const TransferTuple& t) noexcept {
+        for (const auto& item : list) {
+            if (tuples_equal(item, t)) return true;
+        }
+        return false;
+    }
+
+    static void erase_tuple(std::deque<TransferTuple>& list, const TransferTuple& t) noexcept {
+        for (auto it = list.begin(); it != list.end(); ++it) {
+            if (tuples_equal(*it, t)) {
+                list.erase(it);
+                return;
+            }
+        }
+    }
+
+    static void record_tuple(std::deque<TransferTuple>& list, const TransferTuple& t) noexcept {
+        if (contains_tuple(list, t)) return;
+        list.push_back(t);
+        while (list.size() > kRecentTransferCapacity) {
+            list.pop_front();
+        }
+    }
+
+    EpochAdmit admit_epoch(uint64_t workerEpoch) noexcept {
+        if (workerEpoch == 0ull) return EpochAdmit::RejectedStale;
+        if (activeWorkerEpoch_ == 0ull) {
+            activeWorkerEpoch_ = workerEpoch;
+            return EpochAdmit::AcceptedNew;
+        }
+        if (workerEpoch == activeWorkerEpoch_) return EpochAdmit::AcceptedSame;
+        if (retiredEpochSet_.find(workerEpoch) != retiredEpochSet_.end()) {
+            return EpochAdmit::RejectedRetired;
+        }
+        if (workerEpoch < activeWorkerEpoch_) return EpochAdmit::RejectedStale;
+        retire_active_epoch();
+        activeWorkerEpoch_ = workerEpoch;
+        for (auto& [monitorKey, state] : monitors_) {
+            if (state.hasPendingTransfer && state.pendingHandleValue != 0ull) {
+                record_closed_owned_handle(monitorKey, state.pendingHandleValue);
+            }
+            if (state.hasBound && state.boundHandleValue != 0ull) {
+                record_closed_owned_handle(monitorKey, state.boundHandleValue);
+            }
+            reset_monitor_epoch_state(state, activeWorkerEpoch_);
+        }
+        return EpochAdmit::AcceptedNew;
+    }
+
+    void record_closed_owned_handle(uint32_t monitorKey, uint64_t handleValue) noexcept {
+        if (monitorKey == 0u || handleValue == 0ull) return;
+        for (const auto& entry : closedOwnedHandles_) {
+            if (entry.first == monitorKey && entry.second == handleValue) return;
+        }
+        closedOwnedHandles_.emplace_back(monitorKey, handleValue);
+        while (closedOwnedHandles_.size() > kClosedHandleCapacity) {
+            closedOwnedHandles_.pop_front();
+        }
+    }
+
+    bool consume_closed_owned_handle(uint32_t monitorKey, uint64_t handleValue) noexcept {
+        for (auto it = closedOwnedHandles_.begin(); it != closedOwnedHandles_.end(); ++it) {
+            if (it->first == monitorKey && it->second == handleValue) {
+                closedOwnedHandles_.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void retire_active_epoch() noexcept {
+        if (activeWorkerEpoch_ == 0ull) return;
+        if (retiredEpochSet_.insert(activeWorkerEpoch_).second) {
+            retiredEpochs_.push_back(activeWorkerEpoch_);
+            while (retiredEpochs_.size() > kRetiredEpochCapacity) {
+                retiredEpochSet_.erase(retiredEpochs_.front());
+                retiredEpochs_.pop_front();
+            }
+        }
+    }
+
+    static void reset_monitor_epoch_state(MonitorState& s, uint64_t newEpoch) noexcept {
+        const bool wasTracked = s.tracked;
+        s = MonitorState{};
+        s.tracked = wasTracked;
+        s.epoch = newEpoch;
+    }
+
+    MonitorState& ensure_monitor(uint32_t monitorKey) noexcept {
+        MonitorState& s = monitors_[monitorKey];
+        if (!s.tracked || s.epoch != activeWorkerEpoch_) {
+            const bool wasTracked = s.tracked;
+            s = MonitorState{};
+            s.tracked = wasTracked;
+            s.epoch = activeWorkerEpoch_;
+        }
+        s.tracked = true;
+        return s;
+    }
+
+    uint64_t activeWorkerEpoch_ = 0ull;
+    std::deque<uint64_t> retiredEpochs_;
+    std::unordered_set<uint64_t> retiredEpochSet_;
+    std::deque<std::pair<uint32_t, uint64_t>> closedOwnedHandles_;
+    std::unordered_map<uint32_t, MonitorState> monitors_;
 };
 
 // TAP-owned bounded pointer FIFO. The shared v1.2 mailbox intentionally keeps only

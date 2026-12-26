@@ -389,7 +389,7 @@ void RoundlyTapSite::maybe_emit_motion_plan(
             bool requestRetry = false;
             {
                 std::lock_guard<std::mutex> lock(m_outboundMutex);
-                if (m_motionChannel.can_retry()) {
+                if (m_motionChannel.can_retry(GetTickCount64())) {
                     m_needMotionCaps = true;
                     requestRetry = true;
                 }

@@ -421,7 +421,13 @@ private:
         uint32_t monitorKey,
         bool externalRequested,
         const wuc::ICompositionSurface& externalSurface,
-        uint64_t nowQpc) noexcept;
+        uint64_t nowQpc,
+        bool surfaceV2Ready = false) noexcept;
+    bool query_surface_v2_readiness_ui(
+        uint32_t monitorKey,
+        uint32_t widthPx,
+        uint32_t heightPx,
+        bool* outTracked = nullptr) noexcept;
     void update_active_surface_state_ui(uint32_t monitorKey) noexcept;
     void cleanup_persistent_tree_for_handle(uint64_t h) noexcept;
     void cleanup_all_persistent_trees() noexcept;
@@ -595,6 +601,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> m_pendingSurfaceBindingSerialByMonitor;
     std::unordered_map<uint32_t, wuc::ICompositionSurface> m_boundSurfacesByMonitor;
     std::unordered_map<uint32_t, uint64_t> m_lastAcceptedSurfaceHandleByMonitor;
+    TapSurfaceV2Tracker m_surfaceV2Tracker;
 
     std::mutex m_outboundMutex;
     bool m_sendHeartbeat = false;

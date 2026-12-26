@@ -240,6 +240,10 @@ struct MotionMonitorState {
     uint64_t prepareQpc = 0u;
     bool hasRetiredSurface = false;
     uint64_t retiredTransitionId = 0u;
+    // R14-W2: Ready delivery confirmation. When set, the Ready was validated and forwarded
+    // but TAP has not Acked it yet; surfaceReady stays false until confirm_surface_ready_delivered.
+    bool readyDeliveryPending = false;
+    uint64_t pendingReadyTransitionId = 0u;
 };
 
 struct MotionRouteDecision {
@@ -287,7 +291,13 @@ public:
     MotionRouteDecision route_surface_state(
         const RoundlySurfaceStatePayload& state,
         uint64_t nowQpc = 0u,
-        uint64_t qpcHz = kMotionQpcHzDefault) noexcept;
+        uint64_t qpcHz = kMotionQpcHzDefault,
+        bool requireDeliveryConfirm = false) noexcept;
+    // R14-W2: TAP Acked the forwarded Ready: commit the surface as ready/in-use.
+    bool confirm_surface_ready_delivered(uint32_t monitorKey, uint64_t transitionId) noexcept;
+    // R14-W2: TAP delivery of Ready failed: roll back any unconfirmed Ready so a retry
+    // forwards cleanly instead of being rejected as DuplicateReady.
+    void note_surface_ready_delivery_failed(uint32_t monitorKey, uint64_t transitionId) noexcept;
     bool expire_prepared_surface(
         uint32_t monitorKey,
         uint64_t nowQpc,
@@ -417,6 +427,14 @@ struct MonitorAppearanceEntry {
     bool surfaceTransferred = false;
     bool surfaceRetryUsedForRevision = false;
     uint32_t lastSurfaceRetryRevision = 0;
+    // R14-W2 Surface v2: last transferred SurfaceKey and last forwarded PresentedSurface.
+    bool hasTransferredSurfaceKey = false;
+    SurfaceKey transferredSurfaceKey{};
+    bool hasForwardedPresented = false;
+    RoundlyPresentedSurfacePayload forwardedPresented{};
+    // R14-W2: honest T1 fallback latched by the SurfaceTruthWatchdog after repeated
+    // recovery failures; cleared on config change / explorer reattach / power resume.
+    bool t1FallbackLatched = false;
     RoundlyWallpaperAnalysisPayload analysis{};
     RoundlyMonitorAppearancePayload requestedAppearance{};
     RoundlyMonitorAppearancePayload appliedAppearance{};
@@ -627,7 +645,8 @@ enum class DispatchKind {
     ForwardMotionPlan,
     ForwardMotionPointer,
     ForwardSurfaceState,
-    RefreshRenderStatus
+    RefreshRenderStatus,
+    SyncPresentedSurface
 };
 
 struct DispatchItem {
@@ -643,6 +662,7 @@ struct DispatchItem {
     uint32_t widthPx = 0;
     uint32_t heightPx = 0;
     uint32_t retryAttempt = 0;
+    bool renderOnly = false;
 };
 
 // Bounded coalescing dispatch queue: replaceable per-kind/per-key jobs are merged,
@@ -693,6 +713,21 @@ public:
     static constexpr size_t kMaxMonitoredKeys = 32u;
     void mark_surface_transferred(uint32_t monitorKey, bool transferred) noexcept;
     void remove_monitor(uint32_t monitorKey) noexcept;
+
+    // R14-W2 Surface v2 transfer/presented tracking.
+    void note_surface_v2_transferred(uint32_t monitorKey, const SurfaceKey& key) noexcept;
+    bool transferred_surface_key(uint32_t monitorKey, SurfaceKey& outKey) const noexcept;
+    void note_presented_surface_forwarded(uint32_t monitorKey, const RoundlyPresentedSurfacePayload& presented) noexcept;
+    bool forwarded_presented_surface(uint32_t monitorKey, RoundlyPresentedSurfacePayload& outPresented) const noexcept;
+    // Worker epoch of the recorded analysis (0 when unknown): presented payloads from a
+    // strictly older epoch belong to a retired worker and must be rejected.
+    uint64_t analysis_worker_epoch(uint32_t monitorKey) const noexcept;
+
+    // R14-W2 honest T1 fallback latch (SurfaceTruthWatchdog escalation exhaustion).
+    bool latch_t1_fallback(uint32_t monitorKey) noexcept;
+    void clear_t1_fallback(uint32_t monitorKey) noexcept;
+    void clear_all_t1_fallbacks() noexcept;
+    bool t1_fallback_latched(uint32_t monitorKey) const noexcept;
 
     bool record_wallpaper_analysis(const RoundlyWallpaperAnalysisPayload& payload, bool requestedAsPrimary = false) noexcept;
     void mark_analysis_dirty(uint32_t monitorKey, uint64_t minGeneration = 0) noexcept;
@@ -773,6 +808,134 @@ private:
     uint32_t maxRetries_ = kMaxRetries;
     std::chrono::milliseconds interval_{ kRetryInterval };
     std::unordered_map<uint32_t, PendingAnalysisRetry> pending_;
+};
+
+// R14-W2: per-monitor full-scene cache {config, appearance, RoundlyLayoutFrame} plus the
+// latest transferred SurfaceKey and forwarded PresentedSurface. Pure data store (no IPC,
+// no threads); the daemon records every valid layout/config/appearance/transfer/presented
+// event here so a started/restarted/recovered render worker can always receive the full
+// effective scene replay (SetConfig + PrepareRender + every cached layout frame).
+class MonitorSceneCache {
+public:
+    static constexpr size_t kMaxMonitors = 32u;
+
+    void note_layout_frame(const RoundlyLayoutFrame& frame) noexcept;
+    void note_config(const RoundlyConfigSnapshot& cfg) noexcept;
+    void note_appearance(uint32_t monitorKey, const RoundlyMonitorAppearancePayload& appearance) noexcept;
+    void note_transferred_key(uint32_t monitorKey, const SurfaceKey& key) noexcept;
+    void note_presented(uint32_t monitorKey, const RoundlyPresentedSurfacePayload& presented) noexcept;
+
+    bool layout_frame(uint32_t monitorKey, RoundlyLayoutFrame& outFrame) const noexcept;
+    bool config(RoundlyConfigSnapshot& outCfg) const noexcept;
+    bool appearance(uint32_t monitorKey, RoundlyMonitorAppearancePayload& outAppearance) const noexcept;
+    bool transferred_key(uint32_t monitorKey, SurfaceKey& outKey) const noexcept;
+    bool presented(uint32_t monitorKey, RoundlyPresentedSurfacePayload& outPresented) const noexcept;
+
+    std::vector<uint32_t> monitors_with_layout() const;
+    void remove_monitor(uint32_t monitorKey) noexcept;
+    void clear() noexcept;
+    size_t monitor_count() const noexcept { return records_.size(); }
+
+private:
+    struct Record {
+        bool hasLayout = false;
+        RoundlyLayoutFrame layout{};
+        bool hasAppearance = false;
+        RoundlyMonitorAppearancePayload appearance{};
+        bool hasTransferredKey = false;
+        SurfaceKey transferredKey{};
+        bool hasPresented = false;
+        RoundlyPresentedSurfacePayload presented{};
+    };
+
+    Record& record_for(uint32_t monitorKey) noexcept;
+
+    bool hasConfig_ = false;
+    RoundlyConfigSnapshot config_{};
+    std::unordered_map<uint32_t, Record> records_;
+};
+
+// R14-W2: pure deterministic 250 ms surface-truth watchdog. Tracks per-monitor desired
+// tier (T2_BakedExact / T3_LiveExact while globalEnabled && needsRenderPrep) vs the actual
+// tier TAP confirmed via Applied (kAppearanceSurfaceReady). While any monitor is
+// unconverged the daemon runs a 250 ms WM_TIMER; each tick steps the bounded backoff
+// schedule (100, 250, 500, 1000, 2000 ms) and, after > 1500 ms without convergence,
+// escalates through up to 3 recovery cycles before latching an honest T1 fallback.
+// Zero idle CPU: once every monitor converged (or disabled/T0/T1/latched), any_unconverged()
+// returns false and the daemon kills the timer immediately.
+class SurfaceTruthWatchdog {
+public:
+    static constexpr uint64_t kTickIntervalMs = 250ull;
+    static constexpr uint64_t kRecoveryWindowMs = 1500ull;
+    static constexpr uint32_t kMaxRecoveryCycles = 3u;
+    static constexpr uint32_t kBackoffStepCount = 5u;
+    static constexpr uint64_t kBackoffStepsMs[kBackoffStepCount] =
+        { 100ull, 250ull, 500ull, 1000ull, 2000ull };
+
+    enum class Action : uint32_t {
+        None = 0,
+        // Step a due backoff attempt: ensure worker, sync analysis/PrepareRender, replay
+        // cached layout, transfer surface if missing, run SyncPresentedSurface.
+        RetrySync = 1,
+        // Recovery cycle 1: full scene replay + force re-transfer + SyncPresentedSurface.
+        RecoveryReplay = 2,
+        // Recovery cycle 2: restart owned render worker (budget permitting) + full replay.
+        RecoveryRestart = 3,
+        // Recovery cycle 3: final recovery attempt (full replay + re-transfer + sync).
+        RecoveryFinal = 4,
+        // 3 failed recovery cycles without TAP confirmation: honest T1 fallback.
+        FallbackT1 = 5
+    };
+
+    struct TickAction {
+        Action action = Action::None;
+        uint32_t monitorKey = 0u;
+        uint32_t recoveryCycle = 0u;
+    };
+
+    void reset() noexcept;
+    // desiredTier == 0 clears the T2/T3 desire (disabled / SafeMode / T0 / T1 / latched).
+    // A changed or newly-desired tier starts a fresh desire phase (backoff + cycles reset).
+    void note_desired_tier(uint32_t monitorKey, uint32_t desiredTier, uint64_t nowMs) noexcept;
+    // TAP Applied confirmation: effective tier + kAppearanceSurfaceReady flag.
+    void note_tap_applied(uint32_t monitorKey, uint32_t effectiveTier, bool surfaceReady, uint64_t nowMs) noexcept;
+    void note_t1_fallback_latched(uint32_t monitorKey) noexcept;
+    void remove_monitor(uint32_t monitorKey) noexcept;
+
+    bool monitor_unconverged(uint32_t monitorKey) const noexcept;
+    bool any_unconverged() const noexcept;
+    bool converged(uint32_t monitorKey) const noexcept;
+    uint32_t recovery_cycles(uint32_t monitorKey) const noexcept;
+    uint32_t backoff_attempts(uint32_t monitorKey) const noexcept;
+    bool t1_fallback_latched(uint32_t monitorKey) const noexcept;
+
+    // Advances every tracked monitor to nowMs and returns at most one action per monitor
+    // (highest priority wins: FallbackT1 > Recovery* > RetrySync).
+    std::vector<TickAction> tick(uint64_t nowMs) noexcept;
+
+private:
+    struct MonitorTruth {
+        bool desiring = false;
+        uint32_t desiredTier = 0u;
+        uint32_t actualTier = 0u;
+        bool tapSurfaceReady = false;
+        bool hasTapApplied = false;
+        bool t1Latched = false;
+        // Desire start or last recovery-cycle start: the > 1500 ms escalation window
+        // is measured from here.
+        uint64_t escalationAnchorMs = 0u;
+        // Desire start: the bounded backoff schedule (cumulative 100/250/500/1000/2000 ms
+        // inter-attempt delays) is anchored here and is NOT reset by recovery cycles, so
+        // every backoff step observably fires across the unconverged timeline.
+        uint64_t backoffStartMs = 0u;
+        uint32_t nextBackoffIndex = 0u;
+        uint32_t recoveryCycles = 0u;
+    };
+
+    static bool tier_desires_exact(uint32_t tier) noexcept;
+    bool monitor_converged(const MonitorTruth& st) const noexcept;
+
+    std::unordered_map<uint32_t, MonitorTruth> monitors_;
 };
 
 } // namespace roundly::daemon

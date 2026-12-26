@@ -83,6 +83,22 @@ static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::GetWallpaperAnalysis) == 
 static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::SetMonitorAppearance) == 18u);
 static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::WallpaperAnalysisChanged) == 19u);
 static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::GetMonitorAppearance) == 20u);
+static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) == 29u);
+static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::GetPresentedSurface) == 30u);
+static_assert(static_cast<uint32_t>(RoundlyIpcMsgType::PresentedSurface) == 31u);
+static_assert(sizeof(SurfaceKey) == 20u);
+static_assert(offsetof(SurfaceKey, workerEpoch) == 0u);
+static_assert(offsetof(SurfaceKey, monitorKey) == 8u);
+static_assert(offsetof(SurfaceKey, surfaceGeneration) == 12u);
+static_assert(sizeof(RoundlySurfaceTransferV2Payload) == 60u);
+static_assert(offsetof(RoundlySurfaceTransferV2Payload, key) == 8u);
+static_assert(offsetof(RoundlySurfaceTransferV2Payload, transferSerial) == 32u);
+static_assert(offsetof(RoundlySurfaceTransferV2Payload, surfaceHandleValue) == 40u);
+static_assert(sizeof(RoundlyPresentedSurfacePayload) == 64u);
+static_assert(offsetof(RoundlyPresentedSurfacePayload, key) == 8u);
+static_assert(offsetof(RoundlyPresentedSurfacePayload, presentCount) == 32u);
+static_assert(offsetof(RoundlyPresentedSurfacePayload, layoutSignature) == 40u);
+static_assert(offsetof(RoundlyPresentedSurfacePayload, backdropSource) == 60u);
 
 std::string read_text_file(const std::filesystem::path& p) {
     std::ifstream ifs(p, std::ios::binary);
@@ -2471,6 +2487,110 @@ void test_render_api_types() {
     CHECK(sizeof(RoundlyMonitorAppearancePayload) == 244u);
 }
 
+void test_surface_v2_ipc_contracts() {
+    // Verify SurfaceKey and additive Surface v2 wire payloads without touching 19/19 base ABI structs.
+    CHECK(sizeof(RoundlyConfigSnapshot) == 1804u);
+    CHECK(sizeof(RoundlyLayoutFrame) == 2084u);
+    CHECK(sizeof(RoundlyStatusSnapshot) == 144u);
+    CHECK(sizeof(RoundlySurfaceTransferPayload) == 24u);
+    CHECK(sizeof(SurfaceKey) == 20u);
+    CHECK(sizeof(RoundlySurfaceTransferV2Payload) == 60u);
+    CHECK(sizeof(RoundlyPresentedSurfacePayload) == 64u);
+
+    SurfaceKey key{ 0x01DB5A0011223344ull, 0x111DA629u, 3ull };
+    CHECK(is_valid_surface_key(key));
+    CHECK(surface_keys_equal(key, SurfaceKey{ 0x01DB5A0011223344ull, 0x111DA629u, 3ull }));
+    CHECK(!is_valid_surface_key(SurfaceKey{ 0ull, 0x111DA629u, 1ull }));
+    CHECK(!is_valid_surface_key(SurfaceKey{ 1ull, 0u, 1ull }));
+    CHECK(!is_valid_surface_key(SurfaceKey{ 1ull, 0x111DA629u, 0ull }));
+
+    RoundlySurfaceTransferV2Payload xfer{};
+    xfer.version = kSurfaceV2PayloadVersion;
+    xfer.sizeBytes = sizeof(xfer);
+    xfer.key = key;
+    xfer.flags = 0u;
+    xfer.transferSerial = 7ull;
+    xfer.surfaceHandleValue = 0x1234ull;
+    xfer.targetPid = 4321u;
+    xfer.widthPx = 2880u;
+    xfer.heightPx = 96u;
+    CHECK(is_valid_surface_transfer_v2_payload(xfer));
+    {
+        auto bad = xfer;
+        bad.version = 1u;
+        CHECK(!is_valid_surface_transfer_v2_payload(bad));
+        bad = xfer;
+        bad.transferSerial = 0ull;
+        CHECK(!is_valid_surface_transfer_v2_payload(bad));
+        bad = xfer;
+        bad.surfaceHandleValue = 0ull;
+        CHECK(!is_valid_surface_transfer_v2_payload(bad));
+        bad = xfer;
+        bad.targetPid = 0u;
+        CHECK(!is_valid_surface_transfer_v2_payload(bad));
+        bad = xfer;
+        bad.widthPx = 0u;
+        CHECK(!is_valid_surface_transfer_v2_payload(bad));
+    }
+
+    RoundlyLayoutFrame frame{};
+    frame.protocolVersion = kProtocolVersion;
+    frame.monitorIndex = key.monitorKey;
+    frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+    frame.dpi = 192u;
+    frame.widthPx = 2880u;
+    frame.heightPx = 96u;
+    frame.cursorX = 100.0f;
+    frame.cursorY = 20.0f;
+    frame.shapeCount = 1u;
+    frame.shapes[0] = RoundlyShapeRect{ 16.0f, 8.0f, 240.0f, 80.0f, 20.0f, 3.0f, 1u, 1u };
+    const uint64_t sig1 = compute_layout_frame_surface_signature(frame);
+    CHECK(sig1 != 0ull);
+    frame.cursorX = 850.0f;
+    CHECK(compute_layout_frame_surface_signature(frame) == sig1);
+    frame.shapes[0].w = 244.0f;
+    CHECK(compute_layout_frame_surface_signature(frame) != sig1);
+
+    RoundlyPresentedSurfacePayload pres{};
+    pres.version = kSurfaceV2PayloadVersion;
+    pres.sizeBytes = sizeof(pres);
+    pres.key = key;
+    pres.flags = kPresentedSurfaceAllFlags;
+    pres.presentCount = 2ull;
+    pres.layoutSignature = sig1;
+    pres.widthPx = 2880u;
+    pres.heightPx = 96u;
+    pres.configRevision = 5u;
+    pres.backdropSource = static_cast<uint32_t>(PresentedBackdropSource::Wallpaper);
+    CHECK(is_valid_presented_surface_payload(pres));
+    CHECK(are_surface_v2_records_compatible(key, 2880u, 96u, pres, 2880u, 96u));
+    CHECK(!are_surface_v2_records_compatible(key, 1920u, 96u, pres, 2880u, 96u));
+    CHECK(!are_surface_v2_records_compatible(SurfaceKey{ key.workerEpoch, key.monitorKey, 2ull }, 2880u, 96u, pres));
+
+    // Stale generation and stale presentCount detection
+    {
+        auto olderGen = pres;
+        olderGen.key.surfaceGeneration = 2ull;
+        CHECK(is_presented_surface_stale(pres, olderGen));
+        CHECK(!is_presented_surface_stale(olderGen, pres));
+
+        auto olderPresent = pres;
+        olderPresent.presentCount = 1ull;
+        CHECK(is_presented_surface_stale(pres, olderPresent));
+
+        auto badSource = pres;
+        badSource.backdropSource = static_cast<uint32_t>(PresentedBackdropSource::None);
+        CHECK(!is_valid_presented_surface_payload(badSource));
+
+        auto missingBackdropFlag = pres;
+        missingBackdropFlag.flags = kPresentedSurfaceFlagValid | kPresentedSurfaceFlagHasGeometry;
+        CHECK(!is_valid_presented_surface_payload(missingBackdropFlag));
+    }
+
+    CHECK(ipc_role_allowed_for_message(IpcPeerRole::Render, RoundlyIpcMsgType::PresentedSurface));
+    CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::PresentedSurface));
+}
+
 } // namespace
 
 int main() {
@@ -2496,6 +2616,7 @@ int main() {
     test_liquid_optics_and_parity(liquidProfilesJson);
     test_liquid_v2_contracts();
     test_render_api_types();
+    test_surface_v2_ipc_contracts();
 
     std::printf("roundly_contracts_tests: checks=%d failures=%d\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

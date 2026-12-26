@@ -257,7 +257,7 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                 if (m_needMotionCaps && !m_surfaceDrainMode.load(std::memory_order_acquire)) {
                     if (daemonPid == 0) {
                         // Daemon PID not known yet; keep request pending without per-frame retries.
-                    } else if (m_motionChannel.begin_negotiation()) {
+                    } else if (m_motionChannel.begin_negotiation(GetTickCount64())) {
                         negotiateCaps = true;
                         m_needMotionCaps = false;
                     } else {
@@ -282,7 +282,8 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
                     m_motionChannel.on_caps_response(
-                        outcome != TapSendOutcome::TransportError, validCaps, caps);
+                        outcome != TapSendOutcome::TransportError, validCaps, caps,
+                        GetTickCount64());
                     failed = !m_motionChannel.enabled();
                     capsAttempts = m_motionChannel.attempts();
                     capsEnabled = m_motionChannel.enabled();
@@ -659,7 +660,7 @@ void RoundlyTapSite::outbound_client_main() noexcept {
             if (motionTransportFailed) {
                 {
                     std::lock_guard<std::mutex> lock(m_outboundMutex);
-                    m_motionChannel.on_send_failure();
+                    m_motionChannel.on_send_failure(GetTickCount64());
                     m_motionPlanResync.store(true, std::memory_order_release);
                     m_pendingMotionPlans.clear();
                     m_retryMotionPlans.clear();
@@ -794,7 +795,7 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                                     sit->second.source.transitionId == st.transitionId &&
                                     sit->second.source.epoch == st.epoch &&
                                     sit->second.source.generation == st.generation) {
-                                    matched = sit->second.fail(st.transitionId);
+                                    matched = sit->second.fail(st.transitionId, GetTickCount64(), tap_qpc_now());
                                 }
                                 auto rit = m_readySurfaceByMonitor.find(st.monitorKey);
                                 if (rit != m_readySurfaceByMonitor.end() &&
@@ -1071,28 +1072,24 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                         stp.reserved == GetCurrentProcessId() &&
                         (stp.widthPx == 0 || stp.widthPx <= kMaxLayoutDimensionPx) &&
                         (stp.heightPx == 0 || stp.heightPx <= kMaxLayoutDimensionPx);
-                    bool alreadyAccepted = false;
+                    // Only an unclosed pending handle proves an exact retry. A previously
+                    // accepted value is NOT identity: bind_pending_external_surfaces closes
+                    // the Win32 HANDLE, and Windows may reuse that numeric value for a new surface.
                     bool samePending = false;
                     if (sizeOk) {
                         std::lock_guard<std::mutex> lock(m_surfaceMutex);
                         auto pendingIt = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
                         if (pendingIt != m_pendingSurfacesByMonitor.end() && pendingIt->second == candidate) {
                             samePending = true;
-                        } else {
-                            auto acceptedIt = m_lastAcceptedSurfaceHandleByMonitor.find(stp.monitorIndex);
-                            if (acceptedIt != m_lastAcceptedSurfaceHandleByMonitor.end() &&
-                                acceptedIt->second == stp.surfaceHandleValue) {
-                                alreadyAccepted = true;
-                            }
                         }
                     }
                     DWORD handleFlags = 0;
-                    const bool handleValid = samePending || alreadyAccepted ||
+                    const bool handleValid = samePending ||
                         (sizeOk && GetHandleInformation(candidate, &handleFlags) != FALSE);
                     if (sizeOk && handleValid) {
                         queue_motion_log("[MOTION] Surface transfer recv mon=" + std::to_string(stp.monitorIndex),
                             stp.monitorIndex);
-                        if (samePending || alreadyAccepted) {
+                        if (samePending) {
                             ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
                             return;
                         }
@@ -1118,6 +1115,7 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                             }
                             m_pendingSurfaceBindingSerialByMonitor[stp.monitorIndex] = bindingSerial;
                         }
+                        m_staticSurfacePlanGate.note_new_surface(stp.monitorIndex);
                         dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                         ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
                         return;
@@ -1126,13 +1124,172 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                 ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
                 break;
 
+            case RoundlyIpcMsgType::TransferSurfaceV2: {
+                bool ok = false;
+                bool stateChanged = false;
+                RoundlySurfaceTransferV2Payload stp{};
+                TapSurfaceV2TransferResult res{};
+                if (is_authorized_daemon_pid(clientPid) &&
+                    payload.size() == sizeof(RoundlySurfaceTransferV2Payload)) {
+                    std::memcpy(&stp, payload.data(), sizeof(stp));
+                    if (is_valid_surface_transfer_v2_payload(stp) &&
+                        stp.targetPid == GetCurrentProcessId()) {
+                        HANDLE candidate = reinterpret_cast<HANDLE>(
+                            static_cast<uintptr_t>(stp.surfaceHandleValue));
+                        const uint32_t monKey = stp.key.monitorKey;
+                        std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                        bool liveBoundSurface = false;
+                        auto boundIt = m_boundSurfacesByMonitor.find(monKey);
+                        if (boundIt != m_boundSurfacesByMonitor.end() && boundIt->second) {
+                            liveBoundSurface = true;
+                        }
+                        res = m_surfaceV2Tracker.on_transfer_v2(stp, liveBoundSurface);
+                        if (res.epochChanged) {
+                            for (auto& [mon, handle] : m_pendingSurfacesByMonitor) {
+                                (void)mon;
+                                if (handle &&
+                                    reinterpret_cast<uint64_t>(handle) != stp.surfaceHandleValue) {
+                                    CloseHandle(handle);
+                                }
+                            }
+                            m_pendingSurfacesByMonitor.clear();
+                            m_pendingSurfaceBindingSerialByMonitor.clear();
+                            m_boundSurfacesByMonitor.clear();
+                            m_lastAcceptedSurfaceHandleByMonitor.clear();
+                            std::lock_guard<std::mutex> mlock(m_motionMutex);
+                            m_surfaceBindingByMonitor.clear();
+                            m_readySurfaceByMonitor.clear();
+                            m_sourceSwitchByMonitor.clear();
+                        }
+                        switch (res.disposition) {
+                            case TapSurfaceV2TransferDisposition::AcceptedPending: {
+                                auto pit = m_pendingSurfacesByMonitor.find(monKey);
+                                const uint64_t existingValue = (pit != m_pendingSurfacesByMonitor.end())
+                                    ? reinterpret_cast<uint64_t>(pit->second) : 0ull;
+                                bool closedExisting = false;
+                                if (res.closePreviousPending && res.previousPendingHandleValue != 0ull &&
+                                    res.previousPendingHandleValue != stp.surfaceHandleValue &&
+                                    existingValue == res.previousPendingHandleValue) {
+                                    if (pit->second) CloseHandle(pit->second);
+                                    m_pendingSurfacesByMonitor.erase(pit);
+                                    m_pendingSurfaceBindingSerialByMonitor.erase(monKey);
+                                    closedExisting = true;
+                                }
+                                if (!closedExisting && existingValue != 0ull &&
+                                    existingValue != stp.surfaceHandleValue) {
+                                    auto it2 = m_pendingSurfacesByMonitor.find(monKey);
+                                    if (it2 != m_pendingSurfacesByMonitor.end()) {
+                                        if (it2->second) CloseHandle(it2->second);
+                                        m_pendingSurfacesByMonitor.erase(it2);
+                                    }
+                                    m_pendingSurfaceBindingSerialByMonitor.erase(monKey);
+                                }
+                                m_pendingSurfacesByMonitor.insert_or_assign(monKey, candidate);
+                                m_pendingSurfaceBindingSerialByMonitor.erase(monKey);
+                                m_lastAcceptedSurfaceHandleByMonitor.erase(monKey);
+                                ok = true;
+                                stateChanged = true;
+                                break;
+                            }
+                            case TapSurfaceV2TransferDisposition::DuplicateSameSerial:
+                                ok = true;
+                                break;
+                            case TapSurfaceV2TransferDisposition::RedundantNewHandle: {
+                                ok = true;
+                                uint64_t pendingValue = 0ull;
+                                auto pit = m_pendingSurfacesByMonitor.find(monKey);
+                                if (pit != m_pendingSurfacesByMonitor.end()) {
+                                    pendingValue = reinterpret_cast<uint64_t>(pit->second);
+                                }
+                                if (res.closeCandidate &&
+                                    reinterpret_cast<uint64_t>(candidate) != pendingValue) {
+                                    CloseHandle(candidate);
+                                }
+                                break;
+                            }
+                            default:
+                                ok = false;
+                                break;
+                        }
+                    }
+                }
+                if (ok) {
+                    const uint32_t monKey = stp.key.monitorKey;
+                    queue_motion_log("[MOTION] SurfaceV2 transfer recv mon=" + std::to_string(monKey) +
+                        " gen=" + std::to_string(stp.key.surfaceGeneration) +
+                        " serial=" + std::to_string(stp.transferSerial) +
+                        " disp=" + std::to_string(static_cast<uint32_t>(res.disposition)), monKey);
+                    m_staticSurfacePlanGate.note_new_surface(monKey);
+                    if (stateChanged) {
+                        dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
+                    }
+                    ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                    return;
+                }
+                ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                break;
+            }
+
+            case RoundlyIpcMsgType::PresentedSurface: {
+                bool ok = false;
+                bool stateChanged = false;
+                RoundlyPresentedSurfacePayload ps{};
+                if (is_authorized_daemon_pid(clientPid) &&
+                    payload.size() == sizeof(RoundlyPresentedSurfacePayload)) {
+                    std::memcpy(&ps, payload.data(), sizeof(ps));
+                    if (is_valid_presented_surface_payload(ps)) {
+                        bool epochChanged = false;
+                        {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            const TapSurfaceV2PresentResult pr =
+                                m_surfaceV2Tracker.on_presented(ps, &epochChanged);
+                            if (pr == TapSurfaceV2PresentResult::Accepted) {
+                                ok = true;
+                                stateChanged = true;
+                            } else if (pr == TapSurfaceV2PresentResult::Duplicate) {
+                                ok = true;
+                            }
+                            if (epochChanged) {
+                                for (auto& [mon, handle] : m_pendingSurfacesByMonitor) {
+                                    (void)mon;
+                                    if (handle) CloseHandle(handle);
+                                }
+                                m_pendingSurfacesByMonitor.clear();
+                                m_pendingSurfaceBindingSerialByMonitor.clear();
+                                m_boundSurfacesByMonitor.clear();
+                                m_lastAcceptedSurfaceHandleByMonitor.clear();
+                                std::lock_guard<std::mutex> mlock(m_motionMutex);
+                                m_surfaceBindingByMonitor.clear();
+                                m_readySurfaceByMonitor.clear();
+                                m_sourceSwitchByMonitor.clear();
+                            }
+                        }
+                        if (ok) {
+                            const uint32_t monKey = ps.key.monitorKey;
+                            queue_motion_log("[MOTION] PresentedSurface recv mon=" + std::to_string(monKey) +
+                                " gen=" + std::to_string(ps.key.surfaceGeneration) +
+                                " present=" + std::to_string(ps.presentCount), monKey);
+                            if (stateChanged) {
+                                dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
+                            }
+                            ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                            return;
+                        }
+                    }
+                }
+                ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent);
+                break;
+            }
+
             case RoundlyIpcMsgType::TransferSurfaceCancel:
                 if (is_authorized_daemon_pid(clientPid) &&
                     payload.size() == sizeof(RoundlySurfaceTransferPayload)) {
                     RoundlySurfaceTransferPayload stp{};
                     std::memcpy(&stp, payload.data(), sizeof(stp));
                     bool ownedAndReleased = false;
+                    bool unbindBoundSurface = false;
                     bool matchedPending = false;
+                    bool matchedV2 = false;
                     {
                         std::lock_guard<std::mutex> lock(m_surfaceMutex);
                         auto it = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
@@ -1144,23 +1301,48 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                             m_lastAcceptedSurfaceHandleByMonitor.erase(stp.monitorIndex);
                             matchedPending = true;
                             ownedAndReleased = true;
+                            if (!m_surfaceV2Tracker.has_monitor(stp.monitorIndex)) {
+                                unbindBoundSurface = true;
+                            }
                         } else {
                             auto acceptedIt = m_lastAcceptedSurfaceHandleByMonitor.find(stp.monitorIndex);
                             if (acceptedIt != m_lastAcceptedSurfaceHandleByMonitor.end() &&
                                 acceptedIt->second == stp.surfaceHandleValue) {
                                 m_lastAcceptedSurfaceHandleByMonitor.erase(acceptedIt);
                                 ownedAndReleased = true;
+                                unbindBoundSurface = true;
                             }
                         }
-                        if (ownedAndReleased) m_boundSurfacesByMonitor.erase(stp.monitorIndex);
+                        if (m_surfaceV2Tracker.has_monitor(stp.monitorIndex)) {
+                            const TapSurfaceV2CancelResult v2Cancel =
+                                m_surfaceV2Tracker.on_cancel(stp.monitorIndex, stp.surfaceHandleValue);
+                            if (v2Cancel.owned) {
+                                ownedAndReleased = true;
+                                matchedV2 = true;
+                                if (v2Cancel.unbindActiveSurface) {
+                                    unbindBoundSurface = true;
+                                }
+                                if (v2Cancel.closePendingHandle && v2Cancel.pendingHandleValue != 0ull) {
+                                    auto pit = m_pendingSurfacesByMonitor.find(stp.monitorIndex);
+                                    if (pit != m_pendingSurfacesByMonitor.end() &&
+                                        reinterpret_cast<uint64_t>(pit->second) ==
+                                            v2Cancel.pendingHandleValue) {
+                                        if (pit->second) CloseHandle(pit->second);
+                                        m_pendingSurfacesByMonitor.erase(pit);
+                                        m_pendingSurfaceBindingSerialByMonitor.erase(stp.monitorIndex);
+                                    }
+                                }
+                            }
+                        }
+                        if (unbindBoundSurface) m_boundSurfacesByMonitor.erase(stp.monitorIndex);
                     }
                     if (matchedPending || ownedAndReleased) {
-                        {
+                        if (!matchedV2 || unbindBoundSurface || matchedPending) {
                             std::lock_guard<std::mutex> lock(m_motionMutex);
                             auto bindingIt = m_surfaceBindingByMonitor.find(stp.monitorIndex);
                             if (bindingIt != m_surfaceBindingByMonitor.end() &&
                                 (bindingIt->second.handle_value() == stp.surfaceHandleValue ||
-                                 bindingIt->second.pending())) {
+                                 bindingIt->second.pending() || unbindBoundSurface)) {
                                 bindingIt->second.invalidate();
                             }
                             m_readySurfaceByMonitor.erase(stp.monitorIndex);

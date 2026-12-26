@@ -382,6 +382,8 @@ void MotionRouter::reset_connection() noexcept {
         st.hasPreparedSurface = false;
         st.preparedTransitionId = 0u;
         st.surfaceReady = false;
+        st.readyDeliveryPending = false;
+        st.pendingReadyTransitionId = 0u;
         st.prepareQpc = 0u;
         st.hasPointer = false;
         st.pointerEpoch = 0u;
@@ -528,6 +530,8 @@ MotionRouteDecision MotionRouter::route_plan(
         st.preparedTransitionId = 0u;
         st.prepareQpc = 0u;
         st.surfaceReady = false;
+        st.readyDeliveryPending = false;
+        st.pendingReadyTransitionId = 0u;
         st.surfaceReleased = false;
         st.releasedTransitionId = 0u;
         st.releasedTransitionIds = {};
@@ -571,6 +575,8 @@ MotionRouteDecision MotionRouter::route_plan(
         st.preparedTransitionId = 0u;
         st.prepareQpc = 0u;
         st.surfaceReady = false;
+        st.readyDeliveryPending = false;
+        st.pendingReadyTransitionId = 0u;
     }
     out.accepted = true;
     out.forward = true;
@@ -693,7 +699,7 @@ bool MotionRouter::expire_prepared_surface(
         return false;
     }
     MotionMonitorState& st = it->second;
-    if (!st.hasPreparedSurface || st.prepareQpc == 0u) {
+    if (!st.hasPreparedSurface || st.prepareQpc == 0u || st.readyDeliveryPending) {
         return false;
     }
     const uint64_t timeoutQpc = motion_ms_to_qpc(kMotionSourcePrepareTimeoutMs, qpcHz);
@@ -702,6 +708,8 @@ bool MotionRouter::expire_prepared_surface(
         st.preparedTransitionId = 0u;
         st.prepareQpc = 0u;
         st.surfaceReady = false;
+        st.readyDeliveryPending = false;
+        st.pendingReadyTransitionId = 0u;
         return true;
     }
     return false;
@@ -710,7 +718,8 @@ bool MotionRouter::expire_prepared_surface(
 MotionRouteDecision MotionRouter::route_surface_state(
     const RoundlySurfaceStatePayload& state,
     uint64_t nowQpc,
-    uint64_t qpcHz) noexcept {
+    uint64_t qpcHz,
+    bool requireDeliveryConfirm) noexcept {
     MotionRouteDecision out{};
     if (!is_valid_surface_state(state)) {
         out.reason = MotionRejectReason::Invalid;
@@ -739,9 +748,12 @@ MotionRouteDecision MotionRouter::route_surface_state(
              (st.surfaceReady && st.readyTransitionId == state.transitionId))) {
             // Duplicate Prepare is acknowledged but not forwarded. Re-arming an already
             // ready transition would clear surfaceReady in the router while the worker
-            // correctly refuses to emit a second Ready.
+            // correctly refuses to emit a second Ready. EXCEPTION (R14-W2): while a Ready
+            // delivery is unconfirmed, re-forward the duplicate Prepare so the worker
+            // re-arms and re-emits Ready instead of the Ready being lost permanently.
             out.accepted = true;
-            out.forward = false;
+            out.forward = st.readyDeliveryPending &&
+                st.pendingReadyTransitionId == state.transitionId;
             return out;
         }
         if (!note_surface_prepare(state.monitorKey, state.epoch, state.generation, state.transitionId, nowQpc)) {
@@ -757,6 +769,15 @@ MotionRouteDecision MotionRouter::route_surface_state(
         // a late retry of an already accepted Ready must not expire the active surface.
         if (state.transitionId == st.readyTransitionId && st.surfaceReady) {
             out.reason = MotionRejectReason::DuplicateReady;
+            return out;
+        }
+        if (requireDeliveryConfirm && st.readyDeliveryPending &&
+            st.pendingReadyTransitionId == state.transitionId) {
+            // R14-W2: this Ready was already validated and forwarded, but TAP has not
+            // confirmed delivery yet (or the delivery failed). Accept the retry and
+            // forward it again instead of losing Ready permanently to DuplicateReady.
+            out.accepted = true;
+            out.forward = true;
             return out;
         }
         if (nowQpc != 0u && expire_prepared_surface(state.monitorKey, nowQpc, qpcHz)) {
@@ -775,6 +796,17 @@ MotionRouteDecision MotionRouter::route_surface_state(
             st.lastTransitionId != state.transitionId ||
             motion_surface_was_released(st, state.transitionId)) {
             out.reason = MotionRejectReason::StaleReady;
+            return out;
+        }
+        if (requireDeliveryConfirm) {
+            // R14-W2: mark delivery pending. surfaceReady/readyTransitionId/surfaceInUse
+            // commit only when TAP Acks the forward (confirm_surface_ready_delivered);
+            // hasPreparedSurface stays set so a retry of the same Ready keeps validating
+            // while delivery is unconfirmed.
+            st.readyDeliveryPending = true;
+            st.pendingReadyTransitionId = state.transitionId;
+            out.accepted = true;
+            out.forward = true;
             return out;
         }
         if (st.readyTransitionId != 0u && st.readyTransitionId != state.transitionId &&
@@ -801,6 +833,10 @@ MotionRouteDecision MotionRouter::route_surface_state(
             st.preparedTransitionId = 0u;
             st.prepareQpc = 0u;
             st.surfaceReady = false;
+            if (st.readyDeliveryPending && st.pendingReadyTransitionId == state.transitionId) {
+                st.readyDeliveryPending = false;
+                st.pendingReadyTransitionId = 0u;
+            }
             out.accepted = true;
             out.forward = true;
             return out;
@@ -856,6 +892,10 @@ MotionRouteDecision MotionRouter::route_surface_state(
             st.preparedTransitionId = 0u;
             st.prepareQpc = 0u;
             st.surfaceReleased = true;
+            if (st.readyDeliveryPending && st.pendingReadyTransitionId == state.transitionId) {
+                st.readyDeliveryPending = false;
+                st.pendingReadyTransitionId = 0u;
+            }
             motion_record_surface_release(st, state.transitionId);
             out.accepted = true;
             out.forward = true;
@@ -866,6 +906,60 @@ MotionRouteDecision MotionRouter::route_surface_state(
     }
     out.reason = MotionRejectReason::Invalid;
     return out;
+}
+
+bool MotionRouter::confirm_surface_ready_delivered(uint32_t monitorKey, uint64_t transitionId) noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return false;
+    }
+    MotionMonitorState& st = it->second;
+    if (st.readyDeliveryPending && st.pendingReadyTransitionId == transitionId) {
+        // TAP Acked the forwarded Ready: commit the surface as ready/in-use and retire
+        // any previous active surface (it stays releasable via Released).
+        if (st.readyTransitionId != 0u && st.readyTransitionId != transitionId &&
+            !motion_surface_was_released(st, st.readyTransitionId)) {
+            st.hasRetiredSurface = true;
+            st.retiredTransitionId = st.readyTransitionId;
+        }
+        st.surfaceReady = true;
+        st.readyTransitionId = transitionId;
+        st.surfaceInUse = true;
+        st.surfaceReleased = false;
+        st.hasPreparedSurface = false;
+        st.preparedTransitionId = 0u;
+        st.prepareQpc = 0u;
+        st.readyDeliveryPending = false;
+        st.pendingReadyTransitionId = 0u;
+        return true;
+    }
+    // Idempotent for Ready committed without delivery confirmation.
+    return st.surfaceReady && st.readyTransitionId == transitionId;
+}
+
+void MotionRouter::note_surface_ready_delivery_failed(uint32_t monitorKey, uint64_t transitionId) noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return;
+    }
+    MotionMonitorState& st = it->second;
+    if (st.readyDeliveryPending && st.pendingReadyTransitionId == transitionId) {
+        // Delivery failed while unconfirmed: drop the pending mark so a retry of the same
+        // Ready re-validates and forwards cleanly (hasPreparedSurface is still set).
+        st.readyDeliveryPending = false;
+        st.pendingReadyTransitionId = 0u;
+        return;
+    }
+    if (st.surfaceReady && st.readyTransitionId == transitionId) {
+        // Ready was committed optimistically (requireDeliveryConfirm == false) but the TAP
+        // delivery failed: roll back so a retry forwards instead of hitting DuplicateReady.
+        st.surfaceReady = false;
+        st.surfaceInUse = false;
+        st.readyTransitionId = 0u;
+        st.hasPreparedSurface = true;
+        st.preparedTransitionId = transitionId;
+        st.prepareQpc = 0u;
+    }
 }
 
 bool MotionRouter::can_release_surface(uint32_t monitorKey, uint64_t transitionId) const noexcept {
@@ -1882,6 +1976,7 @@ bool DaemonDispatchQueue::is_replaceable(DispatchKind kind) noexcept {
         case DispatchKind::PushMonitorAppearance:
         case DispatchKind::RemoveMonitorAppearance:
         case DispatchKind::RefreshRenderStatus:
+        case DispatchKind::SyncPresentedSurface:
             return true;
         case DispatchKind::NotifyWallpaperChanged:
         case DispatchKind::ResetAll:
@@ -1901,6 +1996,7 @@ uint32_t DaemonDispatchQueue::item_key(const DispatchItem& item) noexcept {
         case DispatchKind::RemoveMonitorAppearance:
         case DispatchKind::RequestAndForwardSurface:
         case DispatchKind::ForwardMotionPointer:
+        case DispatchKind::SyncPresentedSurface:
             return item.monitorKey;
         case DispatchKind::PushConfig:
         case DispatchKind::PushSelectorProfile:
@@ -1949,7 +2045,12 @@ void DaemonDispatchQueue::enqueue(const DispatchItem& item, uint32_t* evictedWak
                 // Coalesce in place. Erase + push_back moved SyncMonitorAnalysis and
                 // PushMonitorAppearance behind every newly arrived Ready, which could
                 // starve surface transfer indefinitely during a motion burst.
+                const bool keepTapPush =
+                    (it->kind == DispatchKind::PushConfig) && !it->renderOnly;
                 *it = item;
+                if (keepTapPush) {
+                    it->renderOnly = false;
+                }
                 return;
             }
         }
@@ -2004,9 +2105,15 @@ void MonitorAppearanceCoordinator::reset_all(bool clearSessionMicaFallback) noex
 void MonitorAppearanceCoordinator::on_explorer_session_changed() noexcept {
     sessionMicaBrushUnavailable_ = false;
     for (auto& [key, entry] : entries_) {
+        (void)key;
         entry.surfaceTransferred = false;
         entry.surfaceRetryUsedForRevision = false;
         entry.lastSurfaceRetryRevision = 0;
+        entry.hasTransferredSurfaceKey = false;
+        entry.transferredSurfaceKey = SurfaceKey{};
+        entry.hasForwardedPresented = false;
+        entry.forwardedPresented = RoundlyPresentedSurfacePayload{};
+        entry.t1FallbackLatched = false;
         if (entry.hasRequestedAppearance) {
             entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
         }
@@ -2074,6 +2181,10 @@ bool MonitorAppearanceCoordinator::note_layout_frame(
     entry.hasLayoutSize = true;
     if (sizeChanged && entry.surfaceTransferred) {
         entry.surfaceTransferred = false;
+        entry.hasTransferredSurfaceKey = false;
+        entry.transferredSurfaceKey = SurfaceKey{};
+        entry.hasForwardedPresented = false;
+        entry.forwardedPresented = RoundlyPresentedSurfacePayload{};
         if (entry.hasRequestedAppearance) {
             entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
         }
@@ -2092,6 +2203,14 @@ void MonitorAppearanceCoordinator::mark_surface_transferred(uint32_t monitorKey,
         return;
     }
     it->second.surfaceTransferred = transferred;
+    if (!transferred) {
+        // Surface invalidated (resize / worker stop / session change): the transferred
+        // SurfaceKey and any forwarded PresentedSurface are stale and must be dropped.
+        it->second.hasTransferredSurfaceKey = false;
+        it->second.transferredSurfaceKey = SurfaceKey{};
+        it->second.hasForwardedPresented = false;
+        it->second.forwardedPresented = RoundlyPresentedSurfacePayload{};
+    }
     if (it->second.hasRequestedAppearance) {
         if (transferred) {
             it->second.requestedAppearance.flags |= kAppearanceSurfaceReady;
@@ -2099,6 +2218,124 @@ void MonitorAppearanceCoordinator::mark_surface_transferred(uint32_t monitorKey,
             it->second.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
         }
     }
+}
+
+void MonitorAppearanceCoordinator::note_surface_v2_transferred(uint32_t monitorKey, const SurfaceKey& key) noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0 || !is_valid_surface_key(key)) {
+        return;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end()) {
+        return;
+    }
+    it->second.surfaceTransferred = true;
+    it->second.hasTransferredSurfaceKey = true;
+    it->second.transferredSurfaceKey = key;
+    if (it->second.hasRequestedAppearance) {
+        it->second.requestedAppearance.flags |= kAppearanceSurfaceReady;
+    }
+}
+
+bool MonitorAppearanceCoordinator::transferred_surface_key(uint32_t monitorKey, SurfaceKey& outKey) const noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return false;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end() || !it->second.hasTransferredSurfaceKey) {
+        return false;
+    }
+    outKey = it->second.transferredSurfaceKey;
+    return true;
+}
+
+void MonitorAppearanceCoordinator::note_presented_surface_forwarded(
+    uint32_t monitorKey,
+    const RoundlyPresentedSurfacePayload& presented) noexcept {
+    if (monitorKey == 0 || !is_valid_presented_surface_payload(presented)) {
+        return;
+    }
+    auto it = entries_.find(monitorKey);
+    if (it == entries_.end()) {
+        return;
+    }
+    it->second.hasForwardedPresented = true;
+    it->second.forwardedPresented = presented;
+}
+
+bool MonitorAppearanceCoordinator::forwarded_presented_surface(
+    uint32_t monitorKey,
+    RoundlyPresentedSurfacePayload& outPresented) const noexcept {
+    if (monitorKey == 0) {
+        return false;
+    }
+    auto it = entries_.find(monitorKey);
+    if (it == entries_.end() || !it->second.hasForwardedPresented) {
+        return false;
+    }
+    outPresented = it->second.forwardedPresented;
+    return true;
+}
+
+uint64_t MonitorAppearanceCoordinator::analysis_worker_epoch(uint32_t monitorKey) const noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return 0u;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end() || !it->second.hasAnalysis) {
+        return 0u;
+    }
+    return it->second.analysis.workerEpoch;
+}
+
+bool MonitorAppearanceCoordinator::latch_t1_fallback(uint32_t monitorKey) noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return false;
+    }
+    auto it = entries_.find(targetKey);
+    if (it == entries_.end() || it->second.t1FallbackLatched) {
+        return false;
+    }
+    MonitorAppearanceEntry& entry = it->second;
+    entry.t1FallbackLatched = true;
+    entry.surfaceTransferred = false;
+    entry.hasTransferredSurfaceKey = false;
+    entry.transferredSurfaceKey = SurfaceKey{};
+    entry.hasForwardedPresented = false;
+    entry.forwardedPresented = RoundlyPresentedSurfacePayload{};
+    if (entry.hasRequestedAppearance) {
+        entry.requestedAppearance.effectiveTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+        entry.requestedAppearance.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::SurfaceUnavailable);
+        entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
+        entry.requestedAppearance.phase = static_cast<uint32_t>(AppearancePhase::ApplyTap);
+    }
+    return true;
+}
+
+void MonitorAppearanceCoordinator::clear_t1_fallback(uint32_t monitorKey) noexcept {
+    auto it = entries_.find(monitorKey);
+    if (it != entries_.end()) {
+        it->second.t1FallbackLatched = false;
+    }
+}
+
+void MonitorAppearanceCoordinator::clear_all_t1_fallbacks() noexcept {
+    for (auto& [key, entry] : entries_) {
+        (void)key;
+        entry.t1FallbackLatched = false;
+    }
+}
+
+bool MonitorAppearanceCoordinator::t1_fallback_latched(uint32_t monitorKey) const noexcept {
+    const uint32_t targetKey = resolve_target_key(monitorKey);
+    if (targetKey == 0) {
+        return false;
+    }
+    auto it = entries_.find(targetKey);
+    return it != entries_.end() && it->second.t1FallbackLatched;
 }
 
 void MonitorAppearanceCoordinator::remove_monitor(uint32_t monitorKey) noexcept {
@@ -2252,13 +2489,22 @@ MonitorRoutingDecision MonitorAppearanceCoordinator::evaluate_monitor(
     const bool effectiveEffectsEnabled = eff.enabled && globalEnabled;
     const bool liveWallpaper = signals.liveWallpaperDetected || ((entry.analysis.flags & kAnalysisLive) != 0u);
 
-    const TierRoutingOutcome tierOutcome = route_material_tier(
+    TierRoutingOutcome tierOutcome = route_material_tier(
         eff.material,
         entry.analysis,
         signals,
         effectiveEffectsEnabled,
         liveWallpaper,
         sessionMicaBrushUnavailable_);
+    if (entry.t1FallbackLatched) {
+        // R14-W2: honest T1 fallback latched by the SurfaceTruthWatchdog after repeated
+        // recovery failures; remains visible in appearance/status until cleared by a
+        // config change, explorer reattach, or power resume.
+        tierOutcome.effectiveTier = RenderTier::T1_CompositionLive;
+        tierOutcome.fallbackReason = AppearanceFallbackReason::SurfaceUnavailable;
+        tierOutcome.needsRenderPrep = false;
+        tierOutcome.tryNativeMica = false;
+    }
 
     const roundly::DecodedMaterialCode codeDec = roundly::decode_material_code(cfg.activePresetIndex);
     const MaterialKind effKind = static_cast<MaterialKind>(eff.material.material);
@@ -2539,6 +2785,331 @@ std::vector<std::pair<uint32_t, uint32_t>> MonitorAnalysisRetryTracker::pop_due(
         }
     }
     return due;
+}
+
+// ============================================================================
+// R14-W2: MonitorSceneCache (full-scene per-monitor cache & replay source)
+// ============================================================================
+
+MonitorSceneCache::Record& MonitorSceneCache::record_for(uint32_t monitorKey) noexcept {
+    auto it = records_.find(monitorKey);
+    if (it != records_.end()) {
+        return it->second;
+    }
+    if (records_.size() >= kMaxMonitors) {
+        // Bounded: evict an arbitrary existing record rather than growing without limit.
+        records_.erase(records_.begin());
+    }
+    return records_[monitorKey];
+}
+
+void MonitorSceneCache::note_layout_frame(const RoundlyLayoutFrame& frame) noexcept {
+    Record& rec = record_for(frame.monitorIndex);
+    rec.hasLayout = true;
+    rec.layout = frame;
+}
+
+void MonitorSceneCache::note_config(const RoundlyConfigSnapshot& cfg) noexcept {
+    hasConfig_ = true;
+    config_ = cfg;
+}
+
+void MonitorSceneCache::note_appearance(
+    uint32_t monitorKey,
+    const RoundlyMonitorAppearancePayload& appearance) noexcept {
+    if (monitorKey == 0u) {
+        return;
+    }
+    Record& rec = record_for(monitorKey);
+    rec.hasAppearance = true;
+    rec.appearance = appearance;
+}
+
+void MonitorSceneCache::note_transferred_key(uint32_t monitorKey, const SurfaceKey& key) noexcept {
+    if (monitorKey == 0u || !is_valid_surface_key(key)) {
+        return;
+    }
+    Record& rec = record_for(monitorKey);
+    rec.hasTransferredKey = true;
+    rec.transferredKey = key;
+}
+
+void MonitorSceneCache::note_presented(
+    uint32_t monitorKey,
+    const RoundlyPresentedSurfacePayload& presented) noexcept {
+    if (monitorKey == 0u || !is_valid_presented_surface_payload(presented)) {
+        return;
+    }
+    Record& rec = record_for(monitorKey);
+    rec.hasPresented = true;
+    rec.presented = presented;
+}
+
+bool MonitorSceneCache::layout_frame(uint32_t monitorKey, RoundlyLayoutFrame& outFrame) const noexcept {
+    auto it = records_.find(monitorKey);
+    if (it == records_.end() || !it->second.hasLayout) {
+        return false;
+    }
+    outFrame = it->second.layout;
+    return true;
+}
+
+bool MonitorSceneCache::config(RoundlyConfigSnapshot& outCfg) const noexcept {
+    if (!hasConfig_) {
+        return false;
+    }
+    outCfg = config_;
+    return true;
+}
+
+bool MonitorSceneCache::appearance(
+    uint32_t monitorKey,
+    RoundlyMonitorAppearancePayload& outAppearance) const noexcept {
+    auto it = records_.find(monitorKey);
+    if (it == records_.end() || !it->second.hasAppearance) {
+        return false;
+    }
+    outAppearance = it->second.appearance;
+    return true;
+}
+
+bool MonitorSceneCache::transferred_key(uint32_t monitorKey, SurfaceKey& outKey) const noexcept {
+    auto it = records_.find(monitorKey);
+    if (it == records_.end() || !it->second.hasTransferredKey) {
+        return false;
+    }
+    outKey = it->second.transferredKey;
+    return true;
+}
+
+bool MonitorSceneCache::presented(
+    uint32_t monitorKey,
+    RoundlyPresentedSurfacePayload& outPresented) const noexcept {
+    auto it = records_.find(monitorKey);
+    if (it == records_.end() || !it->second.hasPresented) {
+        return false;
+    }
+    outPresented = it->second.presented;
+    return true;
+}
+
+std::vector<uint32_t> MonitorSceneCache::monitors_with_layout() const {
+    std::vector<uint32_t> keys;
+    keys.reserve(records_.size());
+    for (const auto& [key, rec] : records_) {
+        if (rec.hasLayout) {
+            keys.push_back(key);
+        }
+    }
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
+void MonitorSceneCache::remove_monitor(uint32_t monitorKey) noexcept {
+    records_.erase(monitorKey);
+}
+
+void MonitorSceneCache::clear() noexcept {
+    records_.clear();
+    hasConfig_ = false;
+    config_ = RoundlyConfigSnapshot{};
+}
+
+// ============================================================================
+// R14-W2: SurfaceTruthWatchdog (250 ms truth watchdog, bounded backoff, recovery)
+// ============================================================================
+
+bool SurfaceTruthWatchdog::tier_desires_exact(uint32_t tier) noexcept {
+    return tier == static_cast<uint32_t>(RenderTier::T2_BakedExact) ||
+           tier == static_cast<uint32_t>(RenderTier::T3_LiveExact);
+}
+
+bool SurfaceTruthWatchdog::monitor_converged(const MonitorTruth& st) const noexcept {
+    if (!st.desiring || st.t1Latched) {
+        return true;
+    }
+    return st.hasTapApplied && st.tapSurfaceReady && st.actualTier == st.desiredTier;
+}
+
+void SurfaceTruthWatchdog::reset() noexcept {
+    monitors_.clear();
+}
+
+void SurfaceTruthWatchdog::note_desired_tier(uint32_t monitorKey, uint32_t desiredTier, uint64_t nowMs) noexcept {
+    if (monitorKey == 0u) {
+        return;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (!tier_desires_exact(desiredTier)) {
+        // No longer desiring T2/T3 (disabled / SafeMode / T0 / T1 / latched fallback).
+        if (it != monitors_.end()) {
+            it->second.desiring = false;
+            it->second.desiredTier = 0u;
+            it->second.hasTapApplied = false;
+            it->second.tapSurfaceReady = false;
+            it->second.actualTier = 0u;
+        }
+        return;
+    }
+    if (it == monitors_.end()) {
+        MonitorTruth st{};
+        st.desiring = true;
+        st.desiredTier = desiredTier;
+        st.escalationAnchorMs = nowMs;
+        st.backoffStartMs = nowMs;
+        monitors_.emplace(monitorKey, st);
+        return;
+    }
+    MonitorTruth& st = it->second;
+    if (!st.desiring || st.desiredTier != desiredTier || st.t1Latched) {
+        // Fresh desire (or re-desire after a latched fallback was cleared): restart the
+        // backoff schedule and the recovery-cycle budget for the new phase.
+        st.desiring = true;
+        st.desiredTier = desiredTier;
+        st.t1Latched = false;
+        st.hasTapApplied = false;
+        st.tapSurfaceReady = false;
+        st.actualTier = 0u;
+        st.escalationAnchorMs = nowMs;
+        st.backoffStartMs = nowMs;
+        st.nextBackoffIndex = 0u;
+        st.recoveryCycles = 0u;
+    }
+}
+
+void SurfaceTruthWatchdog::note_tap_applied(
+    uint32_t monitorKey,
+    uint32_t effectiveTier,
+    bool surfaceReady,
+    uint64_t nowMs) noexcept {
+    if (monitorKey == 0u) {
+        return;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return;
+    }
+    MonitorTruth& st = it->second;
+    const bool wasConverged = monitor_converged(st);
+    st.hasTapApplied = true;
+    st.actualTier = effectiveTier;
+    st.tapSurfaceReady = surfaceReady;
+    if (wasConverged && !monitor_converged(st)) {
+        // New failure after a converged period: fresh backoff schedule and a fresh
+        // recovery-cycle budget for the new unconverged phase.
+        st.escalationAnchorMs = nowMs;
+        st.backoffStartMs = nowMs;
+        st.nextBackoffIndex = 0u;
+        st.recoveryCycles = 0u;
+    }
+}
+
+void SurfaceTruthWatchdog::note_t1_fallback_latched(uint32_t monitorKey) noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it != monitors_.end()) {
+        it->second.t1Latched = true;
+        it->second.desiring = false;
+    }
+}
+
+void SurfaceTruthWatchdog::remove_monitor(uint32_t monitorKey) noexcept {
+    monitors_.erase(monitorKey);
+}
+
+bool SurfaceTruthWatchdog::monitor_unconverged(uint32_t monitorKey) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return false;
+    }
+    return !monitor_converged(it->second);
+}
+
+bool SurfaceTruthWatchdog::any_unconverged() const noexcept {
+    for (const auto& [key, st] : monitors_) {
+        (void)key;
+        if (!monitor_converged(st)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SurfaceTruthWatchdog::converged(uint32_t monitorKey) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return false;
+    }
+    return monitor_converged(it->second);
+}
+
+uint32_t SurfaceTruthWatchdog::recovery_cycles(uint32_t monitorKey) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    return (it == monitors_.end()) ? 0u : it->second.recoveryCycles;
+}
+
+uint32_t SurfaceTruthWatchdog::backoff_attempts(uint32_t monitorKey) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    return (it == monitors_.end()) ? 0u : it->second.nextBackoffIndex;
+}
+
+bool SurfaceTruthWatchdog::t1_fallback_latched(uint32_t monitorKey) const noexcept {
+    auto it = monitors_.find(monitorKey);
+    return it != monitors_.end() && it->second.t1Latched;
+}
+
+std::vector<SurfaceTruthWatchdog::TickAction> SurfaceTruthWatchdog::tick(uint64_t nowMs) noexcept {
+    std::vector<TickAction> actions;
+    for (auto& [key, st] : monitors_) {
+        if (monitor_converged(st)) {
+            continue;
+        }
+        const uint64_t sinceAnchor =
+            (nowMs >= st.escalationAnchorMs) ? (nowMs - st.escalationAnchorMs) : 0ull;
+
+        // > 1500 ms without TAP confirmation (measured from the desire start or the last
+        // recovery cycle start): escalate to the next recovery cycle, or latch the honest
+        // T1 fallback once all kMaxRecoveryCycles cycles have failed.
+        if (sinceAnchor > kRecoveryWindowMs) {
+            TickAction action{};
+            action.monitorKey = key;
+            if (st.recoveryCycles < kMaxRecoveryCycles) {
+                ++st.recoveryCycles;
+                action.recoveryCycle = st.recoveryCycles;
+                action.action = (st.recoveryCycles == 1u)
+                    ? Action::RecoveryReplay
+                    : ((st.recoveryCycles == 2u) ? Action::RecoveryRestart : Action::RecoveryFinal);
+                st.escalationAnchorMs = nowMs;
+            } else {
+                action.action = Action::FallbackT1;
+                action.recoveryCycle = st.recoveryCycles;
+                st.t1Latched = true;
+                st.desiring = false;
+            }
+            actions.push_back(action);
+            continue;
+        }
+
+        // Bounded backoff attempts: cumulative inter-attempt delays 100, 250, 500, 1000,
+        // 2000 ms anchored at the desire start (not reset by recovery cycles), so the
+        // due times are 100, 350, 850, 1850, 3850 ms across the unconverged timeline.
+        if (st.nextBackoffIndex < kBackoffStepCount) {
+            uint64_t cumulative = 0ull;
+            for (uint32_t i = 0u; i <= st.nextBackoffIndex; ++i) {
+                cumulative += kBackoffStepsMs[i];
+            }
+            const uint64_t elapsed =
+                (nowMs >= st.backoffStartMs) ? (nowMs - st.backoffStartMs) : 0ull;
+            if (elapsed >= cumulative) {
+                TickAction action{};
+                action.action = Action::RetrySync;
+                action.monitorKey = key;
+                action.recoveryCycle = st.recoveryCycles;
+                ++st.nextBackoffIndex;
+                actions.push_back(action);
+            }
+        }
+    }
+    return actions;
 }
 
 } // namespace roundly::daemon

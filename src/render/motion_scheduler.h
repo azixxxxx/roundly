@@ -5,6 +5,7 @@
 // Deadlines are skipped instead of queued; after settle the wait returns INFINITE.
 
 #include "roundly_motion.h"
+#include "roundly_ipc.h"
 
 #include <algorithm>
 #include <array>
@@ -1099,5 +1100,154 @@ inline uint32_t worker_motion_hit_shapes(
     }
     return count;
 }
+
+// Surface v2 publication helper (R14-W2).
+// Maps WorkerFrameSource to PresentedBackdropSource (wire enum in roundly_ipc.h).
+// None, Transparent, and SyntheticFallback map to PresentedBackdropSource::None and
+// are never eligible for PresentedSurface publication.
+inline constexpr PresentedBackdropSource worker_frame_source_to_presented_backdrop(
+    WorkerFrameSource source) noexcept {
+    switch (source) {
+        case WorkerFrameSource::Wallpaper:     return PresentedBackdropSource::Wallpaper;
+        case WorkerFrameSource::SolidFallback: return PresentedBackdropSource::SolidFallback;
+        case WorkerFrameSource::WgcWindow:     return PresentedBackdropSource::LiveWindow;
+        case WorkerFrameSource::None:
+        case WorkerFrameSource::Transparent:
+        case WorkerFrameSource::SyntheticFallback:
+        default:                               return PresentedBackdropSource::None;
+    }
+}
+
+struct WorkerPresentedSurfaceResult {
+    bool published = false;
+    bool shouldNotifyDaemon = false;
+    RoundlyPresentedSurfacePayload payload{};
+};
+
+// Pure state tracker for sticky per-monitor Surface v2 PresentedSurface publication.
+// Tracks surfaceGeneration (>= 1), incrementing on resize/reset and clearing sticky state
+// so no stale pre-resize or pre-reset PresentedSurface can be served.
+class WorkerPresentedSurfaceTracker {
+public:
+    uint64_t surface_generation() const noexcept { return surfaceGeneration_; }
+    bool has_presented() const noexcept { return hasPresented_; }
+    const RoundlyPresentedSurfacePayload& latest() const noexcept { return latest_; }
+
+    uint64_t on_resize_or_reset() noexcept {
+        ++surfaceGeneration_;
+        if (surfaceGeneration_ == 0ull) {
+            surfaceGeneration_ = 1ull;
+        }
+        hasPresented_ = false;
+        presentCount_ = 0ull;
+        latest_ = {};
+        hasNotified_ = false;
+        lastNotifiedKey_ = {};
+        lastNotifiedWidthPx_ = 0u;
+        lastNotifiedHeightPx_ = 0u;
+        lastNotifiedBackdropSource_ = 0u;
+        return surfaceGeneration_;
+    }
+
+    // Clears sticky state without bumping surfaceGeneration (e.g. disabled/T0/T1 clear).
+    // Keeps presentCount monotonic within the current generation so a later re-enable
+    // produces a strictly newer presentCount for the same SurfaceKey.
+    void invalidate_without_bump() noexcept {
+        hasPresented_ = false;
+        latest_ = {};
+        hasNotified_ = false;
+        lastNotifiedKey_ = {};
+        lastNotifiedWidthPx_ = 0u;
+        lastNotifiedHeightPx_ = 0u;
+        lastNotifiedBackdropSource_ = 0u;
+    }
+
+    WorkerPresentedSurfaceResult on_present_result(
+        bool presentSucceeded,
+        bool effectsEnabled,
+        RenderTier effectiveTier,
+        const WorkerReadyFrameSnapshot& snapBefore,
+        const WorkerReadyFrameSnapshot& snapAfter,
+        uint64_t workerEpoch,
+        uint32_t monitorKey,
+        uint64_t layoutSignature,
+        uint32_t configRevision) noexcept {
+        WorkerPresentedSurfaceResult res{};
+        const bool tierEligible =
+            effectiveTier == RenderTier::T2_BakedExact ||
+            effectiveTier == RenderTier::T3_LiveExact;
+        if (!presentSucceeded || !effectsEnabled || !tierEligible) {
+            return res;
+        }
+        if (!snapBefore.valid() || !snapAfter.valid() || !snapBefore.same_identity(snapAfter)) {
+            return res;
+        }
+        const PresentedBackdropSource backdrop =
+            worker_frame_source_to_presented_backdrop(snapAfter.source);
+        if (backdrop == PresentedBackdropSource::None) {
+            return res;
+        }
+        const SurfaceKey key{ workerEpoch, monitorKey, surfaceGeneration_ };
+        if (!is_valid_surface_key(key)) {
+            return res;
+        }
+        if (snapAfter.widthPx == 0u || snapAfter.widthPx > kMaxLayoutDimensionPx ||
+            snapAfter.heightPx == 0u || snapAfter.heightPx > kMaxLayoutDimensionPx) {
+            return res;
+        }
+
+        const uint64_t nextCount = (presentCount_ == std::numeric_limits<uint64_t>::max())
+            ? 1ull
+            : (presentCount_ + 1ull);
+        RoundlyPresentedSurfacePayload p{};
+        p.version = kSurfaceV2PayloadVersion;
+        p.sizeBytes = static_cast<uint32_t>(sizeof(RoundlyPresentedSurfacePayload));
+        p.key = key;
+        p.flags = kPresentedSurfaceAllFlags;
+        p.presentCount = nextCount;
+        p.layoutSignature = layoutSignature;
+        p.widthPx = snapAfter.widthPx;
+        p.heightPx = snapAfter.heightPx;
+        p.configRevision = configRevision;
+        p.backdropSource = static_cast<uint32_t>(backdrop);
+        if (!is_valid_presented_surface_payload(p)) {
+            return res;
+        }
+
+        presentCount_ = nextCount;
+        latest_ = p;
+        hasPresented_ = true;
+
+        const bool notifyChanged =
+            !hasNotified_ ||
+            !surface_keys_equal(lastNotifiedKey_, key) ||
+            lastNotifiedWidthPx_ != p.widthPx ||
+            lastNotifiedHeightPx_ != p.heightPx ||
+            lastNotifiedBackdropSource_ != p.backdropSource;
+        if (notifyChanged) {
+            hasNotified_ = true;
+            lastNotifiedKey_ = key;
+            lastNotifiedWidthPx_ = p.widthPx;
+            lastNotifiedHeightPx_ = p.heightPx;
+            lastNotifiedBackdropSource_ = p.backdropSource;
+        }
+
+        res.published = true;
+        res.shouldNotifyDaemon = notifyChanged;
+        res.payload = p;
+        return res;
+    }
+
+private:
+    uint64_t surfaceGeneration_ = 1ull;
+    uint64_t presentCount_ = 0ull;
+    bool hasPresented_ = false;
+    RoundlyPresentedSurfacePayload latest_{};
+    bool hasNotified_ = false;
+    SurfaceKey lastNotifiedKey_{};
+    uint32_t lastNotifiedWidthPx_ = 0u;
+    uint32_t lastNotifiedHeightPx_ = 0u;
+    uint32_t lastNotifiedBackdropSource_ = 0u;
+};
 
 } // namespace roundly

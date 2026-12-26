@@ -1021,6 +1021,7 @@ struct MonitorPipeline {
     roundly::WorkerGlintOwner glintOwner;
     bool appliedExternalGlint = true;
     roundly::WorkerSurfaceLifecycle surfaceLifecycle;
+    roundly::WorkerPresentedSurfaceTracker presentedTracker;
     roundly::WorkerStyleTransition styleTransition;
     roundly::GlassMaterialParams currentMaterial{};
     roundly::WorkerDeadlineSet deadlines;
@@ -1199,10 +1200,32 @@ uint32_t query_display_refresh_hz(const RECT& monitorRect) noexcept {
     return 60u;
 }
 
-uint64_t current_filetime_u64() noexcept {
-    FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+uint64_t next_worker_epoch_u64(uint64_t minFloor = 0ull) noexcept {
+    static std::atomic<uint64_t> s_lastEpoch{ 0ull };
+    // Use OS-wide hardware monotonic QPC instead of wall-clock FILETIME so NTP or manual
+    // clock backward steps across worker restarts can never produce a smaller workerEpoch.
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    const uint64_t rawQpc = (qpc.QuadPart > 0) ? static_cast<uint64_t>(qpc.QuadPart) : 1ull;
+    const uint32_t pid = GetCurrentProcessId();
+    // Mix PID only into the lowest 3 sub-microsecond bits (< 0.8 us at 10 MHz, far below
+    // CreateProcessW latency) and enforce both caller floor and in-process CAS monotonicity.
+    const uint64_t pidTag = static_cast<uint64_t>((pid ^ (pid >> 8) ^ (pid >> 16)) & 0x7u);
+    uint64_t candidate = (rawQpc & ~0x7ull) | pidTag;
+    if (candidate <= minFloor) {
+        candidate = (minFloor == std::numeric_limits<uint64_t>::max()) ? minFloor : (minFloor + 1ull);
+    }
+    if (candidate == 0ull) {
+        candidate = 1ull;
+    }
+    uint64_t prev = s_lastEpoch.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t next = (candidate > prev) ? candidate : (prev + 1ull);
+        if (s_lastEpoch.compare_exchange_weak(
+                prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return next;
+        }
+    }
 }
 
 class DaemonNotifier {
@@ -1435,6 +1458,7 @@ struct RenderWorkerOptions {
     uint32_t decodeDelayMs = 0;
     uint32_t idleReleaseMs = 20000;
     bool testPresentFailure = false;
+    bool testFirstPresentFailure = false;
     bool testForceReload = false;
     bool testDeferInitialPrep = false;
     bool testReadyPresentFailure = false;
@@ -1443,6 +1467,7 @@ struct RenderWorkerOptions {
     bool allowTestSurfaceTarget = false;
     std::wstring daemonPipeName = roundly::kDaemonPipeName;
     bool daemonPipeExplicit = false;
+    uint64_t explicitWorkerEpoch = 0ull;
 };
 
 class RenderWorker {
@@ -1450,7 +1475,12 @@ public:
     static constexpr size_t kMaxPipelines = 8u;
 
     explicit RenderWorker(const RenderWorkerOptions& opt)
-        : m_opt(opt), m_config(roundly::make_default_config()), m_workerEpoch(current_filetime_u64()) {
+        : m_opt(opt)
+        , m_config(roundly::make_default_config())
+        , m_workerEpoch(opt.explicitWorkerEpoch != 0ull
+              ? next_worker_epoch_u64(opt.explicitWorkerEpoch - 1ull)
+              : next_worker_epoch_u64())
+        , m_firstPresentFailureArmed(opt.testFirstPresentFailure) {
         m_waitHandles.reserve(MAXIMUM_WAIT_OBJECTS);
         m_wgcHandles.reserve(MAXIMUM_WAIT_OBJECTS);
     }
@@ -2024,6 +2054,7 @@ private:
                     roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "render", resizeErrMsg);
                     return nullptr;
                 }
+                existing->presentedTracker.on_resize_or_reset();
             }
             bool edgeChanged = explicitLayout && (edge != existing->edge);
             if (edgeChanged) {
@@ -2748,9 +2779,10 @@ private:
             return false;
         }
 
+        const roundly::WorkerReadyFrameSnapshot snapBefore = CaptureReadyFrameSnapshot(pipe);
         roundly::WorkerReadyFrameSnapshot readyBefore{};
         if (pipe.surfaceLifecycle.pending_ready()) {
-            readyBefore = CaptureReadyFrameSnapshot(pipe);
+            readyBefore = snapBefore;
             if (!readyBefore.valid()) {
                 // Keep the previous usable frame (or T1 before transfer). Source/layout work
                 // will mark dirty again; the readiness deadline remains the only wake-up.
@@ -2758,6 +2790,11 @@ private:
                 pipe.deadlines.frameGate = 0u;
                 return false;
             }
+        }
+
+        if (m_firstPresentFailureArmed && snapBefore.valid()) {
+            m_firstPresentFailureArmed = false;
+            roundly::render::GlassRenderer::SetTestPresentFailureForTests(E_FAIL, 1);
         }
 
         ApplyGlintOwnership(pipe);
@@ -2770,6 +2807,8 @@ private:
         }
         HandleDeviceLostIfNeeded(pipe.renderer, hr);
         if (FAILED(hr) || m_deviceLostExit) {
+            pipe.dirtyFlags = 0u;
+            pipe.deadlines.frameGate = 0u;
             if (pipe.surfaceLifecycle.pending_ready()) FailPendingSurface(pipe);
             return false;
         }
@@ -2781,6 +2820,40 @@ private:
         pipe.pointerState.note_present(presentedQpc);
         pipe.dirtyFlags = 0u;
         pipe.deadlines.frameGate = 0u;
+
+        const auto snapAfter = CaptureReadyFrameSnapshot(pipe);
+        const uint64_t layoutSig = pipe.hasLayoutFrame
+            ? roundly::compute_layout_frame_surface_signature(pipe.layoutFrame)
+            : 0ull;
+        const auto pub = pipe.presentedTracker.on_present_result(
+            /*presentSucceeded=*/true,
+            /*effectsEnabled=*/m_config.enabled != 0u,
+            EffectiveRenderTierForPipeline(pipe),
+            snapBefore,
+            snapAfter,
+            m_workerEpoch,
+            pipe.monitorKey,
+            layoutSig,
+            m_config.revision);
+        if (pub.published && pub.shouldNotifyDaemon) {
+            NotifyWallpaperAnalysisChanged(
+                pipe.monitorKey,
+                pipe.wallpaperGeneration,
+                roundly::kWallpaperSurfacePresented);
+            char pubMsg[224]{};
+            std::snprintf(
+                pubMsg,
+                sizeof(pubMsg),
+                "PresentedSurfacePublished key=0x%08X epoch=%llu surfGen=%llu present=%llu %ux%u src=%u",
+                pipe.monitorKey,
+                static_cast<unsigned long long>(pub.payload.key.workerEpoch),
+                static_cast<unsigned long long>(pub.payload.key.surfaceGeneration),
+                static_cast<unsigned long long>(pub.payload.presentCount),
+                pub.payload.widthPx,
+                pub.payload.heightPx,
+                pub.payload.backdropSource);
+            roundly::log::global_logger().log(roundly::log::LogLevel::Info, "render", pubMsg);
+        }
         if (pipe.surfaceLifecycle.pending_ready()) {
             const auto readyAfter = CaptureReadyFrameSnapshot(pipe);
             const bool frameValid = readyAfter.valid() && readyBefore.same_identity(readyAfter);
@@ -3612,6 +3685,7 @@ private:
         } guard{ m_inRefreshBackdrop };
         const uint64_t nowQpc = worker_qpc_now();
         const auto clearTransparent = [&]() {
+            pipe.presentedTracker.invalidate_without_bump();
             SetFrameSource(pipe, WorkerFrameSource::Transparent, pipe.wallpaperGeneration);
             const HRESULT hr = pipe.renderer.ClearTransparent(true);
             HandleDeviceLostIfNeeded(pipe.renderer, hr);
@@ -4266,6 +4340,129 @@ private:
                     break;
                 }
 
+                case roundly::RoundlyIpcMsgType::TransferSurfaceV2: {
+                    ULONG targetPid = 0;
+                    uint32_t reqMonKey = 0;
+                    uint32_t reqW = 0;
+                    uint32_t reqH = 0;
+
+                    if (payload.size() == sizeof(roundly::RoundlySurfaceRequestPayload)) {
+                        roundly::RoundlySurfaceRequestPayload req{};
+                        std::memcpy(&req, payload.data(), sizeof(req));
+                        targetPid = req.targetPid;
+                        reqMonKey = req.monitorKey;
+                        reqW = req.widthPx;
+                        reqH = req.heightPx;
+                    } else if (payload.size() == sizeof(uint32_t)) {
+                        uint32_t requestedPid = 0;
+                        std::memcpy(&requestedPid, payload.data(), sizeof(requestedPid));
+                        targetPid = requestedPid;
+                    } else {
+                        roundly::ipc_get_named_pipe_client_pid(hPipe, targetPid);
+                    }
+                    const bool targetOk = targetPid != 0 &&
+                        (strictPipe
+                            ? roundly::ipc_process_same_user_and_session(targetPid) &&
+                              roundly::ipc_image_name_equals(
+                                  roundly::ipc_process_image_name(targetPid), L"explorer.exe")
+                            : (m_opt.allowTestSurfaceTarget && targetPid == clientPid));
+                    if (!targetOk) {
+                        roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "render", "Surface v2 transfer rejected: target identity validation failed");
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    if ((reqW != 0 && reqW > roundly::kMaxLayoutDimensionPx) ||
+                        (reqH != 0 && reqH > roundly::kMaxLayoutDimensionPx)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    uint32_t normalizedReqKey = 0;
+                    if (reqMonKey != 0 && !TryNormalizeMonitorKey(reqMonKey, normalizedReqKey)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    HRESULT hrCreate = S_OK;
+                    MonitorPipeline* pipe = GetOrCreatePipeline(
+                        (reqMonKey != 0) ? normalizedReqKey : 0u,
+                        reqW,
+                        reqH,
+                        roundly::TaskbarEdge::Bottom,
+                        /*explicitLayout=*/false, /*deferBackdropPrep=*/false, &hrCreate);
+                    if (!pipe) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+
+                    uint64_t dupHandleVal = 0;
+                    HRESULT hrDup = DuplicateSurfaceForProcess(*pipe, targetPid, dupHandleVal);
+                    if (FAILED(hrDup)) {
+                        char dupErrMsg[160]{};
+                        std::snprintf(dupErrMsg, sizeof(dupErrMsg), "Surface v2 duplication failed: hr=0x%08X", static_cast<unsigned>(hrDup));
+                        roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "render", dupErrMsg);
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+
+                    roundly::RoundlySurfaceTransferV2Payload resp{};
+                    resp.version = roundly::kSurfaceV2PayloadVersion;
+                    resp.sizeBytes = static_cast<uint32_t>(sizeof(roundly::RoundlySurfaceTransferV2Payload));
+                    resp.key = roundly::SurfaceKey{
+                        m_workerEpoch,
+                        pipe->monitorKey,
+                        pipe->presentedTracker.surface_generation()
+                    };
+                    resp.flags = 0u;
+                    resp.transferSerial = ++m_nextTransferSerial;
+                    resp.surfaceHandleValue = dupHandleVal;
+                    resp.targetPid = static_cast<uint32_t>(targetPid);
+                    resp.widthPx = pipe->renderer.Width();
+                    resp.heightPx = pipe->renderer.Height();
+                    if (!roundly::is_valid_surface_transfer_v2_payload(resp)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    ov_send_message(
+                        hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceV2, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline);
+                    break;
+                }
+
+                case roundly::RoundlyIpcMsgType::GetPresentedSurface: {
+                    if (payload.size() != sizeof(roundly::RoundlyMonitorQueryPayload)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    roundly::RoundlyMonitorQueryPayload req{};
+                    std::memcpy(&req, payload.data(), sizeof(req));
+                    if (req.version != roundly::kAppearancePayloadVersion ||
+                        req.sizeBytes != sizeof(roundly::RoundlyMonitorQueryPayload)) {
+                        ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
+                        break;
+                    }
+                    MonitorPipeline* pipe = nullptr;
+                    if (req.monitorKey == 0u) {
+                        pipe = GetPrimaryPipeline();
+                    } else {
+                        uint32_t normKey = 0;
+                        if (TryNormalizeMonitorKey(req.monitorKey, normKey)) {
+                            auto it = m_pipelines.find(normKey);
+                            if (it != m_pipelines.end()) {
+                                pipe = it->second.get();
+                            }
+                        }
+                    }
+                    if (pipe && pipe->presentedTracker.has_presented()) {
+                        const roundly::RoundlyPresentedSurfacePayload resp = pipe->presentedTracker.latest();
+                        ov_send_message(
+                            hPipe, roundly::RoundlyIpcMsgType::Ack, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline);
+                    } else {
+                        static constexpr char kNotPresented[] = "NOT_PRESENTED";
+                        ov_send_message(
+                            hPipe, roundly::RoundlyIpcMsgType::Error, kNotPresented,
+                            static_cast<uint32_t>(sizeof(kNotPresented) - 1u), ioEvent, stopEvent, msgDeadline);
+                    }
+                    break;
+                }
+
                 case roundly::RoundlyIpcMsgType::WallpaperChanged: {
                     ScheduleWallpaperDebounce();
                     ScheduleTopologyCheck();
@@ -4450,6 +4647,7 @@ private:
                         pipePtr->motionTransitionId = 0u;
                         pipePtr->pointerState.reset();
                         pipePtr->surfaceLifecycle = {};
+                        pipePtr->presentedTracker.on_resize_or_reset();
                         pipePtr->styleTransition = {};
                         pipePtr->currentMaterial = m_config.baseMaterial;
                         pipePtr->deadlines.clear();
@@ -4508,6 +4706,8 @@ private:
     roundly::TaskbarEdge m_initialEdge = roundly::TaskbarEdge::Bottom;
     bool m_primaryPrepared = false;
     uint64_t m_workerEpoch = 0;
+    uint64_t m_nextTransferSerial = 0ull;
+    bool m_firstPresentFailureArmed = false;
     std::unordered_map<uint32_t, std::unique_ptr<MonitorPipeline>> m_pipelines;
     WallpaperChangeWatcher m_wpWatcher;
     PaceWaitableTimer m_paceTimer;
@@ -4563,6 +4763,8 @@ RenderWorkerOptions parse_args(int argc, wchar_t** argv) {
             opt.idleReleaseMs = static_cast<uint32_t>(wcstoul(argv[++i], nullptr, 10));
         } else if (arg == L"--test-present-failure") {
             opt.testPresentFailure = true;
+        } else if (arg == L"--test-first-present-failure") {
+            opt.testFirstPresentFailure = true;
         } else if (arg == L"--test-force-reload") {
             opt.testForceReload = true;
         } else if (arg == L"--test-defer-initial-prep") {
@@ -4578,6 +4780,8 @@ RenderWorkerOptions parse_args(int argc, wchar_t** argv) {
         } else if (arg == L"--daemon-pipe" && i + 1 < argc) {
             opt.daemonPipeName = argv[++i];
             opt.daemonPipeExplicit = true;
+        } else if (arg == L"--worker-epoch" && i + 1 < argc) {
+            opt.explicitWorkerEpoch = _wcstoui64(argv[++i], nullptr, 10);
         }
     }
     return opt;

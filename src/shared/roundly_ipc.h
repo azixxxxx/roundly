@@ -60,6 +60,9 @@ enum class RoundlyIpcMsgType : uint32_t {
     MotionPlan = 26,               // v1.2 motion plan: RoundlyMotionPlanHeader + count records
     MotionPointer = 27,            // v1.2 pointer: RoundlyMotionPointerPayload (32 B) -> Ack
     SurfaceState = 28,             // v1.2 surface state: RoundlySurfaceStatePayload (24 B) -> Ack
+    TransferSurfaceV2 = 29,        // Surface v2 handle transfer: req 16 B -> resp/fwd RoundlySurfaceTransferV2Payload (60 B)
+    GetPresentedSurface = 30,      // Surface v2 query: daemon -> render 12 B req -> Ack + RoundlyPresentedSurfacePayload (64 B)
+    PresentedSurface = 31,         // Surface v2 readiness: render/daemon -> TAP RoundlyPresentedSurfacePayload (64 B) -> Ack
     Ack = 100,
     Error = 101
 };
@@ -161,11 +164,31 @@ inline constexpr uint32_t kAppearanceApplied         = 1u << 8;
 inline constexpr uint32_t kAppearanceCustom          = 1u << 9;
 inline constexpr uint32_t kAppearanceDisabled        = 1u << 10;
 
-inline constexpr uint32_t kWallpaperImageChanged   = 1u << 0;
-inline constexpr uint32_t kWallpaperLayoutChanged  = 1u << 1;
-inline constexpr uint32_t kWallpaperLiveChanged    = 1u << 2;
-inline constexpr uint32_t kWallpaperDeviceChanged  = 1u << 3;
-inline constexpr uint32_t kWallpaperMonitorRemoved = 1u << 4;
+inline constexpr uint32_t kWallpaperImageChanged     = 1u << 0;
+inline constexpr uint32_t kWallpaperLayoutChanged    = 1u << 1;
+inline constexpr uint32_t kWallpaperLiveChanged      = 1u << 2;
+inline constexpr uint32_t kWallpaperDeviceChanged    = 1u << 3;
+inline constexpr uint32_t kWallpaperMonitorRemoved   = 1u << 4;
+inline constexpr uint32_t kWallpaperSurfacePresented = 1u << 5;
+
+inline constexpr uint32_t kSurfaceV2PayloadVersion = 2u;
+
+enum class PresentedBackdropSource : uint32_t {
+    None = 0u,
+    Wallpaper = 1u,
+    SolidFallback = 2u,
+    LiveWindow = 3u
+};
+
+inline constexpr uint32_t kPresentedSurfaceFlagValid       = 1u << 0;
+inline constexpr uint32_t kPresentedSurfaceFlagHasGeometry = 1u << 1;
+inline constexpr uint32_t kPresentedSurfaceFlagHasBackdrop = 1u << 2;
+inline constexpr uint32_t kPresentedSurfaceAllFlags =
+    kPresentedSurfaceFlagValid |
+    kPresentedSurfaceFlagHasGeometry |
+    kPresentedSurfaceFlagHasBackdrop;
+
+inline constexpr uint32_t kSurfaceTransferV2AllFlags = 0u;
 
 #pragma pack(push, 4)
 struct RoundlyIpcHeader {
@@ -248,7 +271,7 @@ struct RoundlyWallpaperAnalysisPayload {
     uint32_t sizeBytes;        // 4
     uint32_t monitorKey;       // 8
     uint32_t flags;            // 12
-    uint64_t workerEpoch;      // 16 (Windows FILETIME of worker start)
+    uint64_t workerEpoch;      // 16 (non-zero monotonic worker start epoch)
     uint64_t generation;       // 24
     uint32_t colorSource;      // 32 (WallpaperColorSource)
     uint32_t edge;             // 36 (TaskbarEdge)
@@ -306,6 +329,50 @@ struct RoundlyWallpaperAnalysisChangedPayload {
     uint64_t generation;       // 24
 };
 static_assert(sizeof(RoundlyWallpaperAnalysisChangedPayload) == 32, "RoundlyWallpaperAnalysisChangedPayload size mismatch");
+
+struct SurfaceKey {
+    uint64_t workerEpoch;       // 0  (non-zero monotonic worker start epoch)
+    uint32_t monitorKey;        // 8  (non-zero monitor key; canonical FNV-1a >= 64 on live topology)
+    uint64_t surfaceGeneration; // 12 (monotonic >= 1 per surface allocation / resize)
+};
+static_assert(sizeof(SurfaceKey) == 20, "SurfaceKey size mismatch");
+static_assert(offsetof(SurfaceKey, workerEpoch) == 0, "SurfaceKey workerEpoch offset mismatch");
+static_assert(offsetof(SurfaceKey, monitorKey) == 8, "SurfaceKey monitorKey offset mismatch");
+static_assert(offsetof(SurfaceKey, surfaceGeneration) == 12, "SurfaceKey surfaceGeneration offset mismatch");
+
+struct RoundlySurfaceTransferV2Payload {
+    uint32_t version;           // 0  (kSurfaceV2PayloadVersion = 2)
+    uint32_t sizeBytes;         // 4  (60)
+    SurfaceKey key;             // 8  (20 B)
+    uint32_t flags;             // 28 (0)
+    uint64_t transferSerial;    // 32 (monotonic >= 1 per DuplicateHandle allocation)
+    uint64_t surfaceHandleValue;// 40 (duplicated DComp surface HANDLE in targetPid)
+    uint32_t targetPid;         // 48 (target explorer.exe PID)
+    uint32_t widthPx;           // 52
+    uint32_t heightPx;          // 56
+};
+static_assert(sizeof(RoundlySurfaceTransferV2Payload) == 60, "RoundlySurfaceTransferV2Payload size mismatch");
+static_assert(offsetof(RoundlySurfaceTransferV2Payload, key) == 8, "SurfaceTransferV2 key offset mismatch");
+static_assert(offsetof(RoundlySurfaceTransferV2Payload, transferSerial) == 32, "SurfaceTransferV2 transferSerial offset mismatch");
+static_assert(offsetof(RoundlySurfaceTransferV2Payload, surfaceHandleValue) == 40, "SurfaceTransferV2 surfaceHandleValue offset mismatch");
+
+struct RoundlyPresentedSurfacePayload {
+    uint32_t version;           // 0  (kSurfaceV2PayloadVersion = 2)
+    uint32_t sizeBytes;         // 4  (64)
+    SurfaceKey key;             // 8  (20 B)
+    uint32_t flags;             // 28 (kPresentedSurfaceAllFlags)
+    uint64_t presentCount;      // 32 (monotonic >= 1 per valid Present on this key)
+    uint64_t layoutSignature;   // 40 (FNV-1a 64-bit hash of presented RoundlyLayoutFrame geometry)
+    uint32_t widthPx;           // 48
+    uint32_t heightPx;          // 52
+    uint32_t configRevision;    // 56
+    uint32_t backdropSource;    // 60 (PresentedBackdropSource)
+};
+static_assert(sizeof(RoundlyPresentedSurfacePayload) == 64, "RoundlyPresentedSurfacePayload size mismatch");
+static_assert(offsetof(RoundlyPresentedSurfacePayload, key) == 8, "PresentedSurface key offset mismatch");
+static_assert(offsetof(RoundlyPresentedSurfacePayload, presentCount) == 32, "PresentedSurface presentCount offset mismatch");
+static_assert(offsetof(RoundlyPresentedSurfacePayload, layoutSignature) == 40, "PresentedSurface layoutSignature offset mismatch");
+static_assert(offsetof(RoundlyPresentedSurfacePayload, backdropSource) == 60, "PresentedSurface backdropSource offset mismatch");
 #pragma pack(pop)
 
 inline constexpr uint32_t kAnalysisAllFlags = 0xFFu;
@@ -487,6 +554,131 @@ inline bool is_valid_role_health_payload(const RoundlyRoleHealthPayload& p) noex
     if (p.observationOnly > 1u || p.stylingAllowed > 1u) return false;
     if (!ipc_fixed_string_terminated(p.profileId)) return false;
     return true;
+}
+
+inline constexpr bool is_valid_surface_key(const SurfaceKey& k) noexcept {
+    return k.workerEpoch != 0ull && k.monitorKey != 0u && k.surfaceGeneration != 0ull;
+}
+
+inline constexpr bool surface_keys_equal(const SurfaceKey& a, const SurfaceKey& b) noexcept {
+    return a.workerEpoch == b.workerEpoch &&
+           a.monitorKey == b.monitorKey &&
+           a.surfaceGeneration == b.surfaceGeneration;
+}
+
+inline constexpr bool is_valid_presented_backdrop_source(uint32_t src) noexcept {
+    return src == static_cast<uint32_t>(PresentedBackdropSource::Wallpaper) ||
+           src == static_cast<uint32_t>(PresentedBackdropSource::SolidFallback) ||
+           src == static_cast<uint32_t>(PresentedBackdropSource::LiveWindow);
+}
+
+inline constexpr bool is_valid_surface_transfer_v2_payload(const RoundlySurfaceTransferV2Payload& p) noexcept {
+    return p.version == kSurfaceV2PayloadVersion &&
+           p.sizeBytes == sizeof(RoundlySurfaceTransferV2Payload) &&
+           (p.flags & ~kSurfaceTransferV2AllFlags) == 0u &&
+           is_valid_surface_key(p.key) &&
+           p.transferSerial != 0ull &&
+           p.surfaceHandleValue != 0ull &&
+           p.targetPid != 0u &&
+           p.widthPx > 0u && p.widthPx <= kMaxLayoutDimensionPx &&
+           p.heightPx > 0u && p.heightPx <= kMaxLayoutDimensionPx;
+}
+
+inline constexpr bool is_valid_presented_surface_payload(const RoundlyPresentedSurfacePayload& p) noexcept {
+    return p.version == kSurfaceV2PayloadVersion &&
+           p.sizeBytes == sizeof(RoundlyPresentedSurfacePayload) &&
+           (p.flags & ~kPresentedSurfaceAllFlags) == 0u &&
+           (p.flags & kPresentedSurfaceAllFlags) == kPresentedSurfaceAllFlags &&
+           is_valid_surface_key(p.key) &&
+           p.presentCount != 0ull &&
+           p.widthPx > 0u && p.widthPx <= kMaxLayoutDimensionPx &&
+           p.heightPx > 0u && p.heightPx <= kMaxLayoutDimensionPx &&
+           is_valid_presented_backdrop_source(p.backdropSource);
+}
+
+inline constexpr bool is_presented_surface_stale(
+    const RoundlyPresentedSurfacePayload& current,
+    const RoundlyPresentedSurfacePayload& incoming) noexcept {
+    if (incoming.key.monitorKey != current.key.monitorKey) {
+        return false;
+    }
+    if (incoming.key.workerEpoch != current.key.workerEpoch) {
+        return false;
+    }
+    if (incoming.key.surfaceGeneration < current.key.surfaceGeneration) {
+        return true;
+    }
+    if (incoming.key.surfaceGeneration == current.key.surfaceGeneration) {
+        if (incoming.presentCount < current.presentCount) {
+            return true;
+        }
+        if (incoming.presentCount == current.presentCount &&
+            current.configRevision != 0u &&
+            incoming.configRevision != 0u &&
+            incoming.configRevision < current.configRevision) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline constexpr bool are_surface_v2_records_compatible(
+    const SurfaceKey& boundKey,
+    uint32_t boundWidthPx,
+    uint32_t boundHeightPx,
+    const RoundlyPresentedSurfacePayload& presented,
+    uint32_t expectedWidthPx = 0u,
+    uint32_t expectedHeightPx = 0u) noexcept {
+    if (!is_valid_surface_key(boundKey) || !is_valid_presented_surface_payload(presented)) {
+        return false;
+    }
+    if (!surface_keys_equal(boundKey, presented.key)) {
+        return false;
+    }
+    if (boundWidthPx != presented.widthPx || boundHeightPx != presented.heightPx) {
+        return false;
+    }
+    if (expectedWidthPx != 0u && presented.widthPx != expectedWidthPx) {
+        return false;
+    }
+    if (expectedHeightPx != 0u && presented.heightPx != expectedHeightPx) {
+        return false;
+    }
+    return true;
+}
+
+inline uint64_t compute_layout_frame_surface_signature(const RoundlyLayoutFrame& f) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix_u32 = [&](uint32_t v) noexcept {
+        for (int i = 0; i < 4; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFu;
+            h *= 1099511628211ull;
+        }
+    };
+    auto mix_f32 = [&](float fval) noexcept {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &fval, sizeof(bits));
+        mix_u32(bits);
+    };
+    mix_u32(f.monitorIndex);
+    mix_u32(f.edge);
+    mix_u32(f.dpi);
+    mix_u32(f.widthPx);
+    mix_u32(f.heightPx);
+    const uint32_t count = (f.shapeCount <= kMaxShapes) ? f.shapeCount : kMaxShapes;
+    mix_u32(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const RoundlyShapeRect& s = f.shapes[i];
+        mix_f32(s.x);
+        mix_f32(s.y);
+        mix_f32(s.w);
+        mix_f32(s.h);
+        mix_f32(s.cornerRadius);
+        mix_f32(s.squircleExp);
+        mix_u32(s.groupId);
+        mix_u32(s.flags);
+    }
+    return (h == 0ull) ? 1ull : h;
 }
 
 inline uint32_t compute_monitor_rect_key(const RECT& rc) noexcept {
@@ -948,7 +1140,8 @@ inline bool ipc_role_allowed_for_message(IpcPeerRole role, RoundlyIpcMsgType typ
         case IpcPeerRole::Render:
             return type == RoundlyIpcMsgType::Ping ||
                    type == RoundlyIpcMsgType::WallpaperAnalysisChanged ||
-                   type == RoundlyIpcMsgType::SurfaceState;
+                   type == RoundlyIpcMsgType::SurfaceState ||
+                   type == RoundlyIpcMsgType::PresentedSurface;
         case IpcPeerRole::Daemon:
             return type == RoundlyIpcMsgType::Ping;
         case IpcPeerRole::Unknown:

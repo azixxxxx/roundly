@@ -15,6 +15,7 @@ void RoundlyTapSite::close_external_surface_handle() noexcept {
     m_pendingSurfaceBindingSerialByMonitor.clear();
     m_boundSurfacesByMonitor.clear();
     m_lastAcceptedSurfaceHandleByMonitor.clear();
+    m_surfaceV2Tracker.reset();
     {
         std::lock_guard<std::mutex> motionLock(m_motionMutex);
         m_surfaceBindingByMonitor.clear();
@@ -27,23 +28,51 @@ void RoundlyTapSite::close_external_surface_handle() noexcept {
 
 void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compositor) noexcept {
     try {
-        std::unordered_map<uint32_t, std::pair<HANDLE, uint64_t>> toBind;
+        struct PendingBind {
+            uint32_t monitorKey = 0u;
+            HANDLE handle = nullptr;
+            uint64_t bindingSerial = 0u;
+            bool isV2 = false;
+            SurfaceKey v2Key{};
+            uint64_t v2TransferSerial = 0ull;
+            uint32_t v2WidthPx = 0u;
+            uint32_t v2HeightPx = 0u;
+        };
+        std::vector<PendingBind> toBind;
         {
             std::lock_guard<std::mutex> lock(m_surfaceMutex);
             if (m_pendingSurfacesByMonitor.empty()) return;
+            toBind.reserve(m_pendingSurfacesByMonitor.size());
             for (const auto& [monKey, handle] : m_pendingSurfacesByMonitor) {
+                PendingBind item{};
+                item.monitorKey = monKey;
+                item.handle = handle;
                 const auto serialIt = m_pendingSurfaceBindingSerialByMonitor.find(monKey);
-                toBind.emplace(monKey, std::make_pair(handle,
-                    serialIt != m_pendingSurfaceBindingSerialByMonitor.end() ? serialIt->second : 0u));
+                item.bindingSerial = serialIt != m_pendingSurfaceBindingSerialByMonitor.end()
+                    ? serialIt->second : 0u;
+                SurfaceKey v2Key{};
+                uint64_t v2Serial = 0ull;
+                uint64_t v2Handle = 0ull;
+                uint32_t v2W = 0u;
+                uint32_t v2H = 0u;
+                if (m_surfaceV2Tracker.pending_transfer(
+                        monKey, &v2Key, &v2Serial, &v2Handle, &v2W, &v2H) &&
+                    v2Handle == reinterpret_cast<uint64_t>(handle)) {
+                    item.isV2 = true;
+                    item.v2Key = v2Key;
+                    item.v2TransferSerial = v2Serial;
+                    item.v2WidthPx = v2W;
+                    item.v2HeightPx = v2H;
+                }
+                toBind.push_back(item);
             }
             m_pendingSurfacesByMonitor.clear();
             m_pendingSurfaceBindingSerialByMonitor.clear();
         }
 
         auto interop = compositor.try_as<ABI::Windows::UI::Composition::ICompositorInterop>();
-        for (auto& [monKey, pending] : toBind) {
-            HANDLE hToBind = pending.first;
-            const uint64_t bindingSerial = pending.second;
+        for (auto& item : toBind) {
+            HANDLE hToBind = item.handle;
             if (!hToBind) continue;
             bool bound = false;
             if (interop) {
@@ -52,33 +81,63 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
                     hToBind,
                     reinterpret_cast<ABI::Windows::UI::Composition::ICompositionSurface**>(winrt::put_abi(surf)));
                 if (SUCCEEDED(hr) && surf) {
-                    {
-                        std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                        m_boundSurfacesByMonitor.insert_or_assign(monKey, surf);
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(m_motionMutex);
-                        auto& binding = m_surfaceBindingByMonitor[monKey];
-                        bound = binding.bind(bindingSerial);
-                        if (!bound) m_readySurfaceByMonitor.erase(monKey);
-                    }
-                    if (bound) {
-                        queue_motion_log("[MOTION] Surface bound mon=" + std::to_string(monKey), monKey);
+                    if (item.isV2) {
+                        bool accepted = false;
+                        {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            accepted = m_surfaceV2Tracker.mark_bound(
+                                item.monitorKey, item.v2Key, item.v2TransferSerial,
+                                reinterpret_cast<uint64_t>(hToBind),
+                                item.v2WidthPx, item.v2HeightPx);
+                            if (accepted) {
+                                m_boundSurfacesByMonitor.insert_or_assign(item.monitorKey, surf);
+                                m_lastAcceptedSurfaceHandleByMonitor.erase(item.monitorKey);
+                            }
+                        }
+                        bound = accepted;
+                        if (bound) {
+                            queue_motion_log("[MOTION] SurfaceV2 bound mon=" +
+                                std::to_string(item.monitorKey), item.monitorKey);
+                        } else {
+                            queue_motion_log("[MOTION] SurfaceV2 bind dropped mon=" +
+                                std::to_string(item.monitorKey), item.monitorKey);
+                        }
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            m_boundSurfacesByMonitor.insert_or_assign(item.monitorKey, surf);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(m_motionMutex);
+                            auto& binding = m_surfaceBindingByMonitor[item.monitorKey];
+                            bound = binding.bind(item.bindingSerial);
+                            if (!bound) m_readySurfaceByMonitor.erase(item.monitorKey);
+                        }
+                        if (bound) {
+                            queue_motion_log("[MOTION] Surface bound mon=" +
+                                std::to_string(item.monitorKey), item.monitorKey);
+                        }
                     }
                 } else {
                     char hrBuf[16]{};
                     std::snprintf(hrBuf, sizeof(hrBuf), "%08X", static_cast<unsigned>(hr));
-                    queue_motion_log("[MOTION] Surface bind failed mon=" + std::to_string(monKey) +
-                        " hr=0x" + hrBuf, monKey);
+                    queue_motion_log("[MOTION] Surface bind failed mon=" +
+                        std::to_string(item.monitorKey) + " hr=0x" + hrBuf, item.monitorKey);
                 }
             }
             if (!bound) {
-                std::lock_guard<std::mutex> lock(m_surfaceMutex);
-                m_boundSurfacesByMonitor.erase(monKey);
-                std::lock_guard<std::mutex> mlock(m_motionMutex);
-                auto bindingIt = m_surfaceBindingByMonitor.find(monKey);
-                if (bindingIt != m_surfaceBindingByMonitor.end()) bindingIt->second.invalidate();
-                m_readySurfaceByMonitor.erase(monKey);
+                if (item.isV2) {
+                    std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                    m_surfaceV2Tracker.mark_bind_failed(
+                        item.monitorKey, item.v2Key, item.v2TransferSerial);
+                } else {
+                    std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                    m_boundSurfacesByMonitor.erase(item.monitorKey);
+                    std::lock_guard<std::mutex> mlock(m_motionMutex);
+                    auto bindingIt = m_surfaceBindingByMonitor.find(item.monitorKey);
+                    if (bindingIt != m_surfaceBindingByMonitor.end()) bindingIt->second.invalidate();
+                    m_readySurfaceByMonitor.erase(item.monitorKey);
+                }
             }
             CloseHandle(hToBind);
         }
@@ -112,6 +171,10 @@ std::optional<TapReadyBinding> RoundlyTapSite::get_usable_ready_surface_ui(
         auto readyIt = m_readySurfaceByMonitor.find(monitorKey);
         auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
         auto sourceIt = m_sourceSwitchByMonitor.find(monitorKey);
+        if (sourceIt != m_sourceSwitchByMonitor.end()) {
+            sourceIt->second.expire_failed_if_due(
+                GetTickCount64(), tap_qpc_now(), tap_qpc_frequency());
+        }
         if (readyIt == m_readySurfaceByMonitor.end() ||
             bindingIt == m_surfaceBindingByMonitor.end() ||
             (sourceIt != m_sourceSwitchByMonitor.end() &&
@@ -164,13 +227,89 @@ void RoundlyTapSite::release_completed_tree_surfaces_ui(uint32_t monitorKey) noe
     }
 }
 
+bool RoundlyTapSite::query_surface_v2_readiness_ui(
+    uint32_t monitorKey, uint32_t widthPx, uint32_t heightPx, bool* outTracked) noexcept {
+    bool tracked = false;
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lock(m_surfaceMutex);
+        tracked = m_surfaceV2Tracker.has_monitor(monitorKey);
+        if (tracked) {
+            ready = m_surfaceV2Tracker.is_ready_for_display(monitorKey, widthPx, heightPx);
+        }
+    }
+    if (outTracked) *outTracked = tracked;
+    return ready;
+}
+
 void RoundlyTapSite::sync_persistent_tree_source_ui(
     PersistentTreeSlot& slot,
     uint32_t monitorKey,
     bool externalRequested,
     const wuc::ICompositionSurface& externalSurface,
-    uint64_t nowQpc) noexcept {
+    uint64_t nowQpc,
+    bool surfaceV2Ready) noexcept {
     try {
+        bool surfaceV2Tracked = false;
+        {
+            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+            surfaceV2Tracked = m_surfaceV2Tracker.has_monitor(monitorKey);
+        }
+        if (surfaceV2Tracked) {
+            // Surface v2 owns readiness: bound key + presented key + dimensions.
+            // Never gate display on MotionCaps, MotionPlan, SourceSwitch or Ready.
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                m_readySurfaceByMonitor.erase(monitorKey);
+                m_sourceSwitchByMonitor.erase(monitorKey);
+            }
+            const bool externalAvailable = externalRequested && externalSurface != nullptr;
+            const bool showExternal = surfaceV2Ready && externalAvailable;
+            auto force_tree_source_immediate = [&](T1SourceKind target) {
+                SurfaceKey key{};
+                bool hasKey = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                    hasKey = m_surfaceV2Tracker.bound_key(monitorKey, key);
+                }
+                uint32_t epoch = hasKey
+                    ? static_cast<uint32_t>(key.workerEpoch & 0xFFFFFFFFull) : 1u;
+                if (epoch == 0u && hasKey) {
+                    epoch = static_cast<uint32_t>((key.workerEpoch >> 32u) & 0xFFFFFFFFull);
+                }
+                if (epoch == 0u) epoch = 1u;
+                uint32_t generation = hasKey
+                    ? static_cast<uint32_t>(key.surfaceGeneration & 0xFFFFFFFFull) : 1u;
+                if (generation == 0u && hasKey) {
+                    generation = static_cast<uint32_t>(
+                        (key.surfaceGeneration >> 32u) & 0xFFFFFFFFull);
+                }
+                if (generation == 0u) generation = 1u;
+                const uint64_t tid = next_anim_transition_id();
+                const uint64_t qpcHz = tap_qpc_frequency();
+                const uint64_t blendTicks =
+                    motion_ms_to_qpc(kMotionSourceBlendMinMs, qpcHz) + 1u;
+                const uint64_t beginQpc = (nowQpc > blendTicks) ? (nowQpc - blendTicks) : 0u;
+                if (slot.tree.begin_source_switch(monitorKey, epoch, generation, tid,
+                        beginQpc, target, kMotionSourceBlendMinMs)) {
+                    slot.tree.notify_source_ready(epoch, generation, tid, beginQpc, true);
+                }
+            };
+            if (showExternal) {
+                if (slot.tree.source_switch_active() ||
+                    slot.tree.source_switch_phase() == SourceSwitchPhase::Failed) {
+                    force_tree_source_immediate(T1SourceKind::External);
+                }
+            } else {
+                if (slot.tree.active_source() == T1SourceKind::External ||
+                    slot.tree.external_visible() ||
+                    slot.tree.source_switch_active() ||
+                    slot.tree.blend_active()) {
+                    force_tree_source_immediate(T1SourceKind::InProcess);
+                }
+            }
+            return;
+        }
         if (!externalRequested) {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             m_readySurfaceByMonitor.erase(monitorKey);
@@ -183,7 +322,11 @@ void RoundlyTapSite::sync_persistent_tree_source_ui(
         {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             auto sourceIt = m_sourceSwitchByMonitor.find(monitorKey);
-            if (sourceIt != m_sourceSwitchByMonitor.end()) source = sourceIt->second;
+            if (sourceIt != m_sourceSwitchByMonitor.end()) {
+                sourceIt->second.expire_failed_if_due(
+                    GetTickCount64(), tap_qpc_now(), tap_qpc_frequency());
+                source = sourceIt->second;
+            }
         }
         const auto ready = get_usable_ready_surface_ui(monitorKey, externalRequested);
         const bool externalAvailable = externalRequested && externalSurface != nullptr;
@@ -540,11 +683,23 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
         }
 
         const bool externalRequested = ctx.useExternalSurface;
-        std::optional<TapReadyBinding> readySurface =
-            get_usable_ready_surface_ui(ctx.monitorKey, externalRequested);
-        if (ctx.useExternalSurface && !readySurface.has_value()) ctx.useExternalSurface = false;
-        if (externalRequested && ctx.extSurface != nullptr && !readySurface.has_value()) {
-            maybe_emit_static_surface_plan(ctx.monitorKey, ctx.layoutFrame);
+        bool surfaceV2Tracked = false;
+        bool surfaceV2Ready = false;
+        if (externalRequested && ctx.extSurface != nullptr) {
+            surfaceV2Ready = query_surface_v2_readiness_ui(
+                ctx.monitorKey, ctx.layoutFrame.widthPx, ctx.layoutFrame.heightPx,
+                &surfaceV2Tracked);
+            if (surfaceV2Tracked) {
+                // Surface v2 readiness is 100% independent of MotionCaps/MotionPlan.
+                ctx.useExternalSurface = surfaceV2Ready;
+            } else {
+                std::optional<TapReadyBinding> readySurface =
+                    get_usable_ready_surface_ui(ctx.monitorKey, externalRequested);
+                if (!readySurface.has_value()) {
+                    ctx.useExternalSurface = false;
+                    maybe_emit_static_surface_plan(ctx.monitorKey, ctx.layoutFrame);
+                }
+            }
         }
 
         const float widthDips = ctx.bgWidthPx / ctx.dpiScale;
@@ -781,7 +936,8 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
             }
 
             vp.externalSurfacePending = externalRequested && ctx.extSurface != nullptr && !ctx.useExternalSurface;
-            sync_persistent_tree_source_ui(slot, ctx.monitorKey, externalRequested, ctx.extSurface, frameNowQpc);
+            sync_persistent_tree_source_ui(slot, ctx.monitorKey, externalRequested,
+                ctx.extSurface, frameNowQpc, surfaceV2Ready);
             vp.nowQpc = frameNowQpc;
             slot.tree.update(vp, frameNowQpc);
             if (!externalRequested) clear_departed_external_source_ui(ctx.monitorKey);
@@ -836,9 +992,12 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                         {
                             std::lock_guard<std::mutex> mlock(m_motionMutex);
                             const auto swIt = m_sourceSwitchByMonitor.find(ctx.monitorKey);
-                            if (swIt != m_sourceSwitchByMonitor.end() &&
-                                swIt->second.source.phase == SourceSwitchPhase::Failed) {
-                                switchFailed = true;
+                            if (swIt != m_sourceSwitchByMonitor.end()) {
+                                swIt->second.expire_failed_if_due(
+                                    GetTickCount64(), tap_qpc_now(), tap_qpc_frequency());
+                                if (swIt->second.source.phase == SourceSwitchPhase::Failed) {
+                                    switchFailed = true;
+                                }
                             }
                         }
                         if (ctx.extSurface == nullptr || switchFailed) {
