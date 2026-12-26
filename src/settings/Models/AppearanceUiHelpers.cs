@@ -260,6 +260,11 @@ public readonly record struct ResolvedMaterialAppearance(
 /// </summary>
 public static class AppearanceResolver
 {
+    public const float DarkMaxBackgroundY = 0.175f;
+    public const float DarkTextCorridorMaxBackgroundY = 0.175f;
+    public const float DarkIconZoneMaxBackgroundY = 0.30f;
+    public const float LightMinBackgroundY = 0.238f;
+
     private const float TwoPi = 6.28318530717958647692f;
 
     private static float FiniteClamp01(float value, float fallback = 0.0f)
@@ -367,8 +372,8 @@ public static class AppearanceResolver
         bool nativeMica = false,
         bool surfaceReady = false)
     {
-        float minBgY = systemLight ? 0.238f : 0.0f;
-        float maxBgY = !systemLight ? 0.165f : 1.0f;
+        float minBgY = systemLight ? LightMinBackgroundY : 0.0f;
+        float maxBgY = !systemLight ? DarkMaxBackgroundY : 1.0f;
 
         uint flags = 0u;
         if (adaptiveWallpaperColor) flags |= AppearanceFlags.Adaptive;
@@ -413,61 +418,69 @@ public static class AppearanceResolver
         switch (kind)
         {
             case MaterialKind.MicaEmulated:
-                baseTint = systemLight ? new SrgbColorF(0xF3 / 255f, 0xF3 / 255f, 0xF3 / 255f) : new SrgbColorF(0x20 / 255f, 0x20 / 255f, 0x20 / 255f);
-                tintOpacity = systemLight ? 0.50f : 0.80f;
-                luminosityOpacity = 1.00f;
+                baseTint = systemLight ? new SrgbColorF(0xED / 255f, 0xF0 / 255f, 0xF5 / 255f) : new SrgbColorF(0x2B / 255f, 0x30 / 255f, 0x3A / 255f);
+                tintOpacity = systemLight ? 0.48f : 0.56f;
+                luminosityOpacity = systemLight ? 0.80f : 0.72f;
                 noiseOpacity = 0.0f;
-                cMax = systemLight ? 0.016f : 0.022f;
-                targetL = systemLight ? 0.958f : 0.245f;
-                stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
-                strokeOpacity = systemLight ? 0.06f : 0.08f;
-                break;
-
-            case MaterialKind.MicaAltEmulated:
-                baseTint = systemLight ? new SrgbColorF(0xDA / 255f, 0xDA / 255f, 0xDA / 255f) : new SrgbColorF(0x12 / 255f, 0x12 / 255f, 0x12 / 255f);
-                tintOpacity = systemLight ? 0.35f : 0.55f;
-                luminosityOpacity = systemLight ? 0.90f : 0.96f;
-                noiseOpacity = 0.0f;
-                cMax = systemLight ? 0.030f : 0.038f;
-                targetL = systemLight ? 0.895f : 0.205f;
-                stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
-                strokeOpacity = systemLight ? 0.07f : 0.09f;
-                break;
-
-            case MaterialKind.Acrylic:
-            case MaterialKind.Aero7:
-                baseTint = systemLight ? new SrgbColorF(0xFC / 255f, 0xFC / 255f, 0xFC / 255f) : new SrgbColorF(0x2C / 255f, 0x2C / 255f, 0x2C / 255f);
-                tintOpacity = systemLight ? 0.00f : 0.15f;
-                luminosityOpacity = systemLight ? 0.85f : 0.96f;
-                noiseOpacity = 0.02f;
-                cMax = systemLight ? 0.026f : 0.038f;
-                targetL = systemLight ? 0.94f : 0.29f;
+                cMax = systemLight ? 0.036f : 0.048f;
+                targetL = systemLight ? 0.93f : 0.34f;
                 stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
                 strokeOpacity = systemLight ? 0.08f : 0.12f;
                 break;
 
+            case MaterialKind.MicaAltEmulated:
+                baseTint = systemLight ? new SrgbColorF(0xD8 / 255f, 0xDF / 255f, 0xE8 / 255f) : new SrgbColorF(0x1B / 255f, 0x20 / 255f, 0x28 / 255f);
+                tintOpacity = systemLight ? 0.36f : 0.44f;
+                luminosityOpacity = systemLight ? 0.74f : 0.68f;
+                noiseOpacity = 0.0f;
+                cMax = systemLight ? 0.044f : 0.056f;
+                targetL = systemLight ? 0.86f : 0.26f;
+                stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
+                strokeOpacity = systemLight ? 0.09f : 0.13f;
+                break;
+
+            case MaterialKind.Acrylic:
+            case MaterialKind.Aero7:
+                baseTint = systemLight ? new SrgbColorF(0xF4 / 255f, 0xF7 / 255f, 0xFB / 255f) : new SrgbColorF(0x2A / 255f, 0x31 / 255f, 0x3C / 255f);
+                tintOpacity = systemLight ? 0.24f : 0.22f;
+                luminosityOpacity = 0.74f;
+                noiseOpacity = systemLight ? 0.020f : 0.022f;
+                cMax = systemLight ? 0.032f : 0.044f;
+                targetL = systemLight ? 0.94f : 0.31f;
+                stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
+                strokeOpacity = systemLight ? 0.12f : 0.16f;
+                break;
+
             case MaterialKind.WindowsBlur:
-                baseTint = systemLight ? new SrgbColorF(0xF5 / 255f, 0xF7 / 255f, 0xFA / 255f) : new SrgbColorF(0x20 / 255f, 0x24 / 255f, 0x2A / 255f);
-                tintOpacity = systemLight ? 0.15f : 0.18f;
+                baseTint = systemLight ? new SrgbColorF(0xF5 / 255f, 0xF8 / 255f, 0xFC / 255f) : new SrgbColorF(0x1E / 255f, 0x26 / 255f, 0x32 / 255f);
+                tintOpacity = 0.14f;
                 luminosityOpacity = 0.0f;
                 noiseOpacity = 0.0f;
-                cMax = systemLight ? 0.025f : 0.032f;
-                targetL = systemLight ? 0.92f : 0.28f;
+                cMax = systemLight ? 0.028f : 0.036f;
+                targetL = systemLight ? 0.93f : 0.29f;
                 stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
-                strokeOpacity = systemLight ? 0.08f : 0.10f;
+                strokeOpacity = systemLight ? 0.10f : 0.12f;
                 break;
 
             case MaterialKind.Solid:
-                baseTint = new SrgbColorF(Math.Clamp(material.TintR, 0f, 1f), Math.Clamp(material.TintG, 0f, 1f), Math.Clamp(material.TintB, 0f, 1f));
+            {
+                bool isDefaultDarkSolid =
+                    MathF.Abs(material.TintR - (0x18 / 255f)) <= (1f / 255f) &&
+                    MathF.Abs(material.TintG - (0x1B / 255f)) <= (1f / 255f) &&
+                    MathF.Abs(material.TintB - (0x22 / 255f)) <= (1f / 255f);
+                baseTint = (!customOverride && systemLight && isDefaultDarkSolid)
+                    ? new SrgbColorF(0xF3 / 255f, 0xF5 / 255f, 0xF8 / 255f)
+                    : new SrgbColorF(Math.Clamp(material.TintR, 0f, 1f), Math.Clamp(material.TintG, 0f, 1f), Math.Clamp(material.TintB, 0f, 1f));
                 tintOpacity = Math.Clamp(material.TintOpacity, 0f, 1f);
                 luminosityOpacity = 0.0f;
                 noiseOpacity = 0.0f;
                 cMax = 0.025f;
                 targetL = systemLight ? 0.90f : 0.24f;
                 stroke = systemLight ? new SrgbColorF(0f, 0f, 0f) : new SrgbColorF(1f, 1f, 1f);
-                strokeOpacity = 0.10f;
+                strokeOpacity = systemLight ? 0.10f : 0.12f;
                 supportsAdaptive = false;
                 break;
+            }
 
             case MaterialKind.LiquidGlassIos26:
             case MaterialKind.LiquidGlassIos27:
@@ -475,15 +488,15 @@ public static class AppearanceResolver
             {
                 float frostT = FiniteClamp01((material.Blur - 1.2f) / 8.8f);
                 float manualTintOpacity = FiniteOr(material.TintOpacity, 0.0f);
-                baseTint = systemLight ? new SrgbColorF(0xE5 / 255f, 0xEF / 255f, 0xF7 / 255f) : new SrgbColorF(0x26 / 255f, 0x31 / 255f, 0x3B / 255f);
+                baseTint = systemLight ? new SrgbColorF(0xEB / 255f, 0xF3 / 255f, 0xFA / 255f) : new SrgbColorF(0x22 / 255f, 0x30 / 255f, 0x3D / 255f);
                 tintOpacity = Math.Clamp(
                     manualTintOpacity > 0.001f ? manualTintOpacity : Lerp(0.08f, 0.38f, frostT),
                     0.08f,
                     0.38f);
-                luminosityOpacity = Lerp(0.08f, 0.55f, frostT);
+                luminosityOpacity = Lerp(0.06f, 0.42f, frostT);
                 noiseOpacity = 0.0f;
-                cMax = systemLight ? 0.050f : 0.055f;
-                targetL = systemLight ? 0.87f : 0.32f;
+                cMax = systemLight ? 0.052f : 0.058f;
+                targetL = systemLight ? 0.88f : 0.34f;
                 if (systemLight)
                 {
                     bool hasHue = adaptiveWallpaperColor && ((analysis.Flags & WallpaperAnalysisFlags.HasHue) != 0u);
@@ -504,7 +517,7 @@ public static class AppearanceResolver
                 else
                 {
                     stroke = new SrgbColorF(1f, 1f, 1f);
-                    strokeOpacity = Lerp(0.24f, 0.16f, frostT);
+                    strokeOpacity = Lerp(0.28f, 0.18f, frostT);
                 }
                 break;
             }
@@ -532,7 +545,7 @@ public static class AppearanceResolver
                 bool isLightLiquid = systemLight &&
                     (kind == MaterialKind.LiquidGlassIos26 || kind == MaterialKind.LiquidGlassIos27);
                 float c = isLightLiquid
-                    ? (Math.Clamp(0.85f * src.C, 0.018f, 0.050f) * conf)
+                    ? (Math.Clamp(0.85f * src.C, 0.018f, 0.052f) * conf)
                     : (Math.Min(cMax, 0.65f * src.C) * conf);
                 resTint = GamutMapOklch(new OklchColorF(targetL, c, src.H));
                 flags |= AppearanceFlags.TintApplied;

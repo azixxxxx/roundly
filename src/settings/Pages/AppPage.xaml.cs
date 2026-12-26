@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -25,6 +26,7 @@ public sealed partial class AppPage : Page, IDisposable
         InitializeComponent();
         LoadBrandLogo();
         AutomationProperties.SetName(AutoStartSwitch, StringsService.Get("AppStartupTitle.Text"));
+        AutomationProperties.SetName(RenderTierCombo, StringsService.Get("MaterialTierLabel.Text"));
         Loaded += AppPage_Loaded;
         Unloaded += AppPage_Unloaded;
     }
@@ -48,6 +50,10 @@ public sealed partial class AppPage : Page, IDisposable
             _pollTimer.Start();
             _ = AppStateService.Current.RefreshStatusAsync();
         }
+        if (!_disposed && IsLoaded)
+        {
+            RenderStatus();
+        }
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
@@ -61,6 +67,8 @@ public sealed partial class AppPage : Page, IDisposable
         if (!_eventsAttached)
         {
             AppStateService.Current.StatusChanged += OnStatusChanged;
+            AppStateService.Current.ConfigChanged += OnStatusChanged;
+            AppStateService.Current.AppearanceChanged += OnStatusChanged;
             _eventsAttached = true;
         }
 
@@ -89,6 +97,8 @@ public sealed partial class AppPage : Page, IDisposable
         if (_eventsAttached)
         {
             AppStateService.Current.StatusChanged -= OnStatusChanged;
+            AppStateService.Current.ConfigChanged -= OnStatusChanged;
+            AppStateService.Current.AppearanceChanged -= OnStatusChanged;
             _eventsAttached = false;
         }
     }
@@ -142,6 +152,7 @@ public sealed partial class AppPage : Page, IDisposable
     private async Task RefreshAllAsync()
     {
         await AppStateService.Current.RefreshStatusAsync();
+        await AppStateService.Current.RefreshMonitorAppearanceAsync();
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_disposed || !IsLoaded) return;
@@ -150,8 +161,6 @@ public sealed partial class AppPage : Page, IDisposable
         });
     }
 
-    // U12: single async auto-start source with request generation so an older
-    // StartupTask/registry read cannot overwrite a newer toggle state.
     private async Task RefreshAutoStartAsync()
     {
         int generation = Interlocked.Increment(ref _autoStartGeneration);
@@ -181,13 +190,59 @@ public sealed partial class AppPage : Page, IDisposable
         });
     }
 
+    private static void SelectComboByTag(ComboBox combo, uint targetTag)
+    {
+        string targetStr = targetTag.ToString(CultureInfo.InvariantCulture);
+        for (int i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is ComboBoxItem item &&
+                string.Equals(item.Tag?.ToString(), targetStr, StringComparison.Ordinal))
+            {
+                combo.SelectedIndex = i;
+                return;
+            }
+        }
+        if (combo.Items.Count > 0)
+        {
+            combo.SelectedIndex = 0;
+        }
+    }
+
+    private static uint GetSelectedComboTag(ComboBox combo, uint fallback = 0u)
+    {
+        if (combo.SelectedItem is ComboBoxItem item &&
+            uint.TryParse(item.Tag?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint tag))
+        {
+            return tag;
+        }
+        return fallback;
+    }
+
     private void RenderStatus()
     {
         bool online = AppStateService.Current.IsDaemonOnline;
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
+        RoundlyMonitorAppearancePayload? ap = AppStateService.Current.GetMonitorAppearance();
+
+        uint uiTier = cfg.BaseMaterial.PreferredTier >= (uint)RenderTier.T3_LiveExact
+            ? (uint)RenderTier.Auto
+            : cfg.BaseMaterial.PreferredTier;
+        bool prevSuppress = _suppressUiEvents;
+        _suppressUiEvents = true;
+        try
+        {
+            SelectComboByTag(RenderTierCombo, uiTier);
+        }
+        finally
+        {
+            _suppressUiEvents = prevSuppress;
+        }
 
         if (!online)
         {
+            ActiveTierReadoutText.Text = StringsService.Get("System_DaemonOffline");
+            ActiveTierReasonText.Text = StringsService.Get("Appearance_EngineOfflineHint");
             DaemonStatusValue.Text = StringsService.Get("System_DaemonOffline");
             DaemonPidCaption.Text = StringsService.Get("System_DaemonPidOffline");
             TapStatusValue.Text = StringsService.Get("System_TapNoLink");
@@ -205,6 +260,26 @@ public sealed partial class AppPage : Page, IDisposable
             SafeModeInfoBar.IsOpen = false;
             SafeModeInfoBar.Visibility = Visibility.Collapsed;
             return;
+        }
+
+        uint activeTier = ap.HasValue && ap.Value.EffectiveTier != 0u
+            ? ap.Value.EffectiveTier
+            : st.ActiveRenderTier;
+        ActiveTierReadoutText.Text = StringsService.Format(
+            "System_ActiveTierPrefix",
+            PresetCatalog.GetRenderTierDisplayName((RenderTier)activeTier));
+
+        if (ap.HasValue && ap.Value.FallbackReason != 0u)
+        {
+            ActiveTierReasonText.Text = PresetCatalog.GetFallbackReasonDisplayName((AppearanceFallbackReason)ap.Value.FallbackReason);
+        }
+        else if (st.LiveWallpaperDetected != 0)
+        {
+            ActiveTierReasonText.Text = StringsService.Get("Appearance_EngineLiveWallpaperHint");
+        }
+        else
+        {
+            ActiveTierReasonText.Text = StringsService.Format("Appearance_EngineGpuTimingFormat", st.LastRenderGpuMs);
         }
 
         DaemonStatusValue.Text = StringsService.Get("System_DaemonConnected");
@@ -266,9 +341,35 @@ public sealed partial class AppPage : Page, IDisposable
         ActionInfoBar.Visibility = Visibility.Collapsed;
     }
 
+    private void RenderTierCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded || RenderTierCombo.SelectedIndex < 0)
+        {
+            return;
+        }
+        uint tierTag = GetSelectedComboTag(RenderTierCombo, (uint)RenderTier.Auto);
+        if (tierTag >= (uint)RenderTier.T3_LiveExact)
+        {
+            tierTag = (uint)RenderTier.Auto;
+        }
+
+        AppStateService.Current.UpdateConfig(cfg =>
+        {
+            GlassMaterialParams oldMat = cfg.BaseMaterial;
+            LayoutGeometryParams oldLay = cfg.BaseLayout;
+            GlassMaterialParams nextMat = cfg.BaseMaterial;
+            nextMat.PreferredTier = tierTag;
+            nextMat.AeroReflections &= ~1u;
+            cfg.BaseMaterial = nextMat;
+            AppStateService.SyncUntouchedStateRules(ref cfg, in oldMat, in oldLay);
+            return cfg;
+        }, debouncePush: false);
+    }
+
     private async void RefreshStatusButton_Click(object sender, RoutedEventArgs e)
     {
         var res = await AppStateService.Current.RefreshStatusAsync();
+        await AppStateService.Current.RefreshMonitorAppearanceAsync();
         RenderStatus();
         ShowFeedback(
             res.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
@@ -396,6 +497,8 @@ public sealed partial class AppPage : Page, IDisposable
         if (_eventsAttached)
         {
             AppStateService.Current.StatusChanged -= OnStatusChanged;
+            AppStateService.Current.ConfigChanged -= OnStatusChanged;
+            AppStateService.Current.AppearanceChanged -= OnStatusChanged;
             _eventsAttached = false;
         }
     }

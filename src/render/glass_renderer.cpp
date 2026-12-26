@@ -1654,6 +1654,7 @@ void GlassRenderer::Shutdown() {
     m_height = 0;
     m_frameCounter = 0;
     m_previewEdge = TaskbarEdge::Bottom;
+    m_previewBackdropMode = false;
     m_lastGpuMs = 0.0f;
     m_hasValidGpuMs = false;
     m_deviceLost = false;
@@ -2053,6 +2054,7 @@ void GlassRenderer::UpdateShapeVisualStates(const ShapeVisualState* visualStates
 
 void GlassRenderer::SetLayoutFrame(const RoundlyLayoutFrame& frame) {
     m_hasPreviewConfig = false;
+    m_previewBackdropMode = false;
     m_dpi = (frame.dpi > 0) ? frame.dpi : 96u;
     if (!m_pointerPositionOverride) {
         m_cursorX = frame.cursorX;
@@ -2073,9 +2075,18 @@ void GlassRenderer::SetPreviewEdge(TaskbarEdge edge) {
     }
 }
 
+void GlassRenderer::SetPreviewBackdropMode(bool enabled) noexcept {
+    m_previewBackdropMode = enabled;
+}
+
+void GlassRenderer::SetSwatchShape(const RoundlyShapeRect& shape) {
+    SetShapes(&shape, 1u);
+}
+
 void GlassRenderer::SetConfigForPreview(const RoundlyConfigSnapshot& cfg) {
     m_previewConfig = cfg;
     m_hasPreviewConfig = true;
+    m_previewBackdropMode = false;
     m_material = roundly::normalize_liquid_render_optics(cfg.baseMaterial);
     const DecodedMaterialCode dm = roundly::decode_material_code(cfg.activePresetIndex);
     m_adaptiveColor = dm.adaptiveWallpaperColor;
@@ -2090,6 +2101,7 @@ void GlassRenderer::SetConfigForPreview(const RoundlyConfigSnapshot& cfg) {
 void GlassRenderer::SetConfigForInitial(const RoundlyConfigSnapshot& cfg) {
     m_previewConfig = cfg;
     m_hasPreviewConfig = false;
+    m_previewBackdropMode = false;
     m_material = roundly::normalize_liquid_render_optics(cfg.baseMaterial);
     const DecodedMaterialCode dm = roundly::decode_material_code(cfg.activePresetIndex);
     m_adaptiveColor = dm.adaptiveWallpaperColor;
@@ -2539,7 +2551,9 @@ void GlassRenderer::BuildPreviewShapes(
         const float s1 = std::clamp((mainLenDip - appsLenDip) * 0.5f, minCenter, maxCenter);
         outShapes.push_back(make_rect(s0, startLenDip, radiusDip, shapeExp, 1u, 1u));
         outShapes.push_back(make_rect(s1, appsLenDip, radiusDip, shapeExp, 2u, 1u));
-        outShapes.push_back(make_rect(s2, trayLenDip, radiusDip, shapeExp, 3u, 1u));
+        // Carbon B1: the clock/tray island carries the WCAG AA text-corridor flag.
+        outShapes.push_back(make_rect(
+            s2, trayLenDip, radiusDip, shapeExp, 3u, 1u | roundly::kShapeFlagTextCorridor));
         return;
     }
 
@@ -2622,7 +2636,7 @@ void GlassRenderer::BuildPreviewShapes(
             2u));
     }
 
-    // Unified System Tray capsule (group 3, kShapeFlagIsland | kShapeFlagElement = 3)
+    // Unified System Tray capsule (group 3, kShapeFlagIsland | kShapeFlagElement | kShapeFlagTextCorridor)
     const float trayRadiusDip = vertical
         ? resolve_element_radius(lay.trayArea, barThickDip, trayDip, uiScale)
         : resolve_element_radius(lay.trayArea, trayDip, barThickDip, uiScale);
@@ -2632,7 +2646,7 @@ void GlassRenderer::BuildPreviewShapes(
         trayRadiusDip,
         resolve_element_exp(lay.trayArea, baseExp),
         3u,
-        3u));
+        3u | roundly::kShapeFlagTextCorridor));
 }
 
 HRESULT GlassRenderer::LoadDesktopWallpaperBackdrop(uint32_t monitorIndex, TaskbarEdge edge) {
@@ -2681,7 +2695,7 @@ HRESULT GlassRenderer::LoadSyntheticBackdrop() {
 }
 
 void GlassRenderer::RefreshPreviewUvRect() noexcept {
-    if (!(m_hasPreviewConfig || m_mode == RenderTargetMode::CompositionSwapChain) ||
+    if (!(m_hasPreviewConfig || m_previewBackdropMode || m_mode == RenderTargetMode::CompositionSwapChain) ||
         !m_wallpaper.isPreCroppedStrip ||
         m_wallpaper.isSolidFallback ||
         m_wallpaper.textureWidth == 0u ||
@@ -2701,7 +2715,7 @@ void GlassRenderer::SetBakedWallpaper(BakedWallpaper&& wp, TaskbarEdge edge) noe
     m_activeMicaSrv = m_wallpaper.micaSrv;
     mark_backdrop_counted(m_wallpaper.srv != nullptr || m_wallpaper.micaSrv != nullptr);
     m_backdropUvRect = WallpaperBaker::ComputeStripUvRect(m_wallpaper, edge, m_width, m_height);
-    if ((m_hasPreviewConfig || m_mode == RenderTargetMode::CompositionSwapChain) &&
+    if ((m_hasPreviewConfig || m_previewBackdropMode || m_mode == RenderTargetMode::CompositionSwapChain) &&
         m_wallpaper.isPreCroppedStrip &&
         !m_wallpaper.isSolidFallback) {
         m_backdropUvRect = compute_aspect_fitted_uv(
@@ -2986,12 +3000,12 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->crossfadeParams[0] = m_prevBackdropSrv ? m_crossfadeAlpha : 1.0f;
         p->crossfadeParams[1] = m_prevBackdropTiled ? 1.0f : 0.0f;
         p->crossfadeParams[2] = m_prevBackdropSrv ? 1.0f : 0.0f;
-        p->crossfadeParams[3] = m_hasPreviewConfig ? 1.0f : 0.0f;
+        p->crossfadeParams[3] = (m_hasPreviewConfig || m_previewBackdropMode) ? 1.0f : 0.0f;
 
         const float shadowExt = roundly::kVisualBleedDips * dpiScale;
         p->shadowParams[0] = shadowExt;
         p->shadowParams[1] = std::max(0.75f, shadowExt * 0.30f);
-        p->shadowParams[2] = m_hasPreviewConfig ? 0.34f : 0.28f;
+        p->shadowParams[2] = (m_hasPreviewConfig || m_previewBackdropMode) ? 0.34f : 0.28f;
         p->shadowParams[3] = m_activeBlurredSrv ? 1.0f : 0.0f;
 
         const roundly::ResolvedMaterialAppearance& shownAppearance =

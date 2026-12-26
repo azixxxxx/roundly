@@ -2,13 +2,10 @@ using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 using Roundly.Settings.Services;
-using Windows.UI;
 
 namespace Roundly.Settings.Pages;
 
@@ -16,202 +13,36 @@ public sealed partial class BehaviorPage : Page
 {
     public static DynamicStateId[] PriorityOrderedStates => DynamicStatePriorityOrder.OrderedStates;
 
-    private sealed class RuleRowVisual
-    {
-        public required DynamicStateId StateId { get; init; }
-        public required Border NowBadge { get; init; }
-        public required TextBlock SummaryText { get; init; }
-        public required ToggleSwitch EnableSwitch { get; init; }
-        public required FontIcon ChevronIcon { get; init; }
-        public required Grid EditorHost { get; init; }
-    }
+    private readonly record struct RuleCardBinding(
+        DynamicStateId StateId,
+        ToggleSwitch Toggle,
+        Grid OptionsPanel,
+        ComboBox MaterialCombo,
+        ComboBox ShapeCombo,
+        Border NowBadge);
 
-    private readonly List<RuleRowVisual> _rows = new();
-    private DynamicStateId? _expandedState;
-    private bool _isNarrowEditor;
+    private RuleCardBinding[] _cards = [];
     private bool _suppressUiEvents = true;
     private bool _eventsAttached;
 
     public BehaviorPage()
     {
         InitializeComponent();
-        BuildPriorityRows();
+        _cards =
+        [
+            new(DynamicStateId.MaximizedWindow, RuleMaxSwitch, RuleMaxOptions, RuleMaxMaterialCombo, RuleMaxShapeCombo, RuleNowMax),
+            new(DynamicStateId.FullscreenApp, RuleFullscreenSwitch, RuleFullscreenOptions, RuleFullscreenMaterialCombo, RuleFullscreenShapeCombo, RuleNowFullscreen),
+            new(DynamicStateId.BatterySaver, RuleBatterySwitch, RuleBatteryOptions, RuleBatteryMaterialCombo, RuleBatteryShapeCombo, RuleNowBattery),
+            new(DynamicStateId.StartOpen, RuleStartSwitch, RuleStartOptions, RuleStartMaterialCombo, RuleStartShapeCombo, RuleNowStart)
+        ];
+
+        AutomationProperties.SetName(RuleMaxSwitch, StringsService.Get("BehaviorMaxTitle.Text"));
+        AutomationProperties.SetName(RuleFullscreenSwitch, StringsService.Get("BehaviorFullscreenTitle.Text"));
+        AutomationProperties.SetName(RuleBatterySwitch, StringsService.Get("BehaviorBatteryTitle.Text"));
+        AutomationProperties.SetName(RuleStartSwitch, StringsService.Get("BehaviorStartTitle.Text"));
+
         Loaded += BehaviorPage_Loaded;
         Unloaded += BehaviorPage_Unloaded;
-    }
-
-    private static string GetStateIconGlyph(DynamicStateId id) => id switch
-    {
-        DynamicStateId.FullscreenApp => "\uE740",
-        DynamicStateId.BatterySaver => "\uEBB8",
-        DynamicStateId.StartOpen => "\uE77B",
-        DynamicStateId.SearchOpen => "\uE721",
-        DynamicStateId.MaximizedWindow => "\uE922",
-        DynamicStateId.VisibleWindow => "\uE737",
-        _ => "\uE7F4"
-    };
-
-    private void BuildPriorityRows()
-    {
-        RulesListStack.Children.Clear();
-        _rows.Clear();
-
-        DynamicStateId[] states = PriorityOrderedStates;
-        string nowLabel = StringsService.Get("Behavior_NowBadge");
-        string expandLabel = StringsService.Get("Behavior_ExpandRuleTooltip");
-
-        for (int i = 0; i < states.Length; i++)
-        {
-            DynamicStateId id = states[i];
-
-            if (i > 0)
-            {
-                RulesListStack.Children.Add(new Border
-                {
-                    Height = 1,
-                    Background = (Brush)Application.Current.Resources["RoundlySubtleDividerBrush"]
-                });
-            }
-
-            var rowContainer = new StackPanel();
-            var headerGrid = new Grid
-            {
-                Padding = new Thickness(18, 12, 14, 12),
-                ColumnSpacing = 12,
-                MinHeight = 52
-            };
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var indexLabel = new TextBlock
-            {
-                Text = (i + 1).ToString(CultureInfo.InvariantCulture),
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
-            };
-            Grid.SetColumn(indexLabel, 0);
-
-            var icon = new FontIcon
-            {
-                Glyph = GetStateIconGlyph(id),
-                FontSize = 16,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
-            };
-            Grid.SetColumn(icon, 1);
-
-            var titlePanel = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 8,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            string displayTitle = PresetCatalog.GetDynamicStateDisplayName(id);
-            var titleBlock = new TextBlock
-            {
-                Text = displayTitle,
-                FontSize = 14,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            ToolTipService.SetToolTip(titleBlock, PresetCatalog.GetDynamicStateDescription(id));
-
-            var nowBadge = new Border
-            {
-                Padding = new Thickness(7, 2, 7, 2),
-                CornerRadius = new CornerRadius(6),
-                Style = (Style)Application.Current.Resources["BehaviorNowBadgeStyle"],
-                Visibility = Visibility.Collapsed,
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = nowLabel,
-                    FontSize = 11,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Style = (Style)Application.Current.Resources["BehaviorNowBadgeTextStyle"]
-                }
-            };
-            titlePanel.Children.Add(titleBlock);
-            titlePanel.Children.Add(nowBadge);
-            Grid.SetColumn(titlePanel, 2);
-
-            var summaryBlock = new TextBlock
-            {
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 240,
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
-            };
-            Grid.SetColumn(summaryBlock, 3);
-
-            var toggle = new ToggleSwitch
-            {
-                Tag = id,
-                OnContent = string.Empty,
-                OffContent = string.Empty,
-                MinWidth = 44,
-                Margin = new Thickness(4, 0, -4, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            AutomationProperties.SetName(toggle, displayTitle);
-            AutomationProperties.SetAutomationId(toggle, $"RuleToggle_{id}");
-            toggle.Toggled += RowToggleSwitch_Toggled;
-            Grid.SetColumn(toggle, 4);
-
-            var chevronIcon = new FontIcon
-            {
-                Glyph = "\uE70D",
-                FontSize = 12,
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
-            };
-            var expandBtn = new Button
-            {
-                Tag = id,
-                Width = 32,
-                Height = 32,
-                Padding = new Thickness(0),
-                CornerRadius = new CornerRadius(6),
-                Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
-                BorderThickness = new Thickness(0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Content = chevronIcon
-            };
-            ToolTipService.SetToolTip(expandBtn, expandLabel);
-            AutomationProperties.SetName(expandBtn, $"{displayTitle}: {expandLabel}");
-            AutomationProperties.SetAutomationId(expandBtn, $"RuleExpand_{id}");
-            expandBtn.Click += RowExpandButton_Click;
-            Grid.SetColumn(expandBtn, 5);
-
-            headerGrid.Children.Add(indexLabel);
-            headerGrid.Children.Add(icon);
-            headerGrid.Children.Add(titlePanel);
-            headerGrid.Children.Add(summaryBlock);
-            headerGrid.Children.Add(toggle);
-            headerGrid.Children.Add(expandBtn);
-
-            var editorHost = new Grid();
-            rowContainer.Children.Add(headerGrid);
-            rowContainer.Children.Add(editorHost);
-            RulesListStack.Children.Add(rowContainer);
-
-            _rows.Add(new RuleRowVisual
-            {
-                StateId = id,
-                NowBadge = nowBadge,
-                SummaryText = summaryBlock,
-                EnableSwitch = toggle,
-                ChevronIcon = chevronIcon,
-                EditorHost = editorHost
-            });
-        }
     }
 
     private void BehaviorPage_Loaded(object sender, RoutedEventArgs e)
@@ -223,13 +54,7 @@ public sealed partial class BehaviorPage : Page
             _eventsAttached = true;
         }
 
-        ApplyResponsiveEditorLayout(BehaviorRootPanel.ActualWidth);
-        RefreshAllRows();
-        if (_expandedState.HasValue)
-        {
-            AttachInlineEditorTo(_expandedState.Value);
-            LoadExpandedRuleEditor();
-        }
+        RefreshAllCards();
         _suppressUiEvents = false;
     }
 
@@ -248,63 +73,7 @@ public sealed partial class BehaviorPage : Page
         base.OnNavigatedTo(e);
         if (IsLoaded)
         {
-            RefreshAllRows();
-            if (_expandedState.HasValue)
-            {
-                LoadExpandedRuleEditor();
-            }
-        }
-    }
-
-    private void BehaviorRootPanel_SizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        ApplyResponsiveEditorLayout(e.NewSize.Width);
-    }
-
-    private void ApplyResponsiveEditorLayout(double width)
-    {
-        if (width < 32) return;
-        bool narrow = width < 760.0;
-        if (narrow == _isNarrowEditor) return;
-        _isNarrowEditor = narrow;
-
-        if (narrow)
-        {
-            RuleComboCol2.Width = new GridLength(0, GridUnitType.Pixel);
-            RuleComboCol3.Width = new GridLength(0, GridUnitType.Pixel);
-            Grid.SetRow(RuleMatComboGroup, 0);
-            Grid.SetColumn(RuleMatComboGroup, 0);
-            Grid.SetRow(RuleTierComboGroup, 0);
-            Grid.SetColumn(RuleTierComboGroup, 1);
-            Grid.SetRow(RuleModeComboGroup, 1);
-            Grid.SetColumn(RuleModeComboGroup, 0);
-            Grid.SetRow(RuleSizeComboGroup, 1);
-            Grid.SetColumn(RuleSizeComboGroup, 1);
-
-            RuleSubExpCol1.Width = new GridLength(0, GridUnitType.Pixel);
-            Grid.SetRow(RuleMaterialOpticsExpander, 0);
-            Grid.SetColumn(RuleMaterialOpticsExpander, 0);
-            Grid.SetRow(RuleGeometryClicksExpander, 1);
-            Grid.SetColumn(RuleGeometryClicksExpander, 0);
-        }
-        else
-        {
-            RuleComboCol2.Width = new GridLength(1, GridUnitType.Star);
-            RuleComboCol3.Width = new GridLength(1, GridUnitType.Star);
-            Grid.SetRow(RuleMatComboGroup, 0);
-            Grid.SetColumn(RuleMatComboGroup, 0);
-            Grid.SetRow(RuleTierComboGroup, 0);
-            Grid.SetColumn(RuleTierComboGroup, 1);
-            Grid.SetRow(RuleModeComboGroup, 0);
-            Grid.SetColumn(RuleModeComboGroup, 2);
-            Grid.SetRow(RuleSizeComboGroup, 0);
-            Grid.SetColumn(RuleSizeComboGroup, 3);
-
-            RuleSubExpCol1.Width = new GridLength(1, GridUnitType.Star);
-            Grid.SetRow(RuleMaterialOpticsExpander, 0);
-            Grid.SetColumn(RuleMaterialOpticsExpander, 0);
-            Grid.SetRow(RuleGeometryClicksExpander, 0);
-            Grid.SetColumn(RuleGeometryClicksExpander, 1);
+            RefreshAllCards();
         }
     }
 
@@ -313,11 +82,7 @@ public sealed partial class BehaviorPage : Page
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!IsLoaded) return;
-            RefreshAllRows();
-            if (_expandedState.HasValue)
-            {
-                LoadExpandedRuleEditor();
-            }
+            RefreshAllCards();
         });
     }
 
@@ -327,18 +92,15 @@ public sealed partial class BehaviorPage : Page
            r.Material.TintOpacity <= 0.001f &&
            r.Layout.CustomThicknessPx <= 0.01f;
 
-    private static uint NormalizeUiMaterialValue(uint materialVal)
+    private static uint NormalizeCardMaterialValue(uint materialVal) => (MaterialKind)materialVal switch
     {
-        if (materialVal == (uint)MaterialKind.LiquidGlassIos27)
-        {
-            return (uint)MaterialKind.LiquidGlassIos26;
-        }
-        if (materialVal == (uint)MaterialKind.Aero7)
-        {
-            return (uint)MaterialKind.Acrylic;
-        }
-        return materialVal;
-    }
+        MaterialKind.LiquidGlassIos26 or MaterialKind.LiquidGlassIos27 => (uint)MaterialKind.LiquidGlassIos26,
+        MaterialKind.Acrylic or MaterialKind.WindowsBlur or MaterialKind.Aero7 => (uint)MaterialKind.Acrylic,
+        MaterialKind.MicaEmulated or MaterialKind.MicaAltEmulated => (uint)MaterialKind.MicaEmulated,
+        MaterialKind.Solid => (uint)MaterialKind.Solid,
+        MaterialKind.Clear => (uint)MaterialKind.Clear,
+        _ => (uint)MaterialKind.LiquidGlassIos26
+    };
 
     private static void SelectComboByTag(ComboBox combo, uint targetTag)
     {
@@ -368,7 +130,7 @@ public sealed partial class BehaviorPage : Page
         return fallback;
     }
 
-    private void RefreshAllRows()
+    private void RefreshAllCards()
     {
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         bool online = AppStateService.Current.IsDaemonOnline;
@@ -378,21 +140,32 @@ public sealed partial class BehaviorPage : Page
         _suppressUiEvents = true;
         try
         {
-            foreach (RuleRowVisual row in _rows)
+            foreach (RuleCardBinding card in _cards)
             {
-                StateRuleOverride rule = cfg.GetState(row.StateId);
+                StateRuleOverride rule = cfg.GetState(card.StateId);
+                if (card.StateId == DynamicStateId.StartOpen && rule.Enabled == 0)
+                {
+                    StateRuleOverride searchRule = cfg.GetState(DynamicStateId.SearchOpen);
+                    if (searchRule.Enabled != 0)
+                    {
+                        rule = searchRule;
+                    }
+                }
                 bool enabled = rule.Enabled != 0;
-                row.EnableSwitch.IsOn = enabled;
+                card.Toggle.IsOn = enabled;
+                card.OptionsPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
 
-                bool isNow = online && st.ActiveState == (uint)row.StateId;
-                row.NowBadge.Visibility = isNow ? Visibility.Visible : Visibility.Collapsed;
+                bool isNow = online && (
+                    st.ActiveState == (uint)card.StateId ||
+                    (card.StateId == DynamicStateId.StartOpen && st.ActiveState == (uint)DynamicStateId.SearchOpen));
+                card.NowBadge.Visibility = isNow ? Visibility.Visible : Visibility.Collapsed;
 
-                row.SummaryText.Text = enabled
-                    ? $"{PresetCatalog.GetMaterialDisplayName((MaterialKind)rule.Material.Material)} · {PresetCatalog.GetLayoutModeDisplayName((LayoutMode)rule.Layout.Mode)}"
-                    : StringsService.Get("Rules_UsesBaseSettings");
+                bool uninit = IsRuleUninitialized(in rule);
+                GlassMaterialParams mat = !uninit ? rule.Material : cfg.BaseMaterial;
+                LayoutGeometryParams lay = !uninit ? rule.Layout : cfg.BaseLayout;
 
-                bool isExpanded = _expandedState == row.StateId;
-                row.ChevronIcon.Glyph = isExpanded ? "\uE70E" : "\uE70D";
+                SelectComboByTag(card.MaterialCombo, NormalizeCardMaterialValue(mat.Material));
+                SelectComboByTag(card.ShapeCombo, lay.Mode);
             }
         }
         finally
@@ -401,135 +174,40 @@ public sealed partial class BehaviorPage : Page
         }
     }
 
-    private void AttachInlineEditorTo(DynamicStateId targetState)
+    private static bool TryParseStateTag(object? tagObj, out DynamicStateId stateId)
     {
-        RuleRowVisual? targetRow = _rows.FirstOrDefault(r => r.StateId == targetState);
-        if (targetRow is null)
+        stateId = default;
+        if (tagObj is null) return false;
+        if (uint.TryParse(tagObj.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint raw) &&
+            raw < (uint)DynamicStateId.Count)
         {
-            return;
+            stateId = (DynamicStateId)raw;
+            return true;
         }
+        return false;
+    }
 
-        bool prev = _suppressUiEvents;
-        _suppressUiEvents = true;
-        try
+    private static void WriteRuleWithMirror(ref RoundlyConfigSnapshot cfg, DynamicStateId stateId, in StateRuleOverride rule)
+    {
+        cfg.SetState(stateId, in rule);
+        if (stateId == DynamicStateId.StartOpen)
         {
-            if (InlineRuleEditorPanel.Parent is Panel oldParent)
-            {
-                oldParent.Children.Remove(InlineRuleEditorPanel);
-            }
-            InlineRuleEditorPanel.Visibility = Visibility.Visible;
-            targetRow.EditorHost.Children.Add(InlineRuleEditorPanel);
-        }
-        finally
-        {
-            _suppressUiEvents = prev;
+            cfg.SetState(DynamicStateId.SearchOpen, in rule);
         }
     }
 
-    private void DetachInlineEditor()
+    private void RuleSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        bool prev = _suppressUiEvents;
-        _suppressUiEvents = true;
-        try
-        {
-            if (InlineRuleEditorPanel.Parent is Panel oldParent)
-            {
-                oldParent.Children.Remove(InlineRuleEditorPanel);
-            }
-            InlineRuleEditorPanel.Visibility = Visibility.Collapsed;
-            EditorStagingHost.Children.Add(InlineRuleEditorPanel);
-        }
-        finally
-        {
-            _suppressUiEvents = prev;
-        }
-    }
+        if (_suppressUiEvents || !IsLoaded || sender is not ToggleSwitch sw) return;
+        if (!TryParseStateTag(sw.Tag, out DynamicStateId stateId)) return;
 
-    private void LoadExpandedRuleEditor()
-    {
-        if (!_expandedState.HasValue) return;
-
-        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
-        StateRuleOverride rule = cfg.GetState(_expandedState.Value);
-
-        bool prev = _suppressUiEvents;
-        _suppressUiEvents = true;
-        try
-        {
-            bool enabled = rule.Enabled != 0;
-            InlineRuleEditorPanel.Opacity = enabled ? 1.0 : 0.72;
-
-            bool uninit = IsRuleUninitialized(in rule);
-            GlassMaterialParams mat = !uninit ? rule.Material : cfg.BaseMaterial;
-            LayoutGeometryParams lay = !uninit ? rule.Layout : cfg.BaseLayout;
-
-            SelectComboByTag(RuleMaterialCombo, NormalizeUiMaterialValue(mat.Material));
-            uint uiTier = (mat.PreferredTier >= (uint)RenderTier.T3_LiveExact)
-                ? (uint)RenderTier.Auto
-                : mat.PreferredTier;
-            SelectComboByTag(RuleTierCombo, uiTier);
-
-            RuleRefractionSlider.Value = Math.Clamp(mat.Refraction, 0f, 1f);
-            RuleBlurSlider.Value = Math.Clamp(mat.Blur, 0f, 32f);
-            RuleTintOpacitySlider.Value = Math.Clamp(mat.TintOpacity, 0f, 1f);
-            RuleSpecularSlider.Value = Math.Clamp(mat.SpecularIntensity, 0f, 1f);
-            RuleRimSlider.Value = Math.Clamp(mat.RimDarkening, 0f, 1f);
-
-            SelectComboByTag(RuleLayoutModeCombo, lay.Mode);
-            SelectComboByTag(RuleSizeModeCombo, lay.SizeMode);
-            RuleOuterMarginSlider.Value = Math.Clamp(lay.OuterMarginEdge, 0f, 24f);
-            RuleOuterMarginEndsSlider.Value = Math.Clamp(lay.OuterMarginEnds, 0f, 64f);
-            RuleIslandGapSlider.Value = Math.Clamp(lay.IslandGap, 0f, 32f);
-            RuleClickThroughSwitch.IsOn = lay.ClickThroughBetweenIslands != 0;
-            RuleClickThroughIconsSwitch.IsOn = lay.ClickThroughBetweenIcons != 0;
-            RuleFittsSwitch.IsOn = lay.FittsEdgeExtend != 0;
-
-            RuleRefractionText.Text = $"{mat.Refraction:F2}";
-            RuleBlurText.Text = $"{mat.Blur:F1}";
-            RuleTintOpacityText.Text = $"{mat.TintOpacity:P0}";
-            RuleSpecularText.Text = $"{mat.SpecularIntensity:F2}";
-            RuleRimText.Text = $"{mat.RimDarkening:P0}";
-            RuleOuterMarginText.Text = $"{lay.OuterMarginEdge:F0} px";
-            RuleOuterMarginEndsText.Text = $"{lay.OuterMarginEnds:F0} px";
-            RuleIslandGapText.Text = $"{lay.IslandGap:F0} px";
-        }
-        finally
-        {
-            _suppressUiEvents = prev;
-        }
-    }
-
-    private void RowExpandButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn || btn.Tag is not DynamicStateId clickedId) return;
-
-        if (_expandedState == clickedId)
-        {
-            _expandedState = null;
-            DetachInlineEditor();
-            RefreshAllRows();
-        }
-        else
-        {
-            _expandedState = clickedId;
-            AttachInlineEditorTo(clickedId);
-            RefreshAllRows();
-            LoadExpandedRuleEditor();
-        }
-        _suppressUiEvents = false;
-    }
-
-    private void RowToggleSwitch_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || sender is not ToggleSwitch sw || sw.Tag is not DynamicStateId stateId) return;
         bool on = sw.IsOn;
-
         AppStateService.Current.UpdateConfig(cfg =>
         {
             StateRuleOverride existing = cfg.GetState(stateId);
             if (on && IsRuleUninitialized(in existing))
             {
-                existing = MakeDefaultScenarioRule(stateId, in cfg);
+                existing = AppStateService.MakeDefaultScenarioRule(stateId, in cfg);
             }
             else
             {
@@ -542,140 +220,83 @@ public sealed partial class BehaviorPage : Page
             }
             existing.Layout.StyleTrayOverflow = 0u;
             existing.Material.AeroReflections &= ~1u;
-            cfg.SetState(stateId, in existing);
+            WriteRuleWithMirror(ref cfg, stateId, in existing);
             return cfg;
         }, debouncePush: false);
     }
 
-    private static StateRuleOverride MakeDefaultScenarioRule(DynamicStateId stateId, in RoundlyConfigSnapshot cfg)
-        => AppStateService.MakeDefaultScenarioRule(stateId, in cfg);
-
-    private void CommitRuleFromControls(bool debounce = true)
+    private void RuleMaterialCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suppressUiEvents || !IsLoaded || !_expandedState.HasValue)
-        {
-            return;
-        }
+        if (_suppressUiEvents || !IsLoaded || sender is not ComboBox combo) return;
+        if (!TryParseStateTag(combo.Tag, out DynamicStateId stateId)) return;
 
-        DynamicStateId target = _expandedState.Value;
-        uint matKind = GetSelectedComboTag(RuleMaterialCombo, (uint)MaterialKind.Acrylic);
-        uint tier = GetSelectedComboTag(RuleTierCombo, (uint)RenderTier.Auto);
-        if (tier >= (uint)RenderTier.T3_LiveExact)
-        {
-            tier = (uint)RenderTier.Auto;
-        }
-        uint layMode = GetSelectedComboTag(RuleLayoutModeCombo, (uint)LayoutMode.Docked);
-        uint sizeMode = GetSelectedComboTag(RuleSizeModeCombo, (uint)TaskbarSizeMode.Standard);
-
-        float refraction = (float)RuleRefractionSlider.Value;
-        float blur = (float)RuleBlurSlider.Value;
-        float tintOp = (float)RuleTintOpacitySlider.Value;
-        float specular = (float)RuleSpecularSlider.Value;
-        float rim = (float)RuleRimSlider.Value;
-        float marginEdge = (float)RuleOuterMarginSlider.Value;
-        float marginEnds = (float)RuleOuterMarginEndsSlider.Value;
-        float islandGap = (float)RuleIslandGapSlider.Value;
-        bool clickIslands = RuleClickThroughSwitch.IsOn;
-        bool clickIcons = RuleClickThroughIconsSwitch.IsOn;
-        bool fitts = RuleFittsSwitch.IsOn;
+        var matKind = (MaterialKind)GetSelectedComboTag(combo, (uint)MaterialKind.Acrylic);
 
         AppStateService.Current.UpdateConfig(cfg =>
         {
-            StateRuleOverride existing = cfg.GetState(target);
-            bool uninit = IsRuleUninitialized(in existing);
-            GlassMaterialParams mat = !uninit ? existing.Material : cfg.BaseMaterial;
-            LayoutGeometryParams lay = !uninit ? existing.Layout : cfg.BaseLayout;
-
-            mat.Material = matKind;
-            mat.PreferredTier = tier;
-            mat.Refraction = refraction;
-            mat.Blur = blur;
-            mat.TintOpacity = tintOp;
-            mat.SpecularIntensity = specular;
-            mat.RimDarkening = rim;
-            mat.AeroReflections &= ~1u;
-
-            lay.Mode = layMode;
-            lay.SizeMode = sizeMode;
-            lay.OuterMarginEdge = marginEdge;
-            lay.OuterMarginEnds = marginEnds;
-            lay.IslandGap = islandGap;
-            lay.ClickThroughBetweenIslands = clickIslands ? 1u : 0u;
-            lay.ClickThroughBetweenIcons = clickIcons ? 1u : 0u;
-            lay.FittsEdgeExtend = fitts ? 1u : 0u;
-            lay.StyleTrayOverflow = 0u;
-
-            var updated = new StateRuleOverride
+            StateRuleOverride existing = cfg.GetState(stateId);
+            if (stateId == DynamicStateId.StartOpen && existing.Enabled == 0u)
             {
-                Enabled = existing.Enabled,
-                Material = mat,
-                Layout = lay
-            };
-            cfg.SetState(target, in updated);
-            return cfg;
-        }, debouncePush: debounce);
-    }
-
-    private void RuleControl_Changed(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        CommitRuleFromControls(debounce: false);
-    }
-
-    private void RuleSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        RuleRefractionText.Text = $"{RuleRefractionSlider.Value:F2}";
-        RuleBlurText.Text = $"{RuleBlurSlider.Value:F1}";
-        RuleTintOpacityText.Text = $"{RuleTintOpacitySlider.Value:P0}";
-        RuleSpecularText.Text = $"{RuleSpecularSlider.Value:F2}";
-        RuleRimText.Text = $"{RuleRimSlider.Value:P0}";
-        RuleOuterMarginText.Text = $"{RuleOuterMarginSlider.Value:F0} px";
-        RuleOuterMarginEndsText.Text = $"{RuleOuterMarginEndsSlider.Value:F0} px";
-        RuleIslandGapText.Text = $"{RuleIslandGapSlider.Value:F0} px";
-        CommitRuleFromControls(debounce: true);
-    }
-
-    private void RuleToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        CommitRuleFromControls(debounce: false);
-    }
-
-    private void CopyFromBaseButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (!_expandedState.HasValue) return;
-        DynamicStateId target = _expandedState.Value;
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            LayoutGeometryParams lay = cfg.BaseLayout;
-            lay.StyleTrayOverflow = 0u;
-            GlassMaterialParams mat = cfg.BaseMaterial;
-            mat.AeroReflections &= ~1u;
-            var copied = new StateRuleOverride
+                StateRuleOverride legacySearch = cfg.GetState(DynamicStateId.SearchOpen);
+                if (legacySearch.Enabled != 0u)
+                {
+                    existing = legacySearch;
+                }
+            }
+            if (IsRuleUninitialized(in existing))
             {
-                Enabled = 1u,
-                Material = mat,
-                Layout = lay
-            };
-            cfg.SetState(target, in copied);
+                existing.Layout = cfg.BaseLayout;
+                existing.Material = cfg.BaseMaterial;
+            }
+
+            uint prevTier = existing.Material.PreferredTier;
+            GlassMaterialParams nextMat = PresetCatalog.MakeDefaultMaterial(matKind);
+            nextMat.PreferredTier = prevTier;
+            nextMat.AeroReflections &= ~1u;
+
+            existing.Material = nextMat;
+            existing.Layout.StyleTrayOverflow = 0u;
+            WriteRuleWithMirror(ref cfg, stateId, in existing);
             return cfg;
         }, debouncePush: false);
     }
 
-    private void ResetRuleButton_Click(object sender, RoutedEventArgs e)
+    private void RuleShapeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_expandedState.HasValue) return;
-        DynamicStateId target = _expandedState.Value;
+        if (_suppressUiEvents || !IsLoaded || sender is not ComboBox combo) return;
+        if (!TryParseStateTag(combo.Tag, out DynamicStateId stateId)) return;
+
+        var layMode = (LayoutMode)GetSelectedComboTag(combo, (uint)LayoutMode.Docked);
+
         AppStateService.Current.UpdateConfig(cfg =>
         {
-            // U10: reset stores the canonical scenario template (not a copy of the
-            // base), so re-enabling Battery/Maximized keeps their rule semantics.
-            StateRuleOverride cleared = AppStateService.MakeDefaultScenarioRule(target, in cfg);
-            cleared.Enabled = 0u;
-            cleared.Layout.StyleTrayOverflow = 0u;
-            cleared.Material.AeroReflections &= ~1u;
-            cfg.SetState(target, in cleared);
+            StateRuleOverride existing = cfg.GetState(stateId);
+            if (stateId == DynamicStateId.StartOpen && existing.Enabled == 0u)
+            {
+                StateRuleOverride legacySearch = cfg.GetState(DynamicStateId.SearchOpen);
+                if (legacySearch.Enabled != 0u)
+                {
+                    existing = legacySearch;
+                }
+            }
+            if (IsRuleUninitialized(in existing))
+            {
+                existing.Layout = cfg.BaseLayout;
+                existing.Material = cfg.BaseMaterial;
+            }
+
+            LayoutGeometryParams prevLay = existing.Layout;
+            LayoutGeometryParams nextLay = PresetCatalog.MakeDefaultLayout(layMode);
+            nextLay.SizeMode = prevLay.SizeMode;
+            nextLay.CustomThicknessPx = prevLay.CustomThicknessPx;
+            nextLay.ClickThroughBetweenIslands = prevLay.ClickThroughBetweenIslands;
+            nextLay.ClickThroughBetweenIcons = prevLay.ClickThroughBetweenIcons;
+            nextLay.FittsEdgeExtend = prevLay.FittsEdgeExtend;
+            nextLay.StyleTrayOverflow = 0u;
+
+            existing.Layout = nextLay;
+            existing.Material.AeroReflections &= ~1u;
+            WriteRuleWithMirror(ref cfg, stateId, in existing);
             return cfg;
         }, debouncePush: false);
     }

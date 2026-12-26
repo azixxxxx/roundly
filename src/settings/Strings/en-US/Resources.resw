@@ -85,7 +85,7 @@
     <value>Acrylic</value>
   </data>
   <data name="MaterialTierLabel.Text" xml:space="preserve">
-    <value>Quality Mode</value>
+    <value>Render engine</value>
   </data>
   <data name="MaterialTierAuto.Content" xml:space="preserve">
     <value>Auto</value>
@@ -173,7 +173,7 @@
     <value>Full Width</value>
   </data>
   <data name="LayoutModePill.Content" xml:space="preserve">
-    <value>Capsule</value>
+    <value>Floating Bar</value>
   </data>
   <data name="LayoutModeIslands.Content" xml:space="preserve">
     <value>Islands</value>
@@ -203,7 +203,7 @@
     <value>Margins, Gaps &amp; Corner Radius</value>
   </data>
   <data name="LayoutOuterMarginEdgeLabel.Text" xml:space="preserve">
-    <value>Screen Edge Margin (px)</value>
+    <value>Edge Margin</value>
   </data>
   <data name="LayoutOuterMarginEndsLabel.Text" xml:space="preserve">
     <value>Side Margin (px)</value>
@@ -944,7 +944,7 @@
     <value>Full Width</value>
   </data>
   <data name="Enum_Layout_ChromebookPill" xml:space="preserve">
-    <value>Capsule</value>
+    <value>Floating Bar</value>
   </data>
   <data name="Enum_Layout_Islands" xml:space="preserve">
     <value>Islands</value>
@@ -983,13 +983,16 @@
     <value>Auto</value>
   </data>
   <data name="Enum_Tier_T0" xml:space="preserve">
-    <value>Battery Saver</value>
+    <value>Static (Battery Saver)</value>
   </data>
   <data name="Enum_Tier_T1" xml:space="preserve">
-    <value>Balanced</value>
+    <value>Windows Composition (T1)</value>
   </data>
   <data name="Enum_Tier_T2" xml:space="preserve">
-    <value>Optical GPU</value>
+    <value>Direct3D 11 HLSL (T2)</value>
+  </data>
+  <data name="Enum_Tier_T3" xml:space="preserve">
+    <value>Live Exact (Experimental T3)</value>
   </data>
   <data name="Enum_State_0" xml:space="preserve">
     <value>Desktop</value>
@@ -1091,7 +1094,7 @@
     <value>Taskbar Shape</value>
   </data>
   <data name="AppearanceShapePill.Text" xml:space="preserve">
-    <value>Capsule</value>
+    <value>Floating Bar</value>
   </data>
   <data name="AppearanceSizeLabel.Text" xml:space="preserve">
     <value>Size</value>
@@ -1100,25 +1103,25 @@
     <value>Background blur</value>
   </data>
   <data name="AppearanceSliderHighlight.Text" xml:space="preserve">
-    <value>Glass highlight</value>
+    <value>Specular Highlight</value>
   </data>
   <data name="AppearanceSliderOpacity.Text" xml:space="preserve">
-    <value>Tint strength</value>
+    <value>Tint Opacity</value>
   </data>
   <data name="AppearanceSliderRoundness.Text" xml:space="preserve">
-    <value>Corner roundness</value>
+    <value>Corner Radius</value>
   </data>
   <data name="AppearanceStylesSection.Text" xml:space="preserve">
     <value>Ready styles</value>
   </data>
   <data name="AppearanceTintLabel.Text" xml:space="preserve">
-    <value>Color tint</value>
+    <value>Custom Tint</value>
   </data>
   <data name="AppPageSubtitle.Text" xml:space="preserve">
     <value>Startup with Windows, instant taskbar restore, and troubleshooting tools.</value>
   </data>
   <data name="AppPageTitle.Text" xml:space="preserve">
-    <value>App</value>
+    <value>System</value>
   </data>
   <data name="AppRestoreButton.Content" xml:space="preserve">
     <value>Restore default taskbar</value>
@@ -1139,34 +1142,34 @@
     <value>All window states &amp; custom rules</value>
   </data>
   <data name="BehaviorBatteryDesc.Text" xml:space="preserve">
-    <value>Switch to lightweight transparent mode to extend battery life.</value>
+    <value>Switch to a lightweight finish to save battery life.</value>
   </data>
   <data name="BehaviorBatteryTitle.Text" xml:space="preserve">
-    <value>When Battery Saver is on</value>
+    <value>Battery Saver</value>
   </data>
   <data name="BehaviorFullscreenDesc.Text" xml:space="preserve">
-    <value>Pause heavy glass effects whenever a fullscreen app is in focus.</value>
+    <value>Pause heavy glass effects while a fullscreen app or game is active.</value>
   </data>
   <data name="BehaviorFullscreenTitle.Text" xml:space="preserve">
-    <value>During fullscreen apps and games</value>
+    <value>Fullscreen / Game</value>
   </data>
   <data name="BehaviorMaxDesc.Text" xml:space="preserve">
-    <value>Automatically dock the taskbar cleanly along the screen edge.</value>
+    <value>Switch the taskbar cleanly when an app fills the screen.</value>
   </data>
   <data name="BehaviorMaxTitle.Text" xml:space="preserve">
-    <value>When a window is maximized</value>
+    <value>Maximized Window</value>
   </data>
   <data name="BehaviorPageSubtitle.Text" xml:space="preserve">
-    <value>Automatic taskbar rules when windows maximize, Battery Saver turns on, or fullscreen apps run.</value>
+    <value>Automatic taskbar rules when windows maximize, fullscreen apps run, Battery Saver turns on, or Start opens.</value>
   </data>
   <data name="BehaviorPageTitle.Text" xml:space="preserve">
-    <value>Behavior</value>
+    <value>Automation</value>
   </data>
   <data name="BehaviorStartDesc.Text" xml:space="preserve">
-    <value>Use a softer frosted appearance while Start is open.</value>
+    <value>Use a softer finish while Start menu or Search is open.</value>
   </data>
   <data name="BehaviorStartTitle.Text" xml:space="preserve">
-    <value>When Start menu opens</value>
+    <value>Start / Search Open</value>
   </data>
   <data name="FinishAcrylic.Content" xml:space="preserve">
     <value>Acrylic</value>
@@ -1229,7 +1232,7 @@
     <value>On</value>
   </data>
   <data name="MainConflictOpenAppBtn.Content" xml:space="preserve">
-    <value>Open App settings</value>
+    <value>Open System settings</value>
   </data>
   <data name="MaterialEdgeWidthLabel.Text" xml:space="preserve">
     <value>Refraction Edge Width</value>
@@ -1238,7 +1241,7 @@
     <value>Reset Finish</value>
   </data>
   <data name="MatItemAcrylic.Content" xml:space="preserve">
-    <value>WinUI 3 Acrylic</value>
+    <value>Frosted</value>
   </data>
   <data name="MatItemClear.Content" xml:space="preserve">
     <value>Clear</value>
@@ -1247,13 +1250,13 @@
     <value>Solid</value>
   </data>
   <data name="NavApp.Content" xml:space="preserve">
-    <value>App</value>
+    <value>System</value>
   </data>
   <data name="NavAppearance.Content" xml:space="preserve">
     <value>Appearance</value>
   </data>
   <data name="NavBehavior.Content" xml:space="preserve">
-    <value>Behavior</value>
+    <value>Automation</value>
   </data>
   <data name="RulesClickIslandsSwitch.Header" xml:space="preserve">
     <value>Click-through gaps</value>
@@ -1274,7 +1277,7 @@
     <value>On</value>
   </data>
   <data name="RulesMaterialLabel.Text" xml:space="preserve">
-    <value>Glass Finish</value>
+    <value>Material</value>
   </data>
   <data name="RulesOverrideSwitch.OffContent" xml:space="preserve">
     <value>Default</value>
@@ -1352,13 +1355,13 @@
     <value>Auto (Recommended)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>Battery Saver</value>
+    <value>Static (Battery Saver)</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>Balanced</value>
+    <value>Windows Composition (T1)</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>Optical GPU</value>
+    <value>Direct3D 11 HLSL (T2)</value>
   </data>
   <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
     <value>Shader material demo (live dynamic wallpaper uses standard composition)</value>
@@ -1394,7 +1397,7 @@
     <value>Custom</value>
   </data>
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
-    <value>Island / group spacing</value>
+    <value>Island Gap</value>
   </data>
   <data name="AppearancePreviewPill.Text" xml:space="preserve">
     <value>Preview</value>
@@ -1430,10 +1433,10 @@
     <value>Solid</value>
   </data>
   <data name="MatItemAcrylicText.Text" xml:space="preserve">
-    <value>WinUI 3 Acrylic</value>
+    <value>Frosted</value>
   </data>
   <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
-    <value>WinUI 3 Blur</value>
+    <value>Blur</value>
   </data>
   <data name="MatItemMicaText.Text" xml:space="preserve">
     <value>Mica</value>
@@ -1463,7 +1466,7 @@
     <value>Adjusts the inner taskbar bar layout inside the native Windows taskbar strip.</value>
   </data>
   <data name="MatItemWindowsBlur.Content" xml:space="preserve">
-    <value>WinUI 3 Blur</value>
+    <value>Blur</value>
   </data>
   <data name="MatItemMica.Content" xml:space="preserve">
     <value>Mica</value>
@@ -1514,7 +1517,7 @@
     <value>Solid desktop color</value>
   </data>
   <data name="AppearanceAdaptiveTitle.Text" xml:space="preserve">
-    <value>Wallpaper-Adaptive Color</value>
+    <value>Adaptive Wallpaper Color</value>
   </data>
   <data name="MatCardMicaLabel.Text" xml:space="preserve">
     <value>Mica</value>
@@ -1565,7 +1568,7 @@
     <value>Wallpaper-Adaptive Color is active. Turn it off above to use a manual tint.</value>
   </data>
   <data name="MatCardBlurLabel.Text" xml:space="preserve">
-    <value>WinUI&#160;3 Blur</value>
+    <value>Blur</value>
   </data>
   <data name="Appearance_MetaTierT2" xml:space="preserve">
     <value>Optical GPU</value>
@@ -1595,7 +1598,7 @@
     <value>Offline</value>
   </data>
   <data name="Material_WinUiAcrylicName" xml:space="preserve">
-    <value>WinUI 3 Acrylic</value>
+    <value>Frosted</value>
   </data>
   <data name="Appearance_AdaptiveSourcePending" xml:space="preserve">
     <value>Analyzing wallpaper...</value>
@@ -1607,13 +1610,13 @@
     <value>Neutral backdrop</value>
   </data>
   <data name="Material_WinUiBlurName" xml:space="preserve">
-    <value>WinUI 3 Blur</value>
+    <value>Blur</value>
   </data>
   <data name="Material_Desc_Blur" xml:space="preserve">
     <value>Clean real-time backdrop blur without surface noise.</value>
   </data>
   <data name="MatCardAcrylicLabel.Text" xml:space="preserve">
-    <value>WinUI&#160;3 Acrylic</value>
+    <value>Frosted</value>
   </data>
   <data name="MatCardMicaAltLabel.Text" xml:space="preserve">
     <value>Mica Alt</value>
@@ -1665,5 +1668,74 @@
   </data>
   <data name="PreviewAppsMore" xml:space="preserve">
     <value>More preview apps</value>
+  </data>
+  <data name="AppearanceDensityPresetTitle.Text" xml:space="preserve">
+    <value>Spacing Density</value>
+  </data>
+  <data name="AppearanceDensityPresetDesc.Text" xml:space="preserve">
+    <value>Adjusts outer margins and gap between taskbar groups.</value>
+  </data>
+  <data name="AppearanceDensityTight.Content" xml:space="preserve">
+    <value>Tight</value>
+  </data>
+  <data name="AppearanceDensityBalanced.Content" xml:space="preserve">
+    <value>Balanced</value>
+  </data>
+  <data name="AppearanceDensityAiry.Content" xml:space="preserve">
+    <value>Airy</value>
+  </data>
+  <data name="AppearanceFineTuneHeader.Text" xml:space="preserve">
+    <value>Fine-tune</value>
+  </data>
+  <data name="Behavior_NowBadgeText.Text" xml:space="preserve">
+    <value>Now</value>
+  </data>
+  <data name="LayoutClickIslandsSwitch.Text" xml:space="preserve">
+    <value>Click-through between islands</value>
+  </data>
+  <data name="Fallback_BannerTitle" xml:space="preserve">
+    <value>Render fallback active</value>
+  </data>
+  <data name="FallbackReason_LiveWallpaper" xml:space="preserve">
+    <value>Live wallpaper detected; using Windows Composition (T1).</value>
+  </data>
+  <data name="FallbackReason_BatterySaver" xml:space="preserve">
+    <value>Battery Saver is active; reduced glass effects applied.</value>
+  </data>
+  <data name="FallbackReason_SoftwareAdapter" xml:space="preserve">
+    <value>Software display adapter detected; falling back to Windows Composition (T1).</value>
+  </data>
+  <data name="FallbackReason_GpuBudget" xml:space="preserve">
+    <value>GPU frame budget exceeded; using Windows Composition (T1).</value>
+  </data>
+  <data name="FallbackReason_NoStaticImage" xml:space="preserve">
+    <value>No static wallpaper image available; using Windows Composition (T1).</value>
+  </data>
+  <data name="FallbackReason_WallpaperBrushUnavailable" xml:space="preserve">
+    <value>Wallpaper backdrop brush is unavailable; using fallback rendering.</value>
+  </data>
+  <data name="FallbackReason_HostBackdropUnavailable" xml:space="preserve">
+    <value>Host backdrop composition is unavailable; using fallback rendering.</value>
+  </data>
+  <data name="FallbackReason_TransparencyDisabled" xml:space="preserve">
+    <value>Windows transparency effects are disabled in system settings.</value>
+  </data>
+  <data name="FallbackReason_HighContrast" xml:space="preserve">
+    <value>Windows High Contrast mode is active.</value>
+  </data>
+  <data name="FallbackReason_SurfaceUnavailable" xml:space="preserve">
+    <value>Direct3D glass surface could not be attached; using Windows Composition (T1).</value>
+  </data>
+  <data name="FallbackReason_LegacyComponent" xml:space="preserve">
+    <value>Legacy taskbar component detected; using fallback rendering.</value>
+  </data>
+  <data name="FallbackReason_DeviceLost" xml:space="preserve">
+    <value>Graphics device was reset; recovering with fallback rendering.</value>
+  </data>
+  <data name="FallbackReason_AnalysisUnavailable" xml:space="preserve">
+    <value>Wallpaper analysis is temporarily unavailable.</value>
+  </data>
+  <data name="FallbackReason_UnknownFormat" xml:space="preserve">
+    <value>Fallback rendering active (reason code {0}).</value>
   </data>
 </root>

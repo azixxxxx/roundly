@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 
 namespace {
@@ -55,6 +57,45 @@ bool detect_os_system_light() noexcept {
         &value,
         &cb);
     return (st == ERROR_SUCCESS) && (value != 0);
+}
+
+bool detect_os_transparency_enabled() noexcept {
+    DWORD value = 0;
+    DWORD cb = sizeof(value);
+    const LSTATUS st = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"EnableTransparency",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &cb);
+    // Missing value defaults to enabled (Windows default).
+    return (st != ERROR_SUCCESS) || (value != 0);
+}
+
+bool detect_os_high_contrast() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)) {
+        return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    return false;
+}
+
+bool is_valid_swatch_material_id(uint32_t id) noexcept {
+    switch (static_cast<roundly::MaterialId>(id)) {
+        case roundly::MaterialId::LiquidGlass:
+        case roundly::MaterialId::Clear:
+        case roundly::MaterialId::Acrylic:
+        case roundly::MaterialId::Blur:
+        case roundly::MaterialId::Mica:
+        case roundly::MaterialId::MicaAlt:
+        case roundly::MaterialId::Solid:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // Self-contained background decode job. Owned by PreviewInstance while active and by
@@ -732,6 +773,159 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyWallpaper_ComputeCropRect(
     float* outV1) {
     return roundly::render::WallpaperBaker::ComputeCropRect(
         positionEnum, imgW, imgH, monW, monH, outU0, outV0, outU1, outV1);
+}
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderMaterialSwatches(
+    uint32_t monitorKey,
+    uint32_t edge,
+    uint32_t dpi,
+    uint32_t swatchWidthPx,
+    uint32_t swatchHeightPx,
+    const RoundlyMaterialSwatchRequest* requests,
+    uint32_t requestCount,
+    uint8_t* outBgraBuffers,
+    uint32_t outBgraBufferBytes) {
+    try {
+    if (!requests || !outBgraBuffers) {
+        return E_INVALIDARG;
+    }
+    if (swatchWidthPx < 32u || swatchWidthPx > 512u ||
+        swatchHeightPx < 20u || swatchHeightPx > 256u ||
+        requestCount < 1u || requestCount > 16u) {
+        return E_INVALIDARG;
+    }
+    if (edge > static_cast<uint32_t>(roundly::TaskbarEdge::Bottom)) {
+        return E_INVALIDARG;
+    }
+    for (uint32_t i = 0u; i < requestCount; ++i) {
+        if (!is_valid_swatch_material_id(requests[i].materialId)) {
+            return E_INVALIDARG;
+        }
+    }
+    const uint64_t strideBytes64 = static_cast<uint64_t>(swatchWidthPx) *
+        static_cast<uint64_t>(swatchHeightPx) * 4ull;
+    const uint64_t requiredBytes = strideBytes64 * static_cast<uint64_t>(requestCount);
+    if (requiredBytes == 0ull || requiredBytes > static_cast<uint64_t>(outBgraBufferBytes)) {
+        return E_INVALIDARG;
+    }
+
+    const bool osTransparency = detect_os_transparency_enabled();
+    const bool osHighContrast = detect_os_high_contrast();
+
+    roundly::render::GlassRenderer renderer;
+    HRESULT hr = renderer.InitializeOffscreen(swatchWidthPx, swatchHeightPx, false);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    renderer.SetPreviewBackdropMode(true);
+
+    // Decode the real active monitor taskbar strip crop once; keep the synthetic fallback on failure.
+    bool loadedReal = false;
+    {
+        roundly::render::CpuBakedBackdrop cpu{};
+        const HRESULT decodeHr = roundly::render::WallpaperBaker::DecodePreviewMonitorBackdropCpu(
+            monitorKey,
+            static_cast<roundly::TaskbarEdge>(edge),
+            swatchWidthPx,
+            swatchHeightPx,
+            cpu,
+            nullptr);
+        if (SUCCEEDED(decodeHr) && cpu.valid) {
+            roundly::render::BakedWallpaper wp{};
+            if (SUCCEEDED(roundly::render::WallpaperBaker::UploadCpuBackdropToGpu(renderer.Device(), cpu, wp))) {
+                renderer.SetBakedWallpaper(std::move(wp), static_cast<roundly::TaskbarEdge>(edge));
+                loadedReal = true;
+            }
+        }
+    }
+    if (!loadedReal) {
+        if (FAILED(renderer.LoadSyntheticBackdrop())) {
+            return E_FAIL;
+        }
+    }
+
+    renderer.SetDpi(std::max(96u, dpi));
+
+    const float sw = static_cast<float>(swatchWidthPx);
+    const float sh = static_cast<float>(swatchHeightPx);
+    const float pillW = sw * 0.78f;
+    const float pillH = sh * 0.64f;
+    roundly::RoundlyShapeRect pill{};
+    pill.x = (sw - pillW) * 0.5f;
+    pill.y = (sh - pillH) * 0.5f;
+    pill.w = pillW;
+    pill.h = pillH;
+    pill.cornerRadius = (std::min)(pillW, pillH) * 0.45f;
+    pill.squircleExp = 3.2f;
+    pill.groupId = 1u;
+    pill.flags = roundly::liquid_optics::kShapeFlagIsland;
+    renderer.SetSwatchShape(pill);
+
+    const uint32_t strideBytes = static_cast<uint32_t>(strideBytes64);
+    for (uint32_t i = 0u; i < requestCount; ++i) {
+        const RoundlyMaterialSwatchRequest& req = requests[i];
+        const roundly::GlassMaterialParams mat = roundly::make_material(
+            static_cast<roundly::MaterialId>(req.materialId),
+            req.variant);
+
+        roundly::AppearanceContext ctx{};
+        ctx.systemLight = (req.systemLight != 0u);
+        ctx.adaptiveWallpaperColor = (req.adaptiveColor != 0u);
+        ctx.transparencyEnabled = osTransparency;
+        ctx.highContrast = osHighContrast;
+        ctx.surfaceReady = true;
+        const roundly::WallpaperAnalysis& analysis = renderer.CurrentWallpaperAnalysis();
+        const roundly::ResolvedMaterialAppearance resolved =
+            roundly::resolve_material_appearance(mat, analysis, ctx);
+
+        roundly::RoundlyMonitorAppearancePayload ap{};
+        ap.version = roundly::kAppearancePayloadVersion;
+        ap.sizeBytes = sizeof(ap);
+        ap.effectiveTier = static_cast<uint32_t>(roundly::RenderTier::T2_BakedExact);
+        ap.flags = resolved.flags;
+        ap.analysis = roundly::analysis_to_payload(analysis);
+        ap.material = mat;
+        ap.tintR = resolved.tint.r;
+        ap.tintG = resolved.tint.g;
+        ap.tintB = resolved.tint.b;
+        ap.tintOpacity = resolved.tintOpacity;
+        ap.luminosityOpacity = resolved.luminosityOpacity;
+        ap.noiseOpacity = resolved.noiseOpacity;
+        ap.strokeR = resolved.stroke.r;
+        ap.strokeG = resolved.stroke.g;
+        ap.strokeB = resolved.stroke.b;
+        ap.strokeOpacity = resolved.strokeOpacity;
+        ap.minBackgroundY = resolved.minBackgroundY;
+        ap.maxBackgroundY = resolved.maxBackgroundY;
+
+        renderer.SetMaterialAndAppearance(mat, ap);
+        hr = renderer.RenderFrame(nullptr, false);
+        if (FAILED(hr)) {
+            return hr;
+        }
+
+        std::vector<uint32_t> pixels;
+        uint32_t rw = 0u;
+        uint32_t rh = 0u;
+        hr = renderer.ReadbackPixels(pixels, rw, rh);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (rw != swatchWidthPx || rh != swatchHeightPx ||
+            pixels.size() < static_cast<size_t>(swatchWidthPx) * static_cast<size_t>(swatchHeightPx)) {
+            return E_FAIL;
+        }
+        std::memcpy(
+            outBgraBuffers + static_cast<size_t>(i) * static_cast<size_t>(strideBytes),
+            pixels.data(),
+            static_cast<size_t>(strideBytes));
+    }
+    return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
 }
 
 } // extern "C"

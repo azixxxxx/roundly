@@ -44,7 +44,6 @@
                     <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#7CE0FF" />
                     <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#199DE0" />
 
-                    <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="#4CC2FF" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="#CC1C212B" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorSecondaryBrush" Color="#B8161B23" />
                     <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="#24FFFFFF" />
@@ -103,7 +102,6 @@
                     <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#1A7AD4" />
                     <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#00529B" />
 
-                    <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="#0067C0" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="#D9FFFFFF" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorSecondaryBrush" Color="#B8F1F5F9" />
                     <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="#1A000000" />
@@ -162,7 +160,6 @@
                     <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#7CE0FF" />
                     <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#199DE0" />
 
-                    <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="#4CC2FF" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="#CC1C212B" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorSecondaryBrush" Color="#B8161B23" />
                     <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="#24FFFFFF" />
@@ -221,7 +218,6 @@
                     <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}" />
 
-                    <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="CardBackgroundFillColorSecondaryBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="{ThemeResource SystemColorWindowTextColor}" />

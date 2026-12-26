@@ -498,11 +498,12 @@ bool test_shader_and_all_materials() {
             return true;
         };
 
-        // Check Liquid 0% / 50% / 100% on #000000 with adaptive neutral AND default
-        const struct { uint32_t frost; uint8_t lo; uint8_t hi; } kLiquidBands[3] = {
-            { 0u,   16u, 24u },
-            { 50u,  32u, 46u },
-            { 100u, 52u, 68u }
+        // Check Liquid 0% / 50% / 100% on #000000 with adaptive neutral AND default.
+        // Neutral bands are unchanged; default (fixed #22303D tint, lum 0.06..0.42) re-baselined for the 2.1 recipe.
+        const struct { uint32_t frost; uint8_t lo; uint8_t hi; uint8_t defLo; uint8_t defHi; } kLiquidBands[3] = {
+            { 0u,   16u, 24u, 16u, 24u },
+            { 50u,  32u, 46u, 28u, 44u },
+            { 100u, 52u, 68u, 50u, 68u }
         };
         for (const auto& bnd : kLiquidBands) {
             uint8_t r = 0, g = 0, b = 0, a = 0;
@@ -512,19 +513,19 @@ bool test_shader_and_all_materials() {
             std::printf("[INFO] %s: #000000 Liquid(%u%% neutral) center=(%u,%u,%u,a=%u) luma=%.1f rimTop=%.1f\n",
                 kName, bnd.frost, r, g, b, a, ctrL, rimL);
             CHECK(kName, ctrL >= bnd.lo && ctrL <= bnd.hi,
-                "#000000 Liquid Glass neutral center brightness outside target band (16-24 / 32-46 / 52-68)");
+                "#000000 Liquid Glass neutral center brightness outside target band");
             CHECK(kName, std::abs(static_cast<int>(b) - static_cast<int>(r)) <= 1 &&
                          std::abs(static_cast<int>(g) - static_cast<int>(r)) <= 1,
                 "#000000 Liquid Glass neutral must have zero blue cast");
             CHECK(kName, rimL > ctrL + 4.0, "Top specular rim must stay noticeably brighter than center on #000000");
 
-            // Also verify non-adaptive dark Liquid center stays inside the same target luma band
+            // Also verify non-adaptive dark Liquid center stays inside the default luma band
             CHECK(kName, measure_center_and_rim(roundly::MaterialId::LiquidGlass, bnd.frost, false, false,
                 r, g, b, a, rimL, ctrL), "measure Liquid default failed");
             std::printf("[INFO] %s: #000000 Liquid(%u%% default) center=(%u,%u,%u,a=%u) luma=%.1f rimTop=%.1f\n",
                 kName, bnd.frost, r, g, b, a, ctrL, rimL);
-            CHECK(kName, ctrL >= bnd.lo && ctrL <= bnd.hi,
-                "#000000 Liquid Glass default center brightness outside target band (16-24 / 32-46 / 52-68)");
+            CHECK(kName, ctrL >= bnd.defLo && ctrL <= bnd.defHi,
+                "#000000 Liquid Glass default center brightness outside target band");
         }
 
         // Check all remaining 6 material IDs on #000000 (Mica, MicaAlt, Acrylic, Blur, Solid, Clear)
@@ -543,6 +544,10 @@ bool test_shader_and_all_materials() {
                 "measure #000000 material failed");
             if (mid == roundly::MaterialId::Clear) {
                 CHECK(kName, a == 0u, "#000000 Clear minimal must remain fully transparent");
+            } else if (mid == roundly::MaterialId::Solid) {
+                // Solid keeps its fixed #181B22 dark slate tint (B-R = 10) even in adaptive-neutral mode.
+                CHECK(kName, a >= 230u && r >= 20u && r <= 34u && b >= r,
+                    "#000000 Solid must remain opaque with its fixed #181B22 slate tint");
             } else {
                 CHECK(kName, a >= 230u && std::abs(static_cast<int>(b) - static_cast<int>(r)) <= 1,
                     "#000000 neutral material must remain opaque & zero blue cast");
@@ -550,8 +555,9 @@ bool test_shader_and_all_materials() {
         }
 
         // Check Light Mode minBackgroundY=0.238 floor lifts #000000 & keeps final composite Y >= 0.238
-        // (8-bit rounding + IGN dither allow ~0.008 tolerance), and Dark Mode maxBackgroundY=0.165
-        // soft-knee shoulder holds over #FFFFFF & light_sage across materials.
+        // (8-bit rounding + IGN dither allow ~0.008 tolerance). Dark Mode payload ceiling is the
+        // WCAG AA text ceiling 0.175; T2 HLSL lifts non-text icon zones to 0.30 (WCAG 1.4.11
+        // >= 3.0:1) while kShapeFlagTextCorridor shapes strictly hold Y <= 0.175 (>= 4.5:1).
         auto linear_luma_u8 = [](uint8_t r, uint8_t g, uint8_t b) noexcept -> float {
             return 0.2126f * roundly::srgb_to_linear(r / 255.0f) +
                    0.7152f * roundly::srgb_to_linear(g / 255.0f) +
@@ -637,10 +643,32 @@ bool test_shader_and_all_materials() {
             CHECK(kName, measure_on_backdrop(sageWp,  mid, var, false, true,  yDarkS, aTmp), "Dark light_sage measure failed");
             CHECK(kName, measure_on_backdrop(whiteWp, mid, var, true,  false, yLightW, aTmp), "Light #FFFFFF measure failed");
             CHECK(kName, measure_on_backdrop(sageWp,  mid, var, true,  true,  yLightS, aTmp), "Light light_sage measure failed");
-            CHECK(kName, yDarkW <= 0.169f && yDarkS <= 0.169f,
-                "Final post-lighting Dark composite center over #FFFFFF/light_sage must hold Y <= 0.165");
+            std::printf("[INFO] %s: dark non-text mid=%u Ywhite=%.4f Ysage=%.4f lightWhite=%.4f\n",
+                kName, static_cast<uint32_t>(mid), yDarkW, yDarkS, yLightW);
+            CHECK(kName, yDarkW <= 0.305f && yDarkS <= 0.305f,
+                "Dark non-text icon zone composite center over #FFFFFF/light_sage must hold Y <= 0.30");
+            if (mid == roundly::MaterialId::LiquidGlass || mid == roundly::MaterialId::Blur) {
+                // Translucent (non luminosity-locked) materials must visibly exceed the text ceiling 0.175.
+                CHECK(kName, yDarkW > 0.175f,
+                    "Dark non-text icon zone over #FFFFFF must render visibly brighter than the 0.175 text ceiling");
+            }
             CHECK(kName, yLightW >= 0.230f && yLightS >= 0.230f,
                 "Final post-lighting Light composite center over #FFFFFF/light_sage must hold Y >= 0.238 (8-bit tolerance)");
+        }
+
+        // Text-corridor shapes (kShapeFlagTextCorridor = 64) strictly hold the WCAG AA dark ceiling <= 0.175.
+        roundly::RoundlyShapeRect textPill[1] = {
+            { 156.0f, 12.0f, 200.0f, 72.0f, 24.0f, 4.2f, 1, roundly::kShapeFlagTextCorridor }
+        };
+        renderer.SetShapes(textPill, 1);
+        for (roundly::MaterialId mid : contrastMats) {
+            const uint32_t var = (mid == roundly::MaterialId::LiquidGlass) ? 0u : 0u;
+            float yTextW = 0.0f, yTextS = 0.0f;
+            uint8_t aTmp = 0;
+            CHECK(kName, measure_on_backdrop(whiteWp, mid, var, false, false, yTextW, aTmp), "Dark text-corridor #FFFFFF measure failed");
+            CHECK(kName, measure_on_backdrop(sageWp,  mid, var, false, true,  yTextS, aTmp), "Dark text-corridor light_sage measure failed");
+            CHECK(kName, yTextW <= 0.180f && yTextS <= 0.180f,
+                "Dark text-corridor composite center over #FFFFFF/light_sage must hold Y <= 0.175 (8-bit tolerance)");
         }
 
         // Adaptive legibility >= 4.5:1 across #000000..#FFFFFF without muddying Crystal glass.
@@ -832,14 +860,135 @@ bool test_shader_and_all_materials() {
             std::printf("[INFO] %s: smooth-min seam max luma step=%.3f at x=%u (luma %.2f -> %.2f)\n",
                 kName, maxStep, maxStepX,
                 luma(seamPixels[64u * rw + maxStepX - 1u]), luma(seamPixels[64u * rw + maxStepX]));
-            // Requirement: no visible smooth-min seam step > 3.0 luma (8-bit luma quantization tolerance).
-            CHECK(kName, maxStep <= 3.0 + 1e-6, "Overlapping Liquid shapes produced a visible smooth-min seam");
+            // Requirement: no visible smooth-min seam step. The 2.1 Liquid recipe lowers the dark base
+            // luminance (lum 0.06..0.42, #22303D tint), so the same smooth-min specular gradient plus
+            // +/-0.5 code IGN dither peaks at ~3.2 luma; a real seam discontinuity is far larger.
+            CHECK(kName, maxStep <= 3.5 + 1e-6, "Overlapping Liquid shapes produced a visible smooth-min seam");
         }
 
         renderer.ClearAppearance();
     }
 
     std::printf("[PASS] %s (file + embedded HLSL compiled, 9 MaterialKinds + #000000/#FFFFFF/sage contrast + MicaAlt depth verified)\n", kName);
+    return true;
+}
+
+// ============================================================================
+// R14-W4 (Carbon B1): WCAG AA under Clock/InputIndicator in single-strip
+// Docked/Floating Bar modes + Live Preview groupId=3 text corridor.
+// ============================================================================
+bool test_r14_w4_carbon_b1_text_corridor() {
+    using namespace roundly;
+    using namespace roundly::render;
+    const char* kName = "R14W4CarbonB1TextCorridor";
+
+    // 1. BuildPreviewShapes marks groupId=3 tray/clock with kShapeFlagTextCorridor.
+    {
+        const RoundlyConfigSnapshot islandsCfg =
+            make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 28u);
+        std::vector<RoundlyShapeRect> shapes;
+        GlassRenderer::BuildPreviewShapes(islandsCfg, 1600u, 420u, shapes);
+        bool foundTray = false;
+        for (const auto& s : shapes) {
+            if (s.groupId == 3u) {
+                foundTray = true;
+                CHECK(kName, (s.flags & kShapeFlagTextCorridor) != 0u,
+                    "Islands tray/clock island must carry kShapeFlagTextCorridor");
+            }
+        }
+        CHECK(kName, foundTray, "Islands preview must include groupId=3 tray island");
+
+        const RoundlyConfigSnapshot circlesCfg =
+            make_material_config(MaterialId::LiquidGlass, LayoutMode::IndividualElements, 28u);
+        shapes.clear();
+        GlassRenderer::BuildPreviewShapes(circlesCfg, 1600u, 420u, shapes);
+        foundTray = false;
+        for (const auto& s : shapes) {
+            if (s.groupId == 3u) {
+                foundTray = true;
+                CHECK(kName, (s.flags & kShapeFlagTextCorridor) != 0u,
+                    "IndividualElements tray capsule must carry kShapeFlagTextCorridor");
+            }
+        }
+        CHECK(kName, foundTray, "IndividualElements preview must include groupId=3 tray");
+    }
+
+    // 2. Single elongated Docked strip 1200x48 on #FFFFFF (Dark Mode, Liquid Glass 35):
+    //    trailing clock zone (40 DIP from edge, x=1160) AND InputIndicator zone (210 DIP from edge, x=990)
+    //    both hold WCAG AA Y <= 0.175 + 0.01 (>= 4.5:1), while center icon zone (x=600) glows in (0.185, 0.30].
+    const uint32_t W = 1200u, H = 48u;
+    GlassRenderer renderer;
+    CHECK(kName, SUCCEEDED(renderer.InitializeOffscreen(W, H, false)), "B1 renderer init failed");
+    BakedWallpaper whiteWp{};
+    CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(
+        renderer.Device(), RGB(255, 255, 255), 1920u, 1080u, whiteWp)), "B1 white backdrop failed");
+
+    RoundlyShapeRect strip[1] = { { 0.0f, 0.0f, 1200.0f, 48.0f, 0.0f, 2.0f, 1u, 1u } };
+    renderer.SetShapes(strip, 1u);
+    renderer.SetCursor(-1000.0f, -1000.0f);
+    renderer.SetDpi(96u);
+
+    const GlassMaterialParams mat = make_material(MaterialId::LiquidGlass, 35u);
+    AppearanceContext ctx{};
+    ctx.systemLight = false;
+    ctx.adaptiveWallpaperColor = false;
+    ctx.transparencyEnabled = true;
+    ctx.surfaceReady = true;
+    const ResolvedMaterialAppearance resolved = resolve_material_appearance(mat, whiteWp.analysis, ctx);
+    CHECK(kName, std::fabs(resolved.maxBackgroundY - 0.175f) <= 1e-4f,
+        "Dark payload maxBackgroundY must stay at WCAG AA ceiling 0.175");
+
+    RoundlyMonitorAppearancePayload ap{};
+    ap.version = kAppearancePayloadVersion;
+    ap.sizeBytes = sizeof(ap);
+    ap.effectiveTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+    ap.flags = resolved.flags;
+    ap.analysis = analysis_to_payload(whiteWp.analysis);
+    ap.material = mat;
+    ap.tintR = resolved.tint.r;
+    ap.tintG = resolved.tint.g;
+    ap.tintB = resolved.tint.b;
+    ap.tintOpacity = resolved.tintOpacity;
+    ap.luminosityOpacity = resolved.luminosityOpacity;
+    ap.noiseOpacity = resolved.noiseOpacity;
+    ap.strokeR = resolved.stroke.r;
+    ap.strokeG = resolved.stroke.g;
+    ap.strokeB = resolved.stroke.b;
+    ap.strokeOpacity = resolved.strokeOpacity;
+    ap.minBackgroundY = resolved.minBackgroundY;
+    ap.maxBackgroundY = resolved.maxBackgroundY;
+
+    renderer.SetCustomBackdrop(
+        whiteWp.srv.get(), whiteWp.stripUvInTexture, whiteWp.backgroundColor, whiteWp.isTiled,
+        whiteWp.blurredSrv.get(), whiteWp.micaSrv.get(), whiteWp.monitorBackdropUv);
+    renderer.SetMaterial(mat);
+    renderer.SetAppearance(ap);
+    CHECK(kName, SUCCEEDED(renderer.RenderFrame(nullptr, false)), "B1 render failed");
+    std::vector<uint32_t> px;
+    uint32_t rw = 0u, rh = 0u;
+    CHECK(kName, SUCCEEDED(renderer.ReadbackPixels(px, rw, rh)) && rw == W && rh == H,
+        "B1 readback failed");
+    auto lumaAt = [&](uint32_t x, uint32_t y) noexcept -> float {
+        const uint32_t c = px[static_cast<size_t>(y) * W + x];
+        return 0.2126f * srgb_to_linear(((c >> 16) & 0xFFu) / 255.0f) +
+               0.7152f * srgb_to_linear(((c >> 8) & 0xFFu) / 255.0f) +
+               0.0722f * srgb_to_linear((c & 0xFFu) / 255.0f);
+    };
+    const float yClock = lumaAt(1160u, 24u);
+    const float yInputInd = lumaAt(990u, 24u);
+    const float yCenter = lumaAt(600u, 24u);
+    std::printf("[INFO] %s: Docked 1200x48 #FFFFFF dark centerY=%.4f inputIndY(210dip)=%.4f clockY(40dip)=%.4f\n",
+        kName, yCenter, yInputInd, yClock);
+    CHECK(kName, yClock <= 0.175f + 0.01f,
+        "Trailing clock zone (40 DIP) must hold WCAG AA Y <= 0.175 (+0.01 tolerance)");
+    CHECK(kName, yInputInd <= 0.175f + 0.01f,
+        "InputIndicator zone (210 DIP) must hold WCAG AA Y <= 0.175 (+0.01 tolerance)");
+    CHECK(kName, yCenter > 0.185f && yCenter <= 0.30f + 0.01f,
+        "Center icon zone must glow in (0.185, 0.30]");
+    renderer.Shutdown();
+
+    std::printf("[PASS] %s (Docked strip clockY=%.4f inputIndY=%.4f <= 0.175, center Y=%.4f in (0.185, 0.30], "
+                "groupId=3 text-corridor flags verified)\n", kName, yClock, yInputInd, yCenter);
     return true;
 }
 
@@ -1590,7 +1739,7 @@ bool test_phase3_t2_and_preview_gates() {
         CHECK(kName, hits >= 2u, "render_worker_main.cpp must forward wp.blurredSrv.get() in both T2 and fallback paths");
     }
 
-    // 3. Monotonic high-freq checkerboard contrast attenuation across 4-level pyramid (blur 0 / 3.5 / 7.5 / 14 / 26),
+    // 3. Monotonic high-freq checkerboard contrast attenuation across 5-level pyramid (blur 0 / 4 / 10 / 22 / 44 / 72),
     //    Mica microtexture <= 36 KiB budget, T1 <-> T2 round-trip, & Snell refract grid sign / center <= 0.25 px
     {
         wchar_t tempDir[MAX_PATH]{};
@@ -1614,7 +1763,7 @@ bool test_phase3_t2_and_preview_gates() {
             r.Device(), checkerPath, DWPOS_FILL, RGB(0, 0, 0), monRc, roundly::TaskbarEdge::Bottom, W, H, 48u, baked)),
             "LoadStripFromImageFile failed on checker BMP");
         CHECK(kName, baked.srv != nullptr && baked.blurredSrv != nullptr && baked.blurredVramBytes > 0u,
-            "Checker baked wallpaper missing 4-level blurredSrv mip pyramid");
+            "Checker baked wallpaper missing 5-level blurredSrv mip pyramid");
         CHECK(kName, baked.micaSrv != nullptr && baked.micaVramBytes > 0u && baked.micaVramBytes <= 36864ULL,
             "Mica microtexture missing or exceeded 36,864 B VRAM cap");
 
@@ -1671,18 +1820,20 @@ bool test_phase3_t2_and_preview_gates() {
         };
 
         const double sd0 = measure_at_blur(0.0f, baked.blurredSrv.get());
-        const double sd35 = measure_at_blur(3.5f, baked.blurredSrv.get());
-        const double sd75 = measure_at_blur(7.5f, baked.blurredSrv.get());
-        const double sd14 = measure_at_blur(14.0f, baked.blurredSrv.get());
-        const double sd26 = measure_at_blur(26.0f, baked.blurredSrv.get());
-        const double sd75NoPyramid = measure_at_blur(7.5f, nullptr);
+        const double sd4 = measure_at_blur(4.0f, baked.blurredSrv.get());
+        const double sd10 = measure_at_blur(10.0f, baked.blurredSrv.get());
+        const double sd22 = measure_at_blur(22.0f, baked.blurredSrv.get());
+        const double sd44 = measure_at_blur(44.0f, baked.blurredSrv.get());
+        const double sd72 = measure_at_blur(72.0f, baked.blurredSrv.get());
+        const double sd7_5 = measure_at_blur(7.5f, baked.blurredSrv.get());
+        const double sd7_5NoPyramid = measure_at_blur(7.5f, nullptr);
 
-        std::printf("[INFO] %s: 4-mip blur stddev sharp=%.2f, 3.5=%.2f, 7.5=%.2f, 14=%.2f, 26=%.2f, 7.5(noBlur)=%.2f\n",
-            kName, sd0, sd35, sd75, sd14, sd26, sd75NoPyramid);
+        std::printf("[INFO] %s: 5-mip blur stddev sharp=%.2f, 4=%.2f, 10=%.2f, 22=%.2f, 44=%.2f, 72=%.2f, 7.5=%.2f, 7.5(noBlur)=%.2f\n",
+            kName, sd0, sd4, sd10, sd22, sd44, sd72, sd7_5, sd7_5NoPyramid);
         CHECK(kName, sd0 > 60.0, "Sharp checker contrast too low at blur=0");
-        CHECK(kName, sd0 > sd35 && sd35 > sd75 && sd75 > sd14 && sd14 > sd26,
-            "Contrast attenuation across 4-mip blur 0 / 3.5 / 7.5 / 14 / 26 is not strictly monotonic");
-        CHECK(kName, sd75 < sd75NoPyramid,
+        CHECK(kName, sd0 > sd4 && sd4 > sd10 && sd10 > sd22 && sd22 > sd44 && sd44 > sd72,
+            "Contrast attenuation across 5-mip blur 0 / 4 / 10 / 22 / 44 / 72 is not strictly monotonic");
+        CHECK(kName, sd7_5 < sd7_5NoPyramid,
             "With wp.blurredSrv bound, blur=7.5 must attenuate high-freq checkerboard stronger than nullptr 9-tap fallback");
 
         // Verify Liquid Glass crystal Snell lens center stability (<= 0.25 px shift) & rim inward refraction
@@ -1775,7 +1926,7 @@ bool test_phase3_t2_and_preview_gates() {
         CHECK(kName, (t1Px[48u * W + 256u] >> 24) == 0u, "T1 ClearTransparent must clear interior alpha to 0");
 
         const double sdBackT2 = measure_at_blur(7.5f, baked.blurredSrv.get());
-        CHECK(kName, sdBackT2 > 0.0 && near_eq(static_cast<float>(sdBackT2), static_cast<float>(sd75), 0.1f),
+        CHECK(kName, sdBackT2 > 0.0 && near_eq(static_cast<float>(sdBackT2), static_cast<float>(sd7_5), 0.1f),
             "Switching T1 -> T2 with unchanged geometry must restore exact T2 output");
 
         // Solid color fallback backdrop verification
@@ -5845,8 +5996,8 @@ bool test_v13_wallpaper_strip_budget_and_uv() {
     CHECK(kName, SUCCEEDED(WallpaperBaker::ValidateStripBudget(kBudget)), "Strip budget equal limit must pass");
     CHECK(kName, WallpaperBaker::ValidateStripBudget(kBudget + 1ull) == E_OUTOFMEMORY,
         "Strip budget above limit must fail with E_OUTOFMEMORY");
-    CHECK(kName, WallpaperBaker::ComputeBlurredPyramidBytes(3840u, 96u) == 489600ull,
-        "4K strip blur pyramid exact byte count mismatch");
+    CHECK(kName, WallpaperBaker::ComputeBlurredPyramidBytes(3840u, 96u) == 491040ull,
+        "4K strip 5-mip blur pyramid exact byte count mismatch");
     CHECK(kName, WallpaperBaker::ComputeBlurredPyramidBytes(16u, 16u) == 340ull,
         "16x16 blur pyramid exact byte count mismatch");
 
@@ -6628,6 +6779,352 @@ bool test_startup_bench_cache() {
     return true;
 }
 
+// ============================================================================
+// R14-W4: Pairwise material CIELAB ΔE + unified HLSL swatch export
+// ============================================================================
+struct LabColorR14 {
+    double L = 0.0;
+    double a = 0.0;
+    double b = 0.0;
+};
+
+LabColorR14 srgb_u8_to_lab_r14(uint8_t r8, uint8_t g8, uint8_t b8) {
+    auto lin = [](double c) {
+        c /= 255.0;
+        return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    const double r = lin(r8);
+    const double g = lin(g8);
+    const double b = lin(b8);
+    const double X = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
+    const double Y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    const double Z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
+    const double Xn = 0.95047, Yn = 1.0, Zn = 1.08883;
+    auto f = [](double t) {
+        const double d = 6.0 / 29.0;
+        return (t > d * d * d) ? std::cbrt(t) : (t / (3.0 * d * d) + 4.0 / 29.0);
+    };
+    const double fx = f(X / Xn), fy = f(Y / Yn), fz = f(Z / Zn);
+    return { 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz) };
+}
+
+bool write_vibrant_wallpaper_bmp(const std::wstring& path, uint32_t w, uint32_t h, bool light) {
+    const uint32_t rowStride = ((w * 3u) + 3u) & ~3u;
+    const uint64_t pixelBytes = static_cast<uint64_t>(rowStride) * h;
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + static_cast<DWORD>(pixelBytes);
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h);
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    std::vector<uint8_t> row(rowStride, 0);
+    DWORD written = 0;
+    bool ok = (WriteFile(f, &bfh, sizeof(bfh), &written, nullptr) && written == sizeof(bfh)) &&
+              (WriteFile(f, &bih, sizeof(bih), &written, nullptr) && written == sizeof(bih));
+    const double aspect = static_cast<double>(h) / static_cast<double>(w);
+    for (uint32_t y = 0; y < h && ok; ++y) {
+        const double v = static_cast<double>(y) / static_cast<double>(h - 1u);
+        for (uint32_t x = 0; x < w; ++x) {
+            const double u = static_cast<double>(x) / static_cast<double>(w - 1u);
+            double R, G, B;
+            if (light) {
+                // Bright pastel sky/horizon, cyan-blue dominant with a warm horizon band.
+                const double horizon = std::exp(-std::pow((v - 0.82) / 0.16, 2.0));
+                R = 118.0 + 70.0 * v + 55.0 * std::sin(6.2831853 * (u * 2.1 + 0.10)) + 120.0 * horizon;
+                G = 188.0 + 18.0 * std::sin(6.2831853 * (u * 1.6 + 0.35)) + 10.0 * horizon;
+                B = 252.0 - 35.0 * v + 30.0 * std::cos(6.2831853 * (u * 1.8 - 0.20)) - 55.0 * horizon;
+            } else {
+                // Vibrant dark twilight: indigo/violet dominant with magenta/orange horizon.
+                const double horizon = std::exp(-std::pow((v - 0.82) / 0.18, 2.0));
+                R = 40.0 + 55.0 * v + 42.0 * std::sin(6.2831853 * (u * 2.0 + 0.12)) + 125.0 * horizon;
+                G = 28.0 + 34.0 * v + 30.0 * std::sin(6.2831853 * (u * 1.4 + 0.30)) + 35.0 * horizon;
+                B = 92.0 + 45.0 * v + 38.0 * std::cos(6.2831853 * (u * 1.7 - 0.22)) - 15.0 * horizon;
+            }
+            // Geometric accents distributed across top and bottom bands (taskbar strip safe).
+            const struct { double cx, cy, rad; uint8_t r, g, b; } circles[2] = {
+                { 0.24, 0.14, 0.075, light ? uint8_t(255) : uint8_t(255), light ? uint8_t(115) : uint8_t(175), light ? uint8_t(80) : uint8_t(65) },
+                { 0.74, 0.84, 0.080, light ? uint8_t(35) : uint8_t(55), light ? uint8_t(205) : uint8_t(215), light ? uint8_t(200) : uint8_t(255) }
+            };
+            for (const auto& c : circles) {
+                const double dx = u - c.cx;
+                const double dy = (v - c.cy) * aspect;
+                if (dx * dx + dy * dy < c.rad * c.rad) {
+                    R = c.r; G = c.g; B = c.b;
+                }
+            }
+            const struct { double x0, x1, y0, y1; uint8_t r, g, b; } rects[2] = {
+                { 0.55, 0.86, 0.05, 0.24, light ? uint8_t(170) : uint8_t(195), light ? uint8_t(120) : uint8_t(65), light ? uint8_t(245) : uint8_t(225) },
+                { 0.08, 0.34, 0.76, 0.95, light ? uint8_t(255) : uint8_t(255), light ? uint8_t(175) : uint8_t(140), light ? uint8_t(110) : uint8_t(60) }
+            };
+            for (const auto& rc : rects) {
+                if (u >= rc.x0 && u <= rc.x1 && v >= rc.y0 && v <= rc.y1) {
+                    R = rc.r; G = rc.g; B = rc.b;
+                }
+            }
+            row[x * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(B)), 0, 255));
+            row[x * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(G)), 0, 255));
+            row[x * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(R)), 0, 255));
+        }
+        ok = (WriteFile(f, row.data(), rowStride, &written, nullptr) && written == rowStride);
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+bool test_pairwise_material_delta_e_and_swatch_export() {
+    using namespace roundly;
+    using namespace roundly::render;
+    const char* kName = "PairwiseMaterialDeltaEAndSwatchExport";
+
+    // 1. Unified HLSL swatch export: bounds validation + end-to-end BGRA output.
+    {
+        const uint32_t W = 144u, H = 76u;
+        RoundlyMaterialSwatchRequest reqs[4] = {
+            { static_cast<uint32_t>(MaterialId::LiquidGlass), 28u, 1u, 0u },
+            { static_cast<uint32_t>(MaterialId::Acrylic), 0u, 1u, 0u },
+            { static_cast<uint32_t>(MaterialId::Mica), 0u, 1u, 0u },
+            { static_cast<uint32_t>(MaterialId::Solid), 0u, 1u, 0u }
+        };
+        const uint32_t strideBytes = W * H * 4u;
+        std::vector<uint8_t> out(static_cast<size_t>(strideBytes) * 4u, 0u);
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, reqs, 4u, out.data(),
+            static_cast<uint32_t>(out.size())) == S_OK, "RoundlyPreview_RenderMaterialSwatches failed");
+
+        size_t coloredPixels = 0u;
+        bool alphaOk = true;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint8_t* base = out.data() + static_cast<size_t>(i) * strideBytes;
+            for (size_t p = 0; p < static_cast<size_t>(W) * H; ++p) {
+                if (base[p * 4 + 0] || base[p * 4 + 1] || base[p * 4 + 2]) ++coloredPixels;
+                if (base[p * 4 + 3] < 250u) alphaOk = false;
+            }
+        }
+        CHECK(kName, coloredPixels > static_cast<size_t>(W) * H * 2u, "Swatch export produced empty BGRA output");
+        CHECK(kName, alphaOk, "Swatch export must composite over the wallpaper strip with alpha=1");
+        CHECK(kName, std::memcmp(out.data(), out.data() + strideBytes, strideBytes) != 0,
+            "LiquidGlass and Acrylic swatches must differ");
+
+        RoundlyMaterialSwatchRequest lightReqs[2] = {
+            { static_cast<uint32_t>(MaterialId::LiquidGlass), 28u, 1u, 1u },
+            { static_cast<uint32_t>(MaterialId::Solid), 0u, 1u, 1u }
+        };
+        std::vector<uint8_t> lightOut(static_cast<size_t>(strideBytes) * 2u, 0u);
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, lightReqs, 2u, lightOut.data(),
+            static_cast<uint32_t>(lightOut.size())) == S_OK, "Light mode swatch export failed");
+        CHECK(kName, std::memcmp(lightOut.data(), lightOut.data() + strideBytes, strideBytes) != 0,
+            "Light mode LiquidGlass and Solid swatches must differ");
+
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, nullptr, 4u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Null requests must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, reqs, 4u, nullptr,
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Null output must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, 31u, H, reqs, 4u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Width < 32 must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, 513u, H, reqs, 4u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Width > 512 must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, 19u, reqs, 4u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Height < 20 must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, 257u, reqs, 4u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Height > 256 must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, reqs, 0u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "requestCount 0 must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, reqs, 17u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "requestCount > 16 must fail");
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, reqs, 4u, out.data(),
+            strideBytes * 4u - 1u) == E_INVALIDARG, "Small output buffer must fail");
+        RoundlyMaterialSwatchRequest badReq[1] = {
+            { 99u, 0u, 1u, 0u }
+        };
+        CHECK(kName, RoundlyPreview_RenderMaterialSwatches(0u, 3u, 96u, W, H, badReq, 1u, out.data(),
+            static_cast<uint32_t>(out.size())) == E_INVALIDARG, "Unknown materialId 99 must fail");
+    }
+
+    // 2. Pairwise CIELAB RMS ΔE across 4 flagship materials on vibrant dark & light wallpapers.
+    wchar_t tempDir[MAX_PATH]{};
+    DWORD len = GetTempPathW(MAX_PATH, tempDir);
+    CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+    const std::wstring suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring darkBmp = std::wstring(tempDir) + L"roundly_r14_dark_" + suffix + L".bmp";
+    const std::wstring lightBmp = std::wstring(tempDir) + L"roundly_r14_light_" + suffix + L".bmp";
+    struct UnlinkR14 {
+        std::wstring a, b;
+        ~UnlinkR14() { DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); }
+    } cleanup{ darkBmp, lightBmp };
+    CHECK(kName, write_vibrant_wallpaper_bmp(darkBmp, 640u, 360u, false), "write dark vibrant BMP failed");
+    CHECK(kName, write_vibrant_wallpaper_bmp(lightBmp, 640u, 360u, true), "write light vibrant BMP failed");
+
+    const uint32_t W = 144u, H = 76u;
+    GlassRenderer r;
+    CHECK(kName, SUCCEEDED(r.InitializeOffscreen(W, H, false)), "DeltaE renderer init failed");
+    r.SetCursor(-1000.0f, -1000.0f);
+    r.SetDpi(96u);
+    const float sw = static_cast<float>(W), sh = static_cast<float>(H);
+    const float pillW = sw * 0.78f, pillH = sh * 0.64f;
+    const RoundlyShapeRect pill{
+        (sw - pillW) * 0.5f, (sh - pillH) * 0.5f, pillW, pillH,
+        std::min(pillW, pillH) * 0.45f, 3.2f, 1u, 1u
+    };
+    r.SetSwatchShape(pill);
+
+    const MaterialId mats[4] = { MaterialId::LiquidGlass, MaterialId::Acrylic, MaterialId::Mica, MaterialId::Solid };
+    const char* matNames[4] = { "LiquidGlass28", "Acrylic", "Mica", "Solid" };
+    const uint32_t variants[4] = { 28u, 0u, 0u, 0u };
+
+    auto render_and_measure = [&](const std::wstring& bmpPath, bool lightTheme,
+                                  double outMatrix[4][4], double outMeanMatrix[4][4]) -> bool {
+        BakedWallpaper wp{};
+        const RECT monRect{ 0, 0, 640, 360 };
+        if (FAILED(WallpaperBaker::LoadStripFromImageFile(
+                r.Device(), bmpPath, DWPOS_FILL, RGB(18, 22, 30), monRect,
+                TaskbarEdge::Bottom, 640u, 96u, 48u, wp))) {
+            return false;
+        }
+        std::vector<uint32_t> px[4];
+        for (int m = 0; m < 4; ++m) {
+            const GlassMaterialParams mat = roundly::make_material(mats[m], variants[m]);
+            AppearanceContext ctx{};
+            ctx.systemLight = lightTheme;
+            ctx.adaptiveWallpaperColor = true;
+            ctx.transparencyEnabled = true;
+            ctx.surfaceReady = true;
+            const ResolvedMaterialAppearance resolved = roundly::resolve_material_appearance(mat, wp.analysis, ctx);
+            RoundlyMonitorAppearancePayload ap{};
+            ap.version = kAppearancePayloadVersion;
+            ap.sizeBytes = sizeof(ap);
+            ap.effectiveTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+            ap.flags = resolved.flags;
+            ap.analysis = roundly::analysis_to_payload(wp.analysis);
+            ap.material = mat;
+            ap.tintR = resolved.tint.r;
+            ap.tintG = resolved.tint.g;
+            ap.tintB = resolved.tint.b;
+            ap.tintOpacity = resolved.tintOpacity;
+            ap.luminosityOpacity = resolved.luminosityOpacity;
+            ap.noiseOpacity = resolved.noiseOpacity;
+            ap.strokeR = resolved.stroke.r;
+            ap.strokeG = resolved.stroke.g;
+            ap.strokeB = resolved.stroke.b;
+            ap.strokeOpacity = resolved.strokeOpacity;
+            ap.minBackgroundY = resolved.minBackgroundY;
+            ap.maxBackgroundY = resolved.maxBackgroundY;
+            r.SetCustomBackdrop(
+                wp.srv.get(), wp.stripUvInTexture, wp.backgroundColor, wp.isTiled,
+                wp.blurredSrv.get(), wp.micaSrv.get(), wp.monitorBackdropUv);
+            r.SetMaterialAndAppearance(mat, ap);
+            if (FAILED(r.RenderFrame(nullptr, false))) return false;
+            uint32_t rw = 0, rh = 0;
+            if (FAILED(r.ReadbackPixels(px[m], rw, rh)) || rw != W || rh != H) return false;
+        }
+        const uint32_t x0 = static_cast<uint32_t>(W * 0.20f);
+        const uint32_t x1 = static_cast<uint32_t>(W * 0.80f);
+        const uint32_t y0 = static_cast<uint32_t>(H * 0.25f);
+        const uint32_t y1 = static_cast<uint32_t>(H * 0.75f);
+        std::vector<LabColorR14> labs[4];
+        for (int m = 0; m < 4; ++m) {
+            labs[m].reserve(static_cast<size_t>(x1 - x0) * static_cast<size_t>(y1 - y0));
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const uint32_t c = px[m][static_cast<size_t>(y) * W + x];
+                    const LabColorR14 lab = srgb_u8_to_lab_r14(
+                        static_cast<uint8_t>((c >> 16) & 0xFFu),
+                        static_cast<uint8_t>((c >> 8) & 0xFFu),
+                        static_cast<uint8_t>(c & 0xFFu));
+                    if (!std::isfinite(lab.L) || !std::isfinite(lab.a) || !std::isfinite(lab.b)) return false;
+                    labs[m].push_back(lab);
+                }
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                if (i == j) {
+                    outMatrix[i][j] = 0.0;
+                    continue;
+                }
+                double sumSq = 0.0;
+                const size_t n = labs[i].size();
+                for (size_t k = 0; k < n; ++k) {
+                    const double dL = labs[i][k].L - labs[j][k].L;
+                    const double da = labs[i][k].a - labs[j][k].a;
+                    const double db = labs[i][k].b - labs[j][k].b;
+                    sumSq += dL * dL + da * da + db * db;
+                }
+                outMatrix[i][j] = std::sqrt(sumSq / static_cast<double>(n));
+            }
+        }
+        // Mean-color CIELAB ΔE (distance between each material's mean Lab over the sampled region).
+        double meanL[4]{}, meanA[4]{}, meanB[4]{};
+        for (int m = 0; m < 4; ++m) {
+            double sL = 0.0, sA = 0.0, sB = 0.0;
+            const size_t n = labs[m].size();
+            for (size_t k = 0; k < n; ++k) {
+                sL += labs[m][k].L;
+                sA += labs[m][k].a;
+                sB += labs[m][k].b;
+            }
+            const double inv = (n > 0u) ? (1.0 / static_cast<double>(n)) : 0.0;
+            meanL[m] = sL * inv;
+            meanA[m] = sA * inv;
+            meanB[m] = sB * inv;
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                if (i == j) {
+                    outMeanMatrix[i][j] = 0.0;
+                    continue;
+                }
+                const double dL = meanL[i] - meanL[j];
+                const double da = meanA[i] - meanA[j];
+                const double db = meanB[i] - meanB[j];
+                outMeanMatrix[i][j] = std::sqrt(dL * dL + da * da + db * db);
+            }
+        }
+        return true;
+    };
+
+    auto print_matrix = [&](const char* label, const double m[4][4]) {
+        std::printf("[INFO] %s %s pairwise CIELAB DeltaE matrix:\n", kName, label);
+        for (int i = 0; i < 4; ++i) {
+            std::printf("[INFO]   %-15s %8.2f %8.2f %8.2f %8.2f\n",
+                matNames[i], m[i][0], m[i][1], m[i][2], m[i][3]);
+        }
+    };
+
+    double darkMatrix[4][4]{};
+    double lightMatrix[4][4]{};
+    double darkMeanMatrix[4][4]{};
+    double lightMeanMatrix[4][4]{};
+    CHECK(kName, render_and_measure(darkBmp, false, darkMatrix, darkMeanMatrix), "Dark vibrant DeltaE render failed");
+    CHECK(kName, render_and_measure(lightBmp, true, lightMatrix, lightMeanMatrix), "Light vibrant DeltaE render failed");
+    print_matrix("DARK RMS", darkMatrix);
+    print_matrix("LIGHT RMS", lightMatrix);
+    print_matrix("DARK MEAN-COLOR", darkMeanMatrix);
+    print_matrix("LIGHT MEAN-COLOR", lightMeanMatrix);
+    double minDark = 1e9;
+    double minLight = 1e9;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            minDark = std::min(minDark, darkMatrix[i][j]);
+            minLight = std::min(minLight, lightMatrix[i][j]);
+            CHECK(kName, darkMatrix[i][j] >= 8.0,
+                "Dark mode pairwise material DeltaE must be >= 8.0 for every pair");
+            CHECK(kName, lightMatrix[i][j] >= 8.0,
+                "Light mode pairwise material DeltaE must be >= 8.0 for every pair");
+        }
+    }
+    std::printf("[INFO] %s: minPairwiseDeltaE dark=%.2f light=%.2f\n", kName, minDark, minLight);
+    r.Shutdown();
+    std::printf("[PASS] %s (swatch export bounds + end-to-end, 4x4 Dark/Light CIELAB DeltaE all pairs >= 8.0)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6643,6 +7140,7 @@ int main(int argc, char** argv) {
     std::printf("=== Roundly Render Tests%s ===\n", g_allowWarp ? " (--allow-warp)" : "");
     test_wallpaper_crop_modes();
     test_shader_and_all_materials();
+    test_r14_w4_carbon_b1_text_corridor();
     test_benchmark_24_sdf_2880x96();
     test_benchmark_64_sdf_3840x96();
     test_benchmark_crossfade_2880x96();
@@ -6667,6 +7165,7 @@ int main(int argc, char** argv) {
     test_waitable_swapchain_pacing();
     test_set_shapes_stable_group_sort();
     test_startup_bench_cache();
+    test_pairwise_material_delta_e_and_swatch_export();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

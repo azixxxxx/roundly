@@ -5,23 +5,23 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     NavigationCacheMode="Required">
 
-    <ScrollViewer Padding="24,18,24,24" VerticalScrollBarVisibility="Auto">
+    <ScrollViewer Padding="24,18,24,28" VerticalScrollBarVisibility="Auto">
         <StackPanel
             x:Name="AppRootPanel"
             Spacing="14"
-            MaxWidth="1040"
+            MaxWidth="820"
             HorizontalAlignment="Stretch"
             SizeChanged="AppRootPanel_SizeChanged">
 
             <StackPanel Spacing="4">
-                <TextBlock x:Uid="AppPageTitle" Text="App" Style="{StaticResource PageTitleStyle}" />
+                <TextBlock x:Uid="AppPageTitle" Text="System" Style="{StaticResource PageTitleStyle}" />
                 <TextBlock
                     x:Uid="AppPageSubtitle"
                     Text="Startup with Windows, instant taskbar restore, and troubleshooting tools."
                     Style="{StaticResource CaptionMutedStyle}" />
             </StackPanel>
 
-            <!-- Conditional Alerts (Conflict alert lives globally in MainWindow) -->
+            <!-- Conditional Alerts -->
             <InfoBar
                 x:Name="SafeModeInfoBar"
                 x:Uid="SystemSafeModeBanner"
@@ -127,7 +127,7 @@
                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                         <TextBlock x:Name="AppVersionText" FontSize="15" FontWeight="SemiBold" />
                         <TextBlock x:Name="PackagingModeText" Style="{StaticResource CaptionMutedStyle}" />
-                        <TextBlock x:Uid="AppAboutLicense" Text="GNU GPL v3.0. Copyright © 2026 Roundly." Style="{StaticResource CaptionMutedStyle}" />
+                        <TextBlock x:Uid="AppAboutLicense" Text="GNU GPL v3.0. Copyright (c) 2026 Roundly." Style="{StaticResource CaptionMutedStyle}" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -143,6 +143,34 @@
                 </Expander.Header>
 
                 <StackPanel Spacing="14" Padding="0,6,0,0">
+                    <!-- Render Engine Selector + Active Quality Mode Readout -->
+                    <Border Style="{StaticResource SubtleCardBorderStyle}" Padding="14,12">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnSpacing="14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock x:Uid="MaterialTierLabel" Text="Render engine" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="ActiveTierReadoutText" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                </StackPanel>
+                                <ComboBox
+                                    x:Name="RenderTierCombo"
+                                    Grid.Column="1"
+                                    MinWidth="240"
+                                    VerticalAlignment="Center"
+                                    SelectionChanged="RenderTierCombo_SelectionChanged">
+                                    <ComboBoxItem x:Uid="TierItemAuto" Content="Auto (Recommended)" Tag="0" />
+                                    <ComboBoxItem x:Uid="TierItemT0" Content="Static (Battery Saver)" Tag="1" />
+                                    <ComboBoxItem x:Uid="TierItemT1" Content="Windows Composition (T1)" Tag="2" />
+                                    <ComboBoxItem x:Uid="TierItemT2" Content="Direct3D 11 HLSL (T2)" Tag="3" />
+                                </ComboBox>
+                            </Grid>
+                            <TextBlock x:Name="ActiveTierReasonText" Style="{StaticResource CaptionMutedStyle}" />
+                        </StackPanel>
+                    </Border>
+
                     <Grid x:Name="DiagnosticsKpiGrid" ColumnSpacing="10" RowSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />

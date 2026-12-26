@@ -62,4 +62,23 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_GetBackdropStats(
     RoundlyPreviewHandle h,
     RoundlyPreviewBackdropStats* outStats);
 
+// Renders a batch of material swatch cards (BGRA8, opaque) over the real active monitor taskbar strip.
+struct RoundlyMaterialSwatchRequest {
+    uint32_t materialId;     // roundly::MaterialId (0=LiquidGlass, 6=Acrylic, 7=Blur, 8=Mica, 9=MicaAlt, 10=Solid)
+    uint32_t variant;        // e.g. frost 0..100 for LiquidGlass (default 28), 0 otherwise
+    uint32_t adaptiveColor;  // 0 or 1
+    uint32_t systemLight;    // 0 = dark, 1 = light
+};
+
+ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderMaterialSwatches(
+    uint32_t monitorKey,
+    uint32_t edge,
+    uint32_t dpi,
+    uint32_t swatchWidthPx,
+    uint32_t swatchHeightPx,
+    const RoundlyMaterialSwatchRequest* requests,
+    uint32_t requestCount,
+    uint8_t* outBgraBuffers,
+    uint32_t outBgraBufferBytes);
+
 } // extern "C"
