@@ -4487,15 +4487,15 @@ void test_anim_sync_contracts() {
             CHECK(outlines[0].token == tokenBeforeRemove);
             CHECK(outlines[0].opacity == 1.0f && outlines[0].remainingMs == anim_sync::kRemovalOutlineMs);
         }
-        outlines = gs.removal_outlines(373);
+        outlines = gs.removal_outlines(330);
         CHECK(outlines.size() == 1u);
         if (!outlines.empty()) {
-            CHECK(std::fabs(outlines[0].opacity - 0.5f) <= 0.02f);
-            CHECK(outlines[0].remainingMs == 72ull);
+            CHECK(std::fabs(outlines[0].opacity - 0.125f) <= 0.02f);
+            CHECK(outlines[0].remainingMs == 30ull);
         }
-        outlines = gs.removal_outlines(446);
+        outlines = gs.removal_outlines(361);
         CHECK(outlines.empty());
-        gs.prune(446);
+        gs.prune(361);
         CHECK(gs.find(100, 11) == nullptr); // pruned after outline window
 
         // Reappearing same handle after removal is a fresh instance
@@ -4584,7 +4584,7 @@ void test_anim_sync_contracts() {
         d = rtHidden.evaluate(in);
         CHECK(d.mode == anim_sync::BackingMode::Hidden && d.timedOut && !d.hitTestActive);
 
-        // Visible glyph + valid content-box -> 160 ms fade 0.94 -> 1
+        // Visible glyph + valid content-box -> 100 ms fade 0.94 -> 1
         anim_sync::RevealTracker rt2;
         in = {};
         in.validContentBox = true;
@@ -4593,12 +4593,12 @@ void test_anim_sync_contracts() {
         d = rt2.evaluate(in);
         CHECK(d.mode == anim_sync::BackingMode::Element && d.hitTestActive);
         CHECK(d.opacity == 0.0f && std::fabs(d.scale - 0.94f) <= 1e-4f);
-        in.nowMs = 3080;
+        in.nowMs = 3050;
         d = rt2.evaluate(in);
         const float expectedMid = 1.0f - (1.0f - 0.5f) * (1.0f - 0.5f) * (1.0f - 0.5f);
         CHECK(std::fabs(d.opacity - expectedMid) <= 0.01f);
         CHECK(std::fabs(d.scale - (0.94f + 0.06f * expectedMid)) <= 0.01f);
-        in.nowMs = 3160;
+        in.nowMs = 3100;
         d = rt2.evaluate(in);
         CHECK(std::fabs(d.opacity - 1.0f) <= 1e-4f && std::fabs(d.scale - 1.0f) <= 1e-4f);
 
@@ -4639,7 +4639,7 @@ void test_anim_sync_contracts() {
         d = rt4.evaluate(in);
         CHECK(std::fabs(d.opacity - 1.0f) <= 1e-4f);
 
-        // Removal: numeric outline 145 ms, scale 1.00 -> 0.94, no hit-test, then hidden
+        // Removal: numeric outline 60 ms, scale 1.00 -> 0.94, no hit-test, then hidden
         anim_sync::RevealTracker rt5;
         in = {};
         in.validContentBox = true;
@@ -4653,11 +4653,11 @@ void test_anim_sync_contracts() {
         CHECK(!d.reserveSpace && !d.hitTestActive && d.mode == anim_sync::BackingMode::RemovalOutline);
         CHECK(std::fabs(d.opacity - 1.0f) <= 1e-4f);
         CHECK(std::fabs(d.scale - 1.0f) <= 1e-4f);
-        in.nowMs = 6173;
+        in.nowMs = 6130;
         d = rt5.evaluate(in);
-        CHECK(d.mode == anim_sync::BackingMode::RemovalOutline && std::fabs(d.opacity - 0.5f) <= 0.02f);
-        CHECK(std::fabs(d.scale - (1.0f - 0.06f * anim_sync::ease_out_cubic(73.0f / 145.0f))) <= 1e-4f);
-        in.nowMs = 6246;
+        CHECK(d.mode == anim_sync::BackingMode::RemovalOutline && std::fabs(d.opacity - 0.125f) <= 0.02f);
+        CHECK(std::fabs(d.scale - (1.0f - 0.06f * anim_sync::ease_out_cubic(0.5f))) <= 1e-4f);
+        in.nowMs = 6161;
         d = rt5.evaluate(in);
         CHECK(d.mode == anim_sync::BackingMode::Hidden && d.timedOut && !d.hitTestActive);
     }
@@ -4860,6 +4860,35 @@ void test_anim_sync_contracts() {
         anim_sync::RunningIndicatorLimitState nativeExplicit{ 3, 16.0, 10.0 };
         CHECK(anim_sync::resolve_running_indicator_main_limit(nativeExplicit, 10.0, 18.0) == 16.0);
         CHECK(anim_sync::resolve_running_indicator_main_limit(nativeExplicit, 10.0, 8.0) == 8.0);
+
+        // R14-W3 indicator anti-jitter: max main limit derives from chord only and is
+        // written once per circlePx change, never from measured post-write feedback.
+        const double maxAt48 = anim_sync::running_indicator_max_main_from_chord(16, 2.0f);
+        CHECK(maxAt48 == 8.0);
+        CHECK(anim_sync::running_indicator_max_main_from_chord(8, 2.0f) == 4.0);
+        CHECK(!anim_sync::running_indicator_max_main_needs_write(maxAt48, 8.0));
+        CHECK(anim_sync::running_indicator_max_main_needs_write(maxAt48, 4.0));
+        CHECK(anim_sync::running_indicator_max_main_needs_write(-1.0, 8.0));
+        const anim_sync::RunningIndicatorLimitState maxState{ 3, -1.0, -1.0, 48, 8.0 };
+        CHECK(anim_sync::resolve_running_indicator_max_main(maxState, 48, 4.0) == 8.0);
+        CHECK(anim_sync::resolve_running_indicator_max_main(maxState, 40, 6.0) == 6.0);
+        anim_sync::GeometryStore geometry;
+        unsigned writes = 0u;
+        for (int tick = 0; tick < 120; ++tick) {
+            auto& cache = geometry.indicator_limit(1, 42);
+            const int diameter = tick < 60 ? 48 : 40;
+            const double measuredLimit = (tick % 2 ? 7.0 : 8.0) * diameter / 48.0;
+            const double desired = anim_sync::resolve_running_indicator_max_main(cache, diameter, measuredLimit);
+            if (anim_sync::running_indicator_max_main_needs_write(cache.appliedMaxMainDips, desired)) {
+                ++writes;
+                cache.appliedCirclePx = diameter;
+                cache.appliedMaxMainDips = desired;
+            }
+        }
+        CHECK(writes == 2u);
+        CHECK(geometry.indicator_limit(2, 42).appliedCirclePx == 0);
+        geometry.invalidate_root(1);
+        CHECK(geometry.indicator_limit(1, 42).appliedCirclePx == 0);
 
         CHECK(anim_sync::make_transition_id(0x1111ull, 7ull) != anim_sync::make_transition_id(0x2222ull, 7ull));
         CHECK(anim_sync::make_transition_id(0x1111ull, 7ull) != anim_sync::make_transition_id(0x1111ull, 8ull));
@@ -5441,6 +5470,7 @@ void test_v13_motion_adapter() {
         RoundlyLayoutFrame frame{};
         frame.protocolVersion = kProtocolVersion;
         frame.monitorIndex = 1001u;
+        frame.dpi = 96u;
         frame.widthPx = 1920u;
         frame.heightPx = 48u;
         frame.shapeCount = count;
@@ -5670,9 +5700,15 @@ void test_v13_motion_adapter() {
     }
 
     // More than 64 real contours falls back to one whole-scene dissolve, never truncation.
+    // Use island (non-element) contours so departing removals are counted too.
     {
         RoundlyLayoutFrame frameA = makeFrame(kMaxShapes, 0.0f);
         RoundlyLayoutFrame frameB = makeFrame(kMaxShapes, 5000.0f);
+        for (uint32_t i = 0; i < kMaxShapes; ++i) {
+            frameA.shapes[i].flags = kShapeFlagIsland;
+            frameB.shapes[i].flags = kShapeFlagIsland;
+            frameB.shapes[i].groupId = 3u;
+        }
         auto readyA = readyFor(frameA, 1000u);
         auto readyB = readyFor(frameB, 2000u);
         const TapLayoutSnapshot snapA = make_tap_layout_snapshot(frameA, readyA, 1001u, false);
@@ -5749,7 +5785,7 @@ void test_v13_motion_adapter() {
             { 60.0f, 6.0f, 160.0f, 36.0f, 18.0f, 3.8f },
             { 240.0f, 6.0f, 160.0f, 36.0f, 18.0f, 3.8f }
         };
-        const std::unordered_set<uint64_t> glyphReady{ 101u, 102u };
+        std::unordered_set<uint64_t> glyphReady{ 101u, 102u };
 
         MotionSample sample{};
         sample.count = 3u;
@@ -5825,6 +5861,9 @@ void test_v13_motion_adapter() {
             static_cast<uint32_t>(MotionAction::Appear), 0.5f);
         sample.shapes[2].fromPresence = 0.0f;
         states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady);
+        CHECK(states.size() == 3u && states[2].presence == 0.0f);
+        glyphReady.insert(103u);
+        states = motion_sample_to_t1_local_states(sample, shapes, clipRects, glyphReady);
         CHECK(states.size() == 3u && states[0].presence == 0.0f);
         CHECK(states.size() == 3u && std::fabs(states[2].presence - 0.875f) < 1e-5f);
         CHECK(states.size() == 3u && states[1].presence == 1.0f && states[1].scale == 1.0f);
@@ -5891,6 +5930,9 @@ void test_v13_motion_adapter() {
         CHECK(motion_select_target_token(&appearingTarget, 1u, 29.0f, 24.0f) == 0u);
         roleFallback.shapes[0].action = static_cast<uint32_t>(MotionAction::Remove);
         roleFallback.shapes[0].presence = 0.5f;
+        // A different token leaving the same role cannot disable a surviving neighbor.
+        CHECK(motion_hit_shape_is_target(tap_local_target_for_shape(shapes[0], roleFallback, true)));
+        roleFallback.shapes[0].token = shapes[0].token;
         appearingTarget = tap_local_target_for_shape(shapes[0], roleFallback, true);
         CHECK(!motion_hit_shape_is_target(appearingTarget));
         roleFallback.shapes[0].action = static_cast<uint32_t>(MotionAction::Appear);
@@ -6063,8 +6105,9 @@ void test_v13_motion_adapter() {
             CHECK(returnStates.size() == 1u && std::fabs(returnStates[0].scale - 0.97f) < 1e-4f);
         }
 
-        // R13-07A: real A+B -> A -> A+B snapshots with two AppButton roles.
-        // The removed B contour stays in T1 while hit-test and HRGN only see A.
+        // R14-W3: individual element removals are dropped. A closing Circles orb
+        // disappears synchronously with glyph loss; no lingering Remove contour and
+        // no empty orb in T1. Island/background removals remain.
         auto snapshotWithTokens = [&](const RoundlyLayoutFrame& frame, uint64_t tokenA, uint64_t tokenB) {
             auto ready = readyFor(frame, tokenA);
             if (frame.shapeCount > 1u) ready[1].token = tokenB;
@@ -6091,12 +6134,6 @@ void test_v13_motion_adapter() {
                 startQpc, records, planHeader, builtRecords));
             CHECK(planSampler.submit(planHeader, builtRecords.data(), startQpc, 1000u, true, true));
         };
-        auto sampledByToken = [](const MotionSample& sample, uint64_t token) -> const MotionSampledShape* {
-            for (uint32_t i = 0; i < sample.count && i < kMotionMaxPlanRecords; ++i) {
-                if (sample.shapes[i].token == token) return &sample.shapes[i];
-            }
-            return nullptr;
-        };
 
         const RoundlyLayoutFrame frameAB = makeFrame(2u, 10.0f);
         const RoundlyLayoutFrame frameA = makeFrame(1u, 10.0f);
@@ -6105,46 +6142,42 @@ void test_v13_motion_adapter() {
         const auto initialRecords = build_tap_layout_motion_records(nullptr, snapshotAB, 1001u);
         const auto removalRecords = build_tap_layout_motion_records(&snapshotAB, snapshotA, 1001u);
         CHECK(initialRecords.size() == 2u);
-        CHECK(removalRecords.size() == 2u);
+        // B is an individual element: no Remove record is emitted, only A keeps moving.
+        CHECK(removalRecords.size() == 1u);
         CHECK(removalRecords[0].token == 101u &&
             removalRecords[0].action == static_cast<uint32_t>(MotionAction::Move));
-        CHECK(removalRecords[1].token == 102u &&
-            removalRecords[1].action == static_cast<uint32_t>(MotionAction::Remove));
-
-        TapMotionPlanState removalPlanState(7u);
-        MotionSampler removalSampler;
-        submitPlan(removalPlanState, removalSampler, 1u, 1000u, initialRecords);
-        submitPlan(removalPlanState, removalSampler, 2u, 2000u, removalRecords);
-        const MotionSample removalSample = removalSampler.sample(2045u);
-        const MotionSampledShape* removingB = sampledByToken(removalSample, 102u);
-        CHECK(removingB != nullptr);
-        if (removingB != nullptr) {
-            CHECK(removingB->action == static_cast<uint32_t>(MotionAction::Remove));
-            CHECK(std::fabs(removingB->presence - 0.5f) < 1e-5f);
+        for (const auto& rec : removalRecords) {
+            CHECK(rec.token != 102u);
         }
 
-        const auto visualRemoving = tap_t1_visual_shapes_with_removals(snapshotA, removalSample);
-        CHECK(visualRemoving.size() == 2u);
-        CHECK(visualRemoving.size() == 2u && visualRemoving[0].token == 101u && visualRemoving[1].token == 102u);
-        VisualUpdateParams removingVp{};
-        removingVp.clipRects = clipsFor(visualRemoving);
-        CHECK(apply_motion_sample_to_t1_local_states(removingVp, removalSample, visualRemoving, { 101u }));
-        CHECK(removingVp.useLocalShapeStates && removingVp.localShapeStates.size() == 2u);
-        if (removingVp.localShapeStates.size() == 2u) {
-            CHECK(removingVp.localShapeStates[0].presence == 1.0f);
-            CHECK(removingVp.localShapeStates[0].scale == 1.0f);
-            CHECK(std::fabs(removingVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
-            CHECK(std::fabs(removingVp.localShapeStates[1].scale - 1.0f) < 1e-4f);
-        }
+        // T1 never resurrects a synthetic element Remove contour either.
+        MotionSample syntheticElementRemove{};
+        syntheticElementRemove.count = 1u;
+        syntheticElementRemove.active = true;
+        syntheticElementRemove.progress = 0.5f;
+        syntheticElementRemove.shapes[0].token = 102u;
+        syntheticElementRemove.shapes[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+        syntheticElementRemove.shapes[0].action = static_cast<uint32_t>(MotionAction::Remove);
+        syntheticElementRemove.shapes[0].from = frameAB.shapes[1];
+        syntheticElementRemove.shapes[0].to = frameAB.shapes[1];
+        syntheticElementRemove.shapes[0].shape = frameAB.shapes[1];
+        syntheticElementRemove.shapes[0].progress = 0.5f;
+        syntheticElementRemove.shapes[0].presence = 0.5f;
+        const auto visualAfterElementRemove = tap_t1_visual_shapes_with_removals(snapshotA, syntheticElementRemove);
+        CHECK(visualAfterElementRemove.size() == 1u && visualAfterElementRemove[0].token == 101u);
 
-        std::vector<MotionLocalTarget> removingTargets;
+        // Committed geometry + hit-test/HRGN only see A immediately (no close linger).
+        VisualUpdateParams closingVp{};
+        closingVp.clipRects = clipsFor(visualAfterElementRemove);
+        CHECK(apply_motion_sample_to_t1_local_states(closingVp, syntheticElementRemove, visualAfterElementRemove, { 101u }));
+        CHECK(closingVp.useLocalShapeStates && closingVp.localShapeStates.size() == 1u);
+        std::vector<MotionLocalTarget> closingTargets;
         for (const auto& shape : snapshotA.shapes) {
-            MotionLocalTarget target = tap_local_target_for_shape(shape, removalSample, true);
-            if (motion_hit_shape_is_target(target)) removingTargets.push_back(target);
+            MotionLocalTarget target = tap_local_target_for_shape(shape, syntheticElementRemove, true);
+            if (motion_hit_shape_is_target(target)) closingTargets.push_back(target);
         }
-        CHECK(removingTargets.size() == 1u && removingTargets[0].token == 101u);
-        CHECK(motion_select_target_token(removingTargets.data(), removingTargets.size(), 30.0f, 24.0f) == 101u);
-        CHECK(motion_select_target_token(removingTargets.data(), removingTargets.size(), 80.0f, 24.0f) == 0u);
+        CHECK(closingTargets.size() == 1u && closingTargets[0].token == 101u);
+        CHECK(motion_select_target_token(closingTargets.data(), closingTargets.size(), 80.0f, 24.0f) == 0u);
 
         LayoutCalcInput removalRgnInput = make_edge_input(TaskbarEdge::Bottom, LayoutMode::IndividualElements);
         removalRgnInput.shadowExpandPx = 0.0f;
@@ -6156,489 +6189,307 @@ void test_v13_motion_adapter() {
         CHECK(RgnCalculator::hit_test(removalRgn, 30, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
         CHECK(!RgnCalculator::hit_test(removalRgn, 80, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
 
-        const MotionSample removeComplete = removalSampler.sample(2090u);
-        const auto visualComplete = tap_t1_visual_shapes_with_removals(snapshotA, removeComplete);
-        CHECK(visualComplete.size() == 1u && visualComplete[0].token == 101u);
-
-        // R13-07C: an accepted A -> A plan after a tree-generation change must not
-        // replace the active Remove schedule. B keeps the original 90 ms clock,
-        // while hit-test and HRGN continue to see only the committed A layout.
-        const auto repeatedARecords = build_tap_layout_motion_records(&snapshotA, snapshotA, 1001u);
-        CHECK(repeatedARecords.size() == 1u);
-        CHECK(repeatedARecords.size() == 1u && repeatedARecords[0].token == 101u &&
-            repeatedARecords[0].action == static_cast<uint32_t>(MotionAction::Move) &&
-            motion_shape_rect_equal(repeatedARecords[0].from, repeatedARecords[0].to));
+        // Interaction safety: conservative protected region is built from committed
+        // geometry + protected boxes, independent of intermediate fade/morph samples.
         {
-            TapMotionPlanState repeatedPlanState(7u);
-            MotionSampler repeatedSampler;
-            MotionSampler controlSampler;
-            submitPlan(repeatedPlanState, repeatedSampler, 1u, 1000u, initialRecords);
-            submitPlan(repeatedPlanState, repeatedSampler, 2u, 2000u, removalRecords);
-            RoundlyMotionPlanHeader controlHeader{};
-            std::vector<RoundlyMotionPlanRecord> controlRecords;
-            CHECK(repeatedPlanState.build_plan(1001u, 99u, kMotionRemoveDurationMs,
-                2000u, removalRecords, controlHeader, controlRecords));
-            CHECK(controlSampler.submit(controlHeader, controlRecords.data(), 2000u, 1000u, true, true));
-            submitPlan(repeatedPlanState, repeatedSampler, 3u, 2040u, repeatedARecords, 1u);
-            CHECK(repeatedSampler.next_deadline_qpc() == 2090u);
-
-            const auto verifyRemovedContour = [&](uint64_t nowQpc, bool expectPresent, bool expectMidpoint) {
-                const MotionSample sampled = repeatedSampler.sample(nowQpc);
-                const MotionSampledShape* removed = sampledByToken(sampled, 102u);
-                CHECK((removed != nullptr) == expectPresent);
-                const MotionSample control = controlSampler.sample(nowQpc);
-                const MotionSampledShape* controlRemoved = sampledByToken(control, 102u);
-                if (expectPresent && removed != nullptr && controlRemoved != nullptr) {
-                    CHECK(removed->action == static_cast<uint32_t>(MotionAction::Remove));
-                    CHECK(std::fabs(removed->progress - controlRemoved->progress) < 1e-5f);
-                    CHECK(std::fabs(removed->presence - controlRemoved->presence) < 1e-5f);
-                }
-                const auto visual = tap_t1_visual_shapes_with_removals(snapshotA, sampled);
-                CHECK(visual.size() == (expectPresent ? 2u : 1u));
-                VisualUpdateParams vp{};
-                vp.clipRects = clipsFor(visual);
-                CHECK(apply_motion_sample_to_t1_local_states(vp, sampled, visual, { 101u }));
-                CHECK(vp.useLocalShapeStates && vp.localShapeStates.size() == visual.size());
-                if (vp.localShapeStates.size() == 2u && controlRemoved != nullptr) {
-                    VisualUpdateParams controlVp{};
-                    controlVp.clipRects = clipsFor(visual);
-                    CHECK(apply_motion_sample_to_t1_local_states(
-                        controlVp, control, visual, { 101u }));
-                    CHECK(vp.localShapeStates[0].presence == 1.0f && vp.localShapeStates[0].scale == 1.0f);
-                    CHECK(std::fabs(vp.localShapeStates[1].presence - controlVp.localShapeStates[1].presence) < 1e-5f);
-                    CHECK(std::fabs(vp.localShapeStates[1].scale - controlVp.localShapeStates[1].scale) < 1e-4f);
-                    if (expectMidpoint) {
-                        CHECK(std::fabs(vp.localShapeStates[1].presence - 0.5f) < 1e-5f);
-                        CHECK(std::fabs(vp.localShapeStates[1].scale - 1.0f) < 1e-4f);
-                    }
-                }
-                std::vector<MotionLocalTarget> targets;
-                for (const auto& shape : snapshotA.shapes) {
-                    MotionLocalTarget target = tap_local_target_for_shape(shape, sampled, true);
-                    if (motion_hit_shape_is_target(target)) targets.push_back(target);
-                }
-                CHECK(targets.size() == 1u && targets[0].token == 101u);
-                CHECK(motion_select_target_token(targets.data(), targets.size(), 80.0f, 24.0f) == 0u);
-                CHECK(RgnCalculator::hit_test(removalRgn, 30, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
-                CHECK(!RgnCalculator::hit_test(removalRgn, 80, 24, removalRgnInput.widthPx, removalRgnInput.heightPx));
+            const std::vector<anim_sync::RectF> protectedBoxes{
+                { 16.0f, 10.0f, 28.0f, 28.0f },
+                { 66.0f, 10.0f, 28.0f, 28.0f }
             };
-            verifyRemovedContour(2045u, true, true);
-            verifyRemovedContour(2089u, true, false);
-            verifyRemovedContour(2090u, false, false);
-            CHECK(!repeatedSampler.active(2090u));
+            const auto region = tap_build_interaction_region(snapshotA.frame, protectedBoxes);
+            LayoutCalcInput input{};
+            input.widthPx = region.widthPx;
+            input.heightPx = region.heightPx;
+            input.layout.mode = static_cast<uint32_t>(LayoutMode::IndividualElements);
+            input.layout.clickThroughBetweenIcons = 1u;
+            auto hit = RgnCalculator::compute_window_rgn(input, region);
+            CHECK(hit.hrgn && PtInRegion(hit.hrgn, 30, 24) && PtInRegion(hit.hrgn, 80, 24));
+            CHECK(RgnCalculator::rgn_within_allowed_bounds(hit, input, region));
+            CHECK(snapshotA.frame.shapeCount == 1u);
+            const auto shrink = tap_build_interaction_region(snapshotA.frame, { protectedBoxes.front() });
+            auto nextHit = RgnCalculator::compute_window_rgn(input, shrink);
+            CHECK(nextHit.hrgn && !PtInRegion(nextHit.hrgn, 80, 24));
+            TapLayoutCommitGate gate;
+            CHECK(gate.update_interaction_frame(region));
+            CHECK(!gate.update_interaction_frame(region));
+            CHECK(gate.update_interaction_frame(shrink));
+            const std::vector<anim_sync::RectF> offWindow{ { 5000.0f, 5000.0f, 20.0f, 20.0f } };
+            CHECK(tap_build_interaction_region(snapshotA.frame, offWindow).shapeCount == 1u);
         }
 
-        // Returning B before the retained Remove endpoint consumes the saved state
-        // once. A new token continues at scale 0.98 and the neighbor A stays static.
+        // Returning B (new token) from committed A: Appear record, no donor carry.
         {
-            TapMotionPlanState returnAfterRepeatPlanState(7u);
-            MotionSampler returnAfterRepeatSampler;
-            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 1u, 1000u, initialRecords);
-            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 2u, 2000u, removalRecords);
-            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 3u, 2040u, repeatedARecords, 1u);
             const TapLayoutSnapshot snapshotReturn = snapshotWithTokens(frameAB, 101u, 103u);
             const auto returnRecords = build_tap_layout_motion_records(&snapshotA, snapshotReturn, 1001u);
-            submitPlan(returnAfterRepeatPlanState, returnAfterRepeatSampler, 4u, 2045u, returnRecords);
-            const MotionSample returned = returnAfterRepeatSampler.sample(2045u);
-            CHECK(returned.count == 2u);
-            const MotionSampledShape* returnedB = sampledByToken(returned, 103u);
-            CHECK(returnedB != nullptr);
-            if (returnedB != nullptr) {
-                CHECK(returnedB->action == static_cast<uint32_t>(MotionAction::Appear));
-                CHECK(returnedB->carriedPresence);
-                CHECK(std::fabs(returnedB->fromPresence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(returnedB->presence - 0.5f) < 1e-5f);
-            }
-            CHECK(sampledByToken(returned, 102u) == nullptr);
-            const auto visualReturn = tap_t1_visual_shapes_with_removals(snapshotReturn, returned);
-            CHECK(visualReturn.size() == 2u && visualReturn[1].token == 103u);
-            VisualUpdateParams returnVp{};
-            returnVp.clipRects = clipsFor(visualReturn);
-            CHECK(apply_motion_sample_to_t1_local_states(
-                returnVp, returned, visualReturn, { 101u, 103u }));
-            CHECK(returnVp.useLocalShapeStates && returnVp.localShapeStates.size() == 2u);
-            if (returnVp.localShapeStates.size() == 2u) {
-                CHECK(returnVp.localShapeStates[0].presence == 1.0f && returnVp.localShapeStates[0].scale == 1.0f);
-                CHECK(std::fabs(returnVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(returnVp.localShapeStates[1].scale - 0.97f) < 1e-4f);
-            }
-        }
-
-        auto verifyReturn = [&](uint64_t returningToken) {
+            CHECK(returnRecords.size() == 2u);
+            CHECK(returnRecords[1].token == 103u &&
+                returnRecords[1].action == static_cast<uint32_t>(MotionAction::Appear));
             TapMotionPlanState returnPlanState(7u);
             MotionSampler returnSampler;
             submitPlan(returnPlanState, returnSampler, 1u, 1000u, initialRecords);
-            submitPlan(returnPlanState, returnSampler, 2u, 2000u, removalRecords);
-            CHECK(std::fabs(returnSampler.sample(2045u).shapes[1].presence - 0.5f) < 1e-5f);
-
-            const TapLayoutSnapshot snapshotReturn = snapshotWithTokens(frameAB, 101u, returningToken);
-            const auto returnRecords = build_tap_layout_motion_records(&snapshotA, snapshotReturn, 1001u);
-            CHECK(returnRecords.size() == 2u);
-            CHECK(returnRecords[1].token == returningToken &&
-                returnRecords[1].action == static_cast<uint32_t>(MotionAction::Appear));
-            submitPlan(returnPlanState, returnSampler, 3u, 2045u, returnRecords);
+            submitPlan(returnPlanState, returnSampler, 2u, 2045u, returnRecords);
             const MotionSample returned = returnSampler.sample(2045u);
-            const MotionSampledShape* returnedB = sampledByToken(returned, returningToken);
-            CHECK(returnedB != nullptr);
-            if (returnedB != nullptr) {
-                CHECK(returnedB->action == static_cast<uint32_t>(MotionAction::Appear));
-                CHECK(returnedB->carriedPresence);
-                CHECK(std::fabs(returnedB->fromPresence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(returnedB->presence - 0.5f) < 1e-5f);
-            }
-
             const auto visualReturn = tap_t1_visual_shapes_with_removals(snapshotReturn, returned);
-            CHECK(visualReturn.size() == 2u && visualReturn[1].token == returningToken);
-            VisualUpdateParams returnVp{};
-            returnVp.clipRects = clipsFor(visualReturn);
-            CHECK(apply_motion_sample_to_t1_local_states(returnVp, returned, visualReturn, { 101u, returningToken }));
-            CHECK(returnVp.useLocalShapeStates && returnVp.localShapeStates.size() == 2u);
-            if (returnVp.localShapeStates.size() == 2u) {
-                CHECK(returnVp.localShapeStates[0].presence == 1.0f);
-                CHECK(returnVp.localShapeStates[0].scale == 1.0f);
-                CHECK(std::fabs(returnVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(returnVp.localShapeStates[1].scale - 0.97f) < 1e-4f);
-                CHECK(returnVp.localShapeStates[1].scale > kT1PresenceScaleFrom + 0.03f);
+            CHECK(visualReturn.size() == 2u && visualReturn[1].token == 103u);
+            // App Open without confirmed glyph: presence stays 0 (no empty orb).
+            VisualUpdateParams noGlyphVp{};
+            noGlyphVp.clipRects = clipsFor(visualReturn);
+            CHECK(apply_motion_sample_to_t1_local_states(noGlyphVp, returned, visualReturn, { 101u }));
+            CHECK(noGlyphVp.localShapeStates.size() == 2u);
+            if (noGlyphVp.localShapeStates.size() == 2u) {
+                CHECK(noGlyphVp.localShapeStates[0].presence == 1.0f);
+                CHECK(std::fabs(noGlyphVp.localShapeStates[1].presence) < 1e-5f);
+                CHECK(std::fabs(noGlyphVp.localShapeStates[1].scale - kT1PresenceScaleFrom) < 1e-4f);
             }
-        };
-        verifyReturn(102u); // same instance token
-        verifyReturn(103u); // recycled identity at the same unambiguous position
-
-        // R13-07D: a returning shape shifted by 1 px still claims the Remove once;
-        // the claimed donor leaves both the sample and the T1 visual list.
-        {
-            RoundlyLayoutFrame frameShifted = makeFrame(2u, 10.0f);
-            frameShifted.shapes[1].x += 1.0f;
-            const TapLayoutSnapshot snapshotShifted = snapshotWithTokens(frameShifted, 101u, 103u);
-            TapMotionPlanState shiftedState(7u);
-            MotionSampler shiftedSampler;
-            submitPlan(shiftedState, shiftedSampler, 1u, 1000u, initialRecords);
-            submitPlan(shiftedState, shiftedSampler, 2u, 2000u, removalRecords);
-            submitPlan(shiftedState, shiftedSampler, 3u, 2040u, repeatedARecords, 1u);
-            const auto shiftedRecords = build_tap_layout_motion_records(&snapshotA, snapshotShifted, 1001u);
-            submitPlan(shiftedState, shiftedSampler, 4u, 2045u, shiftedRecords);
-            const MotionSample shiftedReturned = shiftedSampler.sample(2045u);
-            CHECK(shiftedReturned.count == 2u);
-            CHECK(sampledByToken(shiftedReturned, 102u) == nullptr);
-            const MotionSampledShape* shiftedB = sampledByToken(shiftedReturned, 103u);
-            CHECK(shiftedB != nullptr);
-            if (shiftedB != nullptr) {
-                CHECK(shiftedB->action == static_cast<uint32_t>(MotionAction::Appear));
-                CHECK(shiftedB->carriedPresence);
-                CHECK(std::fabs(shiftedB->fromPresence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(shiftedB->presence - 0.5f) < 1e-5f);
-            }
-            const auto shiftedVisual = tap_t1_visual_shapes_with_removals(snapshotShifted, shiftedReturned);
-            CHECK(shiftedVisual.size() == 2u);
-            if (shiftedVisual.size() == 2u) {
-                CHECK(shiftedVisual[0].token == 101u && shiftedVisual[1].token == 103u);
-            }
-            // Re-sample before and after the original endpoint: no donor contour reappears.
-            const MotionSample shiftedLater = shiftedSampler.sample(2089u);
-            CHECK(sampledByToken(shiftedLater, 102u) == nullptr);
-            CHECK(sampledByToken(shiftedLater, 103u) != nullptr);
-            CHECK(tap_t1_visual_shapes_with_removals(snapshotShifted, shiftedLater).size() == 2u);
-            const MotionSample shiftedDone = shiftedSampler.sample(2090u);
-            CHECK(sampledByToken(shiftedDone, 102u) == nullptr);
-            CHECK(sampledByToken(shiftedDone, 103u) != nullptr);
-        }
-
-        // R13-07D: one Remove cannot feed two Appears. The first Appear claims the
-        // donor; a second competing Appear starts fresh at presence 0 / scale 0.94.
-        {
-            RoundlyLayoutFrame frameCompeting = makeFrame(3u, 10.0f);
-            frameCompeting.shapes[2].x = 90.0f;
-            auto readyCompeting = readyFor(frameCompeting, 101u);
-            readyCompeting[1].token = 103u;
-            readyCompeting[2].token = 104u;
-            const TapLayoutSnapshot snapshotCompeting =
-                make_tap_layout_snapshot(frameCompeting, readyCompeting, 1001u, false);
-            TapMotionPlanState competingState(7u);
-            MotionSampler competingSampler;
-            submitPlan(competingState, competingSampler, 1u, 1000u, initialRecords);
-            submitPlan(competingState, competingSampler, 2u, 2000u, removalRecords);
-            submitPlan(competingState, competingSampler, 3u, 2040u, repeatedARecords, 1u);
-            const auto competingRecords = build_tap_layout_motion_records(&snapshotA, snapshotCompeting, 1001u);
-            CHECK(competingRecords.size() == 3u);
-            submitPlan(competingState, competingSampler, 4u, 2045u, competingRecords);
-            const MotionSample competingSample = competingSampler.sample(2045u);
-            CHECK(competingSample.count == 3u);
-            CHECK(sampledByToken(competingSample, 102u) == nullptr);
-            const MotionSampledShape* firstAppear = sampledByToken(competingSample, 103u);
-            const MotionSampledShape* secondAppear = sampledByToken(competingSample, 104u);
-            CHECK(firstAppear != nullptr && secondAppear != nullptr);
-            if (firstAppear != nullptr) {
-                CHECK(firstAppear->carriedPresence);
-                CHECK(std::fabs(firstAppear->fromPresence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(firstAppear->presence - 0.5f) < 1e-5f);
-            }
-            if (secondAppear != nullptr) {
-                CHECK(!secondAppear->carriedPresence);
-                CHECK(std::fabs(secondAppear->fromPresence) < 1e-5f);
-                CHECK(std::fabs(secondAppear->presence) < 1e-5f);
-            }
-            const auto competingVisual = tap_t1_visual_shapes_with_removals(snapshotCompeting, competingSample);
-            CHECK(competingVisual.size() == 3u);
-            for (const auto& shape : competingVisual) {
-                CHECK(shape.token != 102u);
-            }
-            VisualUpdateParams competingVp{};
-            competingVp.clipRects = clipsFor(competingVisual);
-            CHECK(apply_motion_sample_to_t1_local_states(
-                competingVp, competingSample, competingVisual, { 101u, 103u, 104u }));
-            CHECK(competingVp.localShapeStates.size() == 3u);
-            if (competingVp.localShapeStates.size() == 3u) {
-                CHECK(std::fabs(competingVp.localShapeStates[1].scale - 0.97f) < 1e-4f);
-                CHECK(std::fabs(competingVp.localShapeStates[2].scale - kT1PresenceScaleFrom) < 1e-4f);
+            // Once the glyph is visible, reveal progresses normally (no bounce overshoot).
+            VisualUpdateParams readyVp{};
+            readyVp.clipRects = clipsFor(visualReturn);
+            CHECK(apply_motion_sample_to_t1_local_states(readyVp, returned, visualReturn, { 101u, 103u }));
+            CHECK(readyVp.localShapeStates.size() == 2u);
+            if (readyVp.localShapeStates.size() == 2u) {
+                CHECK(readyVp.localShapeStates[1].presence >= 0.0f && readyVp.localShapeStates[1].presence <= 1.0f);
+                CHECK(readyVp.localShapeStates[1].scale >= kT1PresenceScaleFrom - 1e-4f &&
+                      readyVp.localShapeStates[1].scale <= 1.0f + 1e-4f);
             }
         }
 
-        // R13-07E: an exact-token Appear reserves its Remove donor for the whole
-        // plan. A competing new-token Appear starts fresh in both record orders.
-        auto verifyExactCompeting = [&](bool oldTokenFirst) {
-            RoundlyLayoutFrame frameMixed = makeFrame(3u, 10.0f);
-            frameMixed.shapes[2].x = 50.0f;
-            auto readyMixed = readyFor(frameMixed, 101u);
-            readyMixed[1].token = 102u;
-            readyMixed[2].token = 103u;
-            const TapLayoutSnapshot snapshotMixed =
-                make_tap_layout_snapshot(frameMixed, readyMixed, 1001u, false);
+        // Island/background removals still emit Remove and stay in T1 until their
+        // fast endpoint; element filtering must not drop them.
+        {
+            TapLayoutSnapshot islandPrev{};
+            islandPrev.frame.monitorIndex = 1001u;
+            islandPrev.frame.shapeCount = 1u;
+            TapLayoutShape islandShape{};
+            islandShape.token = 501u;
+            islandShape.role = static_cast<uint32_t>(MotionRole::AppButton);
+            islandShape.shape = RoundlyShapeRect{ 10.0f, 4.0f, 100.0f, 40.0f, 18.0f, 3.8f, 2u, kShapeFlagIsland };
+            islandPrev.shapes = { islandShape };
+            TapLayoutSnapshot emptyCur{};
+            emptyCur.frame.monitorIndex = 1001u;
+            emptyCur.frame.shapeCount = 0u;
+            const auto islandRemoval = build_tap_layout_motion_records(&islandPrev, emptyCur, 1001u);
+            CHECK(islandRemoval.size() == 1u && islandRemoval[0].token == 501u &&
+                islandRemoval[0].action == static_cast<uint32_t>(MotionAction::Remove));
+            MotionSample islandSample{};
+            islandSample.count = 1u;
+            islandSample.active = true;
+            islandSample.progress = 0.5f;
+            islandSample.shapes[0].token = 501u;
+            islandSample.shapes[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+            islandSample.shapes[0].action = static_cast<uint32_t>(MotionAction::Remove);
+            islandSample.shapes[0].from = islandShape.shape;
+            islandSample.shapes[0].to = islandShape.shape;
+            islandSample.shapes[0].shape = islandShape.shape;
+            islandSample.shapes[0].progress = 0.5f;
+            islandSample.shapes[0].presence = 0.5f;
+            const auto islandVisual = tap_t1_visual_shapes_with_removals(emptyCur, islandSample);
+            CHECK(islandVisual.size() == 1u && islandVisual[0].token == 501u);
+        }
 
-            auto makeMove = [](uint64_t token, const RoundlyShapeRect& rect) {
-                RoundlyMotionPlanRecord rec{};
-                rec.token = token;
-                rec.role = static_cast<uint32_t>(MotionRole::AppButton);
-                rec.action = static_cast<uint32_t>(MotionAction::Move);
-                rec.from = rect;
-                rec.to = rect;
-                return rec;
-            };
-            auto makeAppear = [](uint64_t token, float x) {
-                RoundlyMotionPlanRecord rec{};
-                rec.token = token;
-                rec.role = static_cast<uint32_t>(MotionRole::AppButton);
-                rec.action = static_cast<uint32_t>(MotionAction::Appear);
-                rec.to = RoundlyShapeRect{ x, 4.0f, 40.0f, 40.0f, 12.0f, 4.0f };
-                rec.from = rec.to;
-                rec.from.x += rec.from.w * 0.03f;
-                rec.from.y += rec.from.h * 0.03f;
-                rec.from.w *= 0.94f;
-                rec.from.h *= 0.94f;
-                return rec;
-            };
-            std::vector<RoundlyMotionPlanRecord> mixedRecords;
-            mixedRecords.push_back(makeMove(101u, RoundlyShapeRect{ 10.0f, 4.0f, 40.0f, 40.0f, 12.0f, 4.0f }));
-            if (oldTokenFirst) {
-                mixedRecords.push_back(makeAppear(102u, 60.0f));
-                mixedRecords.push_back(makeAppear(103u, 50.0f));
-            } else {
-                mixedRecords.push_back(makeAppear(103u, 50.0f));
-                mixedRecords.push_back(makeAppear(102u, 60.0f));
+        // R14-W3 Circles open/close timing: reveal ~100 ms, close <= 65 ms steep falloff,
+        // and requireGlyphBeforeReveal never shows a neutral/empty backing.
+        {
+            static_assert(anim_sync::kRevealDurationMs == kNativeRevealMs);
+            static_assert(anim_sync::kRemovalOutlineMs <= 65ull);
+            anim_sync::RevealTracker tracker;
+            anim_sync::RevealInput in{};
+            in.isNew = true;
+            in.validContentBox = true;
+            in.requireGlyphBeforeReveal = true;
+            in.glyph = anim_sync::GlyphVisibility::Hidden;
+            in.nowMs = 1000u;
+            auto d = tracker.evaluate(in);
+            CHECK(d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive && !d.glyphReady);
+            CHECK(d.opacity == 0.0f && d.coverage == 0.0f && tracker.pending(1000u));
+            in.isNew = false;
+            in.glyph = anim_sync::GlyphVisibility::Unknown;
+            in.nowMs = 1100u;
+            d = tracker.evaluate(in);
+            CHECK(d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive && !d.glyphReady);
+            in.glyph = anim_sync::GlyphVisibility::Visible;
+            in.nowMs = 1120u;
+            d = tracker.evaluate(in);
+            CHECK(d.mode == anim_sync::BackingMode::Element && d.hitTestActive && d.glyphReady);
+            in.nowMs = 1220u; // full 100 ms reveal, zero overshoot
+            d = tracker.evaluate(in);
+            CHECK(d.opacity == 1.0f && d.scale == 1.0f && d.coverage == 1.0f);
+            in.removing = true;
+            in.nowMs = 1230u;
+            d = tracker.evaluate(in);
+            CHECK(d.mode == anim_sync::BackingMode::Hidden && !d.hitTestActive && d.opacity == 0.0f);
+            for (++in.nowMs; in.nowMs < 1300u; ++in.nowMs) {
+                d = tracker.evaluate(in);
+                CHECK(d.opacity == 0.0f && !d.hitTestActive && !d.glyphReady);
             }
 
-            TapMotionPlanState mixedState(7u);
-            MotionSampler mixedSampler;
-            submitPlan(mixedState, mixedSampler, 1u, 1000u, initialRecords);
-            submitPlan(mixedState, mixedSampler, 2u, 2000u, removalRecords);
-            submitPlan(mixedState, mixedSampler, 3u, 2040u, repeatedARecords, 1u);
-            submitPlan(mixedState, mixedSampler, 4u, 2045u, mixedRecords);
-
-            const MotionSample mixedSample = mixedSampler.sample(2045u);
-            CHECK(mixedSample.count == 3u);
-            CHECK(sampledByToken(mixedSample, 101u) != nullptr);
-            const MotionSampledShape* oldTokenAppear = sampledByToken(mixedSample, 102u);
-            const MotionSampledShape* newTokenAppear = sampledByToken(mixedSample, 103u);
-            CHECK(oldTokenAppear != nullptr && newTokenAppear != nullptr);
-            if (oldTokenAppear != nullptr) {
-                CHECK(oldTokenAppear->action == static_cast<uint32_t>(MotionAction::Appear));
-                CHECK(oldTokenAppear->carriedPresence);
-                CHECK(std::fabs(oldTokenAppear->fromPresence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(oldTokenAppear->presence - 0.5f) < 1e-5f);
-            }
-            if (newTokenAppear != nullptr) {
-                CHECK(newTokenAppear->action == static_cast<uint32_t>(MotionAction::Appear));
-                CHECK(!newTokenAppear->carriedPresence);
-                CHECK(std::fabs(newTokenAppear->fromPresence) < 1e-5f);
-                CHECK(std::fabs(newTokenAppear->presence) < 1e-5f);
-            }
-            const auto mixedVisual = tap_t1_visual_shapes_with_removals(snapshotMixed, mixedSample);
-            CHECK(mixedVisual.size() == 3u);
-            VisualUpdateParams mixedVp{};
-            mixedVp.clipRects = clipsFor(mixedVisual);
-            CHECK(apply_motion_sample_to_t1_local_states(
-                mixedVp, mixedSample, mixedVisual, { 101u, 102u, 103u }));
-            CHECK(mixedVp.localShapeStates.size() == 3u);
-            if (mixedVp.localShapeStates.size() == 3u) {
-                CHECK(mixedVp.localShapeStates[0].presence == 1.0f && mixedVp.localShapeStates[0].scale == 1.0f);
-                CHECK(std::fabs(mixedVp.localShapeStates[1].presence - 0.5f) < 1e-5f);
-                CHECK(std::fabs(mixedVp.localShapeStates[1].scale - 0.97f) < 1e-4f);
-                CHECK(std::fabs(mixedVp.localShapeStates[2].presence) < 1e-5f);
-                CHECK(std::fabs(mixedVp.localShapeStates[2].scale - kT1PresenceScaleFrom) < 1e-4f);
-            }
-            // The fresh new-token Appear is not a local hit target at acceptance.
-            for (const auto& shape : snapshotMixed.shapes) {
-                if (shape.token != 103u) continue;
-                const MotionLocalTarget target = tap_local_target_for_shape(shape, mixedSample, true);
-                CHECK(!motion_hit_shape_is_target(target));
-            }
-            // No extra donor contour remains at 45/89/90 ms.
-            for (uint64_t qpc : { 2045u, 2089u, 2090u }) {
-                const MotionSample later = mixedSampler.sample(qpc);
-                CHECK(later.count == 3u);
-                CHECK(tap_t1_visual_shapes_with_removals(snapshotMixed, later).size() == 3u);
-            }
-        };
-        verifyExactCompeting(true);
-        verifyExactCompeting(false);
+            // Timeout with glyph still Unknown never reveals an empty circle.
+            anim_sync::RevealTracker timeoutTracker;
+            anim_sync::RevealInput tin{};
+            tin.isNew = true;
+            tin.validContentBox = true;
+            tin.requireGlyphBeforeReveal = true;
+            tin.glyph = anim_sync::GlyphVisibility::Unknown;
+            tin.nowMs = 2000u;
+            auto td = timeoutTracker.evaluate(tin);
+            CHECK(td.mode == anim_sync::BackingMode::Hidden && !td.hitTestActive);
+            tin.isNew = false;
+            tin.nowMs = 2121u;
+            td = timeoutTracker.evaluate(tin);
+            CHECK(td.mode == anim_sync::BackingMode::Hidden && td.timedOut && !td.hitTestActive);
+            CHECK(!timeoutTracker.pending(2121u));
+        }
     }
 
-    // R13-06: an unarranged burst cannot commit clip/HRGN/LayoutUpdate/motion target.
+    // Run the same per-button filter as TAP, followed by the real solver and
+    // gate. A missing slot must never appear in the published geometry.
     {
+        auto input = make_edge_input(TaskbarEdge::Bottom, LayoutMode::IndividualElements);
+        input.monitorIndex = 1001u;
+        input.layout.appButtons.shape = static_cast<uint32_t>(ElementShapeKind::Circle);
+        input.elements = { input.elements[1], input.elements[2] };
         TapLayoutCommitGate gate;
-        TapLayoutCommitInput invalid{};
-        invalid.hasUnarrangedElement = true;
-        for (float offset : { 438.0f, 601.0f, 655.0f, 709.0f, 438.0f }) {
-            const auto decision = gate.observe(makeFrame(3u, offset), invalid);
-            CHECK(!decision.accepted && !decision.hasCommitted);
-            CHECK(decision.refreshDelayMs >= 16u && decision.refreshDelayMs <= 40u);
+        unsigned emptyCells = 0;
+        for (int tick = 0; tick < 40; ++tick) {
+            auto& old = input.elements[0];
+            old.x = 700.0f + tick;
+            old.content = { old.x + 10, 12, 24, 24 };
+            auto& app = input.elements[1];
+            app.x = old.x + 60;
+            app.w = tick < 3 ? 0.0f : 44.0f;
+            app.content = { app.x + 10, 12, 24, 24 };
+            const bool ready = tick >= 10 && tick < 25;
+            const auto glyph = ready || tick < 3 ? anim_sync::GlyphVisibility::Visible :
+                (tick < 10 ? anim_sync::GlyphVisibility::Unknown : anim_sync::GlyphVisibility::Hidden);
+            app.visible = true;
+            app.visible = tap_element_ready_for_layout(app, true, glyph);
+            TapLayoutCommitInput flags{};
+            flags.hasUnarrangedElement = tick < 3;
+            const auto frame = RgnCalculator::compute_layout_frame(input);
+            const auto result = gate.observe(frame, flags);
+            CHECK(result.accepted && result.changed && result.refreshDelayMs == 0u);
+            CHECK(result.committedFrame.shapeCount == (ready ? 2u : 1u));
+            if (!ready && result.committedFrame.shapeCount > 1u) ++emptyCells;
         }
+        CHECK(emptyCells == 0u);
+    }
 
-        TapLayoutCommitInput valid{};
-        const RoundlyLayoutFrame settled = makeFrame(3u, 438.0f);
-        // After an invalid burst, two agreeing valid frames are required.
-        const auto firstStable = gate.observe(settled, valid);
-        CHECK(!firstStable.accepted && !firstStable.hasCommitted);
-        CHECK(firstStable.refreshDelayMs == TapLayoutCommitGate::kAgreementRefreshDelayMs);
-        const auto secondStable = gate.observe(settled, valid);
-        CHECK(secondStable.accepted && secondStable.changed && secondStable.hasCommitted);
-        CHECK(tap_layout_frames_equal(secondStable.committedFrame, settled));
-
-        // Clean frames commit on the very first valid arranged observation.
-        const RoundlyLayoutFrame next = makeFrame(3u, 482.0f);
-        const auto committedNext = gate.observe(next, valid);
-        CHECK(committedNext.accepted && committedNext.changed);
-        CHECK(tap_layout_frames_equal(committedNext.committedFrame, next));
-        const auto rejectedAfterCommit = gate.observe(makeFrame(3u, 709.0f), invalid);
-        CHECK(!rejectedAfterCommit.accepted && rejectedAfterCommit.hasCommitted);
-        CHECK(tap_layout_frames_equal(rejectedAfterCommit.committedFrame, next));
-        CHECK(gate.observe(next, valid, &next).accepted);
-
-        // R13-06B: persistent invalid boxes stop after eight rejects and keep the last valid frame.
-        TapLayoutCommitInput invalidBoxes{};
-        invalidBoxes.allVisibleBoxesValid = false;
-        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
-            const auto bounded = gate.observe(makeFrame(3u, 709.0f + static_cast<float>(i)), invalidBoxes, &next);
-            CHECK(!bounded.accepted && bounded.hasCommitted);
-            CHECK(tap_layout_frames_equal(bounded.committedFrame, next));
-            if (i + 1u < TapLayoutCommitGate::kMaxConsecutiveRejects) {
-                CHECK(!bounded.stopRefresh && bounded.refreshDelayMs == 24u);
-            } else {
-                CHECK(bounded.stopRefresh && bounded.usedFallback && bounded.refreshDelayMs == 0u);
+    // R14-W3: TapLayoutCommitGate geometry-only gate. Valid native frames commit
+    // immediately (0-frame pass-through) even after invalid geometry, resize/DPI
+    // change, unarranged omissions or solver flags. No reject storm.
+    {
+        auto makeSizedFrame = [](uint32_t count, float offset, uint32_t width) {
+            RoundlyLayoutFrame frame{};
+            frame.protocolVersion = kProtocolVersion;
+            frame.monitorIndex = 1001u;
+            frame.dpi = 96u;
+            frame.widthPx = width;
+            frame.heightPx = 48u;
+            frame.shapeCount = count;
+            for (uint32_t i = 0; i < count && i < kMaxShapes; ++i) {
+                frame.shapes[i] = RoundlyShapeRect{
+                    offset + static_cast<float>(i) * 50.0f, 4.0f, 40.0f, 40.0f, 12.0f, 4.0f, 2u, kShapeFlagElement };
             }
-        }
-        const auto fallbackCheckpoint = gate.checkpoint();
-        CHECK(fallbackCheckpoint.hasCommitted && tap_layout_frames_equal(fallbackCheckpoint.committedFrame, next));
-        CHECK(gate.observe(next, valid, &next).accepted);
-
-        // R13-06C: the fallback frame becomes the gate's internal committed frame.
-        // A new target still needs two valid observations after the stopped window.
-        TapLayoutCommitGate fallbackGate;
-        const auto fallbackBase = makeFrame(3u, 438.0f);
-        const auto fallbackBaseDecision = fallbackGate.observe(fallbackBase, valid);
-        CHECK(fallbackBaseDecision.accepted && fallbackBaseDecision.changed);
-        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
-            const auto bounded = fallbackGate.observe(
-                makeFrame(3u, 709.0f + static_cast<float>(i)), invalidBoxes, &fallbackBase);
-            CHECK(!bounded.accepted);
-        }
-        CHECK(fallbackGate.checkpoint().hasCommitted &&
-              tap_layout_frames_equal(fallbackGate.checkpoint().committedFrame, fallbackBase));
-        const auto fallbackTarget = makeFrame(3u, 520.0f);
-        const auto fallbackFirst = fallbackGate.observe(fallbackTarget, valid, &fallbackBase);
-        CHECK(!fallbackFirst.accepted && !fallbackFirst.stopRefresh && fallbackFirst.consecutiveRejects == 0u);
-        CHECK(fallbackFirst.refreshDelayMs == TapLayoutCommitGate::kAgreementRefreshDelayMs);
-        const auto fallbackSecond = fallbackGate.observe(fallbackTarget, valid, &fallbackBase);
-        CHECK(fallbackSecond.accepted && fallbackSecond.changed);
-        CHECK(tap_layout_frames_equal(fallbackSecond.committedFrame, fallbackTarget));
-
-        // R13-06C production burst: six unarranged frames, one solver stabilization
-        // frame, then two valid frames. The first valid candidate must not consume
-        // the eighth rejection and stop the refresh before agreement completes.
-        TapLayoutCommitGate productionGate;
+            return frame;
+        };
+        TapLayoutCommitGate gate;
         TapLayoutCommitInput unarranged{};
         unarranged.hasUnarrangedElement = true;
-        for (uint32_t i = 0; i < 6u; ++i) {
-            const auto rejected = productionGate.observe(makeFrame(3u, 438.0f + static_cast<float>(i)), unarranged);
-            CHECK(!rejected.accepted && rejected.consecutiveRejects == i + 1u && !rejected.stopRefresh);
+        // Unarranged newcomer omitted: neighbors commit on frame 1, no 2-frame freeze.
+        for (float offset : { 438.0f, 601.0f, 655.0f, 709.0f, 438.0f }) {
+            const auto decision = gate.observe(makeFrame(3u, offset), unarranged);
+            CHECK(decision.accepted && decision.changed && decision.hasCommitted);
+            CHECK(decision.refreshDelayMs == 0u);
+            CHECK(decision.omittedUnarranged == 1u);
+            CHECK(tap_layout_frames_equal(decision.committedFrame, makeFrame(3u, offset)));
         }
-        TapLayoutCommitInput stabilization{};
-        stabilization.needStabilizationCheck = true;
-        const auto solverReject = productionGate.observe(makeFrame(3u, 500.0f), stabilization);
-        CHECK(!solverReject.accepted && solverReject.consecutiveRejects == 7u && !solverReject.stopRefresh);
-        const auto productionTarget = makeFrame(3u, 544.0f);
-        const auto productionFirst = productionGate.observe(productionTarget, valid);
-        CHECK(!productionFirst.accepted && productionFirst.consecutiveRejects == 7u && !productionFirst.stopRefresh);
-        const auto productionSecond = productionGate.observe(productionTarget, valid);
-        CHECK(productionSecond.accepted && productionSecond.changed && productionSecond.consecutiveRejects == 0u);
-        CHECK(tap_layout_frames_equal(productionSecond.committedFrame, productionTarget));
+        // Solver/coverage flags never block a valid geometry frame.
+        TapLayoutCommitInput softFlags{};
+        softFlags.needStabilizationCheck = true;
+        softFlags.animFirstFrameOk = false;
+        const auto soft = gate.observe(makeFrame(3u, 520.0f), softFlags);
+        CHECK(soft.accepted && soft.changed && soft.refreshDelayMs == 0u);
+        // Missing child chrome in a visible box is not a geometry reject.
+        TapLayoutCommitInput noChrome{};
+        noChrome.allVisibleBoxesValid = false;
+        const auto chromeFrame = gate.observe(makeFrame(3u, 560.0f), noChrome);
+        CHECK(chromeFrame.accepted && chromeFrame.changed && chromeFrame.geometryValid);
+        // Resize/DPI change commits immediately too (no two-frame agreement).
+        const RoundlyLayoutFrame resized = makeSizedFrame(3u, 600.0f, 2560u);
+        const auto resizedDecision = gate.observe(resized, softFlags);
+        CHECK(resizedDecision.accepted && resizedDecision.changed && resizedDecision.refreshDelayMs == 0u);
+        // Invalid geometry is the only hard reject; the next valid frame passes immediately.
+        RoundlyLayoutFrame nanFrame = resized;
+        nanFrame.shapes[0].x = std::numeric_limits<float>::quiet_NaN();
+        const auto nanReject = gate.observe(nanFrame, softFlags, &resized);
+        CHECK(!nanReject.accepted && !nanReject.geometryValid && nanReject.hasCommitted);
+        CHECK(tap_layout_frames_equal(nanReject.committedFrame, resized));
+        const RoundlyLayoutFrame recovered = makeSizedFrame(3u, 640.0f, 2560u);
+        const auto immediate = gate.observe(recovered, softFlags, &resized);
+        CHECK(immediate.accepted && immediate.changed && immediate.refreshDelayMs == 0u);
+        CHECK(tap_layout_frames_equal(immediate.committedFrame, recovered));
+        RoundlyLayoutFrame outside = recovered;
+        outside.shapes[0].x = static_cast<float>(outside.widthPx);
+        CHECK(!gate.observe(outside, softFlags).accepted);
+        RoundlyLayoutFrame badDpi = recovered;
+        badDpi.dpi = 8u;
+        CHECK(!gate.observe(badDpi, softFlags, &recovered).accepted);
+        RoundlyLayoutFrame badMonitor = recovered;
+        badMonitor.monitorIndex = 0u;
+        CHECK(!gate.observe(badMonitor, softFlags, &recovered).accepted);
+        RoundlyLayoutFrame badCursor = recovered;
+        badCursor.cursorX = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!gate.observe(badCursor, softFlags, &recovered).accepted);
+        RoundlyLayoutFrame badEdge = recovered;
+        badEdge.edge = 99u;
+        CHECK(!gate.observe(badEdge, softFlags, &recovered).accepted);
 
-        // R13-06D: seven invalid observations leave one bounded window. The first
-        // valid candidate is free and the second matching valid frame commits.
-        TapLayoutCommitGate sevenInvalidGate;
-        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects - 1u; ++i) {
-            const auto rejected = sevenInvalidGate.observe(
-                makeFrame(3u, 709.0f + static_cast<float>(i)), invalidBoxes, &fallbackBase);
-            CHECK(!rejected.accepted && !rejected.stopRefresh);
-        }
-        const auto sevenFirst = sevenInvalidGate.observe(productionTarget, valid, &fallbackBase);
-        CHECK(!sevenFirst.accepted && !sevenFirst.stopRefresh);
-        CHECK(sevenFirst.consecutiveRejects == TapLayoutCommitGate::kMaxConsecutiveRejects - 1u);
-        const auto sevenSecond = sevenInvalidGate.observe(productionTarget, valid, &fallbackBase);
-        CHECK(sevenSecond.accepted && sevenSecond.changed && sevenSecond.consecutiveRejects == 0u);
-
-        // R13-06C: fallback without a prior commit is not a permanent block either.
-        TapLayoutCommitGate noCommitFallbackGate;
+        // Bounded invalid geometry budget keeps the last valid frame and stops refresh.
+        TapLayoutCommitGate bounded;
+        const RoundlyLayoutFrame base = makeFrame(3u, 438.0f);
+        CHECK(bounded.observe(base, softFlags).accepted);
         for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
-            const auto bounded = noCommitFallbackGate.observe(makeFrame(3u, 709.0f), invalidBoxes);
-            CHECK(!bounded.accepted && !bounded.hasCommitted);
-        }
-        const auto noCommitFirst = noCommitFallbackGate.observe(productionTarget, valid);
-        CHECK(!noCommitFirst.accepted && !noCommitFirst.stopRefresh);
-        const auto noCommitSecond = noCommitFallbackGate.observe(productionTarget, valid);
-        CHECK(noCommitSecond.accepted && noCommitSecond.changed && noCommitSecond.hasCommitted);
-
-        // A solver/layout frame that changes on every refresh is bounded by the same fallback.
-        TapLayoutCommitGate jitterGate;
-        const auto jitterBase = makeFrame(3u, 438.0f);
-        const auto jitterBaseDecision = jitterGate.observe(jitterBase, valid);
-        CHECK(jitterBaseDecision.accepted && jitterBaseDecision.changed);
-        TapLayoutCommitInput resizeJitter{};
-        resizeJitter.resizeJitter = true;
-        for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
-            const auto jitter = jitterGate.observe(
-                makeFrame(3u, 482.0f + static_cast<float>(i)), resizeJitter, &jitterBase);
-            CHECK(!jitter.accepted);
+            const auto r = bounded.observe(nanFrame, softFlags, &base);
+            CHECK(!r.accepted && r.hasCommitted);
+            CHECK(tap_layout_frames_equal(r.committedFrame, base));
             if (i + 1u < TapLayoutCommitGate::kMaxConsecutiveRejects) {
-                CHECK(jitter.refreshDelayMs == TapLayoutCommitGate::kAgreementRefreshDelayMs);
+                CHECK(!r.stopRefresh && r.refreshDelayMs == 24u);
             } else {
-                CHECK(jitter.stopRefresh && jitter.usedFallback && jitter.refreshDelayMs == 0u);
-                CHECK(tap_layout_frames_equal(jitter.committedFrame, jitterBase));
+                CHECK(r.stopRefresh && r.usedFallback && r.refreshDelayMs == 0u);
             }
         }
-        // The stopped window preserves its last candidate, so the next external
-        // observation can complete the second agreeing frame.
-        const auto jitterLast = makeFrame(3u, 482.0f + static_cast<float>(TapLayoutCommitGate::kMaxConsecutiveRejects - 1u));
-        const auto jitterResumed = jitterGate.observe(jitterLast, resizeJitter, &jitterBase);
-        CHECK(jitterResumed.accepted && jitterResumed.changed);
-        CHECK(tap_layout_frames_equal(jitterResumed.committedFrame, jitterLast));
+        const auto cp = bounded.checkpoint();
+        CHECK(cp.hasCommitted && cp.refreshStopped);
+        const auto afterStop = bounded.observe(makeFrame(3u, 700.0f), softFlags, &base);
+        CHECK(afterStop.accepted && afterStop.changed && !afterStop.stopRefresh);
+        TapLayoutCommitGate restored;
+        restored.restore(cp);
+        CHECK(restored.observe(base, softFlags).accepted);
+
+        // Style transition: valid geometry commits immediately; invalid geometry applies
+        // the new style to the last valid geometry (never passes raw invalid data).
+        TapLayoutCommitGate styleGate;
+        const RoundlyLayoutFrame styleBase = makeFrame(3u, 438.0f);
+        CHECK(styleGate.observe(styleBase, softFlags).accepted);
+        TapLayoutCommitInput style{};
+        style.forceImmediateCommit = true;
+        const auto styleFallback = styleGate.observe(nanFrame, style, &styleBase);
+        CHECK(styleFallback.accepted && styleFallback.appliedToLastValidGeometry && styleFallback.usedFallback);
+        CHECK(!styleFallback.geometryValid);
+        CHECK(styleFallback.refreshDelayMs == TapLayoutCommitGate::kGeometryRetryDelayMs);
+        CHECK(tap_layout_frames_equal(styleFallback.committedFrame, styleBase));
+        const RoundlyLayoutFrame styled = makeFrame(3u, 500.0f);
+        const auto styleValid = styleGate.observe(styled, style, &styleBase);
+        CHECK(styleValid.accepted && styleValid.changed && styleValid.geometryValid);
+        CHECK(styleValid.refreshDelayMs == 0u && !styleValid.appliedToLastValidGeometry);
+        CHECK(tap_layout_frames_equal(styleValid.committedFrame, styled));
 
         // The committed target is the only source for the single post-stabilization plan.
-        auto readyOld = readyFor(settled, 100u);
-        auto readyNext = readyFor(next, 100u);
-        const auto oldSnapshot = make_tap_layout_snapshot(settled, readyOld, 1001u, false);
-        const auto nextSnapshot = make_tap_layout_snapshot(next, readyNext, 1001u, false);
+        auto readyOld = readyFor(styleBase, 100u);
+        auto readyNext = readyFor(styled, 100u);
+        const auto oldSnapshot = make_tap_layout_snapshot(styleBase, readyOld, 1001u, false);
+        const auto nextSnapshot = make_tap_layout_snapshot(styled, readyNext, 1001u, false);
         const auto records = build_tap_layout_motion_records(&oldSnapshot, nextSnapshot, 1001u, true);
-        CHECK(records.size() == next.shapeCount);
+        CHECK(records.size() == styled.shapeCount);
         for (const auto& record : records) {
             CHECK(motion_shape_rect_equal(record.from, record.to));
         }
@@ -7125,7 +6976,7 @@ void test_r13_calm_physics_and_clean_motion() {
         CHECK(decode_motion_profile(1u << 19) == MotionProfile::Calm);
         CHECK(decode_motion_profile(2u << 19) == MotionProfile::Instant);
         CHECK(decode_motion_profile(3u << 19) == MotionProfile::Fluid); // reserved maps to Fluid
-        CHECK(resolve_effective_motion_profile(1u << 19, true, false, false) == MotionProfile::Calm);
+        CHECK(resolve_effective_motion_profile(1u << 19, true, false, false) == MotionProfile::Fluid); // Calm codec runs native Fluid
         CHECK(resolve_effective_motion_profile(1u << 19, false, false, false) == MotionProfile::Instant);
         CHECK(resolve_effective_motion_profile(1u << 19, true, true, false) == MotionProfile::Instant);
         CHECK(resolve_effective_motion_profile(2u << 19, true, false, true) == MotionProfile::Instant);
@@ -7407,11 +7258,12 @@ void test_r13_calm_physics_and_clean_motion() {
         }
     }
 
-    // 5. Clean exit contours: anchored slot center, 1.00 -> 0.94, StartButton guard.
+    // 5. Clean exit contours: element removals are dropped synchronously; island
+    // removals stay anchored at the last valid slot center and guard StartButton.
     {
         TapLayoutSnapshot prev{};
         prev.frame.monitorIndex = 1001u;
-        prev.frame.shapeCount = 3u;
+        prev.frame.shapeCount = 4u;
         TapLayoutShape startShape{};
         startShape.token = 1u;
         startShape.role = static_cast<uint32_t>(MotionRole::StartButton);
@@ -7424,7 +7276,11 @@ void test_r13_calm_physics_and_clean_motion() {
         farApp.token = 3u;
         farApp.role = static_cast<uint32_t>(MotionRole::AppButton);
         farApp.shape = RoundlyShapeRect{ 200.0f, 4.0f, 40.0f, 40.0f, 16.0f, 2.0f, 2u, kShapeFlagElement };
-        prev.shapes = { startShape, overlapApp, farApp };
+        TapLayoutShape farIsland{};
+        farIsland.token = 4u;
+        farIsland.role = static_cast<uint32_t>(MotionRole::AppButton);
+        farIsland.shape = RoundlyShapeRect{ 300.0f, 4.0f, 100.0f, 40.0f, 16.0f, 3.8f, 2u, kShapeFlagIsland };
+        prev.shapes = { startShape, overlapApp, farApp, farIsland };
 
         TapLayoutSnapshot cur{};
         cur.frame.monitorIndex = 1001u;
@@ -7432,23 +7288,23 @@ void test_r13_calm_physics_and_clean_motion() {
         cur.shapes = { startShape };
 
         const auto records = build_tap_layout_motion_records(&prev, cur, 1001u);
-        CHECK(records.size() == 2u); // start Move + farApp Remove; overlapping app suppressed
+        // start Move + farIsland Remove; both individual element apps are dropped.
+        CHECK(records.size() == 2u);
         const RoundlyMotionPlanRecord* removal = nullptr;
         for (const auto& rec : records) {
-            CHECK(!(rec.token == 2u)); // never emitted: overlaps present StartButton
-            if (rec.token == 3u) removal = &rec;
+            CHECK(rec.token != 2u && rec.token != 3u);
+            if (rec.token == 4u) removal = &rec;
         }
         CHECK(removal != nullptr);
         if (removal != nullptr) {
             CHECK(removal->action == static_cast<uint32_t>(MotionAction::Remove));
-            CHECK(motion_shape_rect_equal(removal->from, farApp.shape));
-            CHECK(std::fabs(removal->to.w - 40.0f * 0.94f) <= 1e-3f);
-            CHECK(std::fabs(removal->to.x - (220.0f - 20.0f * 0.94f)) <= 1e-3f);
-            CHECK(std::fabs((removal->to.x + removal->to.w * 0.5f) - 220.0f) <= 0.05f);
-            CHECK(removal->to.flags == kShapeFlagElement);
+            CHECK(motion_shape_rect_equal(removal->from, farIsland.shape));
+            CHECK(std::fabs(removal->to.w - 100.0f * 0.94f) <= 1e-3f);
+            CHECK(std::fabs((removal->to.x + removal->to.w * 0.5f) - 350.0f) <= 0.05f);
+            CHECK(removal->to.flags == kShapeFlagIsland);
         }
 
-        // T1 visual list also suppresses a sampled removal overlapping StartButton.
+        // T1 visual list also filters an element removal overlapping StartButton.
         MotionSample sample{};
         sample.count = 1u;
         sample.shapes[0].token = 2u;
@@ -7462,13 +7318,14 @@ void test_r13_calm_physics_and_clean_motion() {
         CHECK(visual.size() == 1u && visual[0].token == 1u);
     }
 
-    // 6. TapLayoutCommitGate: first-frame commit when clean; 2-frame debounce after
-    // unarranged / resize-jitter frames; checkpoint preserves the requirement.
+    // 6. TapLayoutCommitGate: 0-frame pass-through for valid native frames, including
+    // after invalid geometry and resize/DPI change; unarranged omissions never stall.
     {
         auto makeFrame = [](uint32_t count, float offset, uint32_t width = 1920u) {
             RoundlyLayoutFrame frame{};
             frame.protocolVersion = kProtocolVersion;
             frame.monitorIndex = 1001u;
+            frame.dpi = 96u;
             frame.widthPx = width;
             frame.heightPx = 48u;
             frame.shapeCount = count;
@@ -7483,47 +7340,33 @@ void test_r13_calm_physics_and_clean_motion() {
         const auto cleanA = gate.observe(makeFrame(2u, 10.0f), valid);
         CHECK(cleanA.accepted && cleanA.changed);
         const auto cleanB = gate.observe(makeFrame(2u, 60.0f), valid);
-        CHECK(cleanB.accepted && cleanB.changed); // clean frame commits immediately
-        CHECK(!gate.requires_two_frame_agreement());
+        CHECK(cleanB.accepted && cleanB.changed);
 
         TapLayoutCommitInput unarranged{};
         unarranged.hasUnarrangedElement = true;
-        const auto bad = gate.observe(makeFrame(2u, 200.0f), unarranged);
-        CHECK(!bad.accepted && bad.hasCommitted);
-        CHECK(gate.requires_two_frame_agreement());
-        const auto cp = gate.checkpoint();
-        CHECK(cp.requireTwoFrameAgreement);
-        const auto firstAfterBad = gate.observe(makeFrame(2u, 260.0f), valid);
-        CHECK(!firstAfterBad.accepted);
-        CHECK(firstAfterBad.refreshDelayMs == TapLayoutCommitGate::kAgreementRefreshDelayMs);
-        const auto secondAfterBad = gate.observe(makeFrame(2u, 260.0f), valid);
-        CHECK(secondAfterBad.accepted && secondAfterBad.changed);
-        CHECK(!gate.requires_two_frame_agreement());
+        const auto omitted = gate.observe(makeFrame(2u, 200.0f), unarranged);
+        CHECK(omitted.accepted && omitted.changed && omitted.omittedUnarranged == 1u);
 
-        // Checkpoint restore keeps the armed two-frame requirement.
+        const auto cp = gate.checkpoint();
+        CHECK(cp.hasCommitted && cp.consecutiveRejects == 0u);
         TapLayoutCommitGate restored;
         restored.restore(cp);
-        CHECK(restored.requires_two_frame_agreement());
-        CHECK(!restored.observe(makeFrame(2u, 320.0f), valid).accepted);
-        CHECK(restored.observe(makeFrame(2u, 320.0f), valid).accepted);
+        const auto restoredNext = restored.observe(makeFrame(2u, 320.0f), valid);
+        CHECK(restoredNext.accepted && restoredNext.changed);
 
-        // Explicit resize jitter requires 2 agreeing frames.
         TapLayoutCommitGate jitter;
         CHECK(jitter.observe(makeFrame(2u, 10.0f), valid).accepted);
         TapLayoutCommitInput resizeInput{};
         resizeInput.resizeJitter = true;
         const auto j1 = jitter.observe(makeFrame(2u, 20.0f), resizeInput);
-        CHECK(!j1.accepted && j1.refreshDelayMs == TapLayoutCommitGate::kAgreementRefreshDelayMs);
-        const auto j2 = jitter.observe(makeFrame(2u, 20.0f), resizeInput);
+        CHECK(j1.accepted && j1.changed && j1.refreshDelayMs == 0u);
+        const auto j2 = jitter.observe(makeFrame(2u, 30.0f), resizeInput);
         CHECK(j2.accepted && j2.changed);
 
-        // Taskbar dimension/DPI change also arms the two-frame debounce.
         TapLayoutCommitGate dimsGate;
         CHECK(dimsGate.observe(makeFrame(2u, 10.0f, 1920u), valid).accepted);
         const auto d1 = dimsGate.observe(makeFrame(2u, 10.0f, 2560u), valid);
-        CHECK(!d1.accepted);
-        const auto d2 = dimsGate.observe(makeFrame(2u, 10.0f, 2560u), valid);
-        CHECK(d2.accepted && d2.changed);
+        CHECK(d1.accepted && d1.changed && d1.refreshDelayMs == 0u);
     }
 
     // 7. T2 geometry morphing + Circles <-> Islands droplet coalescing/splitting.
@@ -7569,13 +7412,40 @@ void test_r13_calm_physics_and_clean_motion() {
             CHECK(rec.from.w == 50.0f);
         }
 
+        // R14-W3 records contract: Circles elements are direct-follow (kShapeFlagElement
+        // on both endpoints, no element Remove); island boundaries and coalesce/split
+        // are island morphs.
+        for (const auto& rec : coalesce) {
+            CHECK(tap_motion_record_is_island_morph(rec));
+            CHECK(!tap_motion_record_is_direct_follow(rec));
+        }
+        for (const auto& rec : split) {
+            CHECK(tap_motion_record_is_island_morph(rec));
+            CHECK(!tap_motion_record_is_direct_follow(rec));
+        }
+
         // Settled T2 morph: from != to (not the stale static external geometry override).
         TapLayoutSnapshot moved = circles;
         moved.shapes[0].shape.x += 24.0f;
         const auto morph = build_tap_layout_motion_records(&circles, moved, 1001u, false);
         CHECK(morph.size() == 2u && morph[0].from.x != morph[0].to.x);
+        CHECK(morph[0].action == static_cast<uint32_t>(MotionAction::Move));
+        CHECK(tap_motion_record_is_direct_follow(morph[0]));
+        CHECK(!tap_motion_record_is_island_morph(morph[0]));
+        CHECK((morph[0].to.flags & kShapeFlagElement) != 0u);
         const auto staticMorph = build_tap_layout_motion_records(&circles, moved, 1001u, true);
         CHECK(staticMorph.size() == 2u && motion_shape_rect_equal(staticMorph[0].from, staticMorph[0].to));
+        CHECK(tap_motion_record_is_direct_follow(staticMorph[0]));
+
+        // Island boundary resize between two Islands frames is an island morph.
+        TapLayoutSnapshot islandResized = island;
+        islandResized.shapes[0].shape.w = 140.0f;
+        const auto islandMorph = build_tap_layout_motion_records(&island, islandResized, 1001u);
+        CHECK(islandMorph.size() == 1u);
+        CHECK(islandMorph[0].action == static_cast<uint32_t>(MotionAction::Morph));
+        CHECK(tap_motion_record_is_island_morph(islandMorph[0]));
+        CHECK(!tap_motion_record_is_direct_follow(islandMorph[0]));
+        CHECK(islandMorph[0].from.w == 100.0f && islandMorph[0].to.w == 140.0f);
     }
 
     // 8. 2D critically damped pointer filter in WorkerPointerState.
@@ -7961,7 +7831,15 @@ void test_r13_calm_physics_and_clean_motion() {
             CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, displaced) ==
                   anim_sync::GlyphVisibility::Hidden);
 
-            // Button main-axis extent shrunk below 0.75 * median (66px).
+            // Button main-axis extent shrunk below 0.92 * median (80.96 px at 88).
+            anim_sync::SlotGlyphGeometry nearCollapse = settled;
+            nearCollapse.outerBox = anim_sync::RectF{ 0.0f, 560.0f, 96.0f, 82.0f };
+            nearCollapse.contentBox = anim_sync::RectF{ 22.0f, 570.0f, 50.0f, 47.0f };
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, nearCollapse) ==
+                  anim_sync::GlyphVisibility::Visible); // 82 >= 0.92 * 88
+            nearCollapse.outerBox.h = 80.0f;
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, nearCollapse) ==
+                  anim_sync::GlyphVisibility::Hidden); // 80 < 0.92 * 88
             anim_sync::SlotGlyphGeometry shrunk = settled;
             shrunk.outerBox = anim_sync::RectF{ 0.0f, 560.0f, 96.0f, 60.0f };
             shrunk.contentBox = anim_sync::RectF{ 24.0f, 566.0f, 48.0f, 48.0f };
@@ -7995,14 +7873,15 @@ void test_r13_calm_physics_and_clean_motion() {
                   anim_sync::GlyphVisibility::Hidden);
         }
 
-        // Bug 2 (Screenshot 4 repro: theme/shape toggle bypasses commit=0 freeze).
+        // Bug 2 (Screenshot 4 repro): theme/shape toggle never passes invalid geometry.
         {
             auto makePosFrame = [](float y0) {
                 RoundlyLayoutFrame frame{};
                 frame.protocolVersion = kProtocolVersion;
                 frame.monitorIndex = 1001u;
+                frame.dpi = 96u;
                 frame.widthPx = 96u;
-                frame.heightPx = 1800u;
+                frame.heightPx = 2000u;
                 frame.shapeCount = 2u;
                 frame.shapes[0] = RoundlyShapeRect{ 10.0f, y0, 76.0f, 76.0f, 38.0f, 2.0f, 1u, kShapeFlagElement };
                 frame.shapes[1] = RoundlyShapeRect{ 10.0f, y0 + 1400.0f, 76.0f, 76.0f, 38.0f, 2.0f, 3u, kShapeFlagElement };
@@ -8015,23 +7894,31 @@ void test_r13_calm_physics_and_clean_motion() {
             CHECK(gate.observe(frozenFrame, valid).accepted);
             gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements));
 
-            // Without bypass, coverage/firstFrame failure freezes at frozenFrame (500.0f).
+            // Valid geometry on a style toggle commits immediately (0-frame pass-through).
+            const auto styleOk = gate.observe(expandedFrame, valid, &frozenFrame);
+            CHECK(styleOk.accepted && styleOk.changed && styleOk.geometryValid);
+            CHECK(tap_layout_frames_equal(styleOk.committedFrame, expandedFrame));
+
+            // Invalid geometry on a style toggle applies the new style to last valid geometry.
+            RoundlyLayoutFrame invalidFrame = expandedFrame;
+            invalidFrame.shapes[0].w = -4.0f;
+            TapLayoutCommitInput style{};
+            style.forceImmediateCommit = true;
+            const auto styleFallback = gate.observe(invalidFrame, style, &expandedFrame);
+            CHECK(styleFallback.accepted && styleFallback.appliedToLastValidGeometry && styleFallback.usedFallback);
+            CHECK(!styleFallback.geometryValid);
+            CHECK(styleFallback.refreshDelayMs == TapLayoutCommitGate::kGeometryRetryDelayMs);
+            CHECK(tap_layout_frames_equal(styleFallback.committedFrame, expandedFrame));
+
+            // Coverage/animFirstFrame failure alone never freezes valid geometry.
             TapLayoutCommitInput badCoverage{};
             badCoverage.animFirstFrameOk = false;
-            const auto stuck = gate.observe(expandedFrame, badCoverage, &frozenFrame);
-            CHECK(!stuck.accepted && tap_layout_frames_equal(stuck.committedFrame, frozenFrame));
-
-            // LayoutMode/shape toggle detected: bypass commits expandedFrame (0.0f, 1400.0f) immediately!
-            CHECK(gate.transition_state().changed_from(
-                1u, static_cast<uint32_t>(LayoutMode::Islands)));
-            TapLayoutCommitInput bypass = badCoverage;
-            bypass.forceImmediateCommit = true;
-            const auto forced = gate.observe(expandedFrame, bypass, &frozenFrame);
-            CHECK(forced.accepted && forced.changed && forced.refreshDelayMs == 0u);
-            CHECK(tap_layout_frames_equal(forced.committedFrame, expandedFrame));
+            const auto coverageOk = gate.observe(makePosFrame(0.0f), badCoverage, &expandedFrame);
+            CHECK(coverageOk.accepted && coverageOk.geometryValid);
             gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements));
 
-            // Config revision or LayoutMode changes also trigger bypass.
+            CHECK(gate.transition_state().changed_from(
+                1u, static_cast<uint32_t>(LayoutMode::Islands)));
             CHECK(gate.transition_state().changed_from(
                 2u, static_cast<uint32_t>(LayoutMode::IndividualElements)));
             CHECK(gate.transition_state().changed_from(

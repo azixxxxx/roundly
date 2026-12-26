@@ -4318,6 +4318,145 @@ private:
     std::vector<ObservedEvent> events;
 };
 
+bool test_worker_scene_snapshot() {
+    using namespace roundly;
+    const char* kName = "WorkerSceneSnapshot";
+    constexpr uint64_t hz = 1000u;
+    SceneSnapshot scene;
+    RoundlyLayoutFrame layout{};
+    layout.protocolVersion = kProtocolVersion;
+    layout.monitorIndex = 1001u;
+    layout.dpi = 144u;
+    layout.widthPx = 960u;
+    layout.heightPx = 64u;
+    layout.shapeCount = 1u;
+    layout.shapes[0] = { 10.25f, 4.0f, 200.0f, 48.0f, 24.0f, 2.0f, 2u, liquid_optics::kShapeFlagIsland };
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1000u, hz, true);
+    scene.presented(scene.sample(1000u));
+
+    RoundlyMotionPlanHeader plan{};
+    plan.monitorKey = layout.monitorIndex;
+    plan.epoch = plan.generation = plan.count = 1u;
+    plan.startQpc = 1010u;
+    plan.durationMs = 100u;
+    plan.transitionId = 42u;
+    plan.flags = motion_profile_plan_flags(MotionProfile::Calm);
+    RoundlyMotionPlanRecord record{};
+    record.token = 7u;
+    record.role = static_cast<uint32_t>(MotionRole::Background);
+    record.action = static_cast<uint32_t>(MotionAction::Morph);
+    record.from = layout.shapes[0];
+    layout.shapes[0].w = 340.125f;
+    record.to = layout.shapes[0];
+    scene.queue_plan(plan, {record});
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1010u, hz, true);
+    const auto first = scene.sample(1030u);
+    CHECK(kName, first.active && first.geometry.shapes[0].w > record.from.w &&
+        first.geometry.shapes[0].w < record.to.w, "island did not morph");
+    scene.presented(first);
+    const auto samples = scene.sample_count();
+    for (unsigned i = 0; i < 12; ++i) {
+        layout.cursorX += 1.0f;
+        scene.queue_layout(layout);
+    }
+    CHECK(kName, scene.has_transition() && scene.sample_count() == samples,
+        "IPC sampled or wiped a running transition");
+    scene.consume(layout.monitorIndex, 1040u, hz, true);
+    const auto mid = scene.sample(1040u);
+    CHECK(kName, scene.sample_count() == samples + 1u && mid.revision == first.revision &&
+        mid.active && mid.geometry.shapes[0].w > first.geometry.shapes[0].w,
+        "duplicate layout restarted the clock or sampled twice");
+    scene.presented(mid);
+
+    // Re-target at the same timestamp. A late old plan may not move the
+    // scene back. The next millisecond must preserve forward velocity.
+    layout.shapes[0].w = 401.375f;
+    scene.queue_layout(layout);
+    scene.queue_plan(plan, {record});
+    scene.consume(layout.monitorIndex, 1040u, hz, true);
+    const auto anchor = scene.sample(1040u);
+    const auto next = scene.sample(1041u);
+    CHECK(kName, anchor.revision > mid.revision &&
+        near_eq(anchor.geometry.shapes[0].w, mid.geometry.shapes[0].w) &&
+        next.geometry.shapes[0].w > anchor.geometry.shapes[0].w + 0.9f,
+        "retarget lost visual position or velocity");
+    auto prior = next;
+    for (uint64_t t = 1042u; t <= 1250u; ++t) {
+        const auto frame = scene.sample(t);
+        const float width = frame.geometry.shapes[0].w;
+        CHECK(kName, width >= prior.geometry.shapes[0].w - 0.001f && width <= layout.shapes[0].w,
+            "island overshot or reversed");
+        if (!frame.active) {
+            CHECK(kName, width - prior.geometry.shapes[0].w < 0.05f &&
+                std::memcmp(&frame.geometry, &layout, sizeof(layout)) == 0,
+                "final frame snapped to a different target");
+            CHECK(kName, scene.has_transition(), "cleared before successful Present");
+            scene.presented(frame);
+            break;
+        }
+        prior = frame;
+    }
+    const auto redraw = scene.sample(1251u);
+    CHECK(kName, !scene.has_transition() && std::memcmp(&redraw.geometry, &layout, sizeof(layout)) == 0,
+        "post-settle redraw restored stale geometry");
+
+    // Surface v2 layout-only path. No caps, plan or prepare required.
+    layout.shapes[0] = { 20.0f, 4.0f, 48.0f, 48.0f, 24.0f, 2.0f, 2u, liquid_optics::kShapeFlagElement };
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1300u, hz, false);
+    CHECK(kName, scene.sample(1300u).presence[0] == 1.0f, "reduced motion was not instant");
+    layout.shapes[0].x += 12.0f;
+    layout.shapes[1] = layout.shapes[0];
+    layout.shapes[1].x += 56.0f;
+    layout.shapeCount = 2u;
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1310u, hz, true);
+    float presence = 0.0f;
+    for (uint64_t t = 1310u; t <= 1410u; ++t) {
+        const auto frame = scene.sample(t);
+        CHECK(kName, frame.geometry.shapes[0].x == layout.shapes[0].x &&
+            frame.presence[0] == 1.0f && frame.presence[1] >= presence &&
+            frame.presence[1] <= 1.0f, "native follow or monotone reveal failed");
+        if (t == 1310u) CHECK(kName, frame.presence[1] == 0.0f, "opening orb flashed");
+        presence = frame.presence[1];
+    }
+    CHECK(kName, presence > 0.998f, "opening orb did not settle in 100 ms");
+    layout.shapeCount = 1u;
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1411u, hz, true);
+    for (uint64_t t = 1411u; t <= 1476u; ++t) {
+        CHECK(kName, scene.sample(t).geometry.shapeCount == 1u, "departing cell retained an empty orb");
+    }
+    layout.shapes[1] = layout.shapes[0];
+    layout.shapes[0].x = 0.0f;
+    layout.shapeCount = 2u;
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1480u, hz, true);
+    const auto insert = scene.sample(1480u);
+    CHECK(kName, insert.presence[0] == 0.0f && insert.presence[1] == 1.0f,
+        "front insertion applied the reveal to the existing neighbor");
+    // A future Instant header cannot truncate a different scene in flight.
+    plan.flags = motion_profile_plan_flags(MotionProfile::Instant);
+    ++plan.generation;
+    ++plan.transitionId;
+    record.to = layout.shapes[1];
+    record.to.x = 135.0f;
+    scene.queue_plan(plan, {record});
+    scene.consume(layout.monitorIndex, 1490u, hz, true);
+    CHECK(kName, scene.sample(1490u).active, "incompatible plan cleared a running reveal");
+    layout.shapeCount = 1u;
+    layout.shapes[0] = record.to;
+    scene.queue_layout(layout);
+    scene.consume(layout.monitorIndex, 1500u, hz, true);
+    const auto instant = scene.sample(1500u);
+    CHECK(kName, !instant.active && instant.presence[0] == 1.0f &&
+        std::memcmp(&instant.geometry, &layout, sizeof(layout)) == 0, "Instant plan missed its matching layout");
+    std::printf("[PASS] %s (one sample, exact settle, native follow, no empty closing cell)\n", kName);
+    return true;
+}
+
 bool test_v12_motion_settle_releases_plan() {
     const char* kName = "v1.2 FIX-SOAK motion settle releases plan and returns INFINITE wait";
     roundly::MotionSampler sampler;
@@ -4630,10 +4769,36 @@ bool test_v13_worker_readiness_gate() {
         CHECK(kName, sendLayout(worker, frame, hdr, payload), "200 ms readiness LayoutUpdate failed");
         CHECK(kName, sendPlanAndPrepare(worker, frame, 601u, hdr, payload),
             "200 ms readiness Plan/Prepare failed");
+        // A geometry update and a newer plan are independent of the pending
+        // handoff. Its Ready must still refer to transition 601.
+        const auto moved = makeFrame(640u, 135.0f);
+        CHECK(kName, sendLayout(worker, moved, hdr, payload), "mid-Prepare layout failed");
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        RoundlyMotionPlanHeader follow{};
+        follow.monitorKey = 1u;
+        follow.epoch = 1u;
+        follow.generation = 2u;
+        follow.count = 1u;
+        follow.durationMs = 95u;
+        follow.startQpc = static_cast<uint64_t>(qpc.QuadPart);
+        follow.transitionId = 612u;
+        RoundlyMotionPlanRecord morph{};
+        morph.token = 9u;
+        morph.role = static_cast<uint32_t>(MotionRole::Background);
+        morph.action = static_cast<uint32_t>(MotionAction::Morph);
+        morph.from = frame.shapes[0];
+        morph.to = moved.shapes[0];
+        const auto followBytes = motion_encode_plan(follow, &morph);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::MotionPlan, followBytes.data(),
+            static_cast<uint32_t>(followBytes.size())) && worker.Recv(hdr, payload) &&
+            hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack), "mid-Prepare plan failed");
         CHECK(kName, !fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 601u, 80u),
             "Ready arrived before the 200 ms wallpaper preparation completed");
         CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 601u, 1500u),
             "200 ms wallpaper preparation did not produce Ready");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 612u),
+            "geometry-only update stole Prepare identity");
         CHECK(kName, fake.ReadyFollowsAnalysis(601u, 2u),
             "Ready was not preceded by the applied wallpaper analysis generation");
         CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 601u),
@@ -7247,6 +7412,7 @@ int main(int argc, char** argv) {
     test_v12_fix5_core_contracts();
     test_v12_fix5_renderer_lifecycle();
     test_v12_fix5_worker_flows();
+    test_worker_scene_snapshot();
     test_v12_motion_settle_releases_plan();
     test_v12_motion_render_contracts();
     test_v13_worker_readiness_gate();

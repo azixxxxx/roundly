@@ -643,7 +643,7 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
     append_measured(TaskbarNodeRole::NotificationCenterButton, TaskbarElementKind::Clock, true);
     append_measured(TaskbarNodeRole::TrayIcon, TaskbarElementKind::TrayIcon, false);
     append_measured(TaskbarNodeRole::ShowDesktopButton, TaskbarElementKind::ShowDesktop, false);
-    // Mark AppButtons shrunk below 0.75x of the median app button main-axis extent
+    // Mark AppButtons shrunk below 0.92x of the median app button main-axis extent
     // (fallback to StartButton when only 1 app is open) as Hidden / in-transit.
     {
         std::vector<float> appMainExtents;
@@ -670,7 +670,9 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
             for (const auto& me : ctx.winElements) {
                 if (me.kind != TaskbarElementKind::AppButton || me.handle == 0) continue;
                 const float ext = ctx.vertical ? me.h : me.w;
-                if (ext < 0.75f * medianAppMainExtent) {
+                // R14-W3 synchronous close: slot collapse below 0.92 * median means the
+                // native glyph is leaving, so drop the circle instead of lingering empty.
+                if (ext < anim_sync::kSlotCollapseExtentRatio * medianAppMainExtent) {
                     ctx.glyphProbeByHandle[me.handle] = anim_sync::GlyphVisibility::Hidden;
                 }
             }
@@ -800,6 +802,8 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     bool animAnyValidContent = false;
     uint32_t animNewSeen = 0;
     bool animNeedFastRefresh = false;
+    const bool circlesMode = pass.mode == LayoutMode::IndividualElements &&
+        static_cast<ElementShapeKind>(pass.cfg.baseLayout.appButtons.shape) == ElementShapeKind::Circle;
     std::unordered_set<uint64_t> animLiveTokens;
     animLiveTokens.reserve(animInputs.size());
     ctx.animReadyTokens.reserve(animInputs.size());
@@ -817,16 +821,18 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         rin.glyph = fi.glyphVisible ? anim_sync::GlyphVisibility::Visible
             : (fi.glyphUnknown ? anim_sync::GlyphVisibility::Unknown : anim_sync::GlyphVisibility::Hidden);
         rin.glyphAlreadyVisible = fi.glyphVisible && !rec->newInstance;
-        rin.animationSuppressed = !pass.animEnabled;
+        rin.animationSuppressed = ctx.motionProfile == MotionProfile::Instant;
         rin.removing = false;
+        // Circles: hold presence = 0 (no neutral/empty orb) until the glyph is visible.
+        rin.requireGlyphBeforeReveal = circlesMode && fi.role == static_cast<uint32_t>(TaskbarElementKind::AppButton);
         rin.staggerIndex = animNewSeen;
         rin.nowMs = animNowMs;
         const auto rdec = tracker.evaluate(rin);
         if (rdec.glyphReady) ctx.animReadyTokens.insert(rec->token);
         if (rec->newInstance && animNewSeen < 64u) ++animNewSeen;
         if (rdec.mode == anim_sync::BackingMode::NeutralCommon) animNeutralBacking = true;
-        // Fast 8 ms refresh while a newly opened element is still held in NeutralCommon
-        // or waiting for its first visible compositor glyph frame (bounded).
+        // Fast 8 ms refresh while a newly opened element is still waiting for its
+        // first visible compositor glyph frame (bounded).
         if (rdec.mode == anim_sync::BackingMode::NeutralCommon || tracker.pending(animNowMs)) {
             animNeedFastRefresh = true;
         }
@@ -849,16 +855,9 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     ctx.bgCalcInput.elements.clear();
     ctx.bgCalcInput.elements.reserve(ctx.winElements.size());
     for (MeasuredElement me : ctx.winElements) {
-        if (me.kind == TaskbarElementKind::AppButton ||
-            me.kind == TaskbarElementKind::Widgets ||
-            me.kind == TaskbarElementKind::StartButton) {
-            const auto gvIt = ctx.glyphProbeByHandle.find(me.handle);
-            if (gvIt != ctx.glyphProbeByHandle.end() &&
-                gvIt->second == anim_sync::GlyphVisibility::Hidden) {
-                // Do not draw an empty static glass circle while Explorer slides or shrinks the icon.
-                me.visible = false;
-            }
-        }
+        const auto probe = ctx.glyphProbeByHandle.find(me.handle);
+        me.visible = tap_element_ready_for_layout(me, circlesMode,
+            probe != ctx.glyphProbeByHandle.end() ? probe->second : anim_sync::GlyphVisibility::Unknown);
         me.x -= ctx.bgOriginX;
         me.y -= ctx.bgOriginY;
         if (me.chrome.valid()) {
@@ -1031,20 +1030,42 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         layoutCommitGate.transition_state().update(
             pass.configRev, curLayoutMode);
         if (ctx.layoutCommit.changed || transitionBypass) {
-            m_lastValidLayoutByMonitor[ctx.monitorKey] = ctx.layoutFrame;
+            m_lastValidLayoutByMonitor[ctx.monitorKey] = ctx.layoutCommit.committedFrame;
             queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +
                 " commit=1 bypass=" + std::to_string(transitionBypass ? 1 : 0) +
-                " frame=" + format_layout_frame_diag(ctx.layoutFrame), ctx.monitorKey);
+                " lastvalid=" + std::to_string(ctx.layoutCommit.appliedToLastValidGeometry ? 1 : 0) +
+                " frame=" + format_layout_frame_diag(ctx.layoutCommit.committedFrame), ctx.monitorKey);
+        }
+        if (ctx.layoutCommit.refreshDelayMs > 0u) {
+            // Style transition applied to last valid geometry: fetch the real frame.
+            schedule_layout_refresh(ctx.layoutCommit.refreshDelayMs);
         }
         roundly::transition_trace().record(
             roundly::TransitionStage::GeometryCommitted,
             ctx.monitorKey, static_cast<uint32_t>(pass.treeGen), ctx.animTid, tap_qpc_now(),
-            static_cast<float>(ctx.layoutFrame.shapeCount), roundly::kTraceFlagLocal);
+            static_cast<float>(ctx.layoutCommit.committedFrame.shapeCount), roundly::kTraceFlagLocal);
         maybe_emit_motion_plan(
             ctx.monitorKey, ctx.rootH, ctx.animTid, ctx.animNewTransition,
-            ctx.layoutFrame, ctx.bgCalcInput.elements, ctx.animReadyTokens, pass.mode == LayoutMode::Docked,
+            ctx.layoutCommit.committedFrame, ctx.bgCalcInput.elements, ctx.animReadyTokens,
+            pass.mode == LayoutMode::Docked,
             ctx.externalTierRequested, surfaceV2Tracked ? false : ctx.prepareSurface,
             ctx.motionProfile);
+    }
+    ctx.layoutFrame = ctx.layoutCommit.committedFrame;
+    if (ctx.layoutCommit.accepted && pass.mode != LayoutMode::Docked) {
+        const auto boxes = tap_collect_protected_boxes(ctx.bgCalcInput.elements, &ctx.layoutFrame);
+        const auto interaction = tap_build_interaction_region(ctx.layoutFrame, boxes);
+        const bool changed = layoutCommitGate.update_interaction_frame(interaction);
+        ctx.layoutCommit.changed |= changed;
+        if (!tap_layout_frames_equal(ctx.layoutFrame, interaction, 0.0f)) {
+            // Use the ordinary guarded HRGN path with a private hit-test frame.
+            // Its HWND dedup cache skips the subsequent unchanged apply. Restore
+            // visual geometry before any backdrop or outbound layout consumes it.
+            ctx.layoutFrame = interaction;
+            apply_root_hrgn_ui(ctx);
+            ctx.layoutFrame = ctx.layoutCommit.committedFrame;
+            ctx.layoutCommit.changed = false;
+        }
     }
 }
 

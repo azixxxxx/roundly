@@ -322,7 +322,8 @@ WorkerClientRecvResult ov_recv_message_wakeable(
     HANDLE stopEvent,
     HANDLE wakeEvent,
     ULONGLONG deadline,
-    ULONGLONG timerDeadline) {
+    ULONGLONG timerDeadline,
+    HANDLE paceTimer) {
     if (reader.stage == WorkerClientMessageReader::Stage::Done) reader = {};
     const auto advance = [&reader]() {
         if (reader.stage == WorkerClientMessageReader::Stage::Header) {
@@ -388,9 +389,11 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             reader.pending = true;
         }
 
-        HANDLE waits[3] = { ioEvent, stopEvent, wakeEvent };
+        HANDLE waits[4] = { ioEvent, stopEvent };
         DWORD waitCount = 2u;
-        if (wakeEvent) waitCount = 3u;
+        if (wakeEvent) waits[waitCount++] = wakeEvent;
+        const DWORD paceIndex = waitCount;
+        if (paceTimer) waits[waitCount++] = paceTimer;
         const ULONGLONG now = GetTickCount64();
         ULONGLONG waitDeadline = deadline;
         if (timerDeadline != 0u && (waitDeadline == 0u || timerDeadline < waitDeadline)) {
@@ -434,6 +437,7 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             }
             return WorkerClientRecvResult::Disconnected;
         }
+        if (paceTimer && wait == WAIT_OBJECT_0 + paceIndex) return WorkerClientRecvResult::Timer;
         if (wakeEvent && wait == WAIT_OBJECT_0 + 2) {
             return WorkerClientRecvResult::Wake;
         }
@@ -1001,21 +1005,10 @@ struct MonitorPipeline {
     uint64_t crossfadeDurationQpc = 0u;
     roundly::render::BakedWallpaper prevWallpaper{};
 
-    // v1.3 B: plan sampling is temporary; pointer, surface identity and deadlines outlive it.
-    roundly::RoundlyLayoutFrame layoutFrame{};
-    bool hasLayoutFrame = false;
-    uint64_t layoutRevision = 0u;
-    roundly::MotionSampler motionSampler;
-    bool motionPlanActive = false;
-    bool motionPrepared = false;
-    bool motionPendingReady = false;
-    bool motionReadySent = false;
+    roundly::SceneSnapshot scene;
+    roundly::MotionPointerMailbox pendingPointer;
+    roundly::RoundlyMotionPlanHeader latestPlan{};
     bool motionFailedSent = false;
-    roundly::WorkerMotionFinalFrame motionFinalFrame;
-    uint32_t motionEpoch = 0;
-    uint32_t motionGeneration = 0;
-    uint64_t motionTransitionId = 0;
-    uint64_t motionNextDeadlineQpc = 0;
 
     roundly::WorkerPointerState pointerState;
     roundly::WorkerGlintOwner glintOwner;
@@ -2082,15 +2075,12 @@ private:
                 }
             }
             if (sizeChanged || edgeChanged) {
-                ++existing->layoutRevision;
+                ++existing->scene.sceneRevision;
                 existing->pointerState.reset();
-                existing->motionSampler.clear();
-                existing->motionPlanActive = false;
-                existing->motionFinalFrame.reset();
+                existing->pendingPointer.reset();
+                existing->scene.cancel_transition();
                 // A Prepare that is already waiting survives resize. Its old geometry is invalid,
                 // but the same transition may complete after the new layout and backdrop are ready.
-                existing->motionPrepared = existing->surfaceLifecycle.pending_ready();
-                existing->motionNextDeadlineQpc = 0u;
                 existing->deadlines.clear();
                 existing->crossfading = false;
                 existing->crossfadeStartQpc = 0u;
@@ -2272,7 +2262,8 @@ private:
             (hasAppearance && (appearanceFlags & roundly::kAppearanceSaver) != 0u);
         const bool highContrast = query_high_contrast_active() ||
             (hasAppearance && (appearanceFlags & roundly::kAppearanceHighContrast) != 0u);
-        return roundly::motion_crossfade_allowed(query_system_animations_enabled(), saver, highContrast);
+        return roundly::resolve_effective_motion_profile(m_config.activePresetIndex,
+            query_system_animations_enabled(), saver, highContrast) != roundly::MotionProfile::Instant;
     }
 
     roundly::RenderTier ResolveMonitorTier(const MonitorPipeline& pipe) const {
@@ -2325,43 +2316,6 @@ private:
             }
         }
         return ResolveMonitorTier(pipe);
-    }
-
-    // True when the external surface is already active on a real T2/T3 backdrop
-    // (either after a settled T1->T2 handoff or after direct T2 startup with
-    // wallpaper/fallback already bound and no prep pending), so a new
-    // layout/morph plan can apply immediately without arming the 500 ms Prepare
-    // deadline.
-    bool PipelineSurfaceActiveSettledT2(const MonitorPipeline& pipe) const noexcept {
-        const roundly::RenderTier tier = EffectiveRenderTierForPipeline(pipe);
-        if (tier != roundly::RenderTier::T2_BakedExact &&
-            tier != roundly::RenderTier::T3_LiveExact) {
-            return false;
-        }
-        const roundly::SourceSwitchPhase phase = pipe.surfaceLifecycle.phase();
-        if (phase == roundly::SourceSwitchPhase::Preparing) {
-            return false;
-        }
-        if (pipe.hasFrameSource &&
-            pipe.frameSource != WorkerFrameSource::None &&
-            pipe.frameSource != WorkerFrameSource::Transparent &&
-            !pipe.prepPending) {
-            return true;
-        }
-        if (!pipe.hasSettledSource ||
-            pipe.settledSource == WorkerFrameSource::None ||
-            pipe.settledSource == WorkerFrameSource::Transparent) {
-            return false;
-        }
-        if (!pipe.hasFrameSource || pipe.frameSource != pipe.settledSource) {
-            return false;
-        }
-        if (pipe.surfaceLifecycle.active_transition_id() == 0u) {
-            return false;
-        }
-        return phase == roundly::SourceSwitchPhase::Ready ||
-               phase == roundly::SourceSwitchPhase::Blending ||
-               phase == roundly::SourceSwitchPhase::Settled;
     }
 
     RECT ComputeStripScreenRect(const MonitorPipeline& pipe) const {
@@ -2456,6 +2410,10 @@ private:
                 take(remMs * 10000);
             }
         }
+        for (const auto& entry : m_pendingLayouts) {
+            const auto it = m_pipelines.find(entry.first);
+            if (it == m_pipelines.end() || !it->second->deadlines.frameGate) take(0);
+        }
         if (m_qpcHz != 0u) {
             const uint64_t nowQpc = worker_qpc_now();
             for (const auto& [k, pipe] : m_pipelines) {
@@ -2538,18 +2496,6 @@ private:
         roundly::log::global_logger().log(roundly::log::LogLevel::Info, "render", msg);
     }
 
-    uint32_t BuildPointerHitShapes(const MonitorPipeline& pipe, uint64_t nowQpc, roundly::RoundlyShapeRect* out, uint32_t capacity) const {
-        if (!out || capacity == 0u) return 0u;
-        if (pipe.motionSampler.has_plan()) {
-            const roundly::MotionSample sample = pipe.motionSampler.sample(nowQpc);
-            return roundly::worker_motion_hit_shapes(sample, out, capacity);
-        }
-        if (!pipe.hasLayoutFrame) return 0u;
-        const uint32_t count = std::min<uint32_t>(pipe.layoutFrame.shapeCount, capacity);
-        for (uint32_t i = 0u; i < count; ++i) out[i] = pipe.layoutFrame.shapes[i];
-        return count;
-    }
-
     void ApplyPointerToRenderer(MonitorPipeline& pipe) {
         if (roundly::worker_pointer_cursor_visible(pipe.pointerState)) {
             pipe.renderer.SetCursor(pipe.pointerState.x(), pipe.pointerState.y());
@@ -2563,38 +2509,46 @@ private:
         pipe.renderer.SetMotionOptics(hover, press, parallaxDip, shaderGlint);
     }
 
-    void ApplyPointerShapeWeights(MonitorPipeline& pipe, uint64_t nowQpc) {
-        roundly::RoundlyShapeRect shapes[roundly::kMotionMaxPlanRecords]{};
-        roundly::render::ShapeVisualState states[roundly::kMotionMaxPlanRecords]{};
-        roundly::WorkerShapePointerWeights weights[roundly::kMotionMaxPlanRecords]{};
-        uint32_t count = 0u;
-        if (pipe.motionSampler.has_plan()) {
-            const roundly::MotionSample sample = pipe.motionSampler.sample(nowQpc);
-            for (uint32_t i = 0u; i < sample.count && i < roundly::kMotionMaxPlanRecords; ++i) {
-                const auto& sampled = sample.shapes[i];
-                if (!roundly::motion_shape_is_valid(sampled.shape)) continue;
-                roundly::RoundlyShapeRect shape = sampled.shape;
-                shape.groupId = sampled.to.groupId;
-                shape.flags = sampled.to.flags;
-                shapes[count] = shape;
-                states[count].presence = sampled.presence;
-                ++count;
+    void ApplySceneFrame(MonitorPipeline& pipe, const roundly::WorkerSceneFrame& frame,
+                         uint64_t nowQpc, bool animate) {
+        const auto& layout = frame.geometry;
+        const auto* shapes = layout.shapes;
+        const uint32_t count = layout.shapeCount;
+        if (!animate) {
+            pipe.pendingPointer.reset();
+            pipe.pointerState.reset();
+        } else {
+            pipe.pointerState.confirm_generation(pipe.latestPlan.epoch, pipe.latestPlan.generation,
+                shapes, count, nowQpc, m_qpcHz);
+            pipe.pointerState.refresh_targets(shapes, count);
+            roundly::RoundlyMotionPointerPayload events[roundly::MotionPointerMailbox::kMaxEventsPerMonitor]{};
+            const auto n = pipe.pendingPointer.take_batch(pipe.monitorKey, events,
+                roundly::MotionPointerMailbox::kMaxEventsPerMonitor);
+            for (uint32_t i = 0; i < n; ++i) {
+                pipe.pointerState.apply(events[i], shapes, count, nowQpc, m_qpcHz);
             }
-        } else if (pipe.hasLayoutFrame) {
-            count = std::min<uint32_t>(pipe.layoutFrame.shapeCount, roundly::kMotionMaxPlanRecords);
-            for (uint32_t i = 0u; i < count; ++i) {
-                shapes[i] = pipe.layoutFrame.shapes[i];
-                states[i].presence = 1.0f;
+            pipe.pointerState.update(nowQpc, m_qpcHz, pipe.refreshHz);
+        }
+        const uint64_t next = roundly::worker_next_frame_deadline(
+            nowQpc, nowQpc, true, m_qpcHz, pipe.refreshHz);
+        pipe.deadlines.pointer = pipe.pointerState.next_deadline_qpc() ? next : 0u;
+        pipe.deadlines.motion = frame.active ? next : 0u;
+        if (pipe.scene.hasLayout) {
+            roundly::render::ShapeVisualState states[roundly::kMaxShapes]{};
+            roundly::WorkerShapePointerWeights weights[roundly::kMaxShapes]{};
+            roundly::worker_pointer_weights_for_shapes(
+                pipe.pointerState, shapes, count, weights, roundly::kMaxShapes);
+            for (uint32_t i = 0; i < count; ++i) {
+                states[i].presence = frame.presence[i];
+                states[i].hover = weights[i].hover;
+                states[i].press = weights[i].press;
             }
+            // SetLayoutFrame uploads geometry once and exits preview mode.
+            // Updating optical weights does not rebuild the geometry buffer.
+            pipe.renderer.SetLayoutFrame(layout);
+            pipe.renderer.UpdateShapeVisualStates(states, count);
         }
-        if (count == 0u) return;
-        roundly::worker_pointer_weights_for_shapes(
-            pipe.pointerState, shapes, count, weights, roundly::kMotionMaxPlanRecords);
-        for (uint32_t i = 0u; i < count; ++i) {
-            states[i].hover = weights[i].hover;
-            states[i].press = weights[i].press;
-        }
-        pipe.renderer.UpdateShapeVisualStates(states, count);
+        ApplyGlintOwnership(pipe);
     }
 
     void ApplyGlintOwnership(MonitorPipeline& pipe) {
@@ -2616,7 +2570,9 @@ private:
     }
 
     void BeginStyleTransition(MonitorPipeline& pipe, const roundly::GlassMaterialParams& target, uint64_t nowQpc) {
-        if (render_material_style_equal(pipe.currentMaterial, target)) {
+        // There is no visible material to blend from before the first
+        // committed layout. Publish that surface once with its final style.
+        if (!pipe.scene.hasLayout || render_material_style_equal(pipe.currentMaterial, target)) {
             pipe.styleTransition = {};
             ApplyMaterial(pipe, target);
             pipe.deadlines.style = 0u;
@@ -2656,38 +2612,17 @@ private:
         }
     }
 
-    void UpdatePointerAnimation(MonitorPipeline& pipe, uint64_t nowQpc) {
-        const bool pointerDirty = (pipe.dirtyFlags &
-            (static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer) |
-             static_cast<uint32_t>(roundly::WorkerDirtyFlag::Accessibility))) != 0u;
-        const bool changed = pipe.pointerState.update(nowQpc, m_qpcHz, pipe.refreshHz);
-        if (changed) {
-            MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer));
-        }
-        if (pointerDirty || changed || pipe.pointerState.active(nowQpc)) {
-            ApplyPointerShapeWeights(pipe, nowQpc);
-        }
-        const uint64_t end = pipe.pointerState.next_deadline_qpc();
-        if (end == 0u) {
-            pipe.deadlines.pointer = 0u;
-        } else {
-            const uint64_t next = roundly::worker_next_frame_deadline(
-                nowQpc, nowQpc, true, m_qpcHz, pipe.refreshHz);
-            pipe.deadlines.pointer = std::min(end, next);
-        }
-    }
-
     roundly::WorkerReadyFrameSnapshot CaptureReadyFrameSnapshot(const MonitorPipeline& pipe) const {
         roundly::WorkerReadyFrameSnapshot snapshot{};
         snapshot.surfaceIdentity = reinterpret_cast<uint64_t>(pipe.localSurface.h);
-        snapshot.layoutRevision = pipe.layoutRevision;
+        snapshot.layoutRevision = pipe.scene.sceneRevision;
         snapshot.widthPx = pipe.renderer.Width();
         snapshot.heightPx = pipe.renderer.Height();
-        snapshot.shapeCount = pipe.hasLayoutFrame ? pipe.layoutFrame.shapeCount : 0u;
-        snapshot.layoutGeometryValid = pipe.hasLayoutFrame &&
-            roundly::is_valid_layout_frame_geometry(pipe.layoutFrame) &&
-            pipe.layoutFrame.widthPx == snapshot.widthPx &&
-            pipe.layoutFrame.heightPx == snapshot.heightPx;
+        snapshot.shapeCount = pipe.scene.hasLayout ? pipe.scene.committedLayout.shapeCount : 0u;
+        snapshot.layoutGeometryValid = pipe.scene.hasLayout &&
+            roundly::is_valid_layout_frame_geometry(pipe.scene.committedLayout) &&
+            pipe.scene.committedLayout.widthPx == snapshot.widthPx &&
+            pipe.scene.committedLayout.heightPx == snapshot.heightPx;
         snapshot.prepPending = pipe.prepPending;
         snapshot.source = pipe.frameSource;
         snapshot.sourceGeneration = pipe.hasFrameSource ? pipe.frameSourceGeneration : 0u;
@@ -2706,14 +2641,6 @@ private:
             (forceNotify || pipe.surfaceLifecycle.pending_ready() ||
              pipe.surfaceLifecycle.phase() == roundly::SourceSwitchPhase::Preparing);
         pipe.surfaceLifecycle.failed();
-        pipe.motionPendingReady = false;
-        pipe.motionPrepared = false;
-        pipe.motionSampler.clear();
-        pipe.motionPlanActive = false;
-        pipe.motionFinalFrame.reset();
-        pipe.motionNextDeadlineQpc = 0u;
-        pipe.deadlines.motion = 0u;
-        RestoreLayoutShapes(pipe);
         if (notify) {
             pipe.motionFailedSent = true;
             EnqueueSurfaceState(pipe, roundly::SurfaceStateKind::Failed);
@@ -2767,11 +2694,13 @@ private:
                                  (phase == roundly::SourceSwitchPhase::Failed && activeSurface);
         const bool blending = phase == roundly::SourceSwitchPhase::Blending;
         pipe.glintOwner.update(t2, sourceReady, blending);
-        ApplyGlintOwnership(pipe);
     }
 
     bool PresentPipeline(MonitorPipeline& pipe, uint64_t nowQpc, bool force = false) {
         if (pipe.dirtyFlags == 0u && !force) return false;
+        // A pending resize/layout must be resolved before any backdrop-only
+        // wake (including WGC) can publish another frame.
+        if (m_pendingLayouts.count(pipe.monitorKey)) return false;
         const uint64_t period = roundly::worker_frame_period_qpc(m_qpcHz, pipe.refreshHz);
         if (!force && pipe.hasPresented && pipe.lastPresentQpc <= nowQpc &&
             nowQpc - pipe.lastPresentQpc < period) {
@@ -2779,6 +2708,9 @@ private:
             return false;
         }
 
+        const bool animate = system_motion_allowed_for_appearance(pipe.hasAppearance, pipe.appearance.flags);
+        nowQpc = worker_qpc_now();
+        pipe.scene.consume(pipe.monitorKey, nowQpc, m_qpcHz, animate);
         const roundly::WorkerReadyFrameSnapshot snapBefore = CaptureReadyFrameSnapshot(pipe);
         roundly::WorkerReadyFrameSnapshot readyBefore{};
         if (pipe.surfaceLifecycle.pending_ready()) {
@@ -2792,12 +2724,16 @@ private:
             }
         }
 
-        if (m_firstPresentFailureArmed && snapBefore.valid()) {
+        // Inject only at the eligible Present. A transparent clear during
+        // deferred backdrop preparation must not consume this test fault.
+        if (snapBefore.valid() && (m_firstPresentFailureArmed ||
+            (m_opt.testReadyPresentFailure && pipe.surfaceLifecycle.pending_ready()))) {
             m_firstPresentFailureArmed = false;
             roundly::render::GlassRenderer::SetTestPresentFailureForTests(E_FAIL, 1);
         }
 
-        ApplyGlintOwnership(pipe);
+        const auto frame = pipe.scene.sample(nowQpc);
+        ApplySceneFrame(pipe, frame, nowQpc, animate);
         float gpuMs = 0.0f;
         const HRESULT hr = pipe.renderer.RenderFrame(&gpuMs, true);
         if (SUCCEEDED(hr) && pipe.surfaceLifecycle.pending_ready() &&
@@ -2816,14 +2752,15 @@ private:
         // Readiness and blend timing start after Present returns, not at the pre-render tick.
         const uint64_t presentedQpc = worker_qpc_now();
         pipe.hasPresented = true;
-        pipe.lastPresentQpc = presentedQpc;
+        // Pace from frame start; a blocking Present already spent part of this period.
+        pipe.lastPresentQpc = nowQpc;
         pipe.pointerState.note_present(presentedQpc);
         pipe.dirtyFlags = 0u;
         pipe.deadlines.frameGate = 0u;
 
         const auto snapAfter = CaptureReadyFrameSnapshot(pipe);
-        const uint64_t layoutSig = pipe.hasLayoutFrame
-            ? roundly::compute_layout_frame_surface_signature(pipe.layoutFrame)
+        const uint64_t layoutSig = pipe.scene.hasLayout
+            ? roundly::compute_layout_frame_surface_signature(pipe.scene.committedLayout)
             : 0ull;
         const auto pub = pipe.presentedTracker.on_present_result(
             /*presentSucceeded=*/true,
@@ -2868,8 +2805,6 @@ private:
             if (result == roundly::WorkerSurfaceLifecycle::FirstFrameResult::Ready) {
                 pipe.hasSettledSource = true;
                 pipe.settledSource = readyAfter.source;
-                pipe.motionPendingReady = false;
-                pipe.motionReadySent = true;
                 pipe.motionFailedSent = false;
                 EnqueueSurfaceState(pipe, roundly::SurfaceStateKind::Ready);
                 if (!skipBlendIfSameSource) {
@@ -2883,18 +2818,7 @@ private:
                                  static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
             }
         }
-        if (pipe.motionFinalFrame.consume_after_present()) {
-            // Only a successful Present may close a settled plan. Ready above must be queued
-            // while the matching epoch/generation/transition identity is still recorded.
-            pipe.motionSampler.clear();
-            pipe.motionPlanActive = false;
-            pipe.motionPrepared = false;
-            pipe.motionPendingReady = false;
-            pipe.motionReadySent = false;
-            pipe.motionFailedSent = false;
-            pipe.motionNextDeadlineQpc = 0u;
-            pipe.deadlines.motion = 0u;
-        }
+        pipe.scene.presented(frame);
         return true;
     }
 
@@ -2920,13 +2844,7 @@ private:
         const roundly::render::UvRect& oldUv,
         const roundly::render::UvRect& oldMicaUv) {
         const uint64_t nowQpc = worker_qpc_now();
-        const bool systemAnimations = query_system_animations_enabled();
-        const bool systemSaver = query_battery_saver_active();
-        const bool systemHighContrast = query_high_contrast_active();
-        const bool motionAllowed = roundly::motion_crossfade_allowed(
-            systemAnimations,
-            systemSaver || (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceSaver) != 0u),
-            systemHighContrast || (pipe.hasAppearance && (pipe.appearance.flags & roundly::kAppearanceHighContrast) != 0u));
+        const bool motionAllowed = system_motion_allowed_for_appearance(pipe.hasAppearance, pipe.appearance.flags);
         if (pipe.effectiveTier == roundly::RenderTier::T0_Static ||
             pipe.effectiveTier == roundly::RenderTier::T1_CompositionLive ||
             m_config.enabled == 0 || !motionAllowed) {
@@ -3273,11 +3191,7 @@ private:
                 (void)key;
                 if (!pipe) continue;
                 pipe->pointerState.reset();
-                pipe->motionSampler.clear();
-                pipe->motionPlanActive = false;
-                pipe->motionFinalFrame.reset();
-                pipe->motionPendingReady = false;
-                pipe->motionNextDeadlineQpc = 0u;
+                pipe->scene.cancel_transition();
                 pipe->deadlines.pointer = 0u;
                 pipe->deadlines.motion = 0u;
                 MarkDirty(*pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
@@ -3452,7 +3366,8 @@ private:
 
     void StepCrossfades() {
         const uint64_t nowQpc = worker_qpc_now();
-        const bool systemAnimations = query_system_animations_enabled();
+        const bool systemAnimations = query_system_animations_enabled() &&
+            roundly::decode_motion_profile(m_config.activePresetIndex) != roundly::MotionProfile::Instant;
         const bool systemSaver = query_battery_saver_active();
         const bool systemHighContrast = query_high_contrast_active();
         for (auto& [key, pipePtr] : m_pipelines) {
@@ -3511,51 +3426,15 @@ private:
         }
     }
 
-    void ApplyMotionSampleShapes(MonitorPipeline& pipe, uint64_t nowQpc) noexcept {
-        if (!pipe.motionSampler.has_plan()) return;
-        const roundly::MotionSample sample = pipe.motionSampler.sample(nowQpc);
-        roundly::RoundlyShapeRect shapes[roundly::kMotionMaxPlanRecords]{};
-        roundly::render::ShapeVisualState states[roundly::kMotionMaxPlanRecords]{};
-        uint32_t count = 0u;
-        for (uint32_t i = 0u; i < sample.count && i < roundly::kMotionMaxPlanRecords; ++i) {
-            const auto& sampled = sample.shapes[i];
-            if (!roundly::motion_shape_is_valid(sampled.shape)) continue;
-            roundly::RoundlyShapeRect shape = sampled.shape;
-            shape.groupId = sampled.to.groupId;
-            shape.flags = sampled.to.flags;
-            shapes[count] = shape;
-            states[count] = roundly::render::ShapeVisualState{};
-            states[count].presence = sampled.presence;
-            ++count;
-        }
-        if (count > 0u) {
-            pipe.renderer.SetShapes(shapes, count, states);
-            roundly::RoundlyShapeRect hitShapes[roundly::kMotionMaxPlanRecords]{};
-            const uint32_t hitCount = roundly::worker_motion_hit_shapes(
-                sample, hitShapes, roundly::kMotionMaxPlanRecords);
-            pipe.pointerState.refresh_targets(hitShapes, hitCount);
-            ApplyPointerShapeWeights(pipe, nowQpc);
-        }
-    }
-
-    void RestoreLayoutShapes(MonitorPipeline& pipe) noexcept {
-        if (pipe.hasLayoutFrame) {
-            pipe.renderer.SetShapes(pipe.layoutFrame.shapes, pipe.layoutFrame.shapeCount);
-            pipe.pointerState.refresh_targets(pipe.layoutFrame.shapes, pipe.layoutFrame.shapeCount);
-            ApplyPointerShapeWeights(pipe, worker_qpc_now());
-        }
-    }
-
     void EnqueueSurfaceState(MonitorPipeline& pipe, roundly::SurfaceStateKind kind) {
-        if (pipe.motionEpoch == 0u || pipe.motionGeneration == 0u || pipe.motionTransitionId == 0u) {
-            return;
-        }
+        // Bind acknowledgements to Prepare, never to the last motion message.
+        const auto& source = pipe.surfaceLifecycle.source();
         roundly::RoundlySurfaceStatePayload st{};
         st.monitorKey = pipe.monitorKey;
-        st.epoch = pipe.motionEpoch;
-        st.generation = pipe.motionGeneration;
+        st.epoch = source.epoch;
+        st.generation = source.generation;
         st.state = static_cast<uint32_t>(kind);
-        st.transitionId = pipe.motionTransitionId;
+        st.transitionId = source.transitionId;
         if (!roundly::is_valid_surface_state(st)) return;
         const char* stateName = "unknown";
         switch (kind) {
@@ -3574,65 +3453,41 @@ private:
         m_daemonNotifier.EnqueueSurfaceState(st);
     }
 
-    void ProcessMotionPlans() {
-        if (m_pipelines.empty() || m_qpcHz == 0u) return;
-        const uint64_t nowQpc = worker_qpc_now();
-        for (auto& [key, pipePtr] : m_pipelines) {
-            (void)key;
-            if (!pipePtr) continue;
-            MonitorPipeline& pipe = *pipePtr;
-            if (!pipe.motionSampler.has_plan()) {
-                pipe.motionPlanActive = false;
-                pipe.motionFinalFrame.reset();
-                pipe.motionNextDeadlineQpc = 0u;
-                pipe.deadlines.motion = 0u;
-                continue;
-            }
-            const bool active = pipe.motionSampler.active(nowQpc);
-            pipe.motionPlanActive = active;
-            const bool due = pipe.motionNextDeadlineQpc != 0u && nowQpc >= pipe.motionNextDeadlineQpc;
-            const bool finalFrame = pipe.motionFinalFrame.needed(
-                active, pipe.motionSampler.has_plan(), pipe.motionNextDeadlineQpc);
-            if (!pipe.motionPendingReady && !(active && due) && !finalFrame) {
-                pipe.deadlines.motion = active ? pipe.motionNextDeadlineQpc : 0u;
-                continue;
-            }
-            pipe.effectiveTier = EffectiveRenderTierForPipeline(pipe);
-            const bool t2 = (pipe.effectiveTier == roundly::RenderTier::T2_BakedExact ||
-                             pipe.effectiveTier == roundly::RenderTier::T3_LiveExact);
-            if (!t2) {
-                pipe.motionFinalFrame.reset();
-                if (pipe.motionPendingReady) {
-                    pipe.motionPendingReady = false;
-                    pipe.motionFailedSent = true;
-                    pipe.surfaceLifecycle.failed();
-                    EnqueueSurfaceState(pipe, roundly::SurfaceStateKind::Failed);
+    // Resize and backdrop preparation can touch D3D resources. Keep them out
+    // of the IPC handler and coalesce all pending measurements per monitor.
+    void ProcessPendingLayouts() {
+        for (auto it = m_pendingLayouts.begin(); it != m_pendingLayouts.end();) {
+            const auto& layout = it->second;
+            auto existing = m_pipelines.find(it->first);
+            if (existing != m_pipelines.end() && existing->second) {
+                auto& pipe = *existing->second;
+                const auto due = pipe.lastPresentQpc +
+                    roundly::worker_frame_period_qpc(m_qpcHz, pipe.refreshHz);
+                if (pipe.hasPresented && !pipe.surfaceLifecycle.pending_ready() && worker_qpc_now() < due) {
+                    pipe.deadlines.frameGate = due;
+                    ++it;
+                    continue;
                 }
-                pipe.motionNextDeadlineQpc = 0u;
-                pipe.deadlines.motion = 0u;
-                continue;
             }
-            if (active) {
-                ApplyMotionSampleShapes(pipe, nowQpc);
-                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Motion));
-            } else if (finalFrame) {
-                RestoreLayoutShapes(pipe);
-                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
-                pipe.motionFinalFrame.arm();
+            auto* pipe = existing != m_pipelines.end() ? existing->second.get() : nullptr;
+            const auto edge = static_cast<roundly::TaskbarEdge>(layout.edge);
+            // Avoid enumerating monitors and reconfiguring the backdrop for
+            // every moving native button on an unchanged surface.
+            if (!pipe || pipe->renderer.Width() != layout.widthPx ||
+                pipe->renderer.Height() != layout.heightPx || pipe->edge != edge) {
+                pipe = GetOrCreatePipeline(it->first, layout.widthPx, layout.heightPx, edge, true, false);
             }
-            if (pipe.motionPendingReady) {
-                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Source));
+            if (pipe) {
+                pipe->hasExplicitLayout = true;
+                pipe->scene.queue_layout(layout);
+                pipe->deadlines.frameGate = 0u;
+                MarkDirty(*pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
+                if (!pipe->hasFrameSource || pipe->frameSource == WorkerFrameSource::Transparent ||
+                    pipe->idleReleased || pipe->frameSourceGeneration != pipe->wallpaperGeneration) {
+                    RefreshBackdropAndRender(*pipe, false);
+                }
             }
-            if (active) {
-                pipe.motionNextDeadlineQpc = roundly::worker_next_frame_deadline(
-                    nowQpc, pipe.motionNextDeadlineQpc, true, m_qpcHz, pipe.refreshHz);
-                pipe.deadlines.motion = pipe.motionNextDeadlineQpc;
-            } else {
-                // Keep the sampler and pending Ready alive until the final layout is actually
-                // presented. The deadline is cleared now so a deferred Present cannot busy-spin.
-                pipe.motionNextDeadlineQpc = 0u;
-                pipe.deadlines.motion = 0u;
-            }
+            it = m_pendingLayouts.erase(it);
         }
     }
 
@@ -3644,15 +3499,22 @@ private:
         if (m_topologyCheckScheduled && m_topologyCheckDeadline != 0 && GetTickCount64() >= m_topologyCheckDeadline) {
             ReconcileTopologyAndStale();
         }
+        ProcessPendingLayouts();
         ProcessCompletedPreps();
         StepCrossfades();
-        ProcessMotionPlans();
         const uint64_t nowQpc = worker_qpc_now();
         for (auto& [key, pipePtr] : m_pipelines) {
             (void)key;
             if (!pipePtr) continue;
             MonitorPipeline& pipe = *pipePtr;
-            UpdatePointerAnimation(pipe, nowQpc);
+            if (pipe.deadlines.motion && pipe.deadlines.motion <= nowQpc) {
+                pipe.deadlines.motion = 0u;
+                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Motion));
+            }
+            if (pipe.deadlines.pointer && pipe.deadlines.pointer <= nowQpc) {
+                pipe.deadlines.pointer = 0u;
+                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer));
+            }
             UpdateStyleTransition(pipe, nowQpc);
             UpdateSourceLifecycle(pipe, nowQpc);
             if (pipe.dirtyFlags != 0u) {
@@ -3783,7 +3645,6 @@ private:
             }
         }
 
-        UpdatePointerAnimation(pipe, nowQpc);
         UpdateStyleTransition(pipe, nowQpc);
         UpdateSourceLifecycle(pipe, nowQpc);
         MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Backdrop));
@@ -3842,9 +3703,21 @@ private:
             }
             const ULONGLONG recvNow = GetTickCount64();
             const ULONGLONG recvDeadline = recvNow + roundly::kIpcServerClientTimeoutMs;
-            const DWORD workerTimeoutMs = ComputeWaitTimeoutMs();
-            const ULONGLONG timerDeadline = workerTimeoutMs == INFINITE
-                ? 0u : recvNow + workerTimeoutMs;
+            // Persistent IPC clients use the same sub-ms clock as the outer
+            // loop. Keep the coarse timeout only as a timer creation fallback.
+            int64_t due100Ns = 0;
+            HANDLE paceTimer = nullptr;
+            ULONGLONG timerDeadline = 0u;
+            if (ComputeNextWaitDue100Ns(due100Ns)) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -due100Ns;
+                if (due100Ns > 0 && m_paceTimer.h &&
+                    SetWaitableTimer(m_paceTimer.h, &due, 0, nullptr, nullptr, FALSE)) {
+                    paceTimer = m_paceTimer.h;
+                } else {
+                    timerDeadline = recvNow + ComputeWaitTimeoutMs();
+                }
+            }
             const auto recv = ov_recv_message_wakeable(
                 hPipe,
                 reader,
@@ -3852,7 +3725,8 @@ private:
                 stopEvent,
                 m_prep.CompletionEvent(),
                 recvDeadline,
-                timerDeadline);
+                timerDeadline, paceTimer);
+            if (paceTimer) CancelWaitableTimer(paceTimer);
             if (recv == WorkerClientRecvResult::Wake || recv == WorkerClientRecvResult::Timer) {
                 ProcessPendingTimersAndCrossfades();
                 messagesSinceTick = 0u;
@@ -3917,64 +3791,14 @@ private:
                                         auto pit = m_pipelines.find(normKey);
                                         if (pit != m_pipelines.end() && pit->second) {
                                             MonitorPipeline& pipe = *pit->second;
-                                            const uint64_t nowQpc = worker_qpc_now();
-                                            roundly::RoundlyMotionPlanHeader routedHeader = header;
-                                            routedHeader.monitorKey = normKey;
-                                            // A settled T2 surface already shows the wallpaper: a new
-                                            // layout/morph plan applies immediately without arming a
-                                            // 500 ms Prepare deadline that would emit a spurious Failed.
-                                            const bool surfaceSettled = PipelineSurfaceActiveSettledT2(pipe);
-                                            if (pipe.motionSampler.submit(
-                                                    routedHeader,
-                                                    records.empty() ? nullptr : records.data(),
-                                                    nowQpc,
-                                                    m_qpcHz,
-                                                    true)) {
-                                                pipe.motionEpoch = routedHeader.epoch;
-                                                pipe.motionGeneration = routedHeader.generation;
-                                                pipe.motionTransitionId = routedHeader.transitionId;
-                                                pipe.motionPrepared = false;
-                                                pipe.motionPendingReady = false;
-                                                pipe.motionReadySent = false;
-                                                pipe.motionFailedSent = false;
-                                                pipe.motionFinalFrame.reset();
-                                                pipe.motionNextDeadlineQpc = nowQpc;
-                                                pipe.motionPlanActive = true;
-                                                if (!surfaceSettled) {
-                                                    pipe.surfaceLifecycle.begin(
-                                                        routedHeader.epoch,
-                                                        routedHeader.generation,
-                                                        routedHeader.transitionId,
-                                                        nowQpc,
-                                                        m_qpcHz);
-                                                }
-                                                pipe.pointerState.confirm_generation(
-                                                    routedHeader.epoch,
-                                                    routedHeader.generation,
-                                                    pipe.hasLayoutFrame ? pipe.layoutFrame.shapes : nullptr,
-                                                    pipe.hasLayoutFrame ? pipe.layoutFrame.shapeCount : 0u,
-                                                    nowQpc,
-                                                    m_qpcHz);
-                                                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Motion) |
-                                                                 static_cast<uint32_t>(roundly::WorkerDirtyFlag::Source));
-                                                char planMsg[288]{};
-                                                std::snprintf(planMsg, sizeof(planMsg),
-                                                    "[MOTION] Plan recv key=0x%08X epoch=%u generation=%u transition=%llu count=%u duration=%u settled=%u",
-                                                    pipe.monitorKey, routedHeader.epoch, routedHeader.generation,
-                                                    static_cast<unsigned long long>(routedHeader.transitionId),
-                                                    routedHeader.count, routedHeader.durationMs,
-                                                    surfaceSettled ? 1u : 0u);
-                                                roundly::log::global_logger().log(
-                                                    roundly::log::LogLevel::Info, "render", planMsg);
-                                                if (surfaceSettled) {
-                                                    char immediateMsg[192]{};
-                                                    std::snprintf(immediateMsg, sizeof(immediateMsg),
-                                                        "[MOTION] Plan immediate key=0x%08X transition=%llu (settled T2, no Prepare gate)",
-                                                        pipe.monitorKey,
-                                                        static_cast<unsigned long long>(routedHeader.transitionId));
-                                                    roundly::log::global_logger().log(
-                                                        roundly::log::LogLevel::Info, "render", immediateMsg);
-                                                }
+                                            const auto& last = pipe.latestPlan;
+                                            if (header.epoch > last.epoch ||
+                                                (header.epoch == last.epoch && header.generation > last.generation &&
+                                                 header.transitionId != last.transitionId)) {
+                                                header.monitorKey = normKey;
+                                                pipe.latestPlan = header;
+                                                pipe.scene.queue_plan(header, std::move(records));
+                                                MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Motion));
                                                 ok = true;
                                             }
                                         }
@@ -3999,22 +3823,10 @@ private:
                                 auto pit = m_pipelines.find(normKey);
                                 if (pit != m_pipelines.end() && pit->second) {
                                     MonitorPipeline& pipe = *pit->second;
-                                    const uint64_t nowQpc = worker_qpc_now();
-                                    if (!system_motion_allowed_for_appearance(pipe.hasAppearance, pipe.appearance.flags)) {
-                                        pipe.pointerState.reset();
-                                        MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Accessibility) |
-                                                         static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer));
-                                        ok = true;
-                                    } else {
-                                        roundly::RoundlyShapeRect hitShapes[roundly::kMotionMaxPlanRecords]{};
-                                        const uint32_t hitCount = BuildPointerHitShapes(pipe, nowQpc, hitShapes, roundly::kMotionMaxPlanRecords);
-                                        const auto result = pipe.pointerState.apply(
-                                            pointer, hitShapes, hitCount, nowQpc, m_qpcHz);
-                                        ok = result.accepted;
-                                        if (result.applied) {
-                                            MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer));
-                                        }
-                                    }
+                                    pointer.monitorKey = normKey;
+                                    pipe.pendingPointer.post(pointer);
+                                    MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer));
+                                    ok = true;
                                 }
                             }
                         }
@@ -4038,31 +3850,16 @@ private:
                                     const auto kind = static_cast<roundly::SurfaceStateKind>(st.state);
                                     const uint64_t nowQpc = worker_qpc_now();
                                     if (kind == roundly::SurfaceStateKind::Prepare) {
-                                        bool prepared = false;
-                                        if (pipe.motionSampler.has_plan() &&
-                                            pipe.motionEpoch == st.epoch &&
-                                            pipe.motionGeneration == st.generation &&
-                                            pipe.motionTransitionId == st.transitionId) {
-                                            if (pipe.surfaceLifecycle.phase() == roundly::SourceSwitchPhase::Preparing) {
-                                                prepared = pipe.surfaceLifecycle.prepare(nowQpc, m_qpcHz);
-                                            } else if (PipelineSurfaceActiveSettledT2(pipe)) {
-                                                // The plan was applied immediately on an already settled T2
-                                                // surface; an explicit Prepare starts a lazy handoff that
-                                                // emits Ready on the next presented frame.
-                                                if (pipe.surfaceLifecycle.begin(
-                                                        st.epoch, st.generation, st.transitionId, nowQpc, m_qpcHz)) {
-                                                    prepared = pipe.surfaceLifecycle.prepare(nowQpc, m_qpcHz);
-                                                }
-                                            }
-                                        }
+                                        // Surface v2 and geometry-only updates never require
+                                        // a legacy Ready. Only an explicit Prepare starts its clock.
+                                        const auto& last = pipe.latestPlan;
+                                        const bool prepared = last.epoch == st.epoch &&
+                                            last.generation == st.generation && last.transitionId == st.transitionId &&
+                                            pipe.surfaceLifecycle.source().transitionId != st.transitionId &&
+                                            pipe.surfaceLifecycle.begin(st.epoch, st.generation, st.transitionId, nowQpc, m_qpcHz) &&
+                                            pipe.surfaceLifecycle.prepare(nowQpc, m_qpcHz);
                                         if (prepared) {
-                                            pipe.motionPrepared = true;
-                                            pipe.motionPendingReady = true;
-                                            pipe.motionReadySent = false;
                                             pipe.motionFailedSent = false;
-                                            if (m_opt.testReadyPresentFailure) {
-                                                roundly::render::GlassRenderer::SetTestPresentFailureForTests(E_FAIL, 1);
-                                            }
                                             MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Source));
                                             char prepareMsg[256]{};
                                             std::snprintf(prepareMsg, sizeof(prepareMsg),
@@ -4076,8 +3873,6 @@ private:
                                     } else if (kind == roundly::SurfaceStateKind::Released) {
                                         ok = pipe.surfaceLifecycle.release(st.transitionId);
                                         if (ok) {
-                                            pipe.motionPendingReady = false;
-                                            pipe.motionPrepared = false;
                                             if (pipe.surfaceLifecycle.active_transition_id() == 0u) {
                                                 pipe.hasSettledSource = false;
                                                 pipe.settledSource = WorkerFrameSource::None;
@@ -4085,10 +3880,10 @@ private:
                                             MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Source));
                                         } else {
                                             const bool superseded =
-                                                (st.epoch < pipe.motionEpoch) ||
-                                                (st.epoch == pipe.motionEpoch &&
-                                                 pipe.motionGeneration != 0u &&
-                                                 st.generation <= pipe.motionGeneration);
+                                                (st.epoch < pipe.latestPlan.epoch) ||
+                                                (st.epoch == pipe.latestPlan.epoch &&
+                                                 pipe.latestPlan.generation != 0u &&
+                                                 st.generation <= pipe.latestPlan.generation);
                                             if (superseded) {
                                                 // Releasing an already superseded transition is cleanup,
                                                 // not a protocol error: Ack idempotently without touching
@@ -4097,19 +3892,11 @@ private:
                                             }
                                         }
                                     } else if (kind == roundly::SurfaceStateKind::Failed) {
-                                        if (pipe.motionTransitionId == st.transitionId ||
+                                        if (pipe.surfaceLifecycle.source().transitionId == st.transitionId ||
                                             pipe.surfaceLifecycle.active_transition_id() == st.transitionId) {
-                                            pipe.surfaceLifecycle.failed();
-                                            pipe.motionPendingReady = false;
-                                            pipe.motionPrepared = false;
-                                            pipe.motionFailedSent = true;
-                                            if (pipe.motionTransitionId == st.transitionId) {
-                                                pipe.motionSampler.clear();
-                                                pipe.motionPlanActive = false;
-                                                pipe.motionFinalFrame.reset();
-                                                pipe.motionNextDeadlineQpc = 0u;
-                                                pipe.deadlines.motion = 0u;
-                                                RestoreLayoutShapes(pipe);
+                                            if (pipe.surfaceLifecycle.source().transitionId == st.transitionId) {
+                                                pipe.surfaceLifecycle.failed();
+                                                pipe.motionFailedSent = true;
                                             }
                                             MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Source) |
                                                              static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
@@ -4118,9 +3905,9 @@ private:
                                     } else if (kind == roundly::SurfaceStateKind::Ready) {
                                         // Worker Ready is outbound after the first successful Present.
                                         // An inbound Ready is accepted only for the exact current plan identity.
-                                        ok = pipe.motionEpoch == st.epoch &&
-                                              pipe.motionGeneration == st.generation &&
-                                              pipe.motionTransitionId == st.transitionId;
+                                        ok = pipe.latestPlan.epoch == st.epoch &&
+                                              pipe.latestPlan.generation == st.generation &&
+                                              pipe.latestPlan.transitionId == st.transitionId;
                                     }
                                 }
                             }
@@ -4128,7 +3915,6 @@ private:
                     }
                     ov_send_message(hPipe, ok ? roundly::RoundlyIpcMsgType::Ack : roundly::RoundlyIpcMsgType::Error,
                         nullptr, 0, ioEvent, stopEvent, msgDeadline);
-                    if (ok) ProcessMotionPlans();
                     break;
                 }
 
@@ -4219,49 +4005,17 @@ private:
                         break;
                     }
 
-                    const auto nextEdge = static_cast<roundly::TaskbarEdge>(frame.edge);
-                    HRESULT hrCreate = S_OK;
-                    MonitorPipeline* pipe = GetOrCreatePipeline(
-                        frame.monitorIndex, frame.widthPx, frame.heightPx, nextEdge,
-                        /*explicitLayout=*/true, /*deferBackdropPrep=*/false, &hrCreate);
-                    if (!pipe) {
+                    uint32_t key = 0u;
+                    if (!TryNormalizeMonitorKey(frame.monitorIndex, key) ||
+                        (m_pendingLayouts.size() >= kMaxPipelines && !m_pendingLayouts.count(key))) {
                         ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
-
-                    pipe->hasExplicitLayout = true;
-                    pipe->layoutFrame = frame;
-                    pipe->hasLayoutFrame = true;
-                    ++pipe->layoutRevision;
-                    if (pipe->hasAppearance) {
-                        pipe->renderer.SetMaterialAndAppearance(pipe->appearance.material, pipe->appearance);
-                    } else {
-                        pipe->renderer.SetMaterial(m_config.baseMaterial);
+                    m_pendingLayouts[key] = frame;
+                    const auto existing = m_pipelines.find(key);
+                    if (existing != m_pipelines.end() && existing->second) {
+                        MarkDirty(*existing->second, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
                     }
-                    pipe->renderer.SetLayoutFrame(frame);
-                    const uint64_t nowQpc = worker_qpc_now();
-                    if (pipe->motionSampler.has_plan()) {
-                        if (pipe->surfaceLifecycle.pending_ready()) {
-                            // The first Ready frame must use the latest layout, not an older
-                            // motion plan that was submitted before this resize/layout update.
-                            pipe->motionSampler.clear();
-                            pipe->motionPlanActive = false;
-                            pipe->motionFinalFrame.reset();
-                            pipe->motionNextDeadlineQpc = 0u;
-                            pipe->deadlines.motion = 0u;
-                        } else {
-                            ApplyMotionSampleShapes(*pipe, nowQpc);
-                        }
-                    }
-                    if (!pipe->motionSampler.has_plan()) {
-                        pipe->pointerState.refresh_targets(pipe->layoutFrame.shapes, pipe->layoutFrame.shapeCount);
-                    }
-                    // SetLayoutFrame writes its own cursor snapshot. Re-apply the newer pointer
-                    // state afterwards so a late layout cannot move the glint back in time.
-                    ApplyPointerToRenderer(*pipe);
-                    ApplyPointerShapeWeights(*pipe, nowQpc);
-                    MarkDirty(*pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
-                    RefreshBackdropAndRender(*pipe, false);
                     ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Ack, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                     break;
                 }
@@ -4584,14 +4338,8 @@ private:
                     // running crossfade without extra fade frames.
                     if (!system_motion_allowed_for_appearance(pipe->hasAppearance, pipe->appearance.flags)) {
                         pipe->pointerState.reset();
-                        pipe->motionSampler.clear();
-                        pipe->motionPlanActive = false;
-                        pipe->motionFinalFrame.reset();
-                        pipe->motionPendingReady = false;
-                        pipe->motionPrepared = false;
-                        pipe->motionNextDeadlineQpc = 0u;
+                        pipe->scene.cancel_transition();
                         pipe->deadlines.motion = 0u;
-                        pipe->surfaceLifecycle.failed();
                         pipe->crossfading = false;
                         pipe->crossfadeStartQpc = 0u;
                         pipe->crossfadeDurationQpc = 0u;
@@ -4612,6 +4360,12 @@ private:
                     st.daemonPid = GetCurrentProcessId();
                     st.activeRenderTier = primary ? static_cast<uint32_t>(primary->effectiveTier) : static_cast<uint32_t>(roundly::RenderTier::T1_CompositionLive);
                     st.taskbarEdge = primary ? static_cast<uint32_t>(primary->edge) : static_cast<uint32_t>(roundly::TaskbarEdge::Bottom);
+                    // Status reports the newest accepted edge even if the
+                    // frame gate has not yet allowed the swap chain resize.
+                    if (primary) {
+                        const auto pending = m_pendingLayouts.find(primary->monitorKey);
+                        if (pending != m_pendingLayouts.end()) st.taskbarEdge = pending->second.edge;
+                    }
                     st.liveWallpaperDetected = m_liveWallpaperDetected ? 1u : 0u;
                     st.lastRenderGpuMs = primary ? primary->renderer.LastGpuMs() : 0.0f;
                     st.appliedRevision = m_config.revision;
@@ -4625,6 +4379,7 @@ private:
                     if (m_opt.testPresentFailure) {
                         roundly::render::GlassRenderer::SetTestPresentFailureForTests(DXGI_ERROR_DEVICE_REMOVED, 1);
                     }
+                    m_pendingLayouts.clear();
                     HRESULT hrClear = S_OK;
                     for (auto& [key, pipePtr] : m_pipelines) {
                         (void)key;
@@ -4635,16 +4390,10 @@ private:
                         pipePtr->prevWallpaper = {};
                         pipePtr->prepPending = false;
                         pipePtr->hasAppearance = false;
-                        pipePtr->motionSampler.clear();
-                        pipePtr->motionPlanActive = false;
-                        pipePtr->motionFinalFrame.reset();
-                        pipePtr->motionPrepared = false;
-                        pipePtr->motionPendingReady = false;
-                        pipePtr->motionReadySent = false;
-                        pipePtr->motionNextDeadlineQpc = 0u;
-                        pipePtr->motionEpoch = 0u;
-                        pipePtr->motionGeneration = 0u;
-                        pipePtr->motionTransitionId = 0u;
+                        pipePtr->scene = {};
+                        pipePtr->pendingPointer.reset();
+                        pipePtr->latestPlan = {};
+                        pipePtr->motionFailedSent = false;
                         pipePtr->pointerState.reset();
                         pipePtr->surfaceLifecycle = {};
                         pipePtr->presentedTracker.on_resize_or_reset();
@@ -4708,6 +4457,7 @@ private:
     uint64_t m_workerEpoch = 0;
     uint64_t m_nextTransferSerial = 0ull;
     bool m_firstPresentFailureArmed = false;
+    std::unordered_map<uint32_t, roundly::RoundlyLayoutFrame> m_pendingLayouts;
     std::unordered_map<uint32_t, std::unique_ptr<MonitorPipeline>> m_pipelines;
     WallpaperChangeWatcher m_wpWatcher;
     PaceWaitableTimer m_paceTimer;
