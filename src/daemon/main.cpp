@@ -55,6 +55,7 @@ constexpr UINT kMsgQuitDaemon     = WM_APP + 205;
 constexpr UINT kMsgEnsureRender   = WM_APP + 206;
 constexpr UINT kMsgEvaluateRenderLifecycle = WM_APP + 207;
 constexpr UINT kMsgTruthWatchdogUpdate = WM_APP + 208;
+constexpr UINT kMsgRefreshStateEnv     = WM_APP + 209;
 constexpr UINT_PTR kRenderRestartTimerId = 0x52454E44u; // "REND"
 constexpr UINT_PTR kRenderIdleStopTimerId = 0x5249444Cu; // "RIDL"
 constexpr UINT_PTR kTruthWatchdogTimerId = 0x54525554u; // "TRUT"
@@ -685,6 +686,9 @@ private:
             case kMsgTruthWatchdogUpdate:
                 apply_truth_watchdog_timer_state();
                 return 0;
+            case kMsgRefreshStateEnv:
+                stateMonitor_.refresh();
+                return 0;
             case kMsgQuitDaemon:
                 DestroyWindow(hwnd);
                 return 0;
@@ -1011,6 +1015,9 @@ private:
                 needConfigPush = !onlySurfacePresented && !renderConfigGate_.hasPushed;
             }
             if (!onlySurfacePresented) {
+                if ((changed.changeFlags & kWallpaperLiveChanged) != 0u && hwnd_) {
+                    PostMessageW(hwnd_, kMsgRefreshStateEnv, 0, 0);
+                }
                 {
                     std::lock_guard<std::mutex> lock(dispatchMutex_);
                     analysisRetryTracker_.cancel_for_monitor(changed.monitorKey, changed.monitorKey == 0);

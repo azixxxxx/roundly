@@ -1918,9 +1918,33 @@ void test_wave2_monitor_routing_and_shell_theme() {
     CHECK(d1.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact));
     CHECK(d1.payload.daemonEpoch == 9001u);
 
-    CHECK(d2.valid && !d2.needsRenderPrep);
-    CHECK(d2.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
-    CHECK(d2.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::LiveWallpaper));
+    CHECK(d2.valid && d2.needsRenderPrep);
+    CHECK(d2.needSurfaceTransfer);
+    CHECK(d2.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+    CHECK(d2.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::None));
+
+    // Live wallpaper with stale static sunset hue must NOT tint glass yellow (neutral chroma only)
+    {
+        RoundlyWallpaperAnalysisPayload liveWarm = makeAnalysis(
+            1004u, kAnalysisValid | kAnalysisHasStrip | kAnalysisHasHue | kAnalysisLive,
+            WallpaperColorSource::StaticWallpaper, 1u);
+        liveWarm.dominantL = 0.72f;
+        liveWarm.dominantA = 0.08f;
+        liveWarm.dominantB = 0.14f; // strong yellow/orange sunset hue
+        liveWarm.confidence = 1.0f;
+        CHECK(coord.record_wallpaper_analysis(liveWarm, false));
+
+        RoundlyConfigSnapshot adaptCfg = cfg;
+        adaptCfg.activePresetIndex = with_adaptive_wallpaper_color(adaptCfg.activePresetIndex, true);
+        StateSignals liveSigTest = sig;
+        liveSigTest.liveWallpaperDetected = true;
+        MonitorRoutingDecision dLiveWarm = coord.evaluate_monitor(1004u, adaptCfg, liveSigTest, true);
+        CHECK(dLiveWarm.valid && dLiveWarm.needsRenderPrep);
+        CHECK(dLiveWarm.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+        CHECK((dLiveWarm.payload.flags & kAppearanceTintApplied) == 0u);
+        CHECK(std::fabs(dLiveWarm.payload.tintR - dLiveWarm.payload.tintG) < 0.01f);
+        CHECK(std::fabs(dLiveWarm.payload.tintG - dLiveWarm.payload.tintB) < 0.01f);
+    }
 
     // Layout size change resets surfaceTransferred
     coord.mark_surface_transferred(1001u, true);
@@ -1949,10 +1973,10 @@ void test_wave2_monitor_routing_and_shell_theme() {
     CHECK((micaNoTex.payload.flags & kAppearanceNativeMica) != 0u);
 
     MonitorRoutingDecision micaLive = coord.evaluate_monitor(1002u, cfg, sig, true);
-    CHECK(micaLive.valid && !micaLive.needsRenderPrep);
-    CHECK(micaLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
-    CHECK(micaLive.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::LiveWallpaper));
-    CHECK((micaLive.payload.flags & kAppearanceNativeMica) != 0u);
+    CHECK(micaLive.valid && micaLive.needsRenderPrep);
+    CHECK(micaLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+    CHECK(micaLive.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::None));
+    CHECK((micaLive.payload.flags & kAppearanceNativeMica) == 0u);
 
     StateSignals batterySig = sig;
     batterySig.batterySaver = true;
@@ -2044,9 +2068,9 @@ void test_wave2_monitor_routing_and_shell_theme() {
     StateSignals liveSig = sig;
     liveSig.liveWallpaperDetected = true;
     MonitorRoutingDecision blurLive = coord.evaluate_monitor(1001u, cfg, liveSig, true);
-    CHECK(blurLive.valid && !blurLive.needsRenderPrep);
-    CHECK(blurLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
-    CHECK(blurLive.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::LiveWallpaper));
+    CHECK(blurLive.valid && blurLive.needsRenderPrep);
+    CHECK(blurLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+    CHECK(blurLive.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::None));
 
     // Light vs Dark SystemUsesLightTheme + AdaptiveWallpaperColor changes resolved tint
     cfg.activePresetIndex = with_adaptive_wallpaper_color(cfg.activePresetIndex, true);
@@ -2335,16 +2359,18 @@ void test_wave3b0_surface_transfer_and_retry() {
     CHECK(actRev8.accepted);
     CHECK(actRev8.retrySurfaceTransfer);
 
-    // Legitimate T1/T0 fallbacks must NEVER trigger surface transfer retry
-    StateSignals liveSig = sig;
-    liveSig.liveWallpaperDetected = true;
-    MonitorRoutingDecision dLive = coord.evaluate_monitor(0x12FA5060u, cfg, liveSig, true);
-    CHECK(dLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
-    RoundlyMonitorAppearancePayload appLive = dLive.payload;
-    appLive.phase = static_cast<uint32_t>(AppearancePhase::Applied);
-    appLive.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::LiveWallpaper);
-    AppliedAppearanceAction actLive = coord.on_tap_applied(appLive);
-    CHECK(actLive.accepted && !actLive.retrySurfaceTransfer && !actLive.rerouteMonitorToT2);
+    // Legitimate T1/T0 fallbacks (e.g. BatterySaver) must NEVER trigger surface transfer retry
+    StateSignals batSig = sig;
+    batSig.batterySaver = true;
+    RoundlyConfigSnapshot cfgBat = cfg;
+    cfgBat.states[static_cast<size_t>(DynamicStateId::BatterySaver)].enabled = 0u;
+    MonitorRoutingDecision dBat = coord.evaluate_monitor(0x12FA5060u, cfgBat, batSig, true);
+    CHECK(dBat.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T1_CompositionLive));
+    RoundlyMonitorAppearancePayload appBat = dBat.payload;
+    appBat.phase = static_cast<uint32_t>(AppearancePhase::Applied);
+    appBat.fallbackReason = static_cast<uint32_t>(AppearanceFallbackReason::BatterySaver);
+    AppliedAppearanceAction actBat = coord.on_tap_applied(appBat);
+    CHECK(actBat.accepted && !actBat.retrySurfaceTransfer && !actBat.rerouteMonitorToT2);
 }
 
 void test_wave3b1_dirty_refresh_and_prep_retry() {
@@ -6083,7 +6109,8 @@ void test_r13_lazy_render_and_try_mode() {
         CHECK(config_needs_render_worker(liquidCfg, sig, false, false));
         CHECK(config_needs_render_worker(micaCfg, sig, true, false));
 
-        // BatterySaver / live wallpaper route Liquid Glass and Auto blur/acrylic/mica to T1 -> no render worker
+        // BatterySaver routes Liquid Glass and Auto blur/acrylic/mica to T1 -> no render worker.
+        // Live wallpaper routes them to T3_LiveExact (WGC GPU backdrop) -> needs render worker!
         StateSignals batterySig = sig;
         batterySig.batterySaver = true;
         CHECK(!config_needs_render_worker(liquidCfg, batterySig, false, false));
@@ -6092,10 +6119,15 @@ void test_r13_lazy_render_and_try_mode() {
         CHECK(!config_needs_render_worker(micaCfg, batterySig, false, false));
         StateSignals liveSig = sig;
         liveSig.liveWallpaperDetected = true;
-        CHECK(!config_needs_render_worker(liquidCfg, liveSig, false, false));
-        CHECK(!config_needs_render_worker(acrylicCfg, liveSig, false, false));
-        CHECK(!config_needs_render_worker(blurCfg, liveSig, false, false));
-        CHECK(!config_needs_render_worker(micaCfg, liveSig, false, false));
+        CHECK(config_needs_render_worker(liquidCfg, liveSig, false, false));
+        CHECK(config_needs_render_worker(acrylicCfg, liveSig, false, false));
+        CHECK(config_needs_render_worker(blurCfg, liveSig, false, false));
+        CHECK(config_needs_render_worker(micaCfg, liveSig, false, false));
+        // BatterySaver + live wallpaper still clamps down to T1 -> no render worker
+        StateSignals liveBatterySig = liveSig;
+        liveBatterySig.batterySaver = true;
+        CHECK(!config_needs_render_worker(liquidCfg, liveBatterySig, false, false));
+        CHECK(!config_needs_render_worker(micaCfg, liveBatterySig, false, false));
 
         // High contrast / transparency off / disabled config always false
         StateSignals hcSig = sig;

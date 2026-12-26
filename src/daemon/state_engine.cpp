@@ -1505,14 +1505,15 @@ TierRoutingOutcome route_material_tier(
                 out.effectiveTier = RenderTier::T1_CompositionLive;
                 return out;
             }
-            if (liveWallpaper) {
-                out.effectiveTier = RenderTier::T1_CompositionLive;
-                out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
-                return out;
-            }
             if (signals.batterySaver) {
                 out.effectiveTier = RenderTier::T1_CompositionLive;
                 out.fallbackReason = AppearanceFallbackReason::BatterySaver;
+                return out;
+            }
+            if (liveWallpaper) {
+                out.effectiveTier = RenderTier::T3_LiveExact;
+                out.fallbackReason = AppearanceFallbackReason::None;
+                out.needsRenderPrep = true;
                 return out;
             }
             out.effectiveTier = (prefTier == RenderTier::T3_LiveExact)
@@ -1534,8 +1535,9 @@ TierRoutingOutcome route_material_tier(
                     return out;
                 }
                 if (liveWallpaper) {
-                    out.effectiveTier = RenderTier::T1_CompositionLive;
-                    out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                    out.effectiveTier = RenderTier::T3_LiveExact;
+                    out.fallbackReason = AppearanceFallbackReason::None;
+                    out.needsRenderPrep = true;
                     return out;
                 }
                 if (!hasStaticMicaTex) {
@@ -1543,13 +1545,21 @@ TierRoutingOutcome route_material_tier(
                     out.fallbackReason = AppearanceFallbackReason::NoStaticImage;
                     return out;
                 }
-                out.effectiveTier = RenderTier::T2_BakedExact;
+                out.effectiveTier = (prefTier == RenderTier::T3_LiveExact)
+                    ? RenderTier::T3_LiveExact
+                    : RenderTier::T2_BakedExact;
                 out.needsRenderPrep = true;
                 return out;
             }
             if (prefTier == RenderTier::T1_CompositionLive) {
                 if (sessionMicaBrushUnavailable) {
-                    if (!signals.batterySaver && !liveWallpaper && hasStaticMicaTex) {
+                    if (!signals.batterySaver && liveWallpaper) {
+                        out.effectiveTier = RenderTier::T3_LiveExact;
+                        out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
+                        out.needsRenderPrep = true;
+                        return out;
+                    }
+                    if (!signals.batterySaver && hasStaticMicaTex) {
                         out.effectiveTier = RenderTier::T2_BakedExact;
                         out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
                         out.needsRenderPrep = true;
@@ -1563,8 +1573,8 @@ TierRoutingOutcome route_material_tier(
                 out.tryNativeMica = true;
                 return out;
             }
-            // Auto: baked microtexture on the live taskbar (HostBackdropBrush renders black
-            // on Win11 Shell_TrayWnd). Native T1 brush stays as the explicit/constrained fallback.
+            // Auto: live wallpaper routes to T3_LiveExact (WGC GPU mip blur), static wallpaper
+            // routes to T2_BakedExact, and BatterySaver/NoStaticImage stay on T1 fallback.
             if (signals.batterySaver) {
                 out.effectiveTier = RenderTier::T1_CompositionLive;
                 out.fallbackReason = AppearanceFallbackReason::BatterySaver;
@@ -1572,9 +1582,9 @@ TierRoutingOutcome route_material_tier(
                 return out;
             }
             if (liveWallpaper) {
-                out.effectiveTier = RenderTier::T1_CompositionLive;
-                out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
-                out.tryNativeMica = !sessionMicaBrushUnavailable;
+                out.effectiveTier = RenderTier::T3_LiveExact;
+                out.fallbackReason = AppearanceFallbackReason::None;
+                out.needsRenderPrep = true;
                 return out;
             }
             if (!hasStaticMicaTex) {
@@ -1609,24 +1619,28 @@ TierRoutingOutcome route_material_tier(
                     return out;
                 }
                 if (liveWallpaper) {
-                    out.effectiveTier = RenderTier::T1_CompositionLive;
-                    out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                    out.effectiveTier = RenderTier::T3_LiveExact;
+                    out.fallbackReason = AppearanceFallbackReason::None;
+                    out.needsRenderPrep = true;
                     return out;
                 }
-                out.effectiveTier = RenderTier::T2_BakedExact;
+                out.effectiveTier = (prefTier == RenderTier::T3_LiveExact)
+                    ? RenderTier::T3_LiveExact
+                    : RenderTier::T2_BakedExact;
                 out.needsRenderPrep = true;
                 return out;
             }
-            // Auto: blur/acrylic/Aero7 bake through roundly_glass.hlsl (T2) instead of the
-            // flat black HostBackdropBrush; saver/live-wallpaper keep the T1 fallback.
+            // Auto: live wallpaper routes to T3_LiveExact (WGC + GPU blur), static wallpaper
+            // routes to T2_BakedExact; battery saver keeps the T1 fallback.
             if (signals.batterySaver) {
                 out.effectiveTier = RenderTier::T1_CompositionLive;
                 out.fallbackReason = AppearanceFallbackReason::BatterySaver;
                 return out;
             }
             if (liveWallpaper) {
-                out.effectiveTier = RenderTier::T1_CompositionLive;
-                out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                out.effectiveTier = RenderTier::T3_LiveExact;
+                out.fallbackReason = AppearanceFallbackReason::None;
+                out.needsRenderPrep = true;
                 return out;
             }
             out.effectiveTier = RenderTier::T2_BakedExact;

@@ -80,11 +80,85 @@ inline bool is_known_live_wallpaper_proc_name(const std::wstring& lowerExe) {
            lowerExe.find(L"lively") != std::wstring::npos;
 }
 
-inline bool is_live_wallpaper_child_window(HWND hwnd, std::wstring& outTag) {
-    if (!hwnd || !IsWindow(hwnd)) return false;
+inline bool is_window_cloaked(HWND hwnd) {
+    DWORD cloaked = 0;
+    const HRESULT hr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return SUCCEEDED(hr) && cloaked != 0;
+}
+
+inline bool is_shell_desktop_builtin_class(const std::wstring& clsLower) {
+    if (clsLower.empty()) return false;
+    return clsLower == L"shelldll_defview" ||
+           clsLower == L"syslistview32" ||
+           clsLower == L"sysheader32" ||
+           clsLower == L"workerw" ||
+           clsLower == L"progman" ||
+           clsLower == L"folderview" ||
+           clsLower == L"directuihwnd" ||
+           clsLower == L"tooltips_class32";
+}
+
+inline bool covers_significant_rect_area(HWND hwnd, const RECT& refRect) {
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    const LONG rw = rc.right - rc.left;
+    const LONG rh = rc.bottom - rc.top;
+    if (rw < 320 || rh < 200) return false;
+
+    RECT inter{};
+    if (!IntersectRect(&inter, &rc, &refRect)) return false;
+    const double interArea = static_cast<double>(std::max<LONG>(0, inter.right - inter.left)) *
+                             static_cast<double>(std::max<LONG>(0, inter.bottom - inter.top));
+    const double monArea = static_cast<double>(std::max<LONG>(1, refRect.right - refRect.left)) *
+                           static_cast<double>(std::max<LONG>(1, refRect.bottom - refRect.top));
+    return interArea >= 0.50 * monArea;
+}
+
+inline bool covers_significant_monitor_area(HWND hwnd, const RECT* targetRect = nullptr) {
+    if (targetRect && targetRect->right > targetRect->left && targetRect->bottom > targetRect->top) {
+        return covers_significant_rect_area(hwnd, *targetRect);
+    }
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    const LONG rw = rc.right - rc.left;
+    const LONG rh = rc.bottom - rc.top;
+    if (rw < 320 || rh < 200) return false;
+
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    if (!hMon) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return false;
+
+    return covers_significant_rect_area(hwnd, mi.rcMonitor);
+}
+
+inline bool is_live_wallpaper_child_window(
+    HWND hwnd,
+    std::wstring& outTag,
+    const RECT* targetRect = nullptr) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || is_window_cloaked(hwnd)) {
+        return false;
+    }
 
     const std::wstring cls = query_window_class_w(hwnd);
     const std::wstring clsLower = to_lower_ascii_w(cls);
+    if (is_shell_desktop_builtin_class(clsLower)) {
+        return false;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    const std::wstring proc = query_process_basename_w(pid);
+    if (proc == L"explorer.exe" || proc == L"dwm.exe" || proc.find(L"roundly") != std::wstring::npos) {
+        return false;
+    }
+
+    const bool matchesTarget = (!targetRect) || covers_significant_monitor_area(hwnd, targetRect);
+    if (!matchesTarget) {
+        return false;
+    }
+
     if (clsLower.find(L"wpevideowallpaper") != std::wstring::npos ||
         clsLower.find(L"wallpaperengine") != std::wstring::npos ||
         clsLower.find(L"lively") != std::wstring::npos ||
@@ -102,49 +176,21 @@ inline bool is_live_wallpaper_child_window(HWND hwnd, std::wstring& outTag) {
         return true;
     }
 
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    const std::wstring proc = query_process_basename_w(pid);
     if (is_known_live_wallpaper_proc_name(proc)) {
         outTag = proc;
         return true;
     }
 
+    // Universal rule: any visible, non-cloaked third-party window hosted inside
+    // Progman/WorkerW that covers >= 50% of the monitor is a live wallpaper surface
+    // (covers RastraDisplayHost, Wallpaper Engine, Lively, custom DComp/WebView engines).
     if (IsWindowVisible(hwnd) &&
-        (clsLower == L"chrome_widgetwin_1" ||
-         clsLower == L"chrome_renderwidgethosthwnd" ||
-         clsLower == L"sdl_app" ||
-         clsLower == L"mpv" ||
-         clsLower == L"qt5qwindowicon" ||
-         clsLower == L"qt6qwindowicon")) {
-        if (proc != L"explorer.exe" && proc.find(L"roundly") == std::wstring::npos) {
-            outTag = cls;
-            return true;
-        }
+        !is_window_cloaked(hwnd) &&
+        covers_significant_monitor_area(hwnd, targetRect)) {
+        outTag = cls.empty() ? (proc.empty() ? L"LiveChild" : proc) : cls;
+        return true;
     }
     return false;
-}
-
-inline bool covers_significant_monitor_area(HWND hwnd) {
-    RECT rc{};
-    if (!GetWindowRect(hwnd, &rc)) return false;
-    const LONG rw = rc.right - rc.left;
-    const LONG rh = rc.bottom - rc.top;
-    if (rw < 320 || rh < 200) return false;
-
-    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-    if (!hMon) return false;
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(hMon, &mi)) return false;
-
-    RECT inter{};
-    if (!IntersectRect(&inter, &rc, &mi.rcMonitor)) return false;
-    const double interArea = static_cast<double>(std::max<LONG>(0, inter.right - inter.left)) *
-                             static_cast<double>(std::max<LONG>(0, inter.bottom - inter.top));
-    const double monArea = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.right - mi.rcMonitor.left)) *
-                           static_cast<double>(std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top));
-    return interArea >= 0.50 * monArea;
 }
 
 inline bool is_desktop_wallpaper_registry_empty() {
@@ -197,24 +243,23 @@ inline bool has_live_wallpaper_process_running(std::wstring& outProc) {
 
 struct LiveWallpaperEnumCtx {
     bool found = false;
+    HWND matchedHwnd = nullptr;
     std::wstring tag;
     HWND shellTrayWnd = nullptr;
+    bool hasTargetRect = false;
+    RECT targetRect{};
 };
 
 inline BOOL CALLBACK enum_children_live_wp_proc(HWND hwnd, LPARAM lp) {
     auto* ctx = reinterpret_cast<LiveWallpaperEnumCtx*>(lp);
     if (!ctx) return FALSE;
-    if (is_live_wallpaper_child_window(hwnd, ctx->tag)) {
+    const RECT* targetRect = ctx->hasTargetRect ? &ctx->targetRect : nullptr;
+    if (is_live_wallpaper_child_window(hwnd, ctx->tag, targetRect)) {
         ctx->found = true;
+        ctx->matchedHwnd = hwnd;
         return FALSE;
     }
     return TRUE;
-}
-
-inline bool is_window_cloaked(HWND hwnd) {
-    DWORD cloaked = 0;
-    const HRESULT hr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-    return SUCCEEDED(hr) && cloaked != 0;
 }
 
 inline BOOL CALLBACK enum_top_live_wp_proc(HWND hwnd, LPARAM lp) {
@@ -236,10 +281,11 @@ inline BOOL CALLBACK enum_top_live_wp_proc(HWND hwnd, LPARAM lp) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     const std::wstring proc = query_process_basename_w(pid);
-    if (proc == L"explorer.exe" || proc.find(L"roundly") != std::wstring::npos) {
+    if (proc == L"explorer.exe" || proc == L"dwm.exe" || proc.find(L"roundly") != std::wstring::npos) {
         return TRUE;
     }
 
+    const RECT* targetRect = ctx->hasTargetRect ? &ctx->targetRect : nullptr;
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const std::wstring clsLower = to_lower_ascii_w(cls);
     const bool knownClass =
@@ -251,12 +297,55 @@ inline BOOL CALLBACK enum_top_live_wp_proc(HWND hwnd, LPARAM lp) {
 
     if ((knownClass || knownProc) &&
         ((style & WS_CAPTION) == 0 || knownClass) &&
-        covers_significant_monitor_area(hwnd)) {
+        covers_significant_monitor_area(hwnd, targetRect)) {
         ctx->found = true;
+        ctx->matchedHwnd = hwnd;
         ctx->tag = knownClass ? cls : (L"Raised:" + proc);
         return FALSE;
     }
     return TRUE;
+}
+
+inline bool find_live_wallpaper_impl(
+    const RECT* targetRect,
+    bool allowProcessFallback,
+    bool emptyStaticWallpaperHint,
+    HWND* outHwnd,
+    std::wstring* outTag) noexcept {
+    try {
+        LiveWallpaperEnumCtx ctx{};
+        ctx.shellTrayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (targetRect && targetRect->right > targetRect->left && targetRect->bottom > targetRect->top) {
+            ctx.hasTargetRect = true;
+            ctx.targetRect = *targetRect;
+        }
+
+        // Layer 1: Classic Progman & top-level WorkerW child windows
+        if (HWND progman = FindWindowW(L"Progman", nullptr)) {
+            EnumChildWindows(progman, enum_children_live_wp_proc, reinterpret_cast<LPARAM>(&ctx));
+        }
+
+        // Layer 1 + Layer 2: Top-level WorkerW children and 24H2+ RaisedDesktop surfaces
+        if (!ctx.found) {
+            EnumWindows(enum_top_live_wp_proc, reinterpret_cast<LPARAM>(&ctx));
+        }
+
+        // Layer 3: Empty static desktop wallpaper + known live wallpaper engine process
+        if (!ctx.found && allowProcessFallback &&
+            (emptyStaticWallpaperHint || is_desktop_wallpaper_registry_empty())) {
+            if (has_live_wallpaper_process_running(ctx.tag)) {
+                ctx.found = true;
+            }
+        }
+
+        if (ctx.found) {
+            if (outHwnd) *outHwnd = ctx.matchedHwnd;
+            if (outTag) *outTag = ctx.tag;
+        }
+        return ctx.found;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace detail
@@ -264,34 +353,49 @@ inline BOOL CALLBACK enum_top_live_wp_proc(HWND hwnd, LPARAM lp) {
 inline bool detect_live_wallpaper_host(
     bool emptyStaticWallpaperHint = false,
     std::wstring* outTag = nullptr) noexcept {
-    try {
-        detail::LiveWallpaperEnumCtx ctx{};
-        ctx.shellTrayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    return detail::find_live_wallpaper_impl(
+        nullptr,
+        /*allowProcessFallback=*/true,
+        emptyStaticWallpaperHint,
+        nullptr,
+        outTag);
+}
 
-        // Layer 1: Classic Progman & top-level WorkerW child windows
-        if (HWND progman = FindWindowW(L"Progman", nullptr)) {
-            EnumChildWindows(progman, detail::enum_children_live_wp_proc, reinterpret_cast<LPARAM>(&ctx));
-        }
-
-        // Layer 1 + Layer 2: Top-level WorkerW children and 24H2+ RaisedDesktop surfaces
-        if (!ctx.found) {
-            EnumWindows(detail::enum_top_live_wp_proc, reinterpret_cast<LPARAM>(&ctx));
-        }
-
-        // Layer 3: Empty static desktop wallpaper + known live wallpaper engine process
-        if (!ctx.found && (emptyStaticWallpaperHint || detail::is_desktop_wallpaper_registry_empty())) {
-            if (detail::has_live_wallpaper_process_running(ctx.tag)) {
-                ctx.found = true;
-            }
-        }
-
-        if (ctx.found && outTag) {
-            *outTag = ctx.tag;
-        }
-        return ctx.found;
-    } catch (...) {
-        return false;
+inline HWND find_live_wallpaper_hwnd_for_rect(
+    const RECT& monitorRect,
+    std::wstring* outTag = nullptr) noexcept {
+    HWND matched = nullptr;
+    if (detail::find_live_wallpaper_impl(
+            &monitorRect,
+            /*allowProcessFallback=*/false,
+            /*emptyStaticWallpaperHint=*/false,
+            &matched,
+            outTag)) {
+        return matched;
     }
+    return nullptr;
+}
+
+inline HWND find_live_wallpaper_hwnd(
+    HMONITOR hMon,
+    std::wstring* outTag = nullptr) noexcept {
+    if (hMon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            return find_live_wallpaper_hwnd_for_rect(mi.rcMonitor, outTag);
+        }
+    }
+    HWND matched = nullptr;
+    if (detail::find_live_wallpaper_impl(
+            nullptr,
+            /*allowProcessFallback=*/false,
+            /*emptyStaticWallpaperHint=*/false,
+            &matched,
+            outTag)) {
+        return matched;
+    }
+    return nullptr;
 }
 
 } // namespace roundly

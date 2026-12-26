@@ -1538,7 +1538,16 @@ bool test_m4_auto_tier_and_startup_benchmark() {
 
         AutoTierInput liveWp = fast;
         liveWp.liveWallpaperDetected = true;
-        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(liveWp) == RenderTier::T1_CompositionLive, "Live wallpaper under Auto must use T1");
+        liveWp.hasStaticWallpaperImage = false;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(liveWp) == RenderTier::T3_LiveExact, "Live wallpaper under Auto on fast GPU must use T3_LiveExact even without static image");
+
+        AutoTierInput liveWpBat = liveWp;
+        liveWpBat.batterySaverActive = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(liveWpBat) == RenderTier::T1_CompositionLive, "Live wallpaper under Battery Saver must degrade to T1");
+
+        AutoTierInput liveWpWarp = liveWp;
+        liveWpWarp.isSoftwareAdapter = true;
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(liveWpWarp) == RenderTier::T1_CompositionLive, "Live wallpaper on software adapter must degrade to T1");
 
         AutoTierInput batAuto = fast;
         batAuto.batterySaverActive = true;
@@ -1947,8 +1956,8 @@ bool test_phase3_t2_and_preview_gates() {
 
         AutoTierInput autoLive = autoStatic;
         autoLive.liveWallpaperDetected = true;
-        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(autoLive) == roundly::RenderTier::T1_CompositionLive,
-            "Live wallpaper (liveWp=1) must route Auto tier to T1_CompositionLive");
+        CHECK(kName, GlassRenderer::EvaluateAutoTierPolicy(autoLive) == roundly::RenderTier::T3_LiveExact,
+            "Live wallpaper (liveWp=1) must route Auto tier to T3_LiveExact");
 
         AutoTierInput autoSolid = autoStatic;
         autoSolid.hasStaticWallpaperImage = false;

@@ -907,7 +907,9 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
             r.cMax = isLight ? 0.052f : 0.058f;
             r.targetL = isLight ? 0.88f : 0.34f;
             if (isLight) {
-                const bool hasHue = context.adaptiveWallpaperColor && ((analysis.flags & kAnalysisHasHue) != 0u);
+                const bool hasHue = context.adaptiveWallpaperColor &&
+                    !context.liveWallpaper &&
+                    ((analysis.flags & kAnalysisHasHue) != 0u);
                 if (hasHue) {
                     const OklchColor src = oklab_to_oklch(analysis.dominantOklab);
                     const float strokeC = (std::min)(
@@ -943,8 +945,10 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
     }
 
     // Adaptive wallpaper selection owns tint hue only. Manual opacity remains independent in both modes.
+    // When a live wallpaper host covers the desktop, the hidden static Windows wallpaper hue is stale
+    // and must not bleed onto the live backdrop; keep a clean neutral zero-chroma tint instead.
     if (context.adaptiveWallpaperColor && r.supportsAdaptive) {
-        if ((analysis.flags & kAnalysisHasHue) != 0u) {
+        if (!context.liveWallpaper && ((analysis.flags & kAnalysisHasHue) != 0u)) {
             const OklchColor src = oklab_to_oklch(analysis.dominantOklab);
             const float conf = std::clamp(analysis.confidence, 0.0f, 1.0f);
             const bool isLightLiquid = isLight &&
@@ -958,7 +962,7 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
                 res.tintOpacity = (std::max)(res.tintOpacity, 0.08f);
             }
         } else {
-            // Neutral wallpaper: strictly zero chroma (<= 0.008 OKLCH).
+            // Neutral wallpaper (or live wallpaper without stale static hue): strictly zero chroma.
             res.tint = gamut_map_oklch({ r.targetL, 0.0f, 0.0f });
         }
     }
@@ -970,7 +974,8 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
         flags |= kAppearanceTransparencyOff;
     }
 
-    if (kind == MaterialKind::LiquidGlassIos26 || kind == MaterialKind::LiquidGlassIos27) {
+    if (!context.liveWallpaper &&
+        (kind == MaterialKind::LiquidGlassIos26 || kind == MaterialKind::LiquidGlassIos27)) {
         const LiquidLumaAdaptation luma = compute_liquid_luma_adaptation(analysis);
         if (luma.valid) {
             res.strokeOpacity = std::clamp(res.strokeOpacity * luma.reflectionGain, 0.0f, 1.0f);

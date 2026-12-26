@@ -23,6 +23,7 @@
 #include "roundly_preset_codec.h"
 #include "roundly_appearance.h"
 #include "roundly_ipc.h"
+#include "roundly_live_wallpaper.h"
 #include "roundly_log.h"
 #include "glass_renderer.h"
 #include "wallpaper_baker.h"
@@ -323,7 +324,9 @@ WorkerClientRecvResult ov_recv_message_wakeable(
     HANDLE wakeEvent,
     ULONGLONG deadline,
     ULONGLONG timerDeadline,
-    HANDLE paceTimer) {
+    HANDLE paceTimer,
+    const HANDLE* extraWakeEvents = nullptr,
+    DWORD extraWakeCount = 0u) {
     if (reader.stage == WorkerClientMessageReader::Stage::Done) reader = {};
     const auto advance = [&reader]() {
         if (reader.stage == WorkerClientMessageReader::Stage::Header) {
@@ -389,11 +392,23 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             reader.pending = true;
         }
 
-        HANDLE waits[4] = { ioEvent, stopEvent };
+        HANDLE waits[MAXIMUM_WAIT_OBJECTS]{};
+        waits[0] = ioEvent;
+        waits[1] = stopEvent;
         DWORD waitCount = 2u;
+        const DWORD wakeIndex = waitCount;
         if (wakeEvent) waits[waitCount++] = wakeEvent;
         const DWORD paceIndex = waitCount;
         if (paceTimer) waits[waitCount++] = paceTimer;
+        const DWORD extraStart = waitCount;
+        if (extraWakeEvents && extraWakeCount > 0u) {
+            for (DWORD i = 0u; i < extraWakeCount && waitCount < MAXIMUM_WAIT_OBJECTS; ++i) {
+                if (extraWakeEvents[i]) {
+                    waits[waitCount++] = extraWakeEvents[i];
+                }
+            }
+        }
+        const DWORD extraEnd = waitCount;
         const ULONGLONG now = GetTickCount64();
         ULONGLONG waitDeadline = deadline;
         if (timerDeadline != 0u && (waitDeadline == 0u || timerDeadline < waitDeadline)) {
@@ -438,7 +453,10 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             return WorkerClientRecvResult::Disconnected;
         }
         if (paceTimer && wait == WAIT_OBJECT_0 + paceIndex) return WorkerClientRecvResult::Timer;
-        if (wakeEvent && wait == WAIT_OBJECT_0 + 2) {
+        if (wakeEvent && wait == WAIT_OBJECT_0 + wakeIndex) {
+            return WorkerClientRecvResult::Wake;
+        }
+        if (wait >= WAIT_OBJECT_0 + extraStart && wait < WAIT_OBJECT_0 + extraEnd) {
             return WorkerClientRecvResult::Wake;
         }
         return WorkerClientRecvResult::Disconnected;
@@ -736,7 +754,7 @@ private:
 // Optional Tier-3 per-window WGC borderless backdrop capture.
 class WgcWindowBackdrop {
 public:
-    WgcWindowBackdrop() : m_frameEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    WgcWindowBackdrop() : m_frameEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
     ~WgcWindowBackdrop() {
         Stop();
         if (m_frameEvent) {
@@ -747,6 +765,16 @@ public:
 
     HANDLE FrameEvent() const { return m_frameEvent; }
     bool HasPendingFrame() const { return m_frameDirty.load(std::memory_order_acquire); }
+    bool IsCapturing() const { return m_session != nullptr && m_pool != nullptr && m_targetHwnd != nullptr; }
+    bool IsCapturingValid() const {
+        return IsCapturing() &&
+               !m_itemClosed.load(std::memory_order_acquire) &&
+               IsWindow(m_targetHwnd) && IsWindowVisible(m_targetHwnd) &&
+               m_captureHwnd != nullptr && IsWindow(m_captureHwnd);
+    }
+    bool HasFrame() const { return m_hasFrame && m_copySrv != nullptr; }
+    HWND TargetHwnd() const { return m_targetHwnd; }
+    HWND CaptureHwnd() const { return m_captureHwnd; }
 
     bool RequestBorderlessAccess() {
         if (m_accessRequested) return m_borderlessGranted;
@@ -767,18 +795,40 @@ public:
             Stop();
             return false;
         }
-        if (m_targetHwnd == targetHwnd && m_session && m_pool) {
+        if (m_targetHwnd == targetHwnd && m_session && m_pool &&
+            m_captureHwnd && IsWindow(m_captureHwnd)) {
             return true;
         }
 
         Stop();
-        RequestBorderlessAccess();
+        if (!RequestBorderlessAccess()) {
+            if (!m_loggedBorderlessDenied) {
+                m_loggedBorderlessDenied = true;
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "render",
+                    "[WGC] Borderless capture access denied; skipping WGC to avoid yellow capture border");
+            }
+            return false;
+        }
 
         try {
             auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
             wgc::GraphicsCaptureItem item{ nullptr };
+            HWND captureHwnd = targetHwnd;
             HRESULT hr = interop->CreateForWindow(
-                targetHwnd, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item));
+                captureHwnd, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item));
+            if (FAILED(hr) || !item) {
+                // WS_CHILD live wallpaper engines cannot be captured directly by WGC;
+                // fall back to their root Progman/WorkerW host window.
+                HWND rootHwnd = GetAncestor(targetHwnd, GA_ROOT);
+                if (rootHwnd && rootHwnd != targetHwnd && IsWindow(rootHwnd)) {
+                    captureHwnd = rootHwnd;
+                    item = nullptr;
+                    hr = interop->CreateForWindow(
+                        captureHwnd, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item));
+                }
+            }
             if (FAILED(hr) || !item) {
                 return false;
             }
@@ -807,18 +857,55 @@ public:
                         SetEvent(m_frameEvent);
                     }
                 });
+            m_itemClosed.store(false, std::memory_order_release);
+            m_itemClosedRevoker = item.Closed(
+                winrt::auto_revoke,
+                [this](const wgc::GraphicsCaptureItem&, const winrt::Windows::Foundation::IInspectable&) {
+                    m_itemClosed.store(true, std::memory_order_release);
+                    if (m_frameEvent) {
+                        SetEvent(m_frameEvent);
+                    }
+                });
             m_session = m_pool.CreateCaptureSession(item);
+            bool borderlessDisabled = false;
             try {
                 m_session.IsBorderRequired(false);
-            } catch (...) {}
+                borderlessDisabled = true;
+            } catch (...) {
+                borderlessDisabled = false;
+            }
+            if (!m_borderlessGranted || !borderlessDisabled) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "render",
+                    "[WGC] Borderless capture unavailable; aborting WGC to avoid yellow capture border");
+                Stop();
+                return false;
+            }
             try {
                 m_session.IsCursorCaptureEnabled(false);
             } catch (...) {}
 
             m_targetHwnd = targetHwnd;
+            m_captureHwnd = captureHwnd;
+            m_rtDev = rtDev;
+            m_poolSize = size;
+            m_hasFrame = false;
             m_item = item;
             m_frameDirty.store(true, std::memory_order_release);
             m_session.StartCapture();
+
+            char msg[192]{};
+            std::snprintf(
+                msg,
+                sizeof(msg),
+                "[WGC] Capture started target=0x%llX capture=0x%llX size=%dx%d borderless=%d",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_targetHwnd)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(m_captureHwnd)),
+                size.Width,
+                size.Height,
+                (borderlessDisabled || m_borderlessGranted) ? 1 : 0);
+            roundly::log::global_logger().log(roundly::log::LogLevel::Info, "render", msg);
             return true;
         } catch (...) {
             Stop();
@@ -831,77 +918,189 @@ public:
         ID3D11DeviceContext* ctx,
         const RECT& stripScreenRect,
         winrt::com_ptr<ID3D11ShaderResourceView>& outSrv,
+        winrt::com_ptr<ID3D11ShaderResourceView>& outBlurSrv,
         roundly::render::UvRect& outUvRect) {
-        if (!device || !ctx || !m_pool || !m_targetHwnd || !IsWindow(m_targetHwnd)) {
-            return false;
-        }
-
-        try {
-            wgc::Direct3D11CaptureFrame latest{ nullptr };
-            while (auto next = m_pool.TryGetNextFrame()) {
-                latest = next;
-            }
-            if (latest) {
-                m_frameDirty.store(false, std::memory_order_release);
-                auto surface = latest.Surface();
-                auto access = surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-                winrt::com_ptr<ID3D11Texture2D> frameTex;
-                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(frameTex.put()))) && frameTex) {
-                    D3D11_TEXTURE2D_DESC fdesc{};
-                    frameTex->GetDesc(&fdesc);
-
-                    if (!m_copyTex || m_copyW != fdesc.Width || m_copyH != fdesc.Height) {
-                        D3D11_TEXTURE2D_DESC td{};
-                        td.Width = fdesc.Width;
-                        td.Height = fdesc.Height;
-                        td.MipLevels = 1;
-                        td.ArraySize = 1;
-                        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                        td.SampleDesc.Count = 1;
-                        td.Usage = D3D11_USAGE_DEFAULT;
-                        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-                        m_copySrv = nullptr;
-                        m_copyTex = nullptr;
-                        if (SUCCEEDED(device->CreateTexture2D(&td, nullptr, m_copyTex.put()))) {
-                            device->CreateShaderResourceView(m_copyTex.get(), nullptr, m_copySrv.put());
-                            m_copyW = fdesc.Width;
-                            m_copyH = fdesc.Height;
-                        }
-                    }
-
-                    if (m_copyTex && m_copySrv) {
-                        ctx->CopyResource(m_copyTex.get(), frameTex.get());
-                    }
-                }
-            }
-        } catch (...) {
-            return false;
-        }
-
-        if (!m_copySrv || m_copyW == 0 || m_copyH == 0) {
+        if (!device || !ctx || !m_pool || !m_targetHwnd || !m_captureHwnd ||
+            !IsWindow(m_targetHwnd) || !IsWindowVisible(m_targetHwnd) || !IsWindow(m_captureHwnd)) {
             return false;
         }
 
         RECT wndRect{};
-        if (FAILED(DwmGetWindowAttribute(m_targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wndRect, sizeof(wndRect)))) {
-            if (!GetWindowRect(m_targetHwnd, &wndRect)) {
+        if (FAILED(DwmGetWindowAttribute(m_captureHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wndRect, sizeof(wndRect)))) {
+            if (!GetWindowRect(m_captureHwnd, &wndRect)) {
                 return false;
             }
         }
         const float wndW = static_cast<float>(std::max<LONG>(1, wndRect.right - wndRect.left));
         const float wndH = static_cast<float>(std::max<LONG>(1, wndRect.bottom - wndRect.top));
 
-        outUvRect.u0 = static_cast<float>(stripScreenRect.left - wndRect.left) / wndW;
-        outUvRect.v0 = static_cast<float>(stripScreenRect.top - wndRect.top) / wndH;
-        outUvRect.u1 = static_cast<float>(stripScreenRect.right - wndRect.left) / wndW;
-        outUvRect.v1 = static_cast<float>(stripScreenRect.bottom - wndRect.top) / wndH;
+        try {
+            // Clear dirty flag BEFORE draining so any FrameArrived racing concurrently
+            // re-arms m_frameDirty=true and SetEvent(m_frameEvent) without losing a wakeup.
+            m_frameDirty.store(false, std::memory_order_release);
+            wgc::Direct3D11CaptureFrame latest{ nullptr };
+            while (auto next = m_pool.TryGetNextFrame()) {
+                latest = next;
+            }
+            if (latest) {
+                const auto contentSize = latest.ContentSize();
+                const bool needRecreate =
+                    contentSize.Width > 0 && contentSize.Height > 0 &&
+                    (contentSize.Width != m_poolSize.Width || contentSize.Height != m_poolSize.Height) &&
+                    m_rtDev != nullptr;
+                auto surface = latest.Surface();
+                auto access = surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                winrt::com_ptr<ID3D11Texture2D> frameTex;
+                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(frameTex.put()))) && frameTex) {
+                    D3D11_TEXTURE2D_DESC fdesc{};
+                    frameTex->GetDesc(&fdesc);
+                    const UINT logicalW = (contentSize.Width > 0)
+                        ? static_cast<UINT>(contentSize.Width)
+                        : fdesc.Width;
+                    const UINT logicalH = (contentSize.Height > 0)
+                        ? static_cast<UINT>(contentSize.Height)
+                        : fdesc.Height;
+                    const UINT clampW = std::min<UINT>(fdesc.Width, logicalW);
+                    const UINT clampH = std::min<UINT>(fdesc.Height, logicalH);
+                    if (logicalW == 0u || logicalH == 0u || clampW == 0u || clampH == 0u) {
+                        return false;
+                    }
+
+                    // Crop WGC frame to a padded taskbar strip (+64 px margin) before GenerateMips:
+                    // cuts VRAM and GPU mipmap bandwidth ~10-20x on 2880x1800 / 4K displays while
+                    // preserving full blur/refraction neighborhood around the taskbar.
+                    constexpr LONG kWgcStripPadPx = 64;
+                    const float scaleX = static_cast<float>(logicalW) / wndW;
+                    const float scaleY = static_cast<float>(logicalH) / wndH;
+                    const LONG stripTexL = static_cast<LONG>(std::floor((stripScreenRect.left - wndRect.left) * scaleX));
+                    const LONG stripTexT = static_cast<LONG>(std::floor((stripScreenRect.top - wndRect.top) * scaleY));
+                    const LONG stripTexR = static_cast<LONG>(std::ceil((stripScreenRect.right - wndRect.left) * scaleX));
+                    const LONG stripTexB = static_cast<LONG>(std::ceil((stripScreenRect.bottom - wndRect.top) * scaleY));
+
+                    const UINT boxLeft = static_cast<UINT>(std::clamp<LONG>(
+                        stripTexL - kWgcStripPadPx, 0, static_cast<LONG>(clampW) - 1));
+                    const UINT boxTop = static_cast<UINT>(std::clamp<LONG>(
+                        stripTexT - kWgcStripPadPx, 0, static_cast<LONG>(clampH) - 1));
+                    const UINT boxRight = static_cast<UINT>(std::clamp<LONG>(
+                        stripTexR + kWgcStripPadPx, static_cast<LONG>(boxLeft) + 1, static_cast<LONG>(clampW)));
+                    const UINT boxBottom = static_cast<UINT>(std::clamp<LONG>(
+                        stripTexB + kWgcStripPadPx, static_cast<LONG>(boxTop) + 1, static_cast<LONG>(clampH)));
+                    const UINT boxW = std::max<UINT>(1u, boxRight - boxLeft);
+                    const UINT boxH = std::max<UINT>(1u, boxBottom - boxTop);
+
+                    if (!m_copyTex || m_copyW != boxW || m_copyH != boxH) {
+                        UINT fmtSupport = 0u;
+                        const bool canGenMips =
+                            SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM, &fmtSupport)) &&
+                            ((fmtSupport & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0u) &&
+                            ((fmtSupport & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0u);
+
+                        D3D11_TEXTURE2D_DESC td{};
+                        td.Width = boxW;
+                        td.Height = boxH;
+                        td.MipLevels = canGenMips ? 0u : 1u;
+                        td.ArraySize = 1;
+                        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        td.SampleDesc.Count = 1;
+                        td.Usage = D3D11_USAGE_DEFAULT;
+                        td.BindFlags = canGenMips
+                            ? (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)
+                            : D3D11_BIND_SHADER_RESOURCE;
+                        td.MiscFlags = canGenMips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0u;
+
+                        m_blurSrv = nullptr;
+                        m_copySrv = nullptr;
+                        m_copyTex = nullptr;
+                        m_canGenMips = false;
+                        if (SUCCEEDED(device->CreateTexture2D(&td, nullptr, m_copyTex.put())) && m_copyTex) {
+                            D3D11_TEXTURE2D_DESC actualDesc{};
+                            m_copyTex->GetDesc(&actualDesc);
+
+                            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+                            srvDesc.Format = actualDesc.Format;
+                            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                            srvDesc.Texture2D.MostDetailedMip = 0u;
+                            srvDesc.Texture2D.MipLevels = actualDesc.MipLevels;
+                            if (SUCCEEDED(device->CreateShaderResourceView(m_copyTex.get(), &srvDesc, m_copySrv.put()))) {
+                                m_copyW = boxW;
+                                m_copyH = boxH;
+                                m_canGenMips = canGenMips && actualDesc.MipLevels > 1u;
+                                // Hardware mip pyramid view starting at mip 2 (4x..64x downsampled),
+                                // matching roundly_glass.hlsl's 5-level samplePyramidWithTex for
+                                // Frosted/Acrylic, Blur, and Mica with zero CPU readback.
+                                if (m_canGenMips && actualDesc.MipLevels >= 3u) {
+                                    D3D11_SHADER_RESOURCE_VIEW_DESC blurDesc{};
+                                    blurDesc.Format = actualDesc.Format;
+                                    blurDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                                    blurDesc.Texture2D.MostDetailedMip = 2u;
+                                    blurDesc.Texture2D.MipLevels = actualDesc.MipLevels - 2u;
+                                    device->CreateShaderResourceView(m_copyTex.get(), &blurDesc, m_blurSrv.put());
+                                }
+                            }
+                        }
+                    }
+
+                    if (m_copyTex && m_copySrv) {
+                        D3D11_BOX srcBox{};
+                        srcBox.left = boxLeft;
+                        srcBox.top = boxTop;
+                        srcBox.front = 0u;
+                        srcBox.right = boxRight;
+                        srcBox.bottom = boxBottom;
+                        srcBox.back = 1u;
+                        ctx->CopySubresourceRegion(m_copyTex.get(), 0u, 0u, 0u, 0u, frameTex.get(), 0u, &srcBox);
+                        if (m_canGenMips) {
+                            ctx->GenerateMips(m_copySrv.get());
+                        }
+                        m_copyFrameW = logicalW;
+                        m_copyFrameH = logicalH;
+                        m_copyBoxLeft = boxLeft;
+                        m_copyBoxTop = boxTop;
+                        m_hasFrame = true;
+                    }
+                }
+                // Recreate pool AFTER copying and releasing the active frame (Win32CaptureSample order).
+                latest = nullptr;
+                if (needRecreate) {
+                    m_pool.Recreate(
+                        m_rtDev,
+                        wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        contentSize);
+                    m_poolSize = contentSize;
+                }
+            }
+        } catch (...) {
+            return false;
+        }
+
+        if (!m_hasFrame || !m_copySrv || m_copyW == 0 || m_copyH == 0 ||
+            m_copyFrameW == 0 || m_copyFrameH == 0) {
+            return false;
+        }
+
+        const float scaleX = static_cast<float>(m_copyFrameW) / wndW;
+        const float scaleY = static_cast<float>(m_copyFrameH) / wndH;
+        const float stripTexL = static_cast<float>(stripScreenRect.left - wndRect.left) * scaleX;
+        const float stripTexT = static_cast<float>(stripScreenRect.top - wndRect.top) * scaleY;
+        const float stripTexR = static_cast<float>(stripScreenRect.right - wndRect.left) * scaleX;
+        const float stripTexB = static_cast<float>(stripScreenRect.bottom - wndRect.top) * scaleY;
+        const float invBoxW = 1.0f / static_cast<float>(m_copyW);
+        const float invBoxH = 1.0f / static_cast<float>(m_copyH);
+
+        outUvRect.u0 = (stripTexL - static_cast<float>(m_copyBoxLeft)) * invBoxW;
+        outUvRect.v0 = (stripTexT - static_cast<float>(m_copyBoxTop)) * invBoxH;
+        outUvRect.u1 = (stripTexR - static_cast<float>(m_copyBoxLeft)) * invBoxW;
+        outUvRect.v1 = (stripTexB - static_cast<float>(m_copyBoxTop)) * invBoxH;
         outSrv = m_copySrv;
+        outBlurSrv = m_blurSrv;
         return true;
     }
 
     void Stop() {
         m_frameArrivedRevoker.revoke();
+        m_itemClosedRevoker.revoke();
+        m_itemClosed.store(false, std::memory_order_release);
         m_frameDirty.store(false, std::memory_order_release);
         if (m_frameEvent) {
             ResetEvent(m_frameEvent);
@@ -913,11 +1112,21 @@ public:
         m_session = nullptr;
         m_pool = nullptr;
         m_item = nullptr;
+        m_rtDev = nullptr;
+        m_poolSize = {};
+        m_blurSrv = nullptr;
         m_copySrv = nullptr;
         m_copyTex = nullptr;
         m_copyW = 0;
         m_copyH = 0;
+        m_copyFrameW = 0;
+        m_copyFrameH = 0;
+        m_copyBoxLeft = 0;
+        m_copyBoxTop = 0;
+        m_canGenMips = false;
+        m_hasFrame = false;
         m_targetHwnd = nullptr;
+        m_captureHwnd = nullptr;
     }
 
     static HWND FindWindowBehindTaskbar(const RECT& stripRect) {
@@ -966,17 +1175,30 @@ public:
 private:
     bool m_accessRequested = false;
     bool m_borderlessGranted = false;
+    bool m_loggedBorderlessDenied = false;
     HWND m_targetHwnd = nullptr;
+    HWND m_captureHwnd = nullptr;
     wgc::GraphicsCaptureItem m_item{ nullptr };
+    wgc::GraphicsCaptureItem::Closed_revoker m_itemClosedRevoker;
+    wgdx11::IDirect3DDevice m_rtDev{ nullptr };
+    winrt::Windows::Graphics::SizeInt32 m_poolSize{};
     wgc::Direct3D11CaptureFramePool m_pool{ nullptr };
     wgc::Direct3D11CaptureFramePool::FrameArrived_revoker m_frameArrivedRevoker;
     wgc::GraphicsCaptureSession m_session{ nullptr };
     HANDLE m_frameEvent = nullptr;
     std::atomic<bool> m_frameDirty{ false };
+    std::atomic<bool> m_itemClosed{ false };
     winrt::com_ptr<ID3D11Texture2D> m_copyTex;
     winrt::com_ptr<ID3D11ShaderResourceView> m_copySrv;
+    winrt::com_ptr<ID3D11ShaderResourceView> m_blurSrv;
     uint32_t m_copyW = 0;
     uint32_t m_copyH = 0;
+    uint32_t m_copyFrameW = 0;
+    uint32_t m_copyFrameH = 0;
+    uint32_t m_copyBoxLeft = 0;
+    uint32_t m_copyBoxTop = 0;
+    bool m_canGenMips = false;
+    bool m_hasFrame = false;
 };
 
 struct MonitorPipeline {
@@ -1680,7 +1902,13 @@ public:
                 for (auto& [key, pipePtr] : m_pipelines) {
                     (void)key;
                     if (m_waitHandles.size() >= MAXIMUM_WAIT_OBJECTS) break;
-                    HANDLE wEv = pipePtr ? pipePtr->wgc.FrameEvent() : nullptr;
+                    if (!pipePtr || m_config.enabled == 0 ||
+                        pipePtr->effectiveTier != roundly::RenderTier::T3_LiveExact ||
+                        !pipePtr->wgc.IsCapturing() ||
+                        pipePtr->deadlines.frameGate != 0u) {
+                        continue;
+                    }
+                    HANDLE wEv = pipePtr->wgc.FrameEvent();
                     if (wEv) {
                         m_waitHandles.push_back(wEv);
                         m_wgcHandles.emplace_back(wEv, pipePtr.get());
@@ -1755,12 +1983,8 @@ public:
                     } else {
                         for (auto& [wEv, pipePtr] : m_wgcHandles) {
                             if (signaled == wEv && pipePtr) {
-                                ResetEvent(wEv);
-                                if (pipePtr->effectiveTier == roundly::RenderTier::T3_LiveExact &&
-                                    m_config.enabled != 0 &&
-                                    pipePtr->wgc.HasPendingFrame()) {
-                                    RefreshBackdropAndRender(*pipePtr);
-                                }
+                                // Pacing and frame upload are handled uniformly below in
+                                // ProcessPendingTimersAndCrossfades().
                                 break;
                             }
                         }
@@ -2847,6 +3071,7 @@ private:
         const bool motionAllowed = system_motion_allowed_for_appearance(pipe.hasAppearance, pipe.appearance.flags);
         if (pipe.effectiveTier == roundly::RenderTier::T0_Static ||
             pipe.effectiveTier == roundly::RenderTier::T1_CompositionLive ||
+            pipe.effectiveTier == roundly::RenderTier::T3_LiveExact ||
             m_config.enabled == 0 || !motionAllowed) {
             pipe.renderer.ClearCrossfade();
             pipe.prevWallpaper = {};
@@ -3030,6 +3255,9 @@ private:
                     pipe.monitorKey,
                     static_cast<unsigned>(hr));
                 roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "render", msg);
+                if (pipe.effectiveTier == roundly::RenderTier::T3_LiveExact) {
+                    RefreshBackdropAndRender(pipe, false);
+                }
                 continue;
             }
             if (job.topologyEpoch != m_topologyEpoch ||
@@ -3093,6 +3321,9 @@ private:
                     pipe.monitorKey,
                     newWp.isSyntheticFallback ? 1 : 0);
                 roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "render", msg);
+                if (pipe.effectiveTier == roundly::RenderTier::T3_LiveExact) {
+                    RefreshBackdropAndRender(pipe, false);
+                }
                 continue;
             }
 
@@ -3335,10 +3566,24 @@ private:
         }
     }
 
-    void ReloadChangedWallpapers() {
+    bool UpdateLiveWallpaperState() {
         const bool prevLive = m_liveWallpaperDetected;
         m_liveWallpaperDetected = roundly::render::WallpaperBaker::DetectLiveWallpaper();
-        const bool liveChanged = (prevLive != m_liveWallpaperDetected);
+        if (prevLive == m_liveWallpaperDetected) {
+            return false;
+        }
+        for (auto& [key, pipePtr] : m_pipelines) {
+            (void)key;
+            if (!pipePtr) continue;
+            BuildPipelineAnalysis(*pipePtr);
+            pipePtr->effectiveTier = EffectiveRenderTierForPipeline(*pipePtr);
+            EnqueueAnalysisChanged(*pipePtr, roundly::kWallpaperLiveChanged);
+        }
+        return true;
+    }
+
+    void ReloadChangedWallpapers() {
+        const bool liveChanged = UpdateLiveWallpaperState();
 
         for (auto& [key, pipePtr] : m_pipelines) {
             (void)key;
@@ -3350,9 +3595,6 @@ private:
                 roundly::render::WallpaperBaker::QueryCurrentWallpaperSignatureForRect(pipe.monitorRect, curSig) &&
                 curSig == pipe.lastSignature) {
                 if (liveChanged) {
-                    BuildPipelineAnalysis(pipe);
-                    pipe.effectiveTier = EffectiveRenderTierForPipeline(pipe);
-                    EnqueueAnalysisChanged(pipe, roundly::kWallpaperLiveChanged);
                     RefreshBackdropAndRender(pipe);
                 }
                 continue;
@@ -3515,6 +3757,31 @@ private:
                 pipe.deadlines.pointer = 0u;
                 MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Pointer));
             }
+            if (pipe.deadlines.frameGate && pipe.deadlines.frameGate <= nowQpc) {
+                pipe.deadlines.frameGate = 0u;
+            }
+            if (m_config.enabled != 0 &&
+                pipe.effectiveTier == roundly::RenderTier::T3_LiveExact &&
+                pipe.wgc.IsCapturing()) {
+                if (HANDLE wEv = pipe.wgc.FrameEvent()) {
+                    ResetEvent(wEv);
+                }
+                if (!pipe.wgc.IsCapturingValid()) {
+                    pipe.wgc.Stop();
+                    UpdateLiveWallpaperState();
+                    RefreshBackdropAndRender(pipe, false);
+                } else if (pipe.wgc.HasPendingFrame()) {
+                    const uint32_t wgcHz = std::clamp(pipe.refreshHz, 30u, 60u);
+                    const uint64_t wgcPeriod = roundly::worker_frame_period_qpc(m_qpcHz, wgcHz);
+                    const bool frameDue = !pipe.hasPresented || !pipe.wgc.HasFrame() ||
+                        pipe.lastPresentQpc > nowQpc || (nowQpc - pipe.lastPresentQpc) >= wgcPeriod;
+                    if (frameDue) {
+                        RefreshBackdropAndRender(pipe, false);
+                    } else {
+                        pipe.deadlines.frameGate = pipe.lastPresentQpc + wgcPeriod;
+                    }
+                }
+            }
             UpdateStyleTransition(pipe, nowQpc);
             UpdateSourceLifecycle(pipe, nowQpc);
             if (pipe.dirtyFlags != 0u) {
@@ -3561,8 +3828,7 @@ private:
         }
 
         pipe.effectiveTier = EffectiveRenderTierForPipeline(pipe);
-        if (pipe.effectiveTier == roundly::RenderTier::T2_BakedExact ||
-            pipe.effectiveTier == roundly::RenderTier::T3_LiveExact) {
+        if (pipe.effectiveTier == roundly::RenderTier::T2_BakedExact) {
             const auto& wpNow = pipe.renderer.CurrentWallpaper();
             if (!pipe.prepPending && (pipe.idleReleased || !wpNow.srv || wpNow.isLightweight)) {
                 RequestBackdropPrep(pipe, false);
@@ -3589,18 +3855,57 @@ private:
         }
 
         if (pipe.effectiveTier == roundly::RenderTier::T3_LiveExact) {
+            if (pipe.crossfading) {
+                pipe.renderer.ClearCrossfade();
+                pipe.prevWallpaper = {};
+                pipe.crossfading = false;
+                pipe.crossfadeStartQpc = 0u;
+                pipe.crossfadeDurationQpc = 0u;
+                pipe.deadlines.crossfade = 0u;
+            }
+            // Do not start continuous WGC desktop capture for an unattached idle pipeline
+            // (e.g. startup Ping-only health checks before Daemon/TAP sends a layout or appearance).
+            if (!pipe.hasExplicitLayout && !pipe.hasAppearance) {
+                pipe.wgc.Stop();
+                return;
+            }
             const RECT stripRect = ComputeStripScreenRect(pipe);
-            HWND behind = WgcWindowBackdrop::FindWindowBehindTaskbar(stripRect);
+            HWND targetHwnd = pipe.wgc.IsCapturingValid() ? pipe.wgc.TargetHwnd() : nullptr;
+            if (!targetHwnd) {
+                targetHwnd = roundly::find_live_wallpaper_hwnd_for_rect(pipe.monitorRect);
+                const roundly::RenderTier prefTier = pipe.hasAppearance
+                    ? static_cast<roundly::RenderTier>(pipe.appearance.material.preferredTier)
+                    : static_cast<roundly::RenderTier>(m_config.baseMaterial.preferredTier);
+                const bool explicitT3 =
+                    (prefTier == roundly::RenderTier::T3_LiveExact) ||
+                    (m_opt.forcedTier == roundly::RenderTier::T3_LiveExact);
+                if (!targetHwnd && explicitT3) {
+                    targetHwnd = WgcWindowBackdrop::FindWindowBehindTaskbar(stripRect);
+                }
+            }
             winrt::com_ptr<ID3D11ShaderResourceView> liveSrv;
+            winrt::com_ptr<ID3D11ShaderResourceView> liveBlurSrv;
             roundly::render::UvRect liveUv{};
-            if (behind &&
-                pipe.wgc.EnsureCapturingWindow(m_sharedDevice.get(), behind) &&
-                pipe.wgc.TryUpdateLatestFrame(m_sharedDevice.get(), m_sharedContext.get(), stripRect, liveSrv, liveUv)) {
-                pipe.renderer.SetCustomBackdrop(liveSrv.get(), liveUv, RGB(0, 0, 0), false, nullptr, nullptr);
-                SetFrameSource(pipe, WorkerFrameSource::WgcWindow, pipe.wallpaperGeneration);
+            if (targetHwnd && pipe.wgc.EnsureCapturingWindow(m_sharedDevice.get(), targetHwnd)) {
+                if (pipe.wgc.TryUpdateLatestFrame(
+                        m_sharedDevice.get(), m_sharedContext.get(), stripRect, liveSrv, liveBlurSrv, liveUv)) {
+                    pipe.renderer.SetCustomBackdrop(
+                        liveSrv.get(), liveUv, RGB(0, 0, 0), false, liveBlurSrv.get(), nullptr);
+                    SetFrameSource(pipe, WorkerFrameSource::WgcWindow, pipe.wallpaperGeneration);
+                } else {
+                    // WGC session just started; wait for the first FrameArrived signal (~5-16 ms)
+                    // rather than flashing the hidden static Windows wallpaper underneath.
+                    return;
+                }
             } else {
-                if (!behind) {
-                    pipe.wgc.Stop();
+                pipe.wgc.Stop();
+                const auto& wpNow = pipe.renderer.CurrentWallpaper();
+                if (!pipe.prepPending && (pipe.idleReleased || !wpNow.srv || wpNow.isLightweight)) {
+                    RequestBackdropPrep(pipe, false);
+                    if (pipe.prepPending) {
+                        clearTransparent();
+                        return;
+                    }
                 }
                 const auto& wp = pipe.renderer.CurrentWallpaper();
                 if (wp.srv) {
@@ -3718,6 +4023,24 @@ private:
                     timerDeadline = recvNow + ComputeWaitTimeoutMs();
                 }
             }
+            HANDLE wgcWakeHandles[MAXIMUM_WAIT_OBJECTS]{};
+            DWORD wgcWakeCount = 0u;
+            if (m_config.enabled != 0) {
+                for (auto& [key, pipePtr] : m_pipelines) {
+                    (void)key;
+                    if (!pipePtr ||
+                        pipePtr->effectiveTier != roundly::RenderTier::T3_LiveExact ||
+                        !pipePtr->wgc.IsCapturing() ||
+                        pipePtr->deadlines.frameGate != 0u) {
+                        continue;
+                    }
+                    if (HANDLE wEv = pipePtr->wgc.FrameEvent()) {
+                        if (wgcWakeCount < MAXIMUM_WAIT_OBJECTS - 4u) {
+                            wgcWakeHandles[wgcWakeCount++] = wEv;
+                        }
+                    }
+                }
+            }
             const auto recv = ov_recv_message_wakeable(
                 hPipe,
                 reader,
@@ -3725,7 +4048,10 @@ private:
                 stopEvent,
                 m_prep.CompletionEvent(),
                 recvDeadline,
-                timerDeadline, paceTimer);
+                timerDeadline,
+                paceTimer,
+                wgcWakeHandles,
+                wgcWakeCount);
             if (paceTimer) CancelWaitableTimer(paceTimer);
             if (recv == WorkerClientRecvResult::Wake || recv == WorkerClientRecvResult::Timer) {
                 ProcessPendingTimersAndCrossfades();
@@ -4328,6 +4654,12 @@ private:
                         break;
                     }
 
+                    const bool apWantsLive =
+                        (ap.effectiveTier == static_cast<uint32_t>(roundly::RenderTier::T3_LiveExact)) ||
+                        ((ap.analysis.flags & roundly::kAnalysisLive) != 0u);
+                    if (apWantsLive != m_liveWallpaperDetected) {
+                        UpdateLiveWallpaperState();
+                    }
                     pipe->hasAppearance = true;
                     pipe->appearance = ap;
                     pipe->renderer.SetAppearance(ap);

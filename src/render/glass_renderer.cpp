@@ -1136,10 +1136,14 @@ RenderTier GlassRenderer::EvaluateAutoTierPolicy(const AutoTierInput& in) noexce
         return in.preferredTier;
     }
     if (in.isSoftwareAdapter ||
-        in.liveWallpaperDetected ||
-        !in.hasStaticWallpaperImage ||
         in.batterySaverActive ||
         in.startupBenchAvgMs > in.maxBudgetPerMonitorMs) {
+        return RenderTier::T1_CompositionLive;
+    }
+    if (in.liveWallpaperDetected) {
+        return RenderTier::T3_LiveExact;
+    }
+    if (!in.hasStaticWallpaperImage) {
         return RenderTier::T1_CompositionLive;
     }
     return RenderTier::T2_BakedExact;
