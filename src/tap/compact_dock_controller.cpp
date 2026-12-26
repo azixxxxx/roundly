@@ -233,66 +233,21 @@ bool apply_translate_transform(
     }
     if (!el) return false;
     try {
-        const double oldMainDip = txSlot ? (vertical ? txSlot.Y() : txSlot.X()) : 0.0;
+        (void)vertical;
+        (void)dpiScale;
+        (void)motionProfile;
+        (void)animationsEnabled;
+        (void)springAnimatedHandles;
+        // Safety invariant (verified live on Win11 26300.10253): NEVER call
+        // ElementCompositionPreview::SetIsTranslationEnabled or mutate Visual.Properties()["Translation"]
+        // on native explorer.exe taskbar XAML buttons alongside UIElement.RenderTransform.
+        // Windows.UI.Xaml.dll owns native Translation for TaskbarFrameRepeater transitions and
+        // fails fast with 0xc000027b (E_UNEXPECTED) on composition commit if Translation is mutated.
         if (!txSlot) {
             txSlot = wux::Media::TranslateTransform();
         }
         txSlot.X(dxDips);
         txSlot.Y(dyDips);
-
-        const double newMainDip = vertical ? dyDips : dxDips;
-        const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? dpiScale : 1.0f;
-        const double oldPx = oldMainDip * dpi;
-        const double newPx = newMainDip * dpi;
-        const bool changedOffset = std::fabs(oldPx - newPx) >= 0.5;
-        const bool fluid = (motionProfile == MotionProfile::Fluid) && animationsEnabled;
-        bool springAnimatedNow = false;
-        if (fluid && changedOffset) {
-            // Journal kPropVisualTranslation BEFORE starting the animation so LIFO
-            // rollback/reset/detach always resets Translation -> (0, 0, 0).
-            const bool journaled = rollback.set_compact_property(
-                rootH, handle, kPropVisualTranslation,
-                PropertyValue::from(winrt::box_value(wfn::float3{ 0.0f, 0.0f, 0.0f }).as<wf::IInspectable>()));
-            if (journaled) {
-                try {
-                    auto uie = el.try_as<wux::UIElement>();
-                    if (uie) {
-                        wux::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(uie, true);
-                        auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
-                        if (vis) {
-                            const float startDip = static_cast<float>((oldPx - newPx) / dpi);
-                            const wfn::float3 from = vertical
-                                ? wfn::float3{ 0.0f, startDip, 0.0f }
-                                : wfn::float3{ startDip, 0.0f, 0.0f };
-                            vis.Properties().InsertVector3(L"Translation", from);
-                            auto anim = vis.Compositor().CreateSpringVector3Animation();
-                            anim.DampingRatio(1.0f);
-                            anim.Period(std::chrono::milliseconds(175));
-                            anim.FinalValue(winrt::box_value(wfn::float3{ 0.0f, 0.0f, 0.0f })
-                                                .as<wf::IReference<wfn::float3>>());
-                            vis.StartAnimation(L"Translation", anim);
-                            springAnimatedNow = true;
-                            if (springAnimatedHandles) springAnimatedHandles->insert(handle);
-                        }
-                    }
-                } catch (...) {
-                }
-            }
-        }
-        if (!springAnimatedNow && !fluid && springAnimatedHandles && springAnimatedHandles->count(handle) > 0) {
-            // Never start a spring outside Fluid: reset any previously animated handle.
-            try {
-                if (auto uie = el.try_as<wux::UIElement>()) {
-                    auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(uie);
-                    if (vis) {
-                        vis.StopAnimation(L"Translation");
-                        vis.Properties().InsertVector3(L"Translation", wfn::float3{ 0.0f, 0.0f, 0.0f });
-                    }
-                }
-            } catch (...) {
-            }
-            springAnimatedHandles->erase(handle);
-        }
 
         const wux::Media::Transform cur = el.RenderTransform();
         if (cur && com_identity(cur) == com_identity(txSlot)) {
