@@ -119,7 +119,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         AutomationProperties.SetName(EdgeRightBtn, StringsService.Get("PreviewEdgeRight.Content"));
         AutomationProperties.SetName(EdgeBottomBtn, StringsService.Get("PreviewEdgeBottom.Content"));
         AutomationProperties.SetName(AdaptiveColorSwitch, StringsService.Get("AppearanceAdaptiveTitle.Text"));
-        AutomationProperties.SetName(ClickThroughIslandsSwitch, StringsService.Get("LayoutClickIslandsSwitch.Text"));
+        AutomationProperties.SetName(ClickThroughIslandsSwitch, StringsService.Get("LayoutClickIslandsLabel.Text"));
         AutomationProperties.SetName(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
 
         LinkAccessibleLabel(LiquidFrostSlider, LiquidFrostLabel, "AppearanceLiquidFrostTitle.Text");

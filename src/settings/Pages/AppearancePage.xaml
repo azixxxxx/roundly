@@ -569,7 +569,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Uid="LayoutClickIslandsSwitch" Grid.Column="0" Text="Click-through between islands" VerticalAlignment="Center" TextWrapping="Wrap" />
+                            <TextBlock x:Uid="LayoutClickIslandsLabel" Grid.Column="0" Text="Click-through between islands" VerticalAlignment="Center" TextWrapping="Wrap" />
                             <ToggleSwitch x:Name="ClickThroughIslandsSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="44" Margin="0,0,-8,0" VerticalAlignment="Center" Toggled="ClickThroughIslandsSwitch_Toggled" />
                         </Grid>
 

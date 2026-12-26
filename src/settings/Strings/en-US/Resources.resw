@@ -1690,7 +1690,7 @@
   <data name="Behavior_NowBadgeText.Text" xml:space="preserve">
     <value>Now</value>
   </data>
-  <data name="LayoutClickIslandsSwitch.Text" xml:space="preserve">
+  <data name="LayoutClickIslandsLabel.Text" xml:space="preserve">
     <value>Click-through between islands</value>
   </data>
   <data name="Fallback_BannerTitle" xml:space="preserve">
