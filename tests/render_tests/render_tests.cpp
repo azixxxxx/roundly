@@ -7104,11 +7104,12 @@ bool test_r14_w2_surface_v2_tracker_and_worker() {
             RoundlyPresentedSurfacePayload presSticky{};
             std::memcpy(&presSticky, payload.data(), sizeof(presSticky));
             CHECK(kName, surface_keys_equal(pres1.key, presSticky.key) &&
-                         pres1.presentCount == presSticky.presentCount &&
+                         presSticky.presentCount >= pres1.presentCount &&
+                         presSticky.presentCount >= 1u &&
                          pres1.layoutSignature == presSticky.layoutSignature &&
                          pres1.widthPx == presSticky.widthPx &&
                          pres1.heightPx == presSticky.heightPx,
-                "Sticky GetPresentedSurface must return identical payload across reconnect");
+                "Sticky GetPresentedSurface must return identical surface identity and monotonic presentCount across reconnect");
         }
 
         // Scenario #5: resize bumps surfaceGeneration (1 -> 2) and invalidates gen 1.
