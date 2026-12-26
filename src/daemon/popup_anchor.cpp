@@ -1,9 +1,13 @@
 #include "popup_anchor.h"
 
+#include "roundly_log.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cwctype>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace roundly::daemon {
@@ -501,6 +505,13 @@ void CompactPopupAnchor::handle_popup_win_event(DWORD event, HWND hwnd, LONG idO
     if (!GetWindowRect(hwnd, &popupRect)) {
         return;
     }
+    // Skip un-laid-out / tiny popup frames (e.g. frame 0 of EVENT_OBJECT_SHOW):
+    // moving them before XAML computes its real bounds leaves a blank top band.
+    const int64_t popupW = static_cast<int64_t>(popupRect.right) - static_cast<int64_t>(popupRect.left);
+    const int64_t popupH = static_cast<int64_t>(popupRect.bottom) - static_cast<int64_t>(popupRect.top);
+    if (popupW < 100 || popupH < 60) {
+        return;
+    }
 
     POINT cursorPt{};
     GetCursorPos(&cursorPt);
@@ -563,6 +574,8 @@ void CompactPopupAnchor::handle_popup_win_event(DWORD event, HWND hwnd, LONG idO
         recentApplied_[hwnd] = AppliedPopupEntry{ decision.targetRect, now };
     }
 
+    // Async cross-thread move avoids blocking the WinEvent callback on XAML's UI thread;
+    // the gentle invalidate below makes the JumpList/content repaint its full client area.
     SetWindowPos(
         hwnd,
         nullptr,
@@ -570,7 +583,26 @@ void CompactPopupAnchor::handle_popup_win_event(DWORD event, HWND hwnd, LONG idO
         decision.targetRect.top,
         0,
         0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+
+    std::string clsAscii;
+    clsAscii.reserve(className.size());
+    for (wchar_t ch : className) {
+        clsAscii.push_back(static_cast<char>(ch & 0x7F));
+    }
+    char logMsg[256]{};
+    std::snprintf(
+        logMsg,
+        sizeof(logMsg),
+        "[POPUP] anchor class=%s pos=%ld,%ld->%ld,%ld edge=%u",
+        clsAscii.c_str(),
+        popupRect.left,
+        popupRect.top,
+        decision.targetRect.left,
+        decision.targetRect.top,
+        static_cast<unsigned>(snap.edge));
+    roundly::log::global_logger().log(roundly::log::LogLevel::Info, "daemon", logMsg);
 }
 
 } // namespace roundly::daemon

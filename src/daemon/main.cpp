@@ -794,6 +794,7 @@ private:
             return config_;
         };
         h.onSetConfig = [this](const RoundlyConfigSnapshot& nextCfg) {
+            bool needsRender = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 RoundlyConfigSnapshot normalized = nextCfg;
@@ -811,8 +812,12 @@ private:
                 }
                 config_ = normalized;
                 status_.appliedRevision = config_.revision;
+                needsRender = compute_render_needed_locked();
             }
             enqueue_effective_config_push();
+            if (needsRender) {
+                request_render_recovery("SetConfig");
+            }
             if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
             return true;
         };
@@ -1076,21 +1081,37 @@ private:
             }
             if (!decision.accepted) {
                 if (decision.reason == MotionRejectReason::NoCaps) {
-                    // A transient render delivery failure drops render caps until backoff expires
-                    // or a readiness signal arrives. Gate re-probes with per-peer exponential backoff
-                    // so TAP's retries do not trigger a Caps recv storm.
+                    // Render worker stopped or its MotionCaps were dropped: recover immediately
+                    // (no backoff) so T2 plans never stay stuck in NoCaps after a theme switch.
+                    bool needRecovery = false;
                     bool probeRender = false;
                     bool logWarn = false;
+                    const bool renderDown = !renderWorkerActive_.load(std::memory_order_acquire);
                     const uint64_t nowTick = GetTickCount64();
                     {
                         std::lock_guard<std::mutex> lock(stateMutex_);
                         const MotionPeerCapsState rc = motionRouter_.peer_caps(MotionPeer::Render);
-                        const bool canRetry = !rc.negotiated && !rc.queryFailed;
-                        if (canRetry && capsBackoff_.try_arm_retry(MotionPeer::Render, nowTick)) {
+                        const bool renderCapsStale = !rc.negotiated && !rc.queryFailed;
+                        if (renderDown || renderCapsStale) {
+                            logWarn = capsBackoff_.should_log_warn(MotionPeer::Render, nowTick);
+                            capsBackoff_.reset_peer(MotionPeer::Render);
                             motionRouter_.note_peer_ready(MotionPeer::Render);
+                            needRecovery = true;
                             probeRender = true;
+                        } else {
+                            const MotionPeerCapsState tc = motionRouter_.peer_caps(MotionPeer::Tap);
+                            const bool canRetry = !tc.negotiated && !tc.queryFailed;
+                            if (canRetry && capsBackoff_.try_arm_retry(MotionPeer::Tap, nowTick)) {
+                                motionRouter_.note_peer_ready(MotionPeer::Tap);
+                                probeRender = true;
+                            }
+                            logWarn = capsBackoff_.should_log_warn(MotionPeer::Render, nowTick);
                         }
-                        logWarn = capsBackoff_.should_log_warn(MotionPeer::Render, nowTick);
+                    }
+                    if (needRecovery) {
+                        request_render_recovery("MotionPlanNoCaps");
+                    } else if (probeRender) {
+                        enqueue_motion_caps_if_needed();
                     }
                     if (logWarn) {
                         roundly::log::global_logger().log(
@@ -1099,9 +1120,6 @@ private:
                             "MotionPlan rejected (NoCaps mon=" + std::to_string(header.monitorKey) +
                                 " gen=" + std::to_string(header.generation) +
                                 " reprobe=" + (probeRender ? "1" : "0") + ")");
-                    }
-                    if (probeRender) {
-                        enqueue_motion_caps_if_needed();
                     }
                 }
                 return false; // peer keeps existing LayoutUpdate fallback
@@ -2250,9 +2268,33 @@ private:
         popupAnchor_.set_compact_dock_active(active);
     }
 
+    bool monitor_surface_keepalive_locked() const noexcept {
+        // Any monitor on T2/T3 or holding a bound external DComp surface keeps the render
+        // worker alive: an idle stop would drop MotionCaps and invalidate the surface TAP shows.
+        for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+            if (key == 0u) continue;
+            RoundlyMonitorAppearancePayload ap{};
+            std::string err;
+            if (!coordinator_.query_monitor_appearance(key, 0u, ap, err)) {
+                continue;
+            }
+            if (ap.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact) ||
+                ap.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact)) {
+                return true;
+            }
+            if ((ap.flags & kAppearanceSurfaceReady) != 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool compute_render_needed_locked() const noexcept {
         if (status_.safeModeActive != 0 || status_.conflictDetected != 0) {
             return false;
+        }
+        if (monitor_surface_keepalive_locked()) {
+            return true;
         }
         const bool adaptive = roundly::decode_material_code(config_.activePresetIndex).adaptiveWallpaperColor;
         const bool analysisPending = adaptive && !coordinator_.has_analysis(0);
@@ -2261,6 +2303,42 @@ private:
             lastSignals_,
             coordinator_.session_mica_brush_unavailable(),
             analysisPending);
+    }
+
+    // Immediate render recovery for T2 requests: starts the lazy worker, re-probes MotionCaps
+    // without backoff, and lets the config push re-transfer the DComp surface to TAP.
+    void request_render_recovery(const char* reason) {
+        const bool renderDown = !renderWorkerActive_.load(std::memory_order_acquire);
+        bool capsMissing = false;
+        bool logRecovery = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            const uint64_t nowTick = GetTickCount64();
+            const MotionPeerCapsState rc = motionRouter_.peer_caps(MotionPeer::Render);
+            capsMissing = !rc.negotiated && !rc.queryFailed;
+            if (renderDown) {
+                motionRouter_.note_delivery_failure(MotionPeer::Render);
+            }
+            if (renderDown || capsMissing) {
+                logRecovery = capsBackoff_.should_log_warn(MotionPeer::Render, nowTick);
+                capsBackoff_.reset_peer(MotionPeer::Render);
+                motionRouter_.note_peer_ready(MotionPeer::Render);
+            }
+        }
+        if (renderDown && hwnd_) {
+            PostMessageW(hwnd_, kMsgEnsureRender, 0, 0);
+        }
+        if (renderDown || capsMissing) {
+            enqueue_motion_caps_if_needed();
+            if (logRecovery) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Info,
+                    "daemon",
+                    std::string("Render recovery requested (") + reason +
+                        ", renderDown=" + std::to_string(renderDown ? 1 : 0) +
+                        ", capsMissing=" + std::to_string(capsMissing ? 1 : 0) + ")");
+            }
+        }
     }
 
     bool render_needed_now() {
@@ -2303,6 +2381,15 @@ private:
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             motionRouter_.note_delivery_failure(MotionPeer::Render);
+            // A stopped worker invalidates every DComp surface handle TAP holds; clear the
+            // transferred markers and config push gate so the next start re-transfers and
+            // re-pushes config before T2/MotionCaps are used again.
+            for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+                if (key != 0u) {
+                    coordinator_.mark_surface_transferred(key, false);
+                }
+            }
+            effectiveConfigGate_.invalidate();
         }
         roundly::log::global_logger().log(
             roundly::log::LogLevel::Info,
@@ -3104,6 +3191,8 @@ private:
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 motionRouter_.note_peer_ready(MotionPeer::Render);
+                // A newly attached/restarted render worker starts from default config.
+                effectiveConfigGate_.invalidate();
             }
             renderWorkerActive_.store(true, std::memory_order_release);
             renderLifecycle_.note_process_started();
@@ -3153,7 +3242,12 @@ private:
                 renderOwned_ = true;
                 renderWorkerActive_.store(true, std::memory_order_release);
                 renderLifecycle_.note_process_started();
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    effectiveConfigGate_.invalidate();
+                }
                 enqueue_refresh_render_status();
+                enqueue_motion_caps_if_needed();
             } else {
                 // Owned child without a monitor is useless; terminate it cleanly.
                 TerminateProcess(pi.hProcess, 0);

@@ -537,6 +537,24 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
                     const Box rawContent = ctx.find_descendant_content_with_element(obj, treatAsText, contentFe);
                     me.content = offset_box(rawContent, ctx.bgOriginX, ctx.bgOriginY);
                     anim_sync::CompositorGlyphProbe probe{};
+                    anim_sync::SlotGlyphGeometry slotGeom{};
+                    slotGeom.outerBox = anim_sync::RectF{ outer.x, outer.y, outer.w, outer.h };
+                    slotGeom.contentBox = anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h };
+                    slotGeom.isVerticalEdge = ctx.vertical;
+                    slotGeom.dpiScale = ctx.dpiScale;
+                    slotGeom.taskbarCrossMaxPx = ctx.vertical
+                        ? static_cast<float>(ctx.winW)
+                        : static_cast<float>(ctx.winH);
+                    const bool isIconSlotKind =
+                        kind == TaskbarElementKind::AppButton ||
+                        kind == TaskbarElementKind::StartButton ||
+                        kind == TaskbarElementKind::Widgets ||
+                        kind == TaskbarElementKind::TrayChevron ||
+                        kind == TaskbarElementKind::TrayIcon;
+                    const bool isSquareishSlot =
+                        outer.w <= outer.h * 1.6f && outer.h <= outer.w * 1.6f;
+                    slotGeom.checkEdgeClip = isIconSlotKind && !treatAsText;
+                    slotGeom.checkCenterDisplacement = isIconSlotKind && !treatAsText && isSquareishSlot;
                     if (contentFe) {
                         try {
                             const auto vis = wux::Hosting::ElementCompositionPreview::GetElementVisual(contentFe);
@@ -554,9 +572,49 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
                         } catch (...) {
                             probe = anim_sync::CompositorGlyphProbe{};
                         }
+                        // Read-only probe of up to 2 ancestor Visuals between contentFe and fe
+                        // (NEVER mutate SetIsTranslationEnabled). Check Offset only on full-slot
+                        // internal wrappers strictly inside fe so ItemsRepeater slot Offset and
+                        // centered small Icon wrappers never false-positive.
+                        try {
+                            const void* feId = com_identity(obj);
+                            const double feAw = fe.ActualWidth();
+                            const double feAh = fe.ActualHeight();
+                            wux::DependencyObject curParent = wux::Media::VisualTreeHelper::GetParent(contentFe);
+                            for (int level = 0; curParent && level < 2; ++level) {
+                                const void* curId = com_identity(curParent);
+                                const bool isButtonRoot = (feId != nullptr && curId == feId);
+                                if (auto pfe = curParent.try_as<wux::FrameworkElement>()) {
+                                    if (const auto pvis = wux::Hosting::ElementCompositionPreview::GetElementVisual(pfe)) {
+                                        slotGeom.hasParentVisual = true;
+                                        if (!pvis.IsVisible()) {
+                                            slotGeom.parentVisualIsVisible = false;
+                                        }
+                                        const float pop = pvis.Opacity();
+                                        if (!std::isfinite(pop) || pop < slotGeom.parentVisualOpacity) {
+                                            slotGeom.parentVisualOpacity = pop;
+                                        }
+                                        if (!isButtonRoot && feAw > 4.0 && feAh > 4.0 &&
+                                            pfe.ActualWidth() >= feAw * 0.85 &&
+                                            pfe.ActualHeight() >= feAh * 0.85) {
+                                            const auto poff = pvis.Offset();
+                                            slotGeom.checkParentOffset = true;
+                                            if (!std::isfinite(poff.x) || std::fabs(poff.x) > std::fabs(slotGeom.parentOffsetXDip)) {
+                                                slotGeom.parentOffsetXDip = poff.x;
+                                            }
+                                            if (!std::isfinite(poff.y) || std::fabs(poff.y) > std::fabs(slotGeom.parentOffsetYDip)) {
+                                                slotGeom.parentOffsetYDip = poff.y;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (isButtonRoot) break;
+                                curParent = wux::Media::VisualTreeHelper::GetParent(curParent);
+                            }
+                        } catch (...) {
+                        }
                     }
-                    const anim_sync::RectF slot{ me.content.x, me.content.y, me.content.w, me.content.h };
-                    ctx.glyphProbeByHandle[h] = anim_sync::evaluate_compositor_glyph_visibility(probe, slot);
+                    ctx.glyphProbeByHandle[h] = anim_sync::evaluate_slot_glyph_visibility(probe, slotGeom);
                 }
                 ctx.winElements.push_back(me);
                 measuredHandles.insert(h);
@@ -585,6 +643,39 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
     append_measured(TaskbarNodeRole::NotificationCenterButton, TaskbarElementKind::Clock, true);
     append_measured(TaskbarNodeRole::TrayIcon, TaskbarElementKind::TrayIcon, false);
     append_measured(TaskbarNodeRole::ShowDesktopButton, TaskbarElementKind::ShowDesktop, false);
+    // Mark AppButtons shrunk below 0.75x of the median app button main-axis extent
+    // (fallback to StartButton when only 1 app is open) as Hidden / in-transit.
+    {
+        std::vector<float> appMainExtents;
+        float startMainExtent = 0.0f;
+        for (const auto& me : ctx.winElements) {
+            const float ext = ctx.vertical ? me.h : me.w;
+            if (me.kind == TaskbarElementKind::AppButton) {
+                appMainExtents.push_back(ext);
+            } else if (me.kind == TaskbarElementKind::StartButton && startMainExtent <= 0.0f) {
+                startMainExtent = ext;
+            }
+        }
+        float medianAppMainExtent = 0.0f;
+        if (appMainExtents.size() >= 2u) {
+            std::sort(appMainExtents.begin(), appMainExtents.end());
+            const size_t mid = appMainExtents.size() / 2u;
+            medianAppMainExtent = (appMainExtents.size() % 2u == 1u)
+                ? appMainExtents[mid]
+                : 0.5f * (appMainExtents[mid - 1u] + appMainExtents[mid]);
+        } else if (startMainExtent > 0.0f) {
+            medianAppMainExtent = startMainExtent;
+        }
+        if (medianAppMainExtent > 16.0f * ctx.dpiScale) {
+            for (const auto& me : ctx.winElements) {
+                if (me.kind != TaskbarElementKind::AppButton || me.handle == 0) continue;
+                const float ext = ctx.vertical ? me.h : me.w;
+                if (ext < 0.75f * medianAppMainExtent) {
+                    ctx.glyphProbeByHandle[me.handle] = anim_sync::GlyphVisibility::Hidden;
+                }
+            }
+        }
+    }
     if (ctx.showDesktopHandle != 0 && !measuredHandles.count(ctx.showDesktopHandle) && ctx.showDesktopEl &&
         ctx.showDesktopEl.ActualWidth() > 0.5 && ctx.showDesktopEl.ActualHeight() > 0.5) {
         const Box sdOuter = offset_box(ctx.measure_box_in_ref(ctx.showDesktopEl), ctx.bgOriginX, ctx.bgOriginY);
@@ -800,6 +891,16 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     ctx.bgCalcInput.elements.clear();
     ctx.bgCalcInput.elements.reserve(ctx.winElements.size());
     for (MeasuredElement me : ctx.winElements) {
+        if (me.kind == TaskbarElementKind::AppButton ||
+            me.kind == TaskbarElementKind::Widgets ||
+            me.kind == TaskbarElementKind::StartButton) {
+            const auto gvIt = ctx.glyphProbeByHandle.find(me.handle);
+            if (gvIt != ctx.glyphProbeByHandle.end() &&
+                gvIt->second == anim_sync::GlyphVisibility::Hidden) {
+                // Do not draw an empty static glass circle while Explorer slides or shrinks the icon.
+                me.visible = false;
+            }
+        }
         me.x -= ctx.bgOriginX;
         me.y -= ctx.bgOriginY;
         if (me.chrome.valid()) {
@@ -881,7 +982,14 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             externalSettled = true;
         }
     }
-    if (ctx.prepareSurface && !unchangedFromCommitted) {
+    auto& layoutCommitGate = m_layoutCommitGates[ctx.monitorKey];
+    const auto& prevTrans = layoutCommitGate.transition_state();
+    const uint32_t curLayoutMode = static_cast<uint32_t>(pass.mode);
+    const bool transitionBypass = prevTrans.changed_from(
+        pass.configRev, curLayoutMode, ctx.cdRes.active, ctx.cdRes.inFallback);
+    const bool compactResetMotion = prevTrans.compact_entered_fallback_or_disabled(
+        ctx.cdRes.active, ctx.cdRes.inFallback);
+    if (ctx.prepareSurface && !unchangedFromCommitted && !transitionBypass) {
         const auto coverageReadyElements = build_ready_motion_elements(
             ctx.rootH, ctx.bgCalcInput.elements, ctx.animReadyTokens);
         const auto coverageSnapshot = make_tap_layout_snapshot(
@@ -939,10 +1047,11 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     commitInput.animFirstFrameOk = ctx.animFirstFrameOk;
     commitInput.needStabilizationCheck = ctx.cdRes.needStabilizationCheck;
     commitInput.allVisibleBoxesValid = tap_visible_elements_have_valid_boxes(ctx.bgCalcInput.elements);
-    auto& layoutCommitGate = m_layoutCommitGates[ctx.monitorKey];
+    commitInput.forceImmediateCommit = transitionBypass;
     const auto gateCheckpoint = layoutCommitGate.checkpoint();
     ctx.layoutCommit = layoutCommitGate.observe(
         ctx.layoutFrame, commitInput, fallbackFrame);
+    bool compactEnteredFallbackOrDisabled = compactResetMotion;
     if (ctx.layoutCommit.accepted) {
         CompactDockEvalResult cdCommit{};
         const bool transformsApplied = m_compactController.apply_pending_transforms(
@@ -959,10 +1068,13 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         ctx.cdRes.appliedStartRelOffsetPx = cdCommit.appliedStartRelOffsetPx;
         ctx.cdRes.appliedShowDesktopOffsetPx = cdCommit.appliedShowDesktopOffsetPx;
         ctx.cdRes.appliedClockRelOffsetPx = cdCommit.appliedClockRelOffsetPx;
+        if (prevTrans.compact_entered_fallback_or_disabled(ctx.cdRes.active, ctx.cdRes.inFallback)) {
+            compactEnteredFallbackOrDisabled = true;
+        }
         if (!transformsApplied) {
             ctx.cdRes.diagNote = cdCommit.diagNote;
         }
-        if (!transformsApplied) {
+        if (!transformsApplied && !transitionBypass) {
             // The gate accepted the target, but the native batch rolled back.
             // Restore the previous committed frame and count this as a bounded rejection.
             layoutCommitGate.restore(gateCheckpoint);
@@ -971,6 +1083,10 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             ctx.layoutCommit = layoutCommitGate.observe(
                 ctx.layoutFrame, failedCommit, fallbackFrame);
         }
+    }
+    if (compactEnteredFallbackOrDisabled) {
+        m_lastMotionLayoutByMonitor.erase(ctx.monitorKey);
+        m_lastMotionSigByMonitor.erase(ctx.monitorKey);
     }
     if (!ctx.layoutCommit.accepted) {
         m_compactController.discard_pending_transforms(ctx.rootH);
@@ -995,10 +1111,13 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             schedule_layout_refresh(ctx.layoutCommit.refreshDelayMs);
         }
     } else {
-        if (ctx.layoutCommit.changed) {
+        layoutCommitGate.transition_state().update(
+            pass.configRev, curLayoutMode, ctx.cdRes.active, ctx.cdRes.inFallback);
+        if (ctx.layoutCommit.changed || transitionBypass) {
             m_lastValidLayoutByMonitor[ctx.monitorKey] = ctx.layoutFrame;
             queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +
-                " commit=1 frame=" + format_layout_frame_diag(ctx.layoutFrame), ctx.monitorKey);
+                " commit=1 bypass=" + std::to_string(transitionBypass ? 1 : 0) +
+                " frame=" + format_layout_frame_diag(ctx.layoutFrame), ctx.monitorKey);
         }
         roundly::transition_trace().record(
             roundly::TransitionStage::GeometryCommitted,

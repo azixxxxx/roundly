@@ -1484,19 +1484,47 @@ TierRoutingOutcome route_material_tier(
                 out.needsRenderPrep = true;
                 return out;
             }
-            if (sessionMicaBrushUnavailable) {
-                if (!signals.batterySaver && !liveWallpaper && hasStaticMicaTex) {
-                    out.effectiveTier = RenderTier::T2_BakedExact;
+            if (prefTier == RenderTier::T1_CompositionLive) {
+                if (sessionMicaBrushUnavailable) {
+                    if (!signals.batterySaver && !liveWallpaper && hasStaticMicaTex) {
+                        out.effectiveTier = RenderTier::T2_BakedExact;
+                        out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
+                        out.needsRenderPrep = true;
+                        return out;
+                    }
+                    out.effectiveTier = RenderTier::T1_CompositionLive;
                     out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
-                    out.needsRenderPrep = true;
                     return out;
                 }
                 out.effectiveTier = RenderTier::T1_CompositionLive;
-                out.fallbackReason = AppearanceFallbackReason::WallpaperBrushUnavailable;
+                out.tryNativeMica = true;
                 return out;
             }
-            out.effectiveTier = RenderTier::T1_CompositionLive;
-            out.tryNativeMica = true;
+            // Auto: baked microtexture on the live taskbar (HostBackdropBrush renders black
+            // on Win11 Shell_TrayWnd). Native T1 brush stays as the explicit/constrained fallback.
+            if (signals.batterySaver) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::BatterySaver;
+                out.tryNativeMica = !sessionMicaBrushUnavailable;
+                return out;
+            }
+            if (liveWallpaper) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                out.tryNativeMica = !sessionMicaBrushUnavailable;
+                return out;
+            }
+            if (!hasStaticMicaTex) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::NoStaticImage;
+                out.tryNativeMica = !sessionMicaBrushUnavailable;
+                return out;
+            }
+            out.effectiveTier = RenderTier::T2_BakedExact;
+            out.fallbackReason = sessionMicaBrushUnavailable
+                ? AppearanceFallbackReason::WallpaperBrushUnavailable
+                : AppearanceFallbackReason::None;
+            out.needsRenderPrep = true;
             return out;
 
         case MaterialKind::Acrylic:
@@ -1505,6 +1533,10 @@ TierRoutingOutcome route_material_tier(
         default:
             if (prefTier == RenderTier::T0_Static) {
                 out.effectiveTier = RenderTier::T0_Static;
+                return out;
+            }
+            if (prefTier == RenderTier::T1_CompositionLive) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
                 return out;
             }
             if (prefTier == RenderTier::T2_BakedExact || prefTier == RenderTier::T3_LiveExact) {
@@ -1522,7 +1554,20 @@ TierRoutingOutcome route_material_tier(
                 out.needsRenderPrep = true;
                 return out;
             }
-            out.effectiveTier = RenderTier::T1_CompositionLive;
+            // Auto: blur/acrylic/Aero7 bake through roundly_glass.hlsl (T2) instead of the
+            // flat black HostBackdropBrush; saver/live-wallpaper keep the T1 fallback.
+            if (signals.batterySaver) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::BatterySaver;
+                return out;
+            }
+            if (liveWallpaper) {
+                out.effectiveTier = RenderTier::T1_CompositionLive;
+                out.fallbackReason = AppearanceFallbackReason::LiveWallpaper;
+                return out;
+            }
+            out.effectiveTier = RenderTier::T2_BakedExact;
+            out.needsRenderPrep = true;
             return out;
     }
 }

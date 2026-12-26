@@ -242,12 +242,53 @@ inline bool tap_visible_elements_have_valid_boxes(
     return true;
 }
 
+struct TapLayoutTransitionState {
+    bool initialized = false;
+    uint32_t configRevision = 0u;
+    uint32_t layoutMode = 0u;
+    bool compactActive = false;
+    bool compactInFallback = false;
+
+    bool changed_from(
+        uint32_t newConfigRevision,
+        uint32_t newLayoutMode,
+        bool newCompactActive,
+        bool newCompactInFallback) const noexcept {
+        if (!initialized) return false;
+        return configRevision != newConfigRevision ||
+               layoutMode != newLayoutMode ||
+               compactActive != newCompactActive ||
+               compactInFallback != newCompactInFallback;
+    }
+
+    bool compact_entered_fallback_or_disabled(
+        bool newCompactActive,
+        bool newCompactInFallback) const noexcept {
+        if (!initialized) return false;
+        return (compactActive && !newCompactActive) ||
+               (!compactInFallback && newCompactInFallback);
+    }
+
+    void update(
+        uint32_t newConfigRevision,
+        uint32_t newLayoutMode,
+        bool newCompactActive,
+        bool newCompactInFallback) noexcept {
+        initialized = true;
+        configRevision = newConfigRevision;
+        layoutMode = newLayoutMode;
+        compactActive = newCompactActive;
+        compactInFallback = newCompactInFallback;
+    }
+};
+
 struct TapLayoutCommitInput {
     bool hasUnarrangedElement = false;
     bool animFirstFrameOk = true;
     bool needStabilizationCheck = false;
     bool allVisibleBoxesValid = true;
     bool resizeJitter = false;
+    bool forceImmediateCommit = false;
 };
 
 struct TapLayoutCommitDecision {
@@ -310,6 +351,8 @@ public:
     }
 
     bool requires_two_frame_agreement() const noexcept { return requireTwoFrameAgreement_; }
+    TapLayoutTransitionState& transition_state() noexcept { return transitionState_; }
+    const TapLayoutTransitionState& transition_state() const noexcept { return transitionState_; }
 
     TapLayoutCommitDecision observe(
         const RoundlyLayoutFrame& candidate,
@@ -319,6 +362,27 @@ public:
         out.hasCommitted = hasCommitted_;
         out.committedFrame = committedFrame_;
         out.consecutiveRejects = consecutiveRejects_ + candidateChanges_;
+        if (input.forceImmediateCommit) {
+            // Theme/shape/CompactDock transition: unconditionally commit the actual
+            // measured frame so glass never stays frozen at stale coordinates.
+            consecutiveRejects_ = 0u;
+            candidateChanges_ = 0u;
+            refreshStopped_ = false;
+            requireTwoFrameAgreement_ = false;
+            out.changed = !hasCommitted_ || !tap_layout_frames_equal(candidate, committedFrame_);
+            committedFrame_ = candidate;
+            hasCommitted_ = true;
+            hasCandidate_ = true;
+            candidateFrame_ = committedFrame_;
+            agreeingFrames_ = 2u;
+            out.accepted = true;
+            out.hasCommitted = true;
+            out.committedFrame = committedFrame_;
+            out.refreshDelayMs = 0u;
+            out.rejectReason = nullptr;
+            out.consecutiveRejects = 0u;
+            return out;
+        }
         if (input.hasUnarrangedElement) {
             requireTwoFrameAgreement_ = true;
             reset_candidate();
@@ -434,6 +498,7 @@ public:
         candidateChanges_ = 0u;
         refreshStopped_ = false;
         requireTwoFrameAgreement_ = false;
+        transitionState_ = {};
         reset_candidate();
     }
 
@@ -488,6 +553,7 @@ private:
     uint32_t candidateChanges_ = 0u;
     bool refreshStopped_ = false;
     bool requireTwoFrameAgreement_ = false;
+    TapLayoutTransitionState transitionState_{};
 };
 
 inline uint32_t tap_motion_role_for_group(uint32_t groupId) noexcept {
@@ -1511,6 +1577,7 @@ public:
         uint32_t generation = 0u;
         uint64_t lastTransitionId = 0u;
         uint64_t lastSignature = 0u;
+        uint64_t lastStartQpc = 0u;
         bool hasPlan = false;
     };
 
@@ -1538,6 +1605,11 @@ public:
     uint64_t last_transition_for(uint32_t monitorKey) const noexcept {
         auto it = monitors_.find(monitorKey);
         return (it == monitors_.end()) ? 0ull : it->second.lastTransitionId;
+    }
+
+    uint64_t last_start_qpc_for(uint32_t monitorKey) const noexcept {
+        auto it = monitors_.find(monitorKey);
+        return (it == monitors_.end()) ? 0ull : it->second.lastStartQpc;
     }
 
     bool plan_needed(uint32_t monitorKey, uint64_t transitionId,
@@ -1583,6 +1655,7 @@ public:
         st.generation = h.generation;
         st.lastTransitionId = transitionId;
         st.lastSignature = sig;
+        st.lastStartQpc = startQpc;
         st.hasPlan = true;
         outHeader = h;
         return true;

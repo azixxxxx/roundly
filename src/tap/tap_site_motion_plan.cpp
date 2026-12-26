@@ -433,14 +433,18 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         if (!animNewTransition && !sigChanged) return;
         uint64_t transitionId = animNewTransition ? animTid : 0ull;
         uint64_t lastTid = 0ull;
+        uint64_t lastStartQpc = 0ull;
         {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             lastTid = m_motionPlanState.last_transition_for(monitorKey);
+            lastStartQpc = m_motionPlanState.last_start_qpc_for(monitorKey);
         }
         if (transitionId == 0ull || transitionId == lastTid) {
             transitionId = next_anim_transition_id();
         }
         const uint64_t startQpc = tap_qpc_now();
+        const uint64_t qpcHz = tap_qpc_frequency();
+        const uint32_t planDurationMs = motion_calm_plan_duration_ms(lastStartQpc, startQpc, qpcHz);
         RoundlyMotionPlanHeader header{};
         std::vector<RoundlyMotionPlanRecord> built;
         bool builtOk = false;
@@ -449,12 +453,12 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             builtOk = m_motionPlanState.build_plan(
-                monitorKey, transitionId, kMotionAppearDurationMs, startQpc, records, header, built,
+                monitorKey, transitionId, planDurationMs, startQpc, records, header, built,
                 planFlags);
             if (builtOk) {
                 auto& sampler = m_motionSamplers[monitorKey];
                 sampler.submit(
-                    header, built.data(), startQpc, tap_qpc_frequency(), true, true);
+                    header, built.data(), startQpc, qpcHz, true, true);
                 planDeadlineQpc = sampler.next_deadline_qpc();
                 if (prepareSurface) {
                     const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
@@ -487,10 +491,9 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         if (!builtOk) return;
         m_lastMotionSigByMonitor[monitorKey] = sig;
         queue_motion_plan(header, built, prepareSurface);
-        uint32_t refreshDelayMs = kMotionAppearDurationMs + 48u;
+        uint32_t refreshDelayMs = planDurationMs + 48u;
         if (planDeadlineQpc > startQpc) {
-            const uint64_t hz = tap_qpc_frequency();
-            const uint64_t deltaMs = (planDeadlineQpc - startQpc) * 1000ull / (hz != 0u ? hz : 1ull);
+            const uint64_t deltaMs = (planDeadlineQpc - startQpc) * 1000ull / (qpcHz != 0u ? qpcHz : 1ull);
             refreshDelayMs = static_cast<uint32_t>((std::min)(deltaMs + 16ull, 600ull));
             if (refreshDelayMs < 8u) refreshDelayMs = 8u;
         } else {

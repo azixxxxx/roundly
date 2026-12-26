@@ -136,6 +136,94 @@ inline GlyphVisibility evaluate_compositor_glyph_visibility(
     return GlyphVisibility::Visible;
 }
 
+// Geometric + parent-visual slot readiness input for catching icons that Explorer
+// animates via TransformToVisual or a parent Visual while the icon element's own
+// local Visual.Offset/Opacity still read resting values.
+struct SlotGlyphGeometry {
+    RectF outerBox{};
+    RectF contentBox{};
+    bool isVerticalEdge = false;
+    float dpiScale = 1.0f;
+    float medianAppMainExtentPx = 0.0f;
+    float taskbarCrossMaxPx = 0.0f;
+    bool checkCenterDisplacement = true;
+    bool checkEdgeClip = true;
+    bool checkMainAxisExtent = false;
+    bool hasParentVisual = false;
+    bool parentVisualIsVisible = true;
+    float parentVisualOpacity = 1.0f;
+    float parentOffsetXDip = 0.0f;
+    float parentOffsetYDip = 0.0f;
+    bool checkParentOffset = false;
+};
+
+inline GlyphVisibility evaluate_slot_glyph_visibility(
+    const CompositorGlyphProbe& probe,
+    const SlotGlyphGeometry& geom) noexcept {
+    const GlyphVisibility base = evaluate_compositor_glyph_visibility(probe, geom.contentBox);
+    if (base == GlyphVisibility::Hidden) {
+        return GlyphVisibility::Hidden;
+    }
+    if (geom.hasParentVisual) {
+        if (!std::isfinite(geom.parentVisualOpacity) ||
+            !geom.parentVisualIsVisible ||
+            geom.parentVisualOpacity < 0.15f) {
+            return GlyphVisibility::Hidden;
+        }
+        if (geom.checkParentOffset &&
+            (!std::isfinite(geom.parentOffsetXDip) ||
+             !std::isfinite(geom.parentOffsetYDip) ||
+             std::fabs(geom.parentOffsetXDip) > 6.0f ||
+             std::fabs(geom.parentOffsetYDip) > 6.0f)) {
+            return GlyphVisibility::Hidden;
+        }
+    }
+    if (!geom.outerBox.valid()) {
+        return GlyphVisibility::Hidden;
+    }
+    const float safeDpi = (std::isfinite(geom.dpiScale) && geom.dpiScale >= 0.5f)
+        ? geom.dpiScale : 1.0f;
+    if (geom.checkMainAxisExtent && geom.medianAppMainExtentPx > 16.0f * safeDpi) {
+        const float mainExtent = geom.isVerticalEdge ? geom.outerBox.h : geom.outerBox.w;
+        if (mainExtent < 0.75f * geom.medianAppMainExtentPx) {
+            return GlyphVisibility::Hidden;
+        }
+    }
+    if (geom.contentBox.valid()) {
+        if (geom.checkEdgeClip) {
+            if (geom.isVerticalEdge) {
+                if (geom.contentBox.x < 1.0f) {
+                    return GlyphVisibility::Hidden;
+                }
+                if (geom.taskbarCrossMaxPx > 1.0f &&
+                    geom.contentBox.x + geom.contentBox.w > geom.taskbarCrossMaxPx - 1.0f) {
+                    return GlyphVisibility::Hidden;
+                }
+            } else {
+                if (geom.contentBox.y < 1.0f) {
+                    return GlyphVisibility::Hidden;
+                }
+                if (geom.taskbarCrossMaxPx > 1.0f &&
+                    geom.contentBox.y + geom.contentBox.h > geom.taskbarCrossMaxPx - 1.0f) {
+                    return GlyphVisibility::Hidden;
+                }
+            }
+        }
+        if (geom.checkCenterDisplacement) {
+            const float outerCx = geom.outerBox.x + geom.outerBox.w * 0.5f;
+            const float outerCy = geom.outerBox.y + geom.outerBox.h * 0.5f;
+            const float contentCx = geom.contentBox.x + geom.contentBox.w * 0.5f;
+            const float contentCy = geom.contentBox.y + geom.contentBox.h * 0.5f;
+            const float dispTolPx = 6.0f * safeDpi;
+            if (std::fabs(contentCx - outerCx) > dispTolPx ||
+                std::fabs(contentCy - outerCy) > dispTolPx) {
+                return GlyphVisibility::Hidden;
+            }
+        }
+    }
+    return base;
+}
+
 enum class BackingMode : uint8_t {
     Hidden = 0,         // space reserved, no active circle/backing
     NeutralCommon = 1,  // neutral shared backing while glyph signal unknown

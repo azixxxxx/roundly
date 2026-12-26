@@ -67,17 +67,19 @@ inline uint32_t motion_profile_plan_flags(MotionProfile profile) noexcept {
 inline constexpr float kCalmSpringDampingCritical = 1.0f;
 inline constexpr float kCalmHoverDamping = 0.94f;
 inline constexpr float kCalmPressUpDamping = 0.90f;
-inline constexpr float kCalmAppearPeriodMs = 175.0f;
-inline constexpr float kCalmRemovePeriodMs = 145.0f;
-inline constexpr float kCalmMorphPeriodMs = 210.0f;
+inline constexpr float kCalmAppearPeriodMs = 110.0f;
+inline constexpr float kCalmRemovePeriodMs = 90.0f;
+inline constexpr float kCalmMorphPeriodMs = 140.0f;
 inline constexpr float kCalmHoverPeriodMs = 165.0f;
 inline constexpr float kCalmPressDownPeriodMs = 68.0f;
 inline constexpr float kCalmPressUpPeriodMs = 135.0f;
 inline constexpr float kCalmMaximizedPeriodMs = 195.0f;
 inline constexpr float kCalmPointerResponseMs = 88.0f;
-inline constexpr uint32_t kCalmAppearDurationMs = 175u;
-inline constexpr uint32_t kCalmRemoveDurationMs = 145u;
-inline constexpr uint32_t kCalmMorphDurationMs = 210u;
+inline constexpr uint32_t kCalmAppearDurationMs = 110u;
+inline constexpr uint32_t kCalmRemoveDurationMs = 90u;
+inline constexpr uint32_t kCalmMorphDurationMs = 140u;
+inline constexpr uint32_t kCalmTrackingWindowMs = 80u;
+inline constexpr uint32_t kCalmTrackingDurationMs = 55u;
 inline constexpr uint32_t kCalmHoverDurationMs = 165u;
 inline constexpr uint32_t kCalmPressDownDurationMs = 68u;
 inline constexpr uint32_t kCalmPressUpDurationMs = 135u;
@@ -557,6 +559,20 @@ inline RoundlyShapeRect motion_shape_scaled_about_center(
     out.h = hh * 2.0f;
     out.cornerRadius = std::min(s.cornerRadius * k, std::min(out.w, out.h) * 0.5f);
     return out;
+}
+
+inline uint32_t motion_calm_plan_duration_ms(
+    uint64_t lastPlanQpc,
+    uint64_t nowQpc,
+    uint64_t qpcHz = kMotionQpcHzDefault) noexcept {
+    if (lastPlanQpc != 0u && nowQpc >= lastPlanQpc) {
+        const uint64_t hz = (qpcHz != 0u) ? qpcHz : kMotionQpcHzDefault;
+        const uint64_t windowQpc = motion_ms_to_qpc(kCalmTrackingWindowMs, hz);
+        if ((nowQpc - lastPlanQpc) <= windowQpc) {
+            return kCalmTrackingDurationMs;
+        }
+    }
+    return kCalmAppearDurationMs;
 }
 
 inline uint32_t motion_calm_record_duration_ms(uint32_t action) noexcept {
@@ -1918,7 +1934,10 @@ private:
             const MotionAction action = static_cast<MotionAction>(r.action);
             const uint32_t delayMs = motion_record_delay_ms(r.action, appearIndex, r.from, r.to);
             if (action == MotionAction::Appear) ++appearIndex;
-            const uint32_t durMs = motion_calm_record_duration_ms(r.action);
+            uint32_t durMs = motion_calm_record_duration_ms(r.action);
+            if (header.durationMs >= kMotionPlanDurationMinMs && header.durationMs < durMs) {
+                durMs = header.durationMs;
+            }
 
             const CalmShapeState* prior = nullptr;
             if (priorCalm && !profileInstant) {
@@ -2031,7 +2050,11 @@ private:
                 st.sampled.from = r.to;
                 st.sampled.shape = r.to;
             } else {
-                const float responseMs = calm_response_ms_for_action(action);
+                float responseMs = calm_response_ms_for_action(action);
+                if (header.durationMs >= kMotionPlanDurationMinMs &&
+                    static_cast<float>(header.durationMs) < responseMs) {
+                    responseMs = static_cast<float>(header.durationMs);
+                }
                 st.spring.configure_timing(responseMs, kCalmSpringDampingCritical, responseMs, kCalmSpringDampingCritical);
                 st.spring.set_state(startShape, initialPresence, r.to, targetPresence,
                     vcx, vcy, vw, vh, vr, vp);

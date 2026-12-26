@@ -4616,6 +4616,74 @@ bool test_v13_worker_readiness_gate() {
             "Prepare after warm resize incorrectly emitted Failed");
     }
 
+    // Settled T2 surface: a new layout/morph MotionPlan without Prepare must not emit Failed
+    // after the 500 ms Prepare deadline; an explicit Prepare still drives a lazy Ready handoff.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "settled-plan fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "settled-plan test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"")),
+            "settled-plan readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, frame, hdr, payload), "settled-plan LayoutUpdate failed");
+        CHECK(kName, fake.WaitForAnalysisGen(2u, 2000u), "settled-plan initial preparation did not complete");
+        CHECK(kName, sendPlanAndPrepare(worker, frame, 608u, hdr, payload),
+            "settled-plan initial Plan/Prepare failed");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 608u, 1500u),
+            "settled-plan initial Prepare did not produce Ready");
+        Sleep(300u); // let the 150 ms source blend settle on wallpaper
+
+        const auto sendPlan = [&](uint32_t generation, uint32_t transitionId) {
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            RoundlyMotionPlanHeader plan{};
+            plan.monitorKey = 1u;
+            plan.epoch = 1u;
+            plan.generation = generation;
+            plan.durationMs = 50u;
+            plan.count = 1u;
+            plan.transitionId = transitionId;
+            plan.startQpc = static_cast<uint64_t>(qpc.QuadPart);
+            RoundlyMotionPlanRecord record{};
+            record.token = 9u;
+            record.role = static_cast<uint32_t>(MotionRole::AppButton);
+            record.action = static_cast<uint32_t>(MotionAction::Move);
+            record.from = frame.shapes[0];
+            record.to = frame.shapes[0];
+            const auto bytes = motion_encode_plan(plan, &record);
+            return worker.Send(RoundlyIpcMsgType::MotionPlan, bytes.data(),
+                       static_cast<uint32_t>(bytes.size())) &&
+                   worker.Recv(hdr, payload) &&
+                   hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack);
+        };
+        CHECK(kName, sendPlan(2u, 609u), "settled-plan MotionPlan without Prepare must be accepted");
+        Sleep(700u);
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 609u),
+            "settled T2 plan without Prepare must not emit Failed at the 500 ms deadline");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 609u),
+            "settled T2 plan without Prepare must not fabricate Ready");
+
+        CHECK(kName, sendPlan(3u, 610u), "settled-plan second MotionPlan must be accepted");
+        RoundlySurfaceStatePayload prepare{};
+        prepare.monitorKey = 1u;
+        prepare.epoch = 1u;
+        prepare.generation = 3u;
+        prepare.state = static_cast<uint32_t>(SurfaceStateKind::Prepare);
+        prepare.transitionId = 610u;
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::SurfaceState, &prepare, sizeof(prepare)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "settled T2 explicit Prepare must start a lazy handoff");
+        CHECK(kName, fake.WaitForState(static_cast<uint32_t>(SurfaceStateKind::Ready), 610u, 1500u),
+            "settled T2 explicit Prepare did not emit Ready");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 610u),
+            "settled T2 explicit Prepare incorrectly emitted Failed");
+    }
+
     // Cold start: a 600 ms preparation exceeds the 500 ms Prepare deadline.
     {
         FakeDaemonPipe fake;

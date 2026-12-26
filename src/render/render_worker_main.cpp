@@ -2296,6 +2296,32 @@ private:
         return ResolveMonitorTier(pipe);
     }
 
+    // True when the external surface is already settled on a real T2/T3 backdrop
+    // (e.g. wallpaper) and a new layout/morph plan can be applied immediately without
+    // entering the T1->T2 Prepare gate and its 500 ms readiness timeout.
+    bool PipelineSurfaceActiveSettledT2(const MonitorPipeline& pipe) const noexcept {
+        const roundly::RenderTier tier = EffectiveRenderTierForPipeline(pipe);
+        if (tier != roundly::RenderTier::T2_BakedExact &&
+            tier != roundly::RenderTier::T3_LiveExact) {
+            return false;
+        }
+        if (!pipe.hasSettledSource ||
+            pipe.settledSource == WorkerFrameSource::None ||
+            pipe.settledSource == WorkerFrameSource::Transparent) {
+            return false;
+        }
+        if (!pipe.hasFrameSource || pipe.frameSource != pipe.settledSource) {
+            return false;
+        }
+        if (pipe.surfaceLifecycle.active_transition_id() == 0u) {
+            return false;
+        }
+        const roundly::SourceSwitchPhase phase = pipe.surfaceLifecycle.phase();
+        return phase == roundly::SourceSwitchPhase::Ready ||
+               phase == roundly::SourceSwitchPhase::Blending ||
+               phase == roundly::SourceSwitchPhase::Settled;
+    }
+
     RECT ComputeStripScreenRect(const MonitorPipeline& pipe) const {
         const RECT mon = pipe.monitorRect;
         const LONG w = static_cast<LONG>(pipe.renderer.Width());
@@ -3809,6 +3835,10 @@ private:
                                             const uint64_t nowQpc = worker_qpc_now();
                                             roundly::RoundlyMotionPlanHeader routedHeader = header;
                                             routedHeader.monitorKey = normKey;
+                                            // A settled T2 surface already shows the wallpaper: a new
+                                            // layout/morph plan applies immediately without arming a
+                                            // 500 ms Prepare deadline that would emit a spurious Failed.
+                                            const bool surfaceSettled = PipelineSurfaceActiveSettledT2(pipe);
                                             if (pipe.motionSampler.submit(
                                                     routedHeader,
                                                     records.empty() ? nullptr : records.data(),
@@ -3825,12 +3855,14 @@ private:
                                                 pipe.motionFinalFrame.reset();
                                                 pipe.motionNextDeadlineQpc = nowQpc;
                                                 pipe.motionPlanActive = true;
-                                                pipe.surfaceLifecycle.begin(
-                                                    routedHeader.epoch,
-                                                    routedHeader.generation,
-                                                    routedHeader.transitionId,
-                                                    nowQpc,
-                                                    m_qpcHz);
+                                                if (!surfaceSettled) {
+                                                    pipe.surfaceLifecycle.begin(
+                                                        routedHeader.epoch,
+                                                        routedHeader.generation,
+                                                        routedHeader.transitionId,
+                                                        nowQpc,
+                                                        m_qpcHz);
+                                                }
                                                 pipe.pointerState.confirm_generation(
                                                     routedHeader.epoch,
                                                     routedHeader.generation,
@@ -3840,14 +3872,24 @@ private:
                                                     m_qpcHz);
                                                 MarkDirty(pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Motion) |
                                                                  static_cast<uint32_t>(roundly::WorkerDirtyFlag::Source));
-                                                char planMsg[256]{};
+                                                char planMsg[288]{};
                                                 std::snprintf(planMsg, sizeof(planMsg),
-                                                    "[MOTION] Plan recv key=0x%08X epoch=%u generation=%u transition=%llu count=%u duration=%u",
+                                                    "[MOTION] Plan recv key=0x%08X epoch=%u generation=%u transition=%llu count=%u duration=%u settled=%u",
                                                     pipe.monitorKey, routedHeader.epoch, routedHeader.generation,
                                                     static_cast<unsigned long long>(routedHeader.transitionId),
-                                                    routedHeader.count, routedHeader.durationMs);
+                                                    routedHeader.count, routedHeader.durationMs,
+                                                    surfaceSettled ? 1u : 0u);
                                                 roundly::log::global_logger().log(
                                                     roundly::log::LogLevel::Info, "render", planMsg);
+                                                if (surfaceSettled) {
+                                                    char immediateMsg[192]{};
+                                                    std::snprintf(immediateMsg, sizeof(immediateMsg),
+                                                        "[MOTION] Plan immediate key=0x%08X transition=%llu (settled T2, no Prepare gate)",
+                                                        pipe.monitorKey,
+                                                        static_cast<unsigned long long>(routedHeader.transitionId));
+                                                    roundly::log::global_logger().log(
+                                                        roundly::log::LogLevel::Info, "render", immediateMsg);
+                                                }
                                                 ok = true;
                                             }
                                         }
@@ -3911,11 +3953,24 @@ private:
                                     const auto kind = static_cast<roundly::SurfaceStateKind>(st.state);
                                     const uint64_t nowQpc = worker_qpc_now();
                                     if (kind == roundly::SurfaceStateKind::Prepare) {
+                                        bool prepared = false;
                                         if (pipe.motionSampler.has_plan() &&
                                             pipe.motionEpoch == st.epoch &&
                                             pipe.motionGeneration == st.generation &&
-                                            pipe.motionTransitionId == st.transitionId &&
-                                            pipe.surfaceLifecycle.prepare(nowQpc, m_qpcHz)) {
+                                            pipe.motionTransitionId == st.transitionId) {
+                                            if (pipe.surfaceLifecycle.phase() == roundly::SourceSwitchPhase::Preparing) {
+                                                prepared = pipe.surfaceLifecycle.prepare(nowQpc, m_qpcHz);
+                                            } else if (PipelineSurfaceActiveSettledT2(pipe)) {
+                                                // The plan was applied immediately on an already settled T2
+                                                // surface; an explicit Prepare starts a lazy handoff that
+                                                // emits Ready on the next presented frame.
+                                                if (pipe.surfaceLifecycle.begin(
+                                                        st.epoch, st.generation, st.transitionId, nowQpc, m_qpcHz)) {
+                                                    prepared = pipe.surfaceLifecycle.prepare(nowQpc, m_qpcHz);
+                                                }
+                                            }
+                                        }
+                                        if (prepared) {
                                             pipe.motionPrepared = true;
                                             pipe.motionPendingReady = true;
                                             pipe.motionReadySent = false;

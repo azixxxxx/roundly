@@ -7870,18 +7870,18 @@ void test_r13_calm_physics_and_clean_motion() {
                 CHECK(s.shapes[0].presence >= prevPresence - 1e-4f);
                 prevPresence = s.shapes[0].presence;
             }
-            const MotionSample mid = sm.sample(t0 + 70);
+            const MotionSample mid = sm.sample(t0 + 44);
             CHECK(mid.shapes[0].presence > 0.2f && mid.shapes[0].presence < 0.95f);
-            CHECK(sm.active(t0 + 60));
-            CHECK(sm.active(t0 + 175));
+            CHECK(sm.active(t0 + 40));
+            CHECK(sm.active(t0 + kCalmAppearDurationMs));
             CHECK(!sm.active(t0 + 600));
-            CHECK(sm.next_deadline_qpc() > t0 + 175u);
+            CHECK(sm.next_deadline_qpc() > t0 + kCalmAppearDurationMs);
             CHECK(sm.next_deadline_qpc() < t0 + 600u);
             const MotionSample done = sm.sample(t0 + 600);
             CHECK(done.shapes[0].presence == 1.0f && motion_shape_rect_equal(done.shapes[0].shape, full));
         }
 
-        // Remove: anchored at last slot center, scale 1.00 -> 0.94, presence 1 -> 0 over 145 ms.
+        // Remove: anchored at last slot center, scale 1.00 -> 0.94, presence 1 -> 0 over 90 ms.
         {
             MotionSampler sm;
             RoundlyMotionPlanHeader h{};
@@ -7896,7 +7896,7 @@ void test_r13_calm_physics_and_clean_motion() {
             r.from = full;
             r.to = scaled;
             CHECK(sm.submit(h, &r, t0, hz));
-            const MotionSample mid = sm.sample(t0 + 72);
+            const MotionSample mid = sm.sample(t0 + 45);
             CHECK(mid.shapes[0].presence > 0.05f && mid.shapes[0].presence < 0.5f);
             CHECK(mid.shapes[0].shape.w > scaled.w && mid.shapes[0].shape.w < full.w);
             CHECK(std::fabs((mid.shapes[0].shape.x + mid.shapes[0].shape.w * 0.5f) - 30.0f) <= 0.05f);
@@ -7905,7 +7905,7 @@ void test_r13_calm_physics_and_clean_motion() {
             CHECK(std::fabs(done.shapes[0].shape.w - scaled.w) <= 1e-3f);
             CHECK(std::fabs((done.shapes[0].shape.x + done.shapes[0].shape.w * 0.5f) - 30.0f) <= 0.05f);
             CHECK(!sm.active(t0 + 600));
-            CHECK(sm.next_deadline_qpc() > t0 + 145u && sm.next_deadline_qpc() < t0 + 600u);
+            CHECK(sm.next_deadline_qpc() > t0 + kCalmRemoveDurationMs && sm.next_deadline_qpc() < t0 + 600u);
         }
 
         // Mid-flight retarget preserves position AND velocity continuity.
@@ -8579,6 +8579,166 @@ void test_r13_calm_physics_and_clean_motion() {
             CHECK(st.clearedValues == 1u);
             CHECK(sb.cleared.size() == 1u && sb.cleared[0] == kPropVisualTranslation);
             CHECK(sb.values.count(SkipBackend::key(42u, kPropRenderTransform)) == 1u);
+        }
+    }
+
+    // 12. Live desktop bug regressions:
+    //     - Bug 1: off-center / edge-clipped / shrunk Chrome icon hides empty glass circle.
+    //     - Bug 2: configRevision / LayoutMode / CompactDock toggle bypasses commit=0 freeze.
+    //     - Bug 3: tightened Calm durations + 55 ms live tracking window <= 80 ms.
+    {
+        // Bug 1 (Screenshot 1 repro: left vertical taskbar, 200% DPI, 96px wide).
+        {
+            anim_sync::CompositorGlyphProbe restingProbe{};
+            restingProbe.hasVisual = true;
+            restingProbe.visualIsVisible = true;
+            restingProbe.visualOpacity = 1.0f;
+            restingProbe.scaleX = 1.0f;
+            restingProbe.scaleY = 1.0f;
+
+            // Settled Win11 200% DPI button: outer [0,560 96x88], content [15,569 50x47] (center delta = 8px <= 12px).
+            // Wait: 569+23.5=592.5 vs 560+44=604 -> delta Y = 11.5px <= 12px (6 DIP * 2.0).
+            anim_sync::SlotGlyphGeometry settled{};
+            settled.outerBox = anim_sync::RectF{ 0.0f, 560.0f, 96.0f, 88.0f };
+            settled.contentBox = anim_sync::RectF{ 15.0f, 569.0f, 50.0f, 47.0f };
+            settled.isVerticalEdge = true;
+            settled.dpiScale = 2.0f;
+            settled.taskbarCrossMaxPx = 96.0f;
+            settled.medianAppMainExtentPx = 88.0f;
+            settled.checkMainAxisExtent = true;
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, settled) ==
+                  anim_sync::GlyphVisibility::Visible);
+
+            // Sliding off left edge: local Visual.Offset/Opacity still resting, content clipped x < 1.
+            anim_sync::SlotGlyphGeometry clipped = settled;
+            clipped.contentBox = anim_sync::RectF{ -14.0f, 580.0f, 48.0f, 48.0f };
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, clipped) ==
+                  anim_sync::GlyphVisibility::Hidden);
+
+            // Center displaced off-slot (> 6 DIP * 2.0 = 12px) even while still inside taskbar edge.
+            anim_sync::SlotGlyphGeometry displaced = settled;
+            displaced.contentBox = anim_sync::RectF{ 4.0f, 580.0f, 48.0f, 48.0f }; // cx=28 vs outer cx=48 (20px > 12px)
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, displaced) ==
+                  anim_sync::GlyphVisibility::Hidden);
+
+            // Button main-axis extent shrunk below 0.75 * median (66px).
+            anim_sync::SlotGlyphGeometry shrunk = settled;
+            shrunk.outerBox = anim_sync::RectF{ 0.0f, 560.0f, 96.0f, 60.0f };
+            shrunk.contentBox = anim_sync::RectF{ 24.0f, 566.0f, 48.0f, 48.0f };
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, shrunk) ==
+                  anim_sync::GlyphVisibility::Hidden);
+
+            // Ancestor visual opacity < 0.15f hides glyph.
+            anim_sync::SlotGlyphGeometry fadedParent = settled;
+            fadedParent.hasParentVisual = true;
+            fadedParent.parentVisualOpacity = 0.12f;
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, fadedParent) ==
+                  anim_sync::GlyphVisibility::Hidden);
+
+            // Full-slot ancestor visual offset > 6 DIP hides glyph.
+            anim_sync::SlotGlyphGeometry shiftedParent = settled;
+            shiftedParent.hasParentVisual = true;
+            shiftedParent.parentVisualOpacity = 1.0f;
+            shiftedParent.checkParentOffset = true;
+            shiftedParent.parentOffsetXDip = -10.0f;
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, shiftedParent) ==
+                  anim_sync::GlyphVisibility::Hidden);
+
+            // Horizontal taskbar top edge clip (y < 1.0f).
+            anim_sync::SlotGlyphGeometry horizClip{};
+            horizClip.outerBox = anim_sync::RectF{ 500.0f, 0.0f, 44.0f, 48.0f };
+            horizClip.contentBox = anim_sync::RectF{ 510.0f, 0.5f, 24.0f, 24.0f };
+            horizClip.isVerticalEdge = false;
+            horizClip.dpiScale = 1.0f;
+            horizClip.taskbarCrossMaxPx = 48.0f;
+            CHECK(anim_sync::evaluate_slot_glyph_visibility(restingProbe, horizClip) ==
+                  anim_sync::GlyphVisibility::Hidden);
+        }
+
+        // Bug 2 (Screenshot 4 repro: theme/shape/CompactDock toggle bypasses commit=0 freeze).
+        {
+            auto makePosFrame = [](float y0) {
+                RoundlyLayoutFrame frame{};
+                frame.protocolVersion = kProtocolVersion;
+                frame.monitorIndex = 1001u;
+                frame.widthPx = 96u;
+                frame.heightPx = 1800u;
+                frame.shapeCount = 2u;
+                frame.shapes[0] = RoundlyShapeRect{ 10.0f, y0, 76.0f, 76.0f, 38.0f, 2.0f, 1u, kShapeFlagElement };
+                frame.shapes[1] = RoundlyShapeRect{ 10.0f, y0 + 1400.0f, 76.0f, 76.0f, 38.0f, 2.0f, 3u, kShapeFlagElement };
+                return frame;
+            };
+            TapLayoutCommitGate gate;
+            const RoundlyLayoutFrame compactFrame = makePosFrame(500.0f);
+            const RoundlyLayoutFrame expandedFrame = makePosFrame(0.0f);
+            TapLayoutCommitInput valid{};
+            CHECK(gate.observe(compactFrame, valid).accepted);
+            gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements), true, false);
+
+            // Without bypass, coverage/firstFrame failure freezes at compactFrame (500.0f).
+            TapLayoutCommitInput badCoverage{};
+            badCoverage.animFirstFrameOk = false;
+            const auto stuck = gate.observe(expandedFrame, badCoverage, &compactFrame);
+            CHECK(!stuck.accepted && tap_layout_frames_equal(stuck.committedFrame, compactFrame));
+
+            // CompactDock toggle detected: bypass commits expandedFrame (0.0f, 1400.0f) immediately!
+            CHECK(gate.transition_state().changed_from(
+                1u, static_cast<uint32_t>(LayoutMode::IndividualElements), false, false));
+            CHECK(gate.transition_state().compact_entered_fallback_or_disabled(false, false));
+            TapLayoutCommitInput bypass = badCoverage;
+            bypass.forceImmediateCommit = true;
+            const auto forced = gate.observe(expandedFrame, bypass, &compactFrame);
+            CHECK(forced.accepted && forced.changed && forced.refreshDelayMs == 0u);
+            CHECK(tap_layout_frames_equal(forced.committedFrame, expandedFrame));
+            gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements), false, false);
+
+            // Config revision or LayoutMode changes also trigger bypass.
+            CHECK(gate.transition_state().changed_from(
+                2u, static_cast<uint32_t>(LayoutMode::IndividualElements), false, false));
+            CHECK(gate.transition_state().changed_from(
+                1u, static_cast<uint32_t>(LayoutMode::Islands), false, false));
+            CHECK(!gate.transition_state().compact_entered_fallback_or_disabled(true, false));
+        }
+
+        // Bug 3: tightened Calm Physics durations + 55 ms live tracking duration.
+        {
+            static_assert(kCalmAppearDurationMs == 110u && kCalmAppearPeriodMs == 110.0f);
+            static_assert(kCalmRemoveDurationMs == 90u && kCalmRemovePeriodMs == 90.0f);
+            static_assert(kCalmMorphDurationMs == 140u && kCalmMorphPeriodMs == 140.0f);
+            constexpr uint64_t hz = 1000ull;
+            CHECK(motion_calm_plan_duration_ms(0ull, 1000ull, hz) == 110u);
+            CHECK(motion_calm_plan_duration_ms(1000ull, 1050ull, hz) == 55u);
+            CHECK(motion_calm_plan_duration_ms(1000ull, 1080ull, hz) == 55u);
+            CHECK(motion_calm_plan_duration_ms(1000ull, 1081ull, hz) == 110u);
+
+            TapMotionPlanState ps(1u);
+            RoundlyMotionPlanRecord rec{};
+            rec.token = 99u;
+            rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+            rec.action = static_cast<uint32_t>(MotionAction::Move);
+            rec.from = RoundlyShapeRect{ 0.0f, 487.0f, 76.0f, 76.0f, 38.0f, 2.0f, 2u, kShapeFlagElement };
+            rec.to = RoundlyShapeRect{ 0.0f, 568.0f, 76.0f, 76.0f, 38.0f, 2.0f, 2u, kShapeFlagElement };
+            RoundlyMotionPlanHeader ph1{};
+            std::vector<RoundlyMotionPlanRecord> out1;
+            CHECK(ps.build_plan(1001u, 1u, motion_calm_plan_duration_ms(0ull, 1000ull, hz),
+                1000ull, { rec }, ph1, out1, motion_profile_plan_flags(MotionProfile::Fluid)));
+            CHECK(ph1.durationMs == 110u);
+            CHECK(ps.last_start_qpc_for(1001u) == 1000ull);
+
+            const uint32_t trackDur = motion_calm_plan_duration_ms(ps.last_start_qpc_for(1001u), 1032ull, hz);
+            CHECK(trackDur == 55u);
+            RoundlyMotionPlanHeader ph2{};
+            std::vector<RoundlyMotionPlanRecord> out2;
+            CHECK(ps.build_plan(1001u, 2u, trackDur, 1032ull, { rec }, ph2, out2,
+                motion_profile_plan_flags(MotionProfile::Fluid)));
+            CHECK(ph2.durationMs == 55u);
+
+            // MotionSampler honors the 55 ms tracking duration on Calm Move springs.
+            MotionSampler sm;
+            CHECK(sm.submit(ph2, out2.data(), 1032ull, hz));
+            const MotionSample fastMid = sm.sample(1032ull + 30ull);
+            CHECK(fastMid.shapes[0].durationMs == 55u);
+            CHECK(fastMid.shapes[0].shape.y > 545.0f); // >> 70% settled in 30 ms vs sluggish 175 ms spring
         }
     }
 }
