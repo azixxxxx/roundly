@@ -434,7 +434,9 @@ std::vector<IslandBox> build_islands(
             IslandBox& prev = merged.back();
             const IslandBox& cur = islands[i];
             const bool isClockPair = (prev.groupId == 3u && cur.groupId == 4u) || (prev.groupId == 4u && cur.groupId == 3u);
-            const float pairThreshold = isClockPair
+            const bool isStartAppsPair =
+                (prev.groupId == 1u && cur.groupId == 2u) || (prev.groupId == 2u && cur.groupId == 1u);
+            const float pairThreshold = (isClockPair || isStartAppsPair)
                 ? std::max(minGap, requestedGapPx * 0.85f)
                 : minGap;
             if ((cur.mainStart - prev.mainEnd) < pairThreshold) {
@@ -505,7 +507,22 @@ std::vector<RoundlyShapeRect> build_element_shapes(
         AxisSpan sp{};
         sp.mainStart = std::clamp(centerMain - len * 0.5f, 0.0f, std::max(0.0f, mainSize - len));
         sp.mainEnd = std::min(mainSize, sp.mainStart + len);
-        sp.crossStart = std::round(crossCenter - diam * 0.5f);
+        // Align circle/element cross-axis center to the measured slot center, clamped safely
+        // inside the taskbar cross band with a >= 4 px edge margin. Native vertical taskbars
+        // offset icons/BackgroundElement inside the slot; anchoring on the measured box keeps
+        // glass circles centered on icons and keeps protected boxes inside the actual plan.
+        const float measuredCrossCenter = vb.valid()
+            ? ((vbSpan.crossStart + vbSpan.crossEnd) * 0.5f)
+            : crossCenter;
+        float shapeCrossStart = std::round(measuredCrossCenter - diam * 0.5f);
+        constexpr float kCrossEdgeMarginPx = 4.0f;
+        const float maxCrossStart = crossSize - diam - kCrossEdgeMarginPx;
+        if (maxCrossStart >= kCrossEdgeMarginPx) {
+            shapeCrossStart = std::clamp(shapeCrossStart, kCrossEdgeMarginPx, maxCrossStart);
+        } else {
+            shapeCrossStart = std::clamp(shapeCrossStart, 0.0f, std::max(0.0f, crossSize - diam));
+        }
+        sp.crossStart = shapeCrossStart;
         sp.crossEnd = sp.crossStart + diam;
 
         RoundlyShapeRect r{};
@@ -803,12 +820,42 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         float minMain = std::numeric_limits<float>::max();
         float maxMain = std::numeric_limits<float>::lowest();
         bool hasAny = false;
+        float topClusterEnd = std::numeric_limits<float>::lowest();
+        float trayClusterStart = std::numeric_limits<float>::max();
+        bool hasTopCluster = false;
+        bool hasTrayCluster = false;
         for (const auto& el : input.elements) {
             if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
             const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
             minMain = std::min(minMain, pLo);
             maxMain = std::max(maxMain, pHi);
             hasAny = true;
+            if (is_system_tray_kind(el.kind)) {
+                trayClusterStart = std::min(trayClusterStart, pLo);
+                hasTrayCluster = true;
+            } else {
+                topClusterEnd = std::max(topClusterEnd, pHi);
+                hasTopCluster = true;
+            }
+        }
+
+        // Vertical taskbars put apps at the top and the tray at the bottom. A single capsule
+        // across a large empty desktop gap (> 3x band thickness) becomes an empty pipe, so
+        // decompose into clean Islands capsules instead.
+        if (vertical && hasTopCluster && hasTrayCluster &&
+            (trayClusterStart - topClusterEnd) > 3.0f * static_cast<float>(plan.bandPx)) {
+            auto islands = build_islands(input, plan, vertical, mainSize, crossSize);
+            for (const auto& isl : islands) {
+                RoundlyShapeRect s{};
+                AxisSpan sp{ isl.mainStart, isl.mainEnd, isl.crossStart, isl.crossEnd };
+                from_axis(sp, vertical, s.x, s.y, s.w, s.h);
+                s.cornerRadius = std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, std::min(s.w, s.h) * 0.5f);
+                s.squircleExp = std::clamp(input.layout.squircleExp, 2.0f, 16.0f);
+                s.groupId = isl.groupId;
+                s.flags = isl.flags;
+                append_shape(s);
+            }
+            return frame;
         }
 
         AxisSpan pill{};
@@ -904,7 +951,7 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
     }
 
     const auto mode = static_cast<LayoutMode>(input.layout.mode);
-    if (mode == LayoutMode::Docked && !input.compactDockActive) {
+    if (mode == LayoutMode::Docked) {
         return result;
     }
 
@@ -920,24 +967,7 @@ RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const 
     const float dpiScale = static_cast<float>(frame.dpi > 0 ? frame.dpi : 96u) / 96.0f;
 
     std::vector<RoundlyShapeRect> targetShapes;
-    if (mode == LayoutMode::Docked) {
-        const ChromeFitPlan plan = compute_plan_for_input(input, vertical, mainSize, crossSize);
-        if (clickThroughIcons) {
-            targetShapes = build_element_shapes(input, plan, vertical, mainSize, crossSize);
-        } else {
-            auto islands = build_islands(input, plan, vertical, mainSize, crossSize);
-            for (const auto& isl : islands) {
-                RoundlyShapeRect s{};
-                AxisSpan sp{ isl.mainStart, isl.mainEnd, isl.crossStart, isl.crossEnd };
-                from_axis(sp, vertical, s.x, s.y, s.w, s.h);
-                s.cornerRadius = 0.0f;
-                s.squircleExp = 2.0f;
-                s.groupId = isl.groupId;
-                s.flags = isl.flags;
-                targetShapes.push_back(s);
-            }
-        }
-    } else if (clickThroughIcons) {
+    if (clickThroughIcons) {
         if (mode == LayoutMode::IndividualElements && frame.shapeCount > 0) {
             for (uint32_t i = 0; i < frame.shapeCount; ++i) {
                 targetShapes.push_back(frame.shapes[i]);

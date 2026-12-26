@@ -525,14 +525,8 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
                     CHECK(decode_material_code(flippedCompact).adaptiveWallpaperColor == adapt);
 
                     for (LayoutMode mode : modes) {
-                        const bool resolved = resolve_compact_dock_enabled(code, mode);
-                        if (expectedPref == CompactDockPref::ExplicitOff) {
-                            CHECK(!resolved);
-                        } else if (expectedPref == CompactDockPref::ExplicitOn) {
-                            CHECK(resolved);
-                        } else {
-                            CHECK(resolved == default_compact_for_layout(mode));
-                        }
+                        // R13 Wave 1B: resolve_compact_dock_enabled is inert — always false.
+                        CHECK(!resolve_compact_dock_enabled(code, mode));
                     }
                 }
             }
@@ -699,7 +693,7 @@ void test_frost_curve_and_presets(const std::string& appearanceJson) {
     RoundlyConfigSnapshot defCfg = make_default_config();
     CHECK(defCfg.activePresetIndex == 0x04002300u);
     CHECK(defCfg.baseLayout.mode == static_cast<uint32_t>(LayoutMode::Islands));
-    CHECK(resolve_compact_dock_enabled(defCfg.activePresetIndex, LayoutMode::Islands));
+    CHECK(!resolve_compact_dock_enabled(defCfg.activePresetIndex, LayoutMode::Islands));
     CHECK(!decode_material_code(defCfg.activePresetIndex).adaptiveWallpaperColor);
 
     RoundlyConfigSnapshot ortho = defCfg;
@@ -774,7 +768,7 @@ void test_migration(const std::string& migrationJson) {
         c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material.aeroReflections = 0x3u;
         c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].layout.styleTrayOverflow = 1u;
         CHECK(migrate_config_snapshot(c));
-        CHECK(c.activePresetIndex == 0x04020006u);
+        CHECK(c.activePresetIndex == 0x04000006u); // compact bits normalized to ThemeDefault
         CHECK(c.baseMaterial.material == static_cast<uint32_t>(MaterialKind::Acrylic));
         CHECK((c.baseMaterial.aeroReflections & 1u) == 0u);
         CHECK(c.baseLayout.mode == static_cast<uint32_t>(LayoutMode::Docked));
@@ -794,7 +788,7 @@ void test_migration(const std::string& migrationJson) {
         s1.baseMaterial = detail::make_v1001_id1();
         s1.baseLayout = detail::make_v1001_layout(LayoutMode::Docked);
         CHECK(migrate_config_snapshot(s1));
-        CHECK(s1.activePresetIndex == 0x04020006u);
+        CHECK(s1.activePresetIndex == 0x04000006u); // compact bits normalized to ThemeDefault
         CHECK(s1.baseMaterial.material == static_cast<uint32_t>(MaterialKind::Acrylic));
         assert_idempotent(s1);
 
@@ -877,8 +871,8 @@ void test_migration(const std::string& migrationJson) {
         pillAcrylic.baseLayout.squircleExp = 3.2f;
         pillAcrylic.baseLayout.islandGap = 12.0f;
         CHECK(migrate_config_snapshot(pillAcrylic));
-        CHECK(pillAcrylic.activePresetIndex == 0x04020006u);
-        CHECK(resolve_compact_dock_enabled(pillAcrylic.activePresetIndex, LayoutMode::ChromebookPill));
+        CHECK(pillAcrylic.activePresetIndex == 0x04000006u); // compact bits normalized to ThemeDefault
+        CHECK(!resolve_compact_dock_enabled(pillAcrylic.activePresetIndex, LayoutMode::ChromebookPill));
         CHECK(near_eq(pillAcrylic.baseLayout.capsuleCornerRadius, 9.0f));
         assert_idempotent(pillAcrylic);
     }
@@ -933,6 +927,7 @@ void test_migration(const std::string& migrationJson) {
             !extract_json_bool_after(migrationJson, namePos, "expectedChanged", expChanged)) {
             break;
         }
+        (void)expCp; // R13 Wave 1B: compactPref is always normalized to ThemeDefault after migration
         const uint32_t inCode = parse_hex_u32(inHex);
         const uint32_t outCode = parse_hex_u32(outHex);
 
@@ -1000,11 +995,15 @@ void test_migration(const std::string& migrationJson) {
 
         const bool changed = migrate_config_snapshot(cfg);
         CHECK_MSG(changed == expChanged, name.c_str());
-        CHECK_MSG(cfg.activePresetIndex == outCode, name.c_str());
+        // R13 Wave 1B: migration normalizes compact bits (16..17) to ThemeDefault (0).
+        // Mask them out when comparing against fixture expected codes.
+        constexpr uint32_t kCompactBitsMask = 0x00030000u;
+        CHECK_MSG((cfg.activePresetIndex & ~kCompactBitsMask) == (outCode & ~kCompactBitsMask), name.c_str());
         const DecodedMaterialCode dec = decode_material_code(cfg.activePresetIndex);
         CHECK(static_cast<uint32_t>(dec.materialId) == static_cast<uint32_t>(expMat));
         CHECK(dec.variant == static_cast<uint32_t>(expVar));
-        CHECK(static_cast<uint32_t>(dec.compactPref) == static_cast<uint32_t>(expCp));
+        // Compact bits are always normalized to ThemeDefault after migration.
+        CHECK(dec.compactPref == CompactDockPref::ThemeDefault);
         CHECK(dec.adaptiveWallpaperColor == expAdapt);
         assert_idempotent(cfg);
 

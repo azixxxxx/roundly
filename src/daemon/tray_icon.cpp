@@ -515,7 +515,6 @@ HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
     SetMenuDefaultItem(hMenu, kCmdOpenSettings, FALSE);
 
     const roundly::DecodedMaterialCode decoded = roundly::decode_material_code(state_.activePresetIndex);
-    const auto activeLayoutMode = static_cast<roundly::LayoutMode>(state_.layoutMode);
 
     HMENU hMaterial = CreatePopupMenu();
     if (hMaterial) {
@@ -543,34 +542,6 @@ HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
         }
         const std::wstring shapeMenuText = load_string_auto(resourceModule, IDS_MENU_SHAPE, L"Taskbar Shape");
         AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hShape), shapeMenuText.c_str());
-    }
-
-    HMENU hCompact = CreatePopupMenu();
-    if (hCompact) {
-        const bool resolvedCompact = roundly::resolve_compact_dock_enabled(state_.activePresetIndex, activeLayoutMode);
-        const std::wstring onLabel = load_string_auto(resourceModule, IDS_COMPACT_ON, L"On");
-        const std::wstring offLabel = load_string_auto(resourceModule, IDS_COMPACT_OFF, L"Off");
-        const std::wstring autoLabel = load_string_auto(resourceModule, IDS_COMPACT_AUTO, L"Auto")
-            + L" (" + (resolvedCompact ? onLabel : offLabel) + L")";
-
-        AppendMenuW(
-            hCompact,
-            MF_STRING | (decoded.compactPref == roundly::CompactDockPref::ThemeDefault ? MF_CHECKED : 0u),
-            kCmdCompactAuto,
-            autoLabel.c_str());
-        AppendMenuW(
-            hCompact,
-            MF_STRING | (decoded.compactPref == roundly::CompactDockPref::ExplicitOn ? MF_CHECKED : 0u),
-            kCmdCompactOn,
-            onLabel.c_str());
-        AppendMenuW(
-            hCompact,
-            MF_STRING | (decoded.compactPref == roundly::CompactDockPref::ExplicitOff ? MF_CHECKED : 0u),
-            kCmdCompactOff,
-            offLabel.c_str());
-
-        const std::wstring compactMenuText = load_string_auto(resourceModule, IDS_MENU_COMPACT_DOCK, L"Compact Dock");
-        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hCompact), compactMenuText.c_str());
     }
 
     const std::wstring adaptiveText = load_string_auto(resourceModule, IDS_MENU_ADAPTIVE_COLOR, L"Adapt color to wallpaper");
@@ -657,24 +628,6 @@ void TrayIcon::dispatch_command(UINT cmdId) {
             }
             return;
         }
-    }
-    if (cmdId == kCmdCompactAuto) {
-        if (callbacks_.onSelectCompactPref) {
-            callbacks_.onSelectCompactPref(static_cast<uint32_t>(roundly::CompactDockPref::ThemeDefault));
-        }
-        return;
-    }
-    if (cmdId == kCmdCompactOn) {
-        if (callbacks_.onSelectCompactPref) {
-            callbacks_.onSelectCompactPref(static_cast<uint32_t>(roundly::CompactDockPref::ExplicitOn));
-        }
-        return;
-    }
-    if (cmdId == kCmdCompactOff) {
-        if (callbacks_.onSelectCompactPref) {
-            callbacks_.onSelectCompactPref(static_cast<uint32_t>(roundly::CompactDockPref::ExplicitOff));
-        }
-        return;
     }
     if (cmdId == kCmdToggleAdaptiveColor) {
         if (callbacks_.onToggleAdaptiveColor) {

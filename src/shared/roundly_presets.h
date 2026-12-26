@@ -1202,24 +1202,13 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
 
     if (preSchema == kPresetSchemaV4) {
         const DecodedMaterialCode d = decode_material_code(cfg.activePresetIndex);
+        // R13 Wave 1B: normalize compact bits to ThemeDefault (inert/reserved).
         cfg.activePresetIndex = encode_preset_schema4(
-            d.materialId, d.variant, d.compactPref, d.adaptiveWallpaperColor, d.motionProfile);
+            d.materialId, d.variant, CompactDockPref::ThemeDefault, d.adaptiveWallpaperColor, d.motionProfile);
     } else {
-        const LayoutMode actualMode = (cfg.baseLayout.mode <= static_cast<uint32_t>(LayoutMode::IndividualElements))
-            ? static_cast<LayoutMode>(cfg.baseLayout.mode)
-            : LayoutMode::Islands;
-        const bool prevEffectiveCompact = resolve_compact_dock_enabled(cfg.activePresetIndex, actualMode);
-        const CompactDockPref prevCompactPref = (preSchema == kPresetSchemaV3)
-            ? decode_material_code(cfg.activePresetIndex).compactPref
-            : CompactDockPref::ThemeDefault;
-
-        CompactDockPref newCompactPref = prevCompactPref;
-        if (newCompactPref == CompactDockPref::ThemeDefault &&
-            prevEffectiveCompact != default_compact_for_layout(actualMode)) {
-            newCompactPref = prevEffectiveCompact
-                ? CompactDockPref::ExplicitOn
-                : CompactDockPref::ExplicitOff;
-        }
+        // R13 Wave 1B: Compact Dock removed. Always write ThemeDefault (0) so no
+        // migrated config carries legacy compact bits. Bits 16..17 stay reserved/inert.
+        const CompactDockPref newCompactPref = CompactDockPref::ThemeDefault;
 
         MaterialId targetMaterial = MaterialId::LiquidGlass;
         uint32_t targetVariant = kVariantCustom;

@@ -239,6 +239,11 @@ internal static partial class Program
         Check(!appearanceXaml.Contains("MaterialKindCombo", StringComparison.Ordinal), "AppearancePage must not contain duplicate MaterialKindCombo");
         Check(!appearanceXaml.Contains("LinuxPalettes", StringComparison.Ordinal), "AppearancePage must not contain LinuxPalettes");
         Check(!appearanceXaml.Contains("CompactGapSlider", StringComparison.Ordinal), "AppearancePage must not contain duplicate CompactGapSlider");
+        Check(!appearanceXaml.Contains("CompactAutoBtn", StringComparison.Ordinal), "AppearancePage must not contain retired CompactAutoBtn");
+        Check(!appearanceXaml.Contains("CompactOnBtn", StringComparison.Ordinal), "AppearancePage must not contain retired CompactOnBtn");
+        Check(!appearanceXaml.Contains("CompactOffBtn", StringComparison.Ordinal), "AppearancePage must not contain retired CompactOffBtn");
+        Check(!appearanceXaml.Contains("CompactDockStatusText", StringComparison.Ordinal), "AppearancePage must not contain retired CompactDockStatusText");
+        Check(appearanceXaml.Contains("x:Uid=\"AppearanceCompactGapLabel\"", StringComparison.Ordinal), "AppearancePage must retain AppearanceCompactGapLabel for IslandGapSlider");
         Check(!appearanceXaml.Contains("EnableEffectsSwitch", StringComparison.Ordinal), "AppearancePage must not contain duplicate EnableEffectsSwitch");
 
         Check(appearanceXaml.Contains("x:Name=\"MatCardLiquidBtn\"", StringComparison.Ordinal), "AppearancePage missing MatCardLiquidBtn");
@@ -341,8 +346,13 @@ internal static partial class Program
         RoundlyConfigSnapshot defCfg = PresetCatalog.MakeDefaultConfig();
         Check(defCfg.ActivePresetIndex == 0x04002300u, $"MakeDefaultConfig expected 0x04002300, got 0x{defCfg.ActivePresetIndex:X8}");
         Check(defCfg.BaseLayout.Mode == (uint)LayoutMode.Islands, "Default config layout should be Islands");
-        Check(PresetCodec.ResolveCompactDockEnabled(defCfg.ActivePresetIndex, LayoutMode.Islands), "Default Islands compact should be true");
+        Check(!PresetCodec.ResolveCompactDockEnabled(defCfg.ActivePresetIndex, LayoutMode.Islands), "Default Islands compact must be false");
         Check(!PresetCodec.ResolveCompactDockEnabled(PresetCodec.EncodeSchema4(MaterialId.Mica), LayoutMode.Docked), "Docked default compact should be false");
+        Check(!PresetCodec.DefaultCompactForLayout(LayoutMode.Islands) &&
+              !PresetCodec.DefaultCompactForLayout(LayoutMode.IndividualElements) &&
+              !PresetCodec.DefaultCompactForLayout(LayoutMode.ChromebookPill) &&
+              !PresetCodec.DefaultCompactForLayout(LayoutMode.Docked),
+            "DefaultCompactForLayout must always return false");
 
         // Assert Dark MicaAlt OFF factory baseline uses #121212 (18/255) matching roundly_appearance.h:678
         GlassMaterialParams micaAltFactory = PresetCatalog.MakeMaterial(MaterialId.MicaAlt);
@@ -383,9 +393,15 @@ internal static partial class Program
         PreviewShapeLayoutResult islands96 = PreviewShapeLayoutHelper.Compute(in islandsCfg, TaskbarEdge.Bottom, 475, 420, 96u);
         PreviewShapeLayoutResult left144 = PreviewShapeLayoutHelper.Compute(in islandsCfg, TaskbarEdge.Left, 712, 630, 144u);
         PreviewShapeLayoutResult left192 = PreviewShapeLayoutHelper.Compute(in islandsCfg, TaskbarEdge.Left, 950, 840, 192u);
+        double expectedIslandsAppsW = Math.Min(
+            Math.Max(24.0, (475.0 - 2.0 * 12.0) - islands96.StartArea.W - islands96.TrayArea.W - 2.0 * 8.0),
+            (475.0 - 2.0 * 12.0) * 0.48);
         Check(Math.Abs(islands96.StartArea.W - islands96.BarThickDip * 1.10f) < 0.05 &&
-              Math.Abs(islands96.AppsArea.W - islands96.BarThickDip * 4.6f) < 0.05,
+              Math.Abs(islands96.AppsArea.W - expectedIslandsAppsW) < 0.05,
             "Bottom Islands Start/Apps lengths must match C++ GlassRenderer::BuildPreviewShapes");
+        PreviewShapeLayoutResult leftPill = PreviewShapeLayoutHelper.Compute(
+            PresetCatalog.MakeMaterialConfig(MaterialId.Acrylic, LayoutMode.ChromebookPill), TaskbarEdge.Left, 780, 212, 96u);
+        Check(leftPill.BgShapes.Count == 3, "Vertical ChromebookPill fallback preview must decompose into 3 Islands shapes");
         Check(Math.Abs(left144.BarThickDip - left192.BarThickDip) < 0.05 &&
               Math.Abs(left144.TrayArea.H - left192.TrayArea.H) < 0.1,
             "Vertical 144dpi/192dpi DIP layout must match GlassRenderer");
@@ -427,13 +443,18 @@ internal static partial class Program
                 bool adaptive = vec.GetProperty("adaptiveWallpaperColor").GetBoolean();
 
                 uint encoded = PresetCodec.EncodeSchema4(matId, variant, compact, adaptive);
-                Check(encoded == expectedCode, $"Vector {name}: EncodeSchema4 got 0x{encoded:X8}, expected 0x{expectedCode:X8}");
+                uint expectedEncoded = expectedCode & ~PresetCodec.PresetCompactPrefMask;
+                Check(encoded == expectedEncoded, $"Vector {name}: EncodeSchema4 got 0x{encoded:X8}, expected 0x{expectedEncoded:X8} (compact bits must be 0)");
+                Check((encoded & PresetCodec.PresetCompactPrefMask) == 0u, $"Vector {name}: Settings must never write non-zero compact bits");
 
                 DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(expectedCode);
                 Check(decoded.Schema == 4u && decoded.MaterialId == matId && decoded.Variant == variant &&
                       decoded.CompactPref == compact && decoded.AdaptiveWallpaperColor == adaptive &&
                       decoded.Valid && !decoded.IsFutureSchema,
                     $"Vector {name}: DecodeMaterialCode mismatch");
+                Check(!PresetCodec.ResolveCompactDockEnabled(expectedCode, LayoutMode.Islands) &&
+                      !PresetCodec.ResolveCompactDockEnabled(expectedCode, LayoutMode.ChromebookPill),
+                    $"Vector {name}: ResolveCompactDockEnabled must ignore legacy compact bits");
             }
 
             // Build exact matching input snapshots for the 13 C++ golden migration cases
@@ -444,22 +465,58 @@ internal static partial class Program
                 uint expectedCode = ParseHexUInt32(mc.GetProperty("expectedCodeHex").GetString()!);
                 var expectedMat = (MaterialId)mc.GetProperty("expectedMaterialId").GetUInt32();
                 uint expectedVar = mc.GetProperty("expectedVariant").GetUInt32();
-                var expectedCompact = (CompactDockPref)mc.GetProperty("expectedCompactPref").GetUInt32();
                 bool expectedAdaptive = mc.GetProperty("expectedAdaptive").GetBoolean();
                 bool expectedChanged = mc.GetProperty("expectedChanged").GetBoolean();
+                bool isFuture = (inputCode >> PresetCodec.PresetSchemaShift) > PresetCodec.PresetSchemaV4;
+                uint expectedSettingsCode = isFuture ? expectedCode : (expectedCode & ~PresetCodec.PresetCompactPrefMask);
+                CompactDockPref expectedSettingsCompact = isFuture
+                    ? (CompactDockPref)mc.GetProperty("expectedCompactPref").GetUInt32()
+                    : CompactDockPref.ThemeDefault;
 
                 RoundlyConfigSnapshot cfg = BuildFixtureMigrationInputConfig(name, inputCode);
                 bool changed = PresetCatalog.MigrateConfigSnapshot(ref cfg);
                 Check(changed == expectedChanged, $"Migration {name}: changed={changed}, expected={expectedChanged}");
-                Check(cfg.ActivePresetIndex == expectedCode, $"Migration {name}: code=0x{cfg.ActivePresetIndex:X8}, expected=0x{expectedCode:X8}");
+                Check(cfg.ActivePresetIndex == expectedSettingsCode, $"Migration {name}: code=0x{cfg.ActivePresetIndex:X8}, expected=0x{expectedSettingsCode:X8}");
 
                 DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
                 Check(dec.MaterialId == expectedMat && dec.Variant == expectedVar &&
-                      dec.CompactPref == expectedCompact && dec.AdaptiveWallpaperColor == expectedAdaptive,
+                      dec.CompactPref == expectedSettingsCompact && dec.AdaptiveWallpaperColor == expectedAdaptive,
                     $"Migration {name}: decoded fields mismatch");
 
                 Check(!PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Migration {name}: 2nd pass not idempotent");
             }
+
+            // Verify retired Compact Dock bits: Settings never writes non-zero compact bits and decoder safely ignores legacy ExplicitOn/ExplicitOff.
+            foreach (CompactDockPref pref in new[] { CompactDockPref.ThemeDefault, CompactDockPref.ExplicitOff, CompactDockPref.ExplicitOn, CompactDockPref.Reserved })
+            {
+                uint c = PresetCodec.EncodeSchema4(MaterialId.Acrylic, 0x12u, pref, true, MotionProfile.Calm);
+                Check((c & PresetCodec.PresetCompactPrefMask) == 0u, $"EncodeSchema4 wrote non-zero compact bits for {pref}");
+                uint w = PresetCodec.WithCompactPref(0x04063200u, pref);
+                Check((w & PresetCodec.PresetCompactPrefMask) == 0u, $"WithCompactPref wrote non-zero compact bits for {pref}");
+                RoundlyConfigSnapshot mc = PresetCatalog.MakeMaterialConfig(MaterialId.Mica, LayoutMode.Islands, 0u, pref);
+                Check((mc.ActivePresetIndex & PresetCodec.PresetCompactPrefMask) == 0u, $"MakeMaterialConfig wrote non-zero compact bits for {pref}");
+            }
+            foreach (uint legacyCode in new[] { 0x04063200u, 0x04010007u, 0x04030008u, 0x03020006u })
+            {
+                DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(legacyCode);
+                Check(dec.Valid && !dec.IsFutureSchema, $"Legacy compact code 0x{legacyCode:X8} must still decode validly");
+                foreach (LayoutMode lm in Enum.GetValues<LayoutMode>())
+                {
+                    Check(!PresetCodec.ResolveCompactDockEnabled(legacyCode, lm), $"ResolveCompactDockEnabled must return false for 0x{legacyCode:X8}/{lm}");
+                }
+                Check((PresetCodec.WithMaterial(legacyCode, MaterialId.Mica) & PresetCodec.PresetCompactPrefMask) == 0u,
+                    $"WithMaterial must clear legacy compact bits for 0x{legacyCode:X8}");
+                Check((PresetCodec.WithAdaptiveWallpaperColor(legacyCode, true) & PresetCodec.PresetCompactPrefMask) == 0u,
+                    $"WithAdaptiveWallpaperColor must clear legacy compact bits for 0x{legacyCode:X8}");
+                Check((PresetCodec.WithMotionProfile(legacyCode, MotionProfile.Instant) & PresetCodec.PresetCompactPrefMask) == 0u,
+                    $"WithMotionProfile must clear legacy compact bits for 0x{legacyCode:X8}");
+            }
+            RoundlyConfigSnapshot v4LegacyCompact = PresetCatalog.MakeMaterialConfig(MaterialId.LiquidGlass, LayoutMode.Islands, 50u);
+            v4LegacyCompact.ActivePresetIndex = 0x04063200u;
+            Check(PresetCatalog.MigrateConfigSnapshot(ref v4LegacyCompact) &&
+                  (v4LegacyCompact.ActivePresetIndex & PresetCodec.PresetCompactPrefMask) == 0u &&
+                  v4LegacyCompact.ActivePresetIndex == 0x04043200u,
+                "MigrateConfigSnapshot must clear legacy Schema v4 compact bits while preserving material/variant/adaptive");
         }
 
         string appPath = Path.Combine(repoRoot, "tests", "fixtures", "material_first", "appearance_fixtures.json");
@@ -1384,7 +1441,7 @@ internal static partial class Program
         {
             RoundlyConfigSnapshot roundTripped = decoded.ToNative();
             Check(roundTripped.Revision == 99, "Revision mismatch after JSON round-trip");
-            Check(roundTripped.ActivePresetIndex == 0x04060009u, $"ActivePresetIndex expected 0x04060009, got 0x{roundTripped.ActivePresetIndex:X8}");
+            Check(roundTripped.ActivePresetIndex == 0x04040009u, $"ActivePresetIndex expected 0x04040009 (compact bits 0), got 0x{roundTripped.ActivePresetIndex:X8}");
             Check(roundTripped.BaseMaterial.Material == (uint)MaterialKind.MicaAltEmulated, "Material mismatch");
             Check(roundTripped.BaseLayout.Mode == (uint)LayoutMode.ChromebookPill, "Layout mode mismatch");
             Check(roundTripped.GetState(DynamicStateId.MaximizedWindow).Enabled == 0, "MaximizedWindow default should be disabled");
@@ -2527,7 +2584,8 @@ internal static partial class Program
             uint code = PresetCodec.EncodeSchema4(MaterialId.Acrylic, 0x42u, CompactDockPref.ExplicitOn, true, profile);
             DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(code);
             Check(d.Valid && !d.IsFutureSchema && d.Schema == 4u && d.MaterialId == MaterialId.Acrylic &&
-                  d.Variant == 0x42u && d.CompactPref == CompactDockPref.ExplicitOn &&
+                  d.Variant == 0x42u && d.CompactPref == CompactDockPref.ThemeDefault &&
+                  (code & PresetCodec.PresetCompactPrefMask) == 0u &&
                   d.AdaptiveWallpaperColor && d.MotionProfile == profile,
                 $"Motion round-trip failed for {profile}");
             Check(PresetCodec.GetMotionProfile(code) == profile, $"GetMotionProfile failed for {profile}");
@@ -2539,8 +2597,8 @@ internal static partial class Program
         Check(PresetCodec.GetMotionProfile(wm) == MotionProfile.Instant && PresetCodec.GetMaterialId(wm) == MaterialId.Mica && PresetCodec.GetVariant(wm) == 7u,
             "WithMaterial must preserve MotionProfile");
         uint wc = PresetCodec.WithCompactPref(baseCode, CompactDockPref.ExplicitOff);
-        Check(PresetCodec.GetMotionProfile(wc) == MotionProfile.Instant && PresetCodec.GetCompactPref(wc) == CompactDockPref.ExplicitOff,
-            "WithCompactPref must preserve MotionProfile");
+        Check(PresetCodec.GetMotionProfile(wc) == MotionProfile.Instant && PresetCodec.GetCompactPref(wc) == CompactDockPref.ThemeDefault,
+            "WithCompactPref must preserve MotionProfile and clear compact bits");
         uint wa = PresetCodec.WithAdaptiveWallpaperColor(baseCode, false);
         Check(PresetCodec.GetMotionProfile(wa) == MotionProfile.Instant && !PresetCodec.GetAdaptiveWallpaperColor(wa),
             "WithAdaptiveWallpaperColor must preserve MotionProfile");
@@ -2548,9 +2606,9 @@ internal static partial class Program
         Check(PresetCodec.GetMotionProfile(changed) == MotionProfile.Calm &&
               PresetCodec.GetMaterialId(changed) == MaterialId.Acrylic &&
               PresetCodec.GetVariant(changed) == 0x42u &&
-              PresetCodec.GetCompactPref(changed) == CompactDockPref.ExplicitOn &&
+              PresetCodec.GetCompactPref(changed) == CompactDockPref.ThemeDefault &&
               PresetCodec.GetAdaptiveWallpaperColor(changed),
-            "WithMotionProfile must preserve all other fields");
+            "WithMotionProfile must preserve all other fields and keep compact bits 0");
 
         uint rawReserved = 0x04180008u;
         Check(PresetCodec.GetMotionProfile(rawReserved) == MotionProfile.Fluid, "Raw reserved motion bits must sanitize to Fluid");

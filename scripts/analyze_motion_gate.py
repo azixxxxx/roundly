@@ -30,11 +30,11 @@ Visual detection signals (shared contract with synthetic fixtures and live captu
      and is not the popup panel are counted as flying/detached cells.
      Threshold: == 0.
 
-  4. popupAnchorOffsetPx
-     For popup scenarios (CompactDockPopupStart) the popup panel (large bright
-     rectangular region above the dock band) bottom-center anchor is compared
-     against buttonRect center-x from metadata.  Returns null for non-popup
-     scenarios when no popup is present.  Threshold: <= 8.0.
+  4. Scenario validity (INVALID_SCENARIO)
+     For OpenApp / CloseApp scenarios, if zero icon/button slot additions or
+     removals are detected AND zero significant frame-to-frame motion delta
+     occurs (e.g. a pre-opened window capture), the analyzer fails with
+     verdict "INVALID_SCENARIO" and exit code 3 instead of false PASS.
 
   5. frameIntervalP95Ms / droppedFrameRatio
      Computed from metadata.json frames[].timestampMs.  expectedIntervalMs =
@@ -50,10 +50,10 @@ analysisHints in metadata.json (all optional, sensible defaults shown):
   dockBand              {yMin,yMax} auto-detected from glass cell positions
   popupMinLum           int         120   (min luminance for popup panel)
   popupMinArea          int         2000  (min pixel area for popup panel)
-  buttonRect            {x,y,w,h}   from metadata.buttonRect
-  anchorMode            string      "bottom-center" | "left-edge"
+  minMotionDeltaPx      float       2.0   (min centroid motion for OpenApp/CloseApp)
+  minDockPixelDeltaRatio float      0.004 (min dock-band changed-pixel ratio)
 
-Exit codes: 0 = PASS, 1 = FAIL (gate threshold violated), 2 = invalid input.
+Exit codes: 0 = PASS, 1 = FAIL (gate threshold violated), 2 = invalid input, 3 = INVALID_SCENARIO.
 """
 
 import argparse
@@ -78,8 +78,9 @@ DEFAULTS = {
     "iconSaturationThreshold": 40,
     "popupMinLum": 120,
     "popupMinArea": 2000,
-    "anchorMode": "bottom-center",
     "maxPairDistance": 80,
+    "minMotionDeltaPx": 2.0,
+    "minDockPixelDeltaRatio": 0.004,
 }
 
 
@@ -438,6 +439,30 @@ def analyze_timing(frames, target_fps):
     }
 
 
+def _dock_pixel_delta_ratio(w, h, prev_data, cur_data, dock_band, diff_tol):
+    """Fraction of pixels inside dock_band differing by more than diff_tol (L1)."""
+    if prev_data is None or len(prev_data) != len(cur_data):
+        return 0.0
+    y0 = max(0, int(dock_band["yMin"])) if dock_band else 0
+    y1 = min(h - 1, int(dock_band["yMax"])) if dock_band else (h - 1)
+    if y1 < y0 or w <= 0:
+        return 0.0
+    changed = 0
+    total = (y1 - y0 + 1) * w
+    for y in range(y0, y1 + 1):
+        row_start = y * w * 3
+        row_end = row_start + w * 3
+        for o in range(row_start, row_end, 3):
+            diff = (
+                abs(cur_data[o] - prev_data[o])
+                + abs(cur_data[o + 1] - prev_data[o + 1])
+                + abs(cur_data[o + 2] - prev_data[o + 2])
+            )
+            if diff > diff_tol:
+                changed += 1
+    return changed / float(total) if total > 0 else 0.0
+
+
 # ---------------------------------------------------------------------------
 # Main analysis
 # ---------------------------------------------------------------------------
@@ -462,7 +487,6 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
 
     hints = meta.get("analysisHints", {})
     target_fps = meta.get("targetFps", 120)
-    button_rect = meta.get("buttonRect") or hints.get("buttonRect")
     dock_band = hints.get("dockBand")
     if dock_band is None and meta.get("taskbarRect") and meta.get("captureRect"):
         tb = meta["taskbarRect"]
@@ -474,12 +498,15 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
                 "yMin": max(0, tb_y0 - 10),
                 "yMax": min(int(cr["h"]) - 1, tb_y1 + 10),
             }
-    anchor_mode = hints.get("anchorMode", DEFAULTS["anchorMode"])
 
     # Load and analyze each frame
     frame_results = []
     dock_band_detected = dock_band
     all_pairs_per_frame = []
+    prev_frame_data = None
+    prev_frame_dims = None
+    max_dock_pixel_delta_ratio = 0.0
+    diff_tol = max(int(hints.get("backgroundTolerance", DEFAULTS["backgroundTolerance"])), 12)
 
     for fm in sorted(frames_meta, key=lambda x: x.get("index", 0)):
         fname = fm.get("file", "")
@@ -495,6 +522,13 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
         result = analyze_frame(w, h, data, bg, hints, dock_band_detected)
         if dock_band_detected is None and result["dock_band"] is not None:
             dock_band_detected = result["dock_band"]
+
+        if prev_frame_data is not None and prev_frame_dims == (w, h):
+            delta_ratio = _dock_pixel_delta_ratio(w, h, prev_frame_data, data, dock_band_detected, diff_tol)
+            if delta_ratio > max_dock_pixel_delta_ratio:
+                max_dock_pixel_delta_ratio = delta_ratio
+        prev_frame_data = data
+        prev_frame_dims = (w, h)
 
         # Check for empty glass cells
         empty_cells = 0
@@ -523,13 +557,14 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     # --- Metric 1: emptyCellFrames
     empty_cell_frames = sum(1 for fr in frame_results if fr["empty_cells"] > 0)
 
-    # --- Metric 2: maxIconGlassDriftPx
+    # --- Metric 2: maxIconGlassDriftPx + motion tracking
     # Track glass cells across consecutive frames by nearest centroid (not scanline
     # index), and compute median baseline offset per track so distinct static icons
     # with natural slight color asymmetries do not produce false drift.
     max_drift = 0.0
+    max_cell_motion_px = 0.0
     next_track_id = 0
-    tracks = {}       # track_id -> {"last_gc": (x,y), "last_ic": (x,y), "offsets": [(ox,oy), ...]}
+    tracks = {}       # track_id -> {"first_gc": (x,y), "last_gc": (x,y), "last_ic": (x,y), "offsets": [(ox,oy), ...]}
     max_track_dist = hints.get("maxTrackDistance", 48.0)
 
     for pairs in all_pairs_per_frame:
@@ -551,6 +586,7 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
                 best_tid = next_track_id
                 next_track_id += 1
                 tracks[best_tid] = {
+                    "first_gc": (gcx, gcy),
                     "last_gc": (gcx, gcy),
                     "last_ic": (icx, icy),
                     "offsets": [],
@@ -561,6 +597,12 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
                 glass_dy = gcy - tr["last_gc"][1]
                 icon_dx = icx - tr["last_ic"][0]
                 icon_dy = icy - tr["last_ic"][1]
+                step_motion = max(math.hypot(glass_dx, glass_dy), math.hypot(icon_dx, icon_dy))
+                span_motion = math.hypot(gcx - tr["first_gc"][0], gcy - tr["first_gc"][1])
+                if step_motion > max_cell_motion_px:
+                    max_cell_motion_px = step_motion
+                if span_motion > max_cell_motion_px:
+                    max_cell_motion_px = span_motion
                 rel = math.hypot(icon_dx - glass_dx, icon_dy - glass_dy)
                 if rel > max_drift:
                     max_drift = rel
@@ -584,33 +626,15 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     # --- Metric 3: flyingDetachedCells
     flying_detached = sum(fr["stray_count"] for fr in frame_results)
 
-    # --- Metric 4: popupAnchorOffsetPx
-    popup_offset = None
-    is_popup_scenario = scenario in ("CompactDockPopupStart",)
-    effective_button_rect = button_rect
-    if effective_button_rect is None and is_popup_scenario:
-        # Fallback for real captures without explicit buttonRect: use leftmost glass cell (Start button).
-        for pairs in all_pairs_per_frame:
-            if pairs:
-                leftmost = min(pairs, key=lambda p: p["glass"]["bbox"][0])
-                gx0, gy0, gx1, gy1 = leftmost["glass"]["bbox"]
-                effective_button_rect = {"x": gx0, "y": gy0, "w": gx1 - gx0 + 1, "h": gy1 - gy0 + 1}
-                break
-
-    saw_popup = False
-    for fr in frame_results:
-        if fr["has_popup"]:
-            saw_popup = True
-            if effective_button_rect:
-                px0, py0, px1, py1 = fr["popup_bbox"]
-                popup_cx = (px0 + px1) / 2.0
-                btn_cx = effective_button_rect["x"] + effective_button_rect["w"] / 2.0
-                if anchor_mode == "left-edge":
-                    offset = abs(px0 - effective_button_rect["x"])
-                else:
-                    offset = abs(popup_cx - btn_cx)
-                if popup_offset is None or offset > popup_offset:
-                    popup_offset = offset
+    # --- Metric 4: slot additions/removals for OpenApp/CloseApp scenario validity
+    glass_counts = [fr["glass_count"] for fr in frame_results]
+    icon_counts = [fr["icon_count"] for fr in frame_results]
+    pair_counts = [len(fr["pairs"]) for fr in frame_results]
+    slot_delta = max(
+        max(glass_counts) - min(glass_counts),
+        max(icon_counts) - min(icon_counts),
+        max(pair_counts) - min(pair_counts),
+    )
 
     # --- Metric 5: timing
     timing = analyze_timing(frames_meta, target_fps)
@@ -626,13 +650,6 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     if flying_detached > thresholds["maxFlyingDetachedCells"]:
         failures.append(
             "flyingDetachedCells=%d exceeds max %d" % (flying_detached, thresholds["maxFlyingDetachedCells"]))
-    if is_popup_scenario and not saw_popup:
-        failures.append("CompactDockPopupStart: no popup panel detected")
-    elif is_popup_scenario and effective_button_rect is None:
-        failures.append("CompactDockPopupStart: no buttonRect or Start cell anchor found")
-    if popup_offset is not None and popup_offset > thresholds["maxPopupAnchorOffsetPx"]:
-        failures.append(
-            "popupAnchorOffsetPx=%.2f exceeds max %.2f" % (popup_offset, thresholds["maxPopupAnchorOffsetPx"]))
     if enforce_timing:
         if timing["frameIntervalP95Ms"] > thresholds["maxFrameIntervalP95Ms"]:
             failures.append(
@@ -643,7 +660,35 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
                 "droppedFrameRatio=%.4f exceeds max %.4f" % (
                     timing["droppedFrameRatio"], thresholds["maxDroppedFrameRatio"]))
 
-    passed = len(failures) == 0
+    min_motion_px = float(hints.get("minMotionDeltaPx", DEFAULTS["minMotionDeltaPx"]))
+    min_pixel_delta = float(hints.get("minDockPixelDeltaRatio", DEFAULTS["minDockPixelDeltaRatio"]))
+    invalid_scenario = (
+        len(failures) == 0
+        and scenario in ("OpenApp", "CloseApp")
+        and slot_delta == 0
+        and max_cell_motion_px < min_motion_px
+        and max_dock_pixel_delta_ratio < min_pixel_delta
+    )
+    if invalid_scenario:
+        failures.append(
+            "INVALID_SCENARIO: %s detected zero slot additions/removals and zero significant motion delta "
+            "(slotDelta=%d, maxCellMotionPx=%.2f, maxDockPixelDeltaRatio=%.5f)" % (
+                scenario, slot_delta, max_cell_motion_px, max_dock_pixel_delta_ratio
+            )
+        )
+
+    if invalid_scenario:
+        verdict = "INVALID_SCENARIO"
+        passed = False
+        exit_code = 3
+    elif failures:
+        verdict = "FAIL"
+        passed = False
+        exit_code = 1
+    else:
+        verdict = "PASS"
+        passed = True
+        exit_code = 0
 
     # Build per-frame summary (only offending frames + compact summary)
     per_frame = []
@@ -664,14 +709,17 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     report = {
         "schemaVersion": SCHEMA_VERSION,
         "scenario": scenario,
+        "verdict": verdict,
         "passed": passed,
-        "exitCode": 0 if passed else 1,
+        "exitCode": exit_code,
         "frameCount": len(frame_results),
         "metrics": {
             "emptyCellFrames": empty_cell_frames,
             "maxIconGlassDriftPx": round(max_drift, 3),
             "flyingDetachedCells": flying_detached,
-            "popupAnchorOffsetPx": round(popup_offset, 3) if popup_offset is not None else None,
+            "slotDelta": slot_delta,
+            "maxCellMotionPx": round(max_cell_motion_px, 3),
+            "maxDockPixelDeltaRatio": round(max_dock_pixel_delta_ratio, 5),
             "frameIntervalP95Ms": timing["frameIntervalP95Ms"],
             "droppedFrameRatio": timing["droppedFrameRatio"],
             "expectedIntervalMs": timing["expectedIntervalMs"],
@@ -691,12 +739,11 @@ def main():
     parser = argparse.ArgumentParser(description="Roundly motion gate analyzer")
     parser.add_argument("--input", required=True, help="Directory with metadata.json and PNG frames")
     parser.add_argument("--scenario", default="Auto",
-                        choices=["OpenApp", "CloseApp", "Hover", "CompactDockPopupStart", "Auto"])
+                        choices=["OpenApp", "CloseApp", "Hover", "Auto"])
     parser.add_argument("--out", default="", help="Optional path to write JSON report")
     parser.add_argument("--max-empty-cell-frames", type=int, default=0)
     parser.add_argument("--max-icon-glass-drift-px", type=float, default=1.0)
     parser.add_argument("--max-flying-detached-cells", type=int, default=0)
-    parser.add_argument("--max-popup-anchor-offset-px", type=float, default=8.0)
     parser.add_argument("--max-frame-interval-p95-ms", type=float, default=12.0)
     parser.add_argument("--max-dropped-frame-ratio", type=float, default=0.10)
     parser.add_argument("--enforce-timing", action="store_true",
@@ -711,7 +758,6 @@ def main():
         "maxEmptyCellFrames": args.max_empty_cell_frames,
         "maxIconGlassDriftPx": args.max_icon_glass_drift_px,
         "maxFlyingDetachedCells": args.max_flying_detached_cells,
-        "maxPopupAnchorOffsetPx": args.max_popup_anchor_offset_px,
         "maxFrameIntervalP95Ms": args.max_frame_interval_p95_ms,
         "maxDroppedFrameRatio": args.max_dropped_frame_ratio,
     }

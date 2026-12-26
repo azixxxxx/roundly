@@ -1,6 +1,5 @@
 #include "config_store.h"
 #include "ipc_server.h"
-#include "popup_anchor.h"
 #include "profile_loader.h"
 #include "roundly_appearance.h"
 #include "roundly_ipc.h"
@@ -82,52 +81,6 @@ void wait_ms_or_abort(HANDLE abortEvent, DWORD ms) {
         WaitForSingleObject(ev, ms);
         CloseHandle(ev);
     }
-}
-
-bool query_monitor_rects_for_key(uint32_t monitorKey, RECT& outMonitor, RECT& outWork) {
-    outMonitor = RECT{};
-    outWork = RECT{};
-    if (monitorKey == 0) {
-        HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if (!hMon) return false;
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (!GetMonitorInfoW(hMon, &mi)) return false;
-        outMonitor = mi.rcMonitor;
-        outWork = mi.rcWork;
-        return true;
-    }
-    struct QueryCtx {
-        uint32_t key = 0;
-        bool found = false;
-        RECT rcMonitor{};
-        RECT rcWork{};
-    };
-    QueryCtx ctx{};
-    ctx.key = monitorKey;
-    EnumDisplayMonitors(
-        nullptr,
-        nullptr,
-        [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
-            auto* q = reinterpret_cast<QueryCtx*>(lp);
-            if (!q || !hMon) return TRUE;
-            MONITORINFO mi{};
-            mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoW(hMon, &mi)) {
-                if (roundly::compute_monitor_rect_key(mi.rcMonitor) == q->key) {
-                    q->rcMonitor = mi.rcMonitor;
-                    q->rcWork = mi.rcWork;
-                    q->found = true;
-                    return FALSE;
-                }
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ctx));
-    if (!ctx.found) return false;
-    outMonitor = ctx.rcMonitor;
-    outWork = ctx.rcWork;
-    return true;
 }
 
 using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
@@ -616,7 +569,6 @@ public:
         trayCb.onOpenSettings = [this]() { launch_settings_app(exeDir_); };
         trayCb.onSelectMaterial = [this](uint32_t materialId) { apply_material_from_tray(materialId); };
         trayCb.onSelectLayoutMode = [this](uint32_t layoutMode) { apply_layout_from_tray(layoutMode); };
-        trayCb.onSelectCompactPref = [this](uint32_t compactPref) { apply_compact_pref_from_tray(compactPref); };
         trayCb.onToggleAdaptiveColor = [this](bool adaptive) { toggle_adaptive_color_from_tray(adaptive); };
         trayCb.onToggleEnabled = [this]() { toggle_enabled(); };
         trayCb.onResetTaskbar = [this]() { reset_taskbar(); };
@@ -658,9 +610,6 @@ public:
                 DispatchItem item{};
                 item.kind = DispatchKind::NotifyWallpaperChanged;
                 enqueue_dispatch(item);
-            },
-            [this](DWORD event, HWND hwnd, LONG idObject, LONG idChild) {
-                popupAnchor_.handle_popup_win_event(event, hwnd, idObject, idChild);
             });
 
         // 8. Initial attachment to explorer.exe + start render helper if available
@@ -844,18 +793,6 @@ private:
                     return false;
                 }
             }
-            {
-                sync_popup_anchor_compact_active();
-                RECT rcMonitor{};
-                RECT rcWork{};
-                if (query_monitor_rects_for_key(frame.monitorIndex, rcMonitor, rcWork)) {
-                    popupAnchor_.update_layout_frame(
-                        frame,
-                        rcMonitor,
-                        rcWork,
-                        popupAnchor_.compact_dock_active());
-                }
-            }
             DispatchItem item{};
             item.kind = DispatchKind::ForwardLayout;
             item.layout = frame;
@@ -929,7 +866,6 @@ private:
                 motionRouter_.note_peer_ready(MotionPeer::Tap);
             }
             if (attachTransition) {
-                sync_popup_anchor_compact_active();
                 enqueue_selector_profile_push();
                 enqueue_effective_config_push();
                 // D02: TAP readiness must not skip render worker readiness/recovery (early heartbeat path).
@@ -2249,25 +2185,6 @@ private:
         enqueue_dispatch(item);
     }
 
-    bool compute_compact_dock_active_locked() const noexcept {
-        const EffectiveConfig eff = resolve_effective_config(config_, lastSignals_);
-        return roundly::resolve_compact_dock_enabled(
-                   config_.activePresetIndex,
-                   static_cast<LayoutMode>(eff.layout.mode)) &&
-               eff.enabled &&
-               status_.safeModeActive == 0 &&
-               status_.conflictDetected == 0;
-    }
-
-    void sync_popup_anchor_compact_active() {
-        bool active = false;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            active = compute_compact_dock_active_locked();
-        }
-        popupAnchor_.set_compact_dock_active(active);
-    }
-
     bool monitor_surface_keepalive_locked() const noexcept {
         // Any monitor on T2/T3 or holding a bound external DComp surface keeps the render
         // worker alive: an idle stop would drop MotionCaps and invalidate the surface TAP shows.
@@ -2447,7 +2364,6 @@ private:
     }
 
     void enqueue_effective_config_push() {
-        sync_popup_anchor_compact_active();
         RoundlyConfigSnapshot effectiveSnap{};
         std::vector<uint32_t> monitorKeys;
         bool hasPrimary = false;
@@ -2664,26 +2580,6 @@ private:
         }
     }
 
-    void apply_compact_pref_from_tray(uint32_t rawPref) {
-        const CompactDockPref pref = sanitize_compact_pref(rawPref);
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            RoundlyConfigSnapshot next = config_;
-            if (preset_schema(next.activePresetIndex) <= kPresetSchemaV4) {
-                migrate_config_snapshot(next);
-            }
-            next.activePresetIndex = with_compact_pref(next.activePresetIndex, pref);
-            next.revision += 1u;
-            if (!configStore_.save(next)) {
-                return;
-            }
-            config_ = next;
-            status_.appliedRevision = config_.revision;
-        }
-        enqueue_effective_config_push();
-        if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
-    }
-
     void toggle_adaptive_color_from_tray(bool adaptive) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
@@ -2761,7 +2657,6 @@ private:
             effectiveConfigGate_.invalidate();
         }
         outboundIpcPool_.invalidate(kTapPipeName);
-        sync_popup_anchor_compact_active();
         schedule_render_lifecycle_eval();
         cleanup_all_pending_surface_ownership();
         DispatchItem item{};
@@ -2815,13 +2710,11 @@ private:
                 roundly::log::LogLevel::Error,
                 "daemon",
                 "Exit Safe Mode failed: watchdog state could not be cleared on disk; Safe Mode remains active");
-            sync_popup_anchor_compact_active();
             if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
             return false;
         }
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
-        sync_popup_anchor_compact_active();
         schedule_render_lifecycle_eval();
         enqueue_motion_caps_if_needed();
         if (hwnd_) {
@@ -2943,7 +2836,6 @@ private:
         cancel_all_analysis_retries();
         cleanup_all_pending_surface_ownership();
         outboundIpcPool_.invalidate(kTapPipeName);
-        sync_popup_anchor_compact_active();
         schedule_render_lifecycle_eval();
         roundly::log::global_logger().log(
             safe ? roundly::log::LogLevel::Error : roundly::log::LogLevel::Warn,
@@ -3314,7 +3206,6 @@ private:
             alreadyAttached = (status_.tapAttached != 0);
         }
 
-        sync_popup_anchor_compact_active();
         schedule_render_lifecycle_eval();
         tray_.update_state(build_tray_state());
 
@@ -3526,7 +3417,6 @@ private:
         clear_render_watch(true);
         (void)renderLifecycle_.classify_exit();
         outboundIpcPool_.clear();
-        popupAnchor_.clear();
         roundly::log::global_logger().log(roundly::log::LogLevel::Info, "daemon", "roundlyd shutdown");
         roundly::log::global_logger().stop();
 
@@ -3569,7 +3459,6 @@ private:
     EventDrivenStateMonitor stateMonitor_;
     DaemonIpcServer ipcServer_;
     TrayIcon tray_;
-    CompactPopupAnchor popupAnchor_;
     IpcClientPool outboundIpcPool_;
 
     std::mutex stateMutex_;

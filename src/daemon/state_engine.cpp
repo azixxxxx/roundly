@@ -1015,8 +1015,7 @@ bool EventDrivenStateMonitor::start(
     HWND hostHwnd,
     StateCallback onStateChanged,
     TaskbarCreatedCallback onTaskbarCreated,
-    WallpaperChangedCallback onWallpaperChanged,
-    PopupEventCallback onPopupEvent) {
+    WallpaperChangedCallback onWallpaperChanged) {
     stop();
 
     if (!hostHwnd || !IsWindow(hostHwnd)) {
@@ -1027,7 +1026,6 @@ bool EventDrivenStateMonitor::start(
     onStateChanged_ = std::move(onStateChanged);
     onTaskbarCreated_ = std::move(onTaskbarCreated);
     onWallpaperChanged_ = std::move(onWallpaperChanged);
-    onPopupEvent_ = std::move(onPopupEvent);
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
     shellHookMsg_ = RegisterWindowMessageW(L"SHELLHOOK");
     shellHookRegistered_ = (RegisterShellHookWindow(hostHwnd_) != FALSE);
@@ -1071,23 +1069,6 @@ bool EventDrivenStateMonitor::start(
         }
     }
 
-    // R13: dedicated EVENT_OBJECT_SHOW hook for compact-dock popup anchoring.
-    // Installed only when a popup callback is supplied; EVENT_OBJECT_SHOW is never
-    // routed into the state evaluation debounce so object-show floods stay isolated.
-    if (onPopupEvent_) {
-        HWINEVENTHOOK hPopup = SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
-            nullptr,
-            &EventDrivenStateMonitor::win_event_proc,
-            0,
-            0,
-            flags);
-        if (hPopup) {
-            hooks_.push_back(hPopup);
-        }
-    }
-
     evaluate_and_notify(true, true);
     return !hooks_.empty();
 }
@@ -1120,7 +1101,6 @@ void EventDrivenStateMonitor::stop() {
     onStateChanged_ = nullptr;
     onTaskbarCreated_ = nullptr;
     onWallpaperChanged_ = nullptr;
-    onPopupEvent_ = nullptr;
 
     hostHwnd_ = nullptr;
     {
@@ -1294,18 +1274,7 @@ void EventDrivenStateMonitor::set_cached_taskbar_edge_for_test(TaskbarEdge edge,
     lastEnvRefreshTick_ = lastEnvRefreshTick;
 }
 
-void EventDrivenStateMonitor::on_win_event(DWORD event, HWND hwnd, LONG idObject, LONG idChild) {
-    if (event == EVENT_OBJECT_SHOW) {
-        // R13: forward top-level object-show events only to the popup anchor engine.
-        // Never schedule a state evaluation for EVENT_OBJECT_SHOW (object-show floods).
-        if (onPopupEvent_ && hwnd != nullptr && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
-            onPopupEvent_(event, hwnd, idObject, idChild);
-        }
-        return;
-    }
-    if (onPopupEvent_) {
-        onPopupEvent_(event, hwnd, idObject, idChild);
-    }
+void EventDrivenStateMonitor::on_win_event(DWORD /*event*/, HWND /*hwnd*/, LONG /*idObject*/, LONG /*idChild*/) {
     schedule_debounced_eval(false);
 }
 

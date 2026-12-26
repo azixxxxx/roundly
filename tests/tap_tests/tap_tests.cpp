@@ -43,10 +43,9 @@
 
 #include "appearance_epoch_cache.h"
 #include "anim_sync.h"
-#include "compact_dock_controller.h"
-#include "compact_dock_solver.h"
 #include "composition_tree.h"
 #include "fitcheck_settle.h"
+#include "hwnd_region.h"
 #include "motion_adapter.h"
 #include "motion_scheduler.h"
 #include "property_rollback.h"
@@ -735,13 +734,18 @@ void test_rgn_calculator_all_4_edges() {
             { TaskbarElementKind::NotificationArea, 4.0f, 1720.0f, 88.0f, 76.0f, true, false, false },
         };
         RoundlyLayoutFrame fVPill = RgnCalculator::compute_layout_frame(vPill);
-        CHECK(fVPill.shapeCount == 1);
+        // Large empty vertical desktop gap decomposes the pill into top app + bottom tray capsules.
+        CHECK(fVPill.shapeCount >= 2);
         CHECK(fVPill.shapes[0].y <= 4.0f);
-        CHECK(fVPill.shapes[0].y + fVPill.shapes[0].h >= 1796.0f);
+        CHECK(fVPill.shapes[fVPill.shapeCount - 1].y + fVPill.shapes[fVPill.shapeCount - 1].h >= 1796.0f);
+        for (uint32_t i = 0; i < fVPill.shapeCount; ++i) {
+            CHECK(fVPill.shapes[i].h < 1700.0f); // no full-height empty pipe
+        }
         RgnResult rVPill = RgnCalculator::compute_window_rgn(vPill, fVPill);
         CHECK(rVPill.useCustomRgn);
         CHECK(RgnCalculator::hit_test(rVPill, 48, 12, vPill.widthPx, vPill.heightPx));
         CHECK(RgnCalculator::hit_test(rVPill, 48, 1790, vPill.widthPx, vPill.heightPx));
+        CHECK(!RgnCalculator::hit_test(rVPill, 48, 900, vPill.widthPx, vPill.heightPx));
 
         LayoutCalcInput vIslands = vPill;
         vIslands.layout = make_default_layout(LayoutMode::Islands);
@@ -902,12 +906,12 @@ void test_property_rollback() {
     CHECK(failedJournal.rollback_all().failedOps == 0);
     CHECK(std::any_cast<double>(failed.values[MockPropertyBackend::key(70, L"Opacity")].payload) == 0.9);
 
-    // FIX-3 T04: rollback must preserve a later external edit, for regular and compact journals.
+    // FIX-3 T04: rollback must preserve a later external edit.
     MockPropertyBackend foreign;
     PropertyRollbackJournal foreignJournal(&foreign);
     CHECK(foreignJournal.set_property(71, L"Opacity", PropertyValue::from(0.2)));
     foreign.values[MockPropertyBackend::key(71, L"Opacity")] = PropertyValue::from(0.8);
-    CHECK(foreignJournal.set_compact_property(1, 71, L"Margin", PropertyValue::from(4.0)));
+    CHECK(foreignJournal.set_property(71, L"Margin", PropertyValue::from(4.0)));
     foreign.values[MockPropertyBackend::key(71, L"Margin")] = PropertyValue::from(9.0);
     CHECK(foreignJournal.rollback_all().failedOps == 0);
     CHECK(std::any_cast<double>(foreign.values[MockPropertyBackend::key(71, L"Opacity")].payload) == 0.8);
@@ -2966,14 +2970,24 @@ void test_f1_f12_live_tapdump_contract() {
                     CHECK(cClk.x >= sSys.x && cClk.x + cClk.w <= sSys.x + sSys.w);
                     CHECK(cClk.y >= sSys.y && cClk.y + cClk.h <= sSys.y + sSys.h);
                 } else if (mode == LayoutMode::ChromebookPill) {
-                    // F3: Explicit capsuleCornerRadius (< half thickness) honors 9 DIP rounded-rect; 999 gets 50% stadium radius
-                    CHECK(frame.shapeCount == 1);
-                    if (cfg.baseLayout.capsuleCornerRadius < static_cast<float>(plan.pillRadiusPx) / s) {
-                        const float expR = static_cast<float>(std::lround(cfg.baseLayout.capsuleCornerRadius * s));
-                        CHECK(std::fabs(frame.shapes[0].cornerRadius - expR) <= 1.0f);
-                        CHECK(frame.shapes[0].cornerRadius < static_cast<float>(plan.pillRadiusPx));
+                    // F3: Explicit capsuleCornerRadius (< half thickness) honors 9 DIP rounded-rect; 999 gets 50% stadium radius.
+                    // Vertical taskbars with a large empty gap decompose into top app + bottom tray capsules.
+                    if (vertical) {
+                        CHECK(frame.shapeCount >= 2);
+                        for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                            CHECK(frame.shapes[i].h < mainLen - 3.0f * static_cast<float>(plan.bandPx));
+                        }
                     } else {
-                        CHECK(std::fabs(frame.shapes[0].cornerRadius - static_cast<float>(plan.pillRadiusPx)) <= 1.0f);
+                        CHECK(frame.shapeCount == 1);
+                    }
+                    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                        if (cfg.baseLayout.capsuleCornerRadius < static_cast<float>(plan.pillRadiusPx) / s) {
+                            const float expR = static_cast<float>(std::lround(cfg.baseLayout.capsuleCornerRadius * s));
+                            CHECK(std::fabs(frame.shapes[i].cornerRadius - expR) <= 1.0f);
+                            CHECK(frame.shapes[i].cornerRadius < static_cast<float>(plan.pillRadiusPx));
+                        } else {
+                            CHECK(std::fabs(frame.shapes[i].cornerRadius - static_cast<float>(plan.pillRadiusPx)) <= 1.0f);
+                        }
                     }
                     CHECK(plan.insetPx >= static_cast<int>(std::lround(2.5f * s)));
                 } else if (mode == LayoutMode::IndividualElements) {
@@ -2992,7 +3006,7 @@ void test_f1_f12_live_tapdump_contract() {
 
                 // F8, F10-F12: HRGN invariants
                 const RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
-                if (mode == LayoutMode::Docked && !in.compactDockActive) {
+                if (mode == LayoutMode::Docked) {
                     CHECK(!rgn.useCustomRgn && rgn.hrgn == nullptr);
                     continue;
                 }
@@ -3030,1019 +3044,381 @@ void test_f1_f12_live_tapdump_contract() {
     }
 }
 
-void test_compact_dock_solver_and_controller() {
-    std::printf("--- test_compact_dock_solver_and_controller (edges, DPI, RTL, hysteresis, dedup, rollback) ---\n");
+void test_hwnd_region_and_docked_guard() {
+    std::printf("--- test_hwnd_region_and_docked_guard (Circles -> Docked -> Islands -> Reset) ---\n");
+    HWND hwnd = CreateWindowExW(
+        0, L"STATIC", L"RoundlyDockedRegionTest",
+        0, 0, 0, 96, 1800, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    CHECK(hwnd != nullptr);
+    if (!hwnd) return;
 
-    // 1. All 4 edges & DPIs 100/125/150/175/200%: centering error <= 1 px
-    const TaskbarEdge edges[4] = { TaskbarEdge::Bottom, TaskbarEdge::Top, TaskbarEdge::Left, TaskbarEdge::Right };
-    const uint32_t dpis[5] = { 96u, 120u, 144u, 168u, 192u };
-    for (TaskbarEdge edge : edges) {
-        (void)edge;
-        for (uint32_t dpi : dpis) {
-            const float s = static_cast<float>(dpi) / 96.0f;
-            const float L = 1920.0f * s;
-            CompactDockInput in{};
-            in.windowMainPx = L;
-            in.appsStartPx = 600.0f * s;
-            in.appsEndPx = 1040.0f * s;
-            in.hasApps = true;
-            in.trayStartPx = 1720.0f * s;
-            in.trayEndPx = 1912.0f * s;
-            in.hasTray = true;
-            in.gapPx = 8.0f * s;
-            in.endMarginPx = 12.0f * s;
-            in.dpiScale = s;
+    HwndRgnDeduplicator dedup;
+    TapDockedRegionGuard guard;
 
-            const CompactDockSolution sol = CompactDockSolver::solve(in);
-            CHECK(sol.active && !sol.inFallback);
-            CHECK(std::fabs(sol.weight - 1.0f) <= 1e-4f);
-            const float appsShifted0 = in.appsStartPx + static_cast<float>(sol.appliedAppsOffsetPx);
-            const float trayShifted1 = in.trayEndPx + static_cast<float>(sol.appliedTrayOffsetPx);
-            const float dockCenter = (appsShifted0 + trayShifted1) * 0.5f;
-            CHECK(std::fabs(dockCenter - L * 0.5f) <= 1.0f);
+    // A pre-existing custom region must survive Roundly apply/unapply.
+    HRGN original = CreateRectRgn(10, 10, 30, 30);
+    CHECK(original && SetWindowRgn(hwnd, original, TRUE));
+    {
+        RgnResult customApplied;
+        customApplied.useCustomRgn = true;
+        customApplied.hrgn = CreateRectRgn(0, 0, 100, 20);
+        bool changed = false;
+        CHECK(dedup.apply_rgn(hwnd, customApplied, &changed) && changed);
+        CHECK(dedup.has_applied(hwnd));
+
+        // Identical HRGN is deduplicated without touching the window region.
+        RgnResult same;
+        same.useCustomRgn = true;
+        same.hrgn = CreateRectRgn(0, 0, 100, 20);
+        bool sameChanged = true;
+        CHECK(dedup.apply_rgn(hwnd, same, &sameChanged) && !sameChanged && same.hrgn == nullptr);
+
+        // A full-window result restores the saved original region.
+        RgnResult fullWindow;
+        bool restoredChanged = false;
+        CHECK(dedup.apply_rgn(hwnd, fullWindow, &restoredChanged) && restoredChanged);
+        HRGN probe = CreateRectRgn(0, 0, 0, 0);
+        RECT box{};
+        CHECK(GetWindowRgn(hwnd, probe) == SIMPLEREGION);
+        CHECK(GetRgnBox(probe, &box) != NULLREGION);
+        CHECK(box.left == 10 && box.top == 10 && box.right == 30 && box.bottom == 30);
+        DeleteObject(probe);
+    }
+    dedup.restore_hwnd(hwnd);
+    CHECK(!dedup.has_applied(hwnd));
+    SetWindowRgn(hwnd, nullptr, TRUE);
+
+    // Circles -> Docked -> Islands -> Reset transitions on a 200% DPI left taskbar.
+    LayoutCalcInput in{};
+    in.edge = TaskbarEdge::Left;
+    in.dpi = 192u;
+    in.widthPx = 96u;
+    in.heightPx = 1800u;
+    in.shadowExpandPx = kVisualBleedDips;
+    in.layout = make_default_layout(LayoutMode::IndividualElements);
+    in.layout.clickThroughBetweenIslands = 1u;
+    in.layout.clickThroughBetweenIcons = 1u;
+    auto push_el = [&](TaskbarElementKind kind, float y, float h, uint64_t handle) {
+        MeasuredElement el{};
+        el.kind = kind;
+        el.handle = handle;
+        el.visible = true;
+        el.x = 0.0f; el.y = y; el.w = 96.0f; el.h = h;
+        el.chrome = { 15.0f, y + 8.0f, 76.0f, 76.0f };
+        el.content = { 29.0f, y + 22.0f, 48.0f, 48.0f };
+        in.elements.push_back(el);
+    };
+    push_el(TaskbarElementKind::StartButton, 24.0f, 88.0f, 11u);
+    push_el(TaskbarElementKind::AppButton, 120.0f, 88.0f, 12u);
+    push_el(TaskbarElementKind::AppButton, 208.0f, 88.0f, 13u);
+    push_el(TaskbarElementKind::TrayArea, 1660.0f, 110.0f, 20u);
+
+    // 1) Circles: custom click-through HRGN applied and deduplicated.
+    const RoundlyLayoutFrame circlesFrame = RgnCalculator::compute_layout_frame(in);
+    {
+        RgnResult circlesRgn = RgnCalculator::compute_window_rgn(in, circlesFrame);
+        CHECK(circlesRgn.useCustomRgn && circlesRgn.hrgn != nullptr);
+        bool changed = false;
+        CHECK(dedup.apply_rgn(hwnd, circlesRgn, &changed) && changed);
+        CHECK(dedup.has_applied(hwnd));
+        HRGN probe = CreateRectRgn(0, 0, 0, 0);
+        RECT box{};
+        CHECK(GetWindowRgn(hwnd, probe) != 0);
+        CHECK(GetRgnBox(probe, &box) != NULLREGION);
+        DeleteObject(probe);
+
+        RgnResult circlesAgain = RgnCalculator::compute_window_rgn(in, circlesFrame);
+        bool changedAgain = true;
+        CHECK(dedup.apply_rgn(hwnd, circlesAgain, &changedAgain) && !changedAgain);
+    }
+
+    // 2) Docked: guard clears the region and forgets stale dedup state; Docked frame is full-window.
+    CHECK(guard.apply(dedup, hwnd, true));
+    {
+        HRGN probe = CreateRectRgn(0, 0, 1, 1);
+        CHECK(GetWindowRgn(hwnd, probe) == 0);
+        DeleteObject(probe);
+
+        LayoutCalcInput docked = in;
+        docked.layout = make_default_layout(LayoutMode::Docked);
+        docked.layout.clickThroughBetweenIslands = 1u;
+        const RoundlyLayoutFrame dockedFrame = RgnCalculator::compute_layout_frame(docked);
+        CHECK(dockedFrame.shapeCount == 1u);
+        CHECK(dockedFrame.shapes[0].x == 0.0f && dockedFrame.shapes[0].y == 0.0f);
+        CHECK(dockedFrame.shapes[0].w == 96.0f && dockedFrame.shapes[0].h == 1800.0f);
+        RgnResult dockedRgn = RgnCalculator::compute_window_rgn(docked, dockedFrame);
+        CHECK(!dockedRgn.useCustomRgn && dockedRgn.hrgn == nullptr);
+        CHECK(dedup.apply_rgn(hwnd, dockedRgn));
+        probe = CreateRectRgn(0, 0, 1, 1);
+        CHECK(GetWindowRgn(hwnd, probe) == 0);
+        DeleteObject(probe);
+    }
+
+    // 3) Islands: leaving Docked applies a fresh click-through HRGN (never dedups stale state).
+    CHECK(guard.apply(dedup, hwnd, false));
+    {
+        LayoutCalcInput islands = in;
+        islands.layout = make_default_layout(LayoutMode::Islands);
+        islands.layout.clickThroughBetweenIslands = 1u;
+        islands.layout.clickThroughBetweenIcons = 0u;
+        const RoundlyLayoutFrame islandsFrame = RgnCalculator::compute_layout_frame(islands);
+        CHECK(islandsFrame.shapeCount >= 2u);
+        RgnResult islandsRgn = RgnCalculator::compute_window_rgn(islands, islandsFrame);
+        CHECK(islandsRgn.useCustomRgn && islandsRgn.hrgn != nullptr);
+        bool changed = false;
+        CHECK(dedup.apply_rgn(hwnd, islandsRgn, &changed) && changed);
+        HRGN probe = CreateRectRgn(0, 0, 1, 1);
+        CHECK(GetWindowRgn(hwnd, probe) != 0);
+        DeleteObject(probe);
+    }
+
+    // 4) Reset: guard.reset() + dedup.restore_all() leaves no custom region behind.
+    guard.reset();
+    dedup.restore_all();
+    CHECK(!dedup.has_applied(hwnd));
+    {
+        HRGN probe = CreateRectRgn(0, 0, 1, 1);
+        CHECK(GetWindowRgn(hwnd, probe) == 0);
+        DeleteObject(probe);
+    }
+    DestroyWindow(hwnd);
+}
+
+void test_vertical_circles_centered_alignment() {
+    std::printf("--- test_vertical_circles_centered_alignment (200%% DPI left taskbar, no 5px shift) ---\n");
+    LayoutCalcInput in{};
+    in.edge = TaskbarEdge::Left;
+    in.dpi = 192u;
+    in.widthPx = 96u;
+    in.heightPx = 1800u;
+    in.shadowExpandPx = kVisualBleedDips;
+    in.layout = make_default_layout(LayoutMode::IndividualElements);
+    in.layout.clickThroughBetweenIcons = 1u;
+    in.layout.clickThroughBetweenIslands = 1u;
+    auto make_button = [](TaskbarElementKind kind, float y, float h, uint64_t handle, float chromeX) {
+        MeasuredElement el{};
+        el.kind = kind;
+        el.handle = handle;
+        el.visible = true;
+        el.x = 0.0f; el.y = y; el.w = 96.0f; el.h = h;
+        // Live 200% DPI measurement: native BackgroundElement sits at x=15..91 while the outer slot is 0..96.
+        el.chrome = { chromeX, y + 8.0f, 76.0f, 76.0f };
+        el.content = { chromeX + 14.0f, y + 22.0f, 48.0f, 48.0f };
+        return el;
+    };
+    in.elements.push_back(make_button(TaskbarElementKind::StartButton, 24.0f, 88.0f, 11u, 15.0f));
+    in.elements.push_back(make_button(TaskbarElementKind::AppButton, 120.0f, 88.0f, 12u, 15.0f));
+    in.elements.push_back(make_button(TaskbarElementKind::AppButton, 208.0f, 88.0f, 13u, 15.0f));
+    MeasuredElement tray{};
+    tray.kind = TaskbarElementKind::TrayArea;
+    tray.handle = 20u;
+    tray.visible = true;
+    tray.x = 0.0f; tray.y = 1660.0f; tray.w = 96.0f; tray.h = 110.0f;
+    tray.chrome = { 10.0f, 1670.0f, 76.0f, 88.0f };
+    tray.content = { 24.0f, 1690.0f, 48.0f, 48.0f };
+    in.elements.push_back(tray);
+
+    const ChromeFitPlan plan = RgnCalculator::compute_chrome_fit_plan(in);
+    CHECK(plan.bandPx == 76);
+    const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+    CHECK(frame.shapeCount == 4u); // Start + 2 Apps circles + unified System capsule
+    for (uint32_t i = 0; i < 3u && i < frame.shapeCount; ++i) {
+        const auto& s = frame.shapes[i];
+        CHECK(std::fabs(s.w - 76.0f) <= 0.5f && std::fabs(s.h - 76.0f) <= 0.5f);
+        // Circle aligned to measured chrome slot center x=53 -> [15, 91], not legacy [10, 86].
+        CHECK(std::fabs(s.x - 15.0f) <= 0.5f);
+        CHECK(s.x + s.w >= 91.0f - 0.5f);
+    }
+
+    // Protected boxes (native chrome + content) must fit inside the actual plan: no
+    // protected_span_outside_actual_plan coverage failure.
+    const auto protectedBoxes = tap_collect_protected_boxes(in.elements, &frame);
+    CHECK(!protectedBoxes.empty());
+    for (const auto& box : protectedBoxes) {
+        const auto* sh = tap_best_shape_for_protected_box(
+            frame.shapes, frame.shapeCount, box);
+        CHECK(sh != nullptr);
+        if (sh != nullptr) {
+            CHECK(anim_sync::fitcheck_box_within_shape(
+                box, anim_sync::RectF{ sh->x, sh->y, sh->w, sh->h },
+                anim_sync::fitcheck_tolerance_px(1.5f, 2.0f), 1.0f));
         }
     }
 
-    // 2. RTL mirror symmetry
+    // Cross-axis clamp keeps the circle inside the taskbar band with a >= 4 px edge margin.
     {
-        CompactDockInput ltr{};
-        ltr.windowMainPx = 1600.0f;
-        ltr.appsStartPx = 500.0f;
-        ltr.appsEndPx = 820.0f;
-        ltr.hasApps = true;
-        ltr.trayStartPx = 1420.0f;
-        ltr.trayEndPx = 1588.0f;
-        ltr.hasTray = true;
-        ltr.gapPx = 8.0f;
-        ltr.endMarginPx = 12.0f;
-        ltr.dpiScale = 1.0f;
-
-        CompactDockInput rtl = ltr;
-        rtl.isRtl = true;
-        rtl.appsStartPx = ltr.windowMainPx - ltr.appsEndPx;
-        rtl.appsEndPx = ltr.windowMainPx - ltr.appsStartPx;
-        rtl.trayStartPx = ltr.windowMainPx - ltr.trayEndPx;
-        rtl.trayEndPx = ltr.windowMainPx - ltr.trayStartPx;
-
-        const CompactDockSolution sLtr = CompactDockSolver::solve(ltr);
-        const CompactDockSolution sRtl = CompactDockSolver::solve(rtl);
-        CHECK(sLtr.active && sRtl.active);
-        CHECK(std::abs(sLtr.appliedAppsOffsetPx + sRtl.appliedAppsOffsetPx) <= 1);
-        CHECK(std::abs(sLtr.appliedTrayOffsetPx + sRtl.appliedTrayOffsetPx) <= 1);
-    }
-
-    // 3. Missing tray & edge extremes & free <= 0 -> 0 offset fallback
-    {
-        CompactDockInput noTray{};
-        noTray.windowMainPx = 1200.0f;
-        noTray.appsStartPx = 100.0f; // flush near left extreme
-        noTray.appsEndPx = 420.0f;
-        noTray.hasApps = true;
-        noTray.hasTray = false;
-        noTray.endMarginPx = 12.0f;
-        noTray.dpiScale = 1.0f;
-        const CompactDockSolution solNoTray = CompactDockSolver::solve(noTray);
-        CHECK(solNoTray.active && solNoTray.appliedTrayOffsetPx == 0);
-        const float center = (noTray.appsStartPx + noTray.appsEndPx) * 0.5f + static_cast<float>(solNoTray.appliedAppsOffsetPx);
-        CHECK(std::fabs(center - 600.0f) <= 1.0f);
-
-        CompactDockInput tight = noTray;
-        tight.appsStartPx = 12.0f;
-        tight.appsEndPx = 1188.0f; // free = 1200 - (1176 + 24) = 0 -> InsufficientSpace
-        const CompactDockSolution solTight = CompactDockSolver::solve(tight);
-        CHECK(!solTight.active && solTight.inFallback);
-        CHECK(solTight.fallbackReason == CompactDockFallbackReason::InsufficientSpace);
-        CHECK(solTight.appliedAppsOffsetPx == 0 && solTight.appliedTrayOffsetPx == 0);
-    }
-
-    // 4. Smoothstep transition & fallback hysteresis re-entry (>= 16 DIP + 2 frames)
-    {
-        CompactDockInput base{};
-        base.windowMainPx = 1000.0f;
-        base.appsStartPx = 100.0f;
-        base.appsEndPx = 400.0f;
-        base.hasApps = true;
-        base.endMarginPx = 12.0f;
-        base.dpiScale = 1.0f;
-
-        // Place free in (0, 32) by setting appsSpan = 1000 - 24 - free
-        auto solve_with_free = [&](float freeVal) {
-            CompactDockInput c = base;
-            const float span = 1000.0f - 24.0f - freeVal;
-            c.appsStartPx = 40.0f;
-            c.appsEndPx = 40.0f + span;
-            return CompactDockSolver::solve(c);
-        };
-        const CompactDockSolution s8 = solve_with_free(8.0f);
-        const CompactDockSolution s16 = solve_with_free(16.0f);
-        const CompactDockSolution s32 = solve_with_free(32.0f);
-        CHECK(s8.active && s16.active && s32.active);
-        CHECK(s8.weight > 0.0f && s8.weight < s16.weight && s16.weight < s32.weight);
-        CHECK(std::fabs(s16.weight - 0.5f) <= 1e-4f);
-        CHECK(std::fabs(s32.weight - 1.0f) <= 1e-4f);
-
-        // Fallback hysteresis: free = 15 < 16 DIP stays blocked; free = 16 needs 2 agreeing frames
-        CompactDockInput h15 = base;
-        h15.wasInFallback = true;
-        h15.agreeingFramesSinceFallback = 2u;
-        h15.appsStartPx = 40.0f;
-        h15.appsEndPx = 40.0f + (1000.0f - 24.0f - 15.0f);
-        const CompactDockSolution r15 = CompactDockSolver::solve(h15);
-        CHECK(!r15.active && r15.fallbackReason == CompactDockFallbackReason::HysteresisWaiting);
-
-        CompactDockInput h16 = h15;
-        h16.appsEndPx = 40.0f + (1000.0f - 24.0f - 16.0f);
-        h16.agreeingFramesSinceFallback = 1u;
-        const CompactDockSolution r16Wait = CompactDockSolver::solve(h16);
-        CHECK(!r16Wait.active && r16Wait.fallbackReason == CompactDockFallbackReason::HysteresisWaiting);
-
-        h16.agreeingFramesSinceFallback = 2u;
-        const CompactDockSolution r16Pass = CompactDockSolver::solve(h16);
-        CHECK(r16Pass.active && !r16Pass.inFallback);
-    }
-
-    // 5. CompactDockController 1000 identical frames -> 0 redundant writes after frame 1
-    //    plus HwndRgnDeduplicator on dummy hidden HWND
-    {
-        HWND dummyHwnd = CreateWindowExW(
-            0, L"STATIC", L"RoundlyCompactControllerTest",
-            0, 0, 0, 1920, 48, nullptr, nullptr, nullptr, nullptr);
-        CHECK(dummyHwnd != nullptr);
-        if (dummyHwnd) {
-            const RoundlyConfigSnapshot cfg = make_default_config();
-            const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
-            PropertyRollbackJournal journal;
-            CompactDockController ctrl;
-
-            std::vector<MeasuredElement> elements;
-            auto push_el = [&](uint64_t handle, TaskbarElementKind kind, float x, float w, bool inRep) {
-                MeasuredElement el{};
-                el.handle = handle;
-                el.kind = kind;
-                el.visible = true;
-                el.x = x; el.y = 0.0f; el.w = w; el.h = 48.0f;
-                el.chrome = { x + 4.0f, 4.0f, (std::max)(8.0f, w - 8.0f), 40.0f };
-                el.content = { x + w * 0.5f - 12.0f, 12.0f, 24.0f, 24.0f };
-                (void)inRep;
-                elements.push_back(el);
-            };
-            push_el(11, TaskbarElementKind::StartButton, 620.0f, 48.0f, true);
-            push_el(12, TaskbarElementKind::AppButton, 672.0f, 44.0f, true);
-            push_el(13, TaskbarElementKind::AppButton, 716.0f, 44.0f, true);
-            push_el(20, TaskbarElementKind::TrayArea, 1740.0f, 168.0f, false);
-
-            CompactDockRootRequest req{};
-            req.rootH = 1001;
-            req.tbHwnd = dummyHwnd;
-            req.hasConfirmedHwndBinding = true;
-            req.monitorKey = 1;
-            req.edge = TaskbarEdge::Bottom;
-            req.dpi = 96;
-            req.dpiScale = 1.0f;
-            req.windowMainPx = 1920.0f;
-            req.windowCrossPx = 48.0f;
-            req.compactRequested = true;
-            req.configRevision = cfg.revision;
-            req.config = &cfg;
-            req.fitPlan = &plan;
-            req.repeaterHandle = 50;
-            req.trayFrameHandle = 60;
-            req.inRepeaterHandles = { 11, 12, 13 };
-            req.elements = &elements;
-
-            const std::vector<MeasuredElement> rawElements = elements;
-            int writesCount = 0;
-            for (int frameIdx = 0; frameIdx < 1000; ++frameIdx) {
-                elements = rawElements; // Natural XAML measurements remain unshifted when repeaterEl/trayEl == nullptr
-                CompactDockEvalResult evalRes{};
-                ctrl.evaluate_and_apply(req, journal, evalRes);
-                CHECK(evalRes.active && !evalRes.inFallback);
-                if (evalRes.transformsWritten) {
-                    ++writesCount;
-                }
-            }
-            CHECK(writesCount == 1);
-
-            HwndRgnDeduplicator rgnDedup;
-            LayoutCalcInput rgnIn{};
-            rgnIn.edge = TaskbarEdge::Bottom;
-            rgnIn.dpi = 96;
-            rgnIn.widthPx = 1920;
-            rgnIn.heightPx = 48;
-            rgnIn.layout = cfg.baseLayout;
-            rgnIn.elements = elements;
-            const RoundlyLayoutFrame lf = RgnCalculator::compute_layout_frame(rgnIn);
-            RgnResult r1 = RgnCalculator::compute_window_rgn(rgnIn, lf);
-            RgnResult r2 = RgnCalculator::compute_window_rgn(rgnIn, lf);
-            bool r1Changed = false;
-            bool r2Changed = true;
-            CHECK(rgnDedup.apply_rgn(dummyHwnd, r1, &r1Changed) && r1.hrgn == nullptr && r1Changed);
-            CHECK(rgnDedup.has_applied(dummyHwnd));
-            // Identical HRGN is deduplicated without SetWindowRgn and resets r2
-            CHECK(rgnDedup.apply_rgn(dummyHwnd, r2, &r2Changed) && r2.hrgn == nullptr && !r2Changed);
-            RgnResult r3;
-            r3.useCustomRgn = true;
-            r3.hrgn = CreateRectRgn(0, 0, 120, 40);
-            bool r3Changed = false;
-            CHECK(rgnDedup.apply_rgn(dummyHwnd, r3, &r3Changed) && r3Changed);
-            rgnDedup.restore_hwnd(dummyHwnd);
-            CHECK(!rgnDedup.has_applied(dummyHwnd));
-            HRGN checkNull = CreateRectRgn(0, 0, 1, 1);
-            const int rgnType = GetWindowRgn(dummyHwnd, checkNull);
-            DeleteObject(checkNull);
-            CHECK(rgnType == ERROR);
-
-            // FIX-6 T17: a pre-existing custom region survives Roundly apply/unapply.
-            HRGN original = CreateRectRgn(10, 10, 30, 30);
-            CHECK(original && SetWindowRgn(dummyHwnd, original, TRUE));
-            HwndRgnDeduplicator customDedup;
-            RgnResult customApplied;
-            customApplied.useCustomRgn = true;
-            customApplied.hrgn = CreateRectRgn(0, 0, 100, 20);
-            CHECK(customDedup.apply_rgn(dummyHwnd, customApplied));
-            RgnResult fullWindow;
-            CHECK(customDedup.apply_rgn(dummyHwnd, fullWindow));
-            HRGN restored = CreateRectRgn(0, 0, 0, 0);
-            RECT restoredBox{};
-            CHECK(GetWindowRgn(dummyHwnd, restored) == SIMPLEREGION);
-            CHECK(GetRgnBox(restored, &restoredBox) != NULLREGION);
-            CHECK(restoredBox.left == 10 && restoredBox.top == 10 && restoredBox.right == 30 && restoredBox.bottom == 30);
-            DeleteObject(restored);
-            customDedup.restore_hwnd(dummyHwnd);
-            SetWindowRgn(dummyHwnd, nullptr, TRUE);
-
-            DestroyWindow(dummyHwnd);
+        LayoutCalcInput rightEdge = in;
+        rightEdge.elements.clear();
+        rightEdge.elements.push_back(make_button(TaskbarElementKind::AppButton, 120.0f, 88.0f, 12u, 90.0f));
+        const RoundlyLayoutFrame fRight = RgnCalculator::compute_layout_frame(rightEdge);
+        CHECK(fRight.shapeCount == 1u);
+        if (fRight.shapeCount == 1u) {
+            CHECK(std::fabs(fRight.shapes[0].x - 16.0f) <= 0.5f); // 96 - 76 - 4 px margin
+            CHECK(fRight.shapes[0].x + fRight.shapes[0].w <= 96.0f - 4.0f + 0.5f);
         }
-    }
-
-    // 5b. R13-06: unarranged compact-dock bursts freeze transforms and layout output.
-    {
-        HWND dummyHwnd = CreateWindowExW(
-            0, L"STATIC", L"RoundlyUnarrangedCompactControllerTest",
-            0, 0, 0, 1920, 48, nullptr, nullptr, nullptr, nullptr);
-        CHECK(dummyHwnd != nullptr);
-        if (dummyHwnd) {
-            const RoundlyConfigSnapshot cfg = make_default_config();
-            const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
-            PropertyRollbackJournal journal;
-            CompactDockController ctrl;
-            std::vector<MeasuredElement> rawElements{
-                MeasuredElement{ TaskbarElementKind::StartButton, 620.0f, 0.0f, 48.0f, 48.0f, true, false, false,
-                    { 624.0f, 4.0f, 40.0f, 40.0f }, { 632.0f, 12.0f, 24.0f, 24.0f }, false, 11u },
-                MeasuredElement{ TaskbarElementKind::AppButton, 672.0f, 0.0f, 44.0f, 48.0f, true, false, false,
-                    { 676.0f, 4.0f, 36.0f, 40.0f }, { 682.0f, 12.0f, 24.0f, 24.0f }, false, 12u },
-                MeasuredElement{ TaskbarElementKind::TrayArea, 1740.0f, 0.0f, 168.0f, 48.0f, true, false, false,
-                    { 1744.0f, 4.0f, 160.0f, 40.0f }, { 1750.0f, 12.0f, 24.0f, 24.0f }, false, 20u }
-            };
-            std::vector<MeasuredElement> elements = rawElements;
-            CompactDockRootRequest req{};
-            req.rootH = 2001u;
-            req.tbHwnd = dummyHwnd;
-            req.hasConfirmedHwndBinding = true;
-            req.monitorKey = 1u;
-            req.edge = TaskbarEdge::Bottom;
-            req.dpi = 96u;
-            req.dpiScale = 1.0f;
-            req.windowMainPx = 1920.0f;
-            req.windowCrossPx = 48.0f;
-            req.compactRequested = true;
-            req.configRevision = cfg.revision;
-            req.config = &cfg;
-            req.fitPlan = &plan;
-            req.repeaterHandle = 50u;
-            req.trayFrameHandle = 60u;
-            req.inRepeaterHandles = { 11u, 12u };
-            req.elements = &elements;
-            uint32_t refreshDelay = 0u;
-            uint32_t refreshCount = 0u;
-            req.scheduleRefresh = [&](DWORD delayMs) {
-                refreshDelay = delayMs;
-                ++refreshCount;
-            };
-
-            CompactDockEvalResult initial{};
-            ctrl.evaluate_and_apply(req, journal, initial);
-            CHECK(initial.active && initial.transformsWritten);
-            const int32_t appliedApps = initial.appliedAppsOffsetPx;
-            const int32_t appliedTray = initial.appliedTrayOffsetPx;
-
-            LayoutCalcInput frameInput{};
-            frameInput.monitorIndex = 1u;
-            frameInput.edge = TaskbarEdge::Bottom;
-            frameInput.dpi = 96u;
-            frameInput.widthPx = 1920u;
-            frameInput.heightPx = 48u;
-            frameInput.layout = cfg.baseLayout;
-            frameInput.elements = elements;
-            const auto beforeBurst = RgnCalculator::compute_layout_frame(frameInput);
-
-            req.hasUnarrangedElement = true;
-            for (float appsOff : { 438.0f, 601.0f, 655.0f, 709.0f, 438.0f }) {
-                elements = rawElements;
-                req.windowMainPx = 1920.0f + (appsOff - 438.0f) * 0.1f;
-                CompactDockEvalResult frozen{};
-                ctrl.evaluate_and_apply(req, journal, frozen);
-                CHECK(!frozen.transformsWritten);
-                CHECK(frozen.needStabilizationCheck);
-                CHECK(frozen.appliedAppsOffsetPx == appliedApps);
-                CHECK(frozen.appliedTrayOffsetPx == appliedTray);
-                CHECK(refreshDelay == 8u);
-                frameInput.elements = elements;
-                const auto duringBurst = RgnCalculator::compute_layout_frame(frameInput);
-                CHECK(tap_layout_frames_equal(beforeBurst, duringBurst));
-            }
-            CHECK(refreshCount == 5u);
-            for (uint32_t extra = 0; extra < 4u; ++extra) {
-                elements = rawElements;
-                CompactDockEvalResult stillFrozen{};
-                ctrl.evaluate_and_apply(req, journal, stillFrozen);
-                CHECK(!stillFrozen.transformsWritten && stillFrozen.needStabilizationCheck);
-                CHECK(refreshCount == (std::min)(8u, 6u + extra));
-            }
-
-            req.hasUnarrangedElement = false;
-            req.windowMainPx = 1920.0f;
-            elements = rawElements;
-            CompactDockEvalResult firstAgree{};
-            ctrl.evaluate_and_apply(req, journal, firstAgree);
-            CHECK(!firstAgree.transformsWritten && firstAgree.needStabilizationCheck);
-            elements = rawElements;
-            CompactDockEvalResult secondAgree{};
-            ctrl.evaluate_and_apply(req, journal, secondAgree);
-            CHECK(!secondAgree.transformsWritten && !secondAgree.needStabilizationCheck);
-            CHECK(secondAgree.appliedAppsOffsetPx == appliedApps);
-            CHECK(secondAgree.appliedTrayOffsetPx == appliedTray);
-
-            // R13-06B: a new target after the burst remains virtual until the layout
-            // gate accepts it. Only apply_pending_transforms may write native transforms.
-            req.deferTransforms = true;
-            req.windowMainPx = 2000.0f;
-            elements = rawElements;
-            CompactDockEvalResult deferred{};
-            ctrl.evaluate_and_apply(req, journal, deferred);
-            CHECK(!deferred.transformsWritten && deferred.transformsPending);
-            CHECK(deferred.appliedAppsOffsetPx != appliedApps ||
-                  deferred.appliedTrayOffsetPx != appliedTray);
-            elements = rawElements;
-            CompactDockEvalResult deferredAgree{};
-            ctrl.evaluate_and_apply(req, journal, deferredAgree);
-            CHECK(!deferredAgree.transformsWritten && deferredAgree.transformsPending);
-            CompactDockEvalResult committed{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, committed));
-            CHECK(committed.transformsWritten && !committed.transformsPending);
-            CHECK(committed.appliedAppsOffsetPx == deferredAgree.appliedAppsOffsetPx);
-            CHECK(committed.appliedTrayOffsetPx == deferredAgree.appliedTrayOffsetPx);
-
-            // R13-06D: alreadyApplied has no pending batch. A no-op commit must keep
-            // the active compact state and the last applied offsets.
-            elements = rawElements;
-            CompactDockEvalResult unchanged{};
-            ctrl.evaluate_and_apply(req, journal, unchanged);
-            CHECK(!unchanged.transformsPending && !unchanged.transformsWritten);
-            CompactDockEvalResult unchangedCommit{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, unchangedCommit));
-            CHECK(unchangedCommit.active && !unchangedCommit.inFallback);
-            CHECK(unchangedCommit.fallbackReason == CompactDockFallbackReason::None);
-            CHECK(unchangedCommit.appliedAppsOffsetPx == committed.appliedAppsOffsetPx);
-            CHECK(unchangedCommit.appliedTrayOffsetPx == committed.appliedTrayOffsetPx);
-            CHECK(unchangedCommit.appliedStartRelOffsetPx == committed.appliedStartRelOffsetPx);
-            CHECK(unchangedCommit.appliedShowDesktopOffsetPx == committed.appliedShowDesktopOffsetPx);
-            CHECK(unchangedCommit.appliedClockRelOffsetPx == committed.appliedClockRelOffsetPx);
-
-            // R13-06D production regression: eight unarranged refreshes stop the gate,
-            // but the first arranged solver frame gets one independent controller
-            // refresh. Two valid arranged frames then commit without another event.
-            TapLayoutCommitGate productionGate;
-            TapLayoutCommitInput valid{};
-            frameInput.elements = elements;
-            const auto productionBase = RgnCalculator::compute_layout_frame(frameInput);
-            const auto productionFirst = productionGate.observe(productionBase, valid);
-            CHECK(productionFirst.accepted && productionFirst.changed);
-            CHECK(productionGate.observe(productionBase, valid).accepted);
-
-            req.windowMainPx = 1920.0f;
-            req.hasUnarrangedElement = true;
-            refreshCount = 0u;
-            uint32_t gateRefreshCount = 0u;
-            TapLayoutCommitInput unarrangedInput{};
-            unarrangedInput.hasUnarrangedElement = true;
-            for (uint32_t i = 0; i < TapLayoutCommitGate::kMaxConsecutiveRejects; ++i) {
-                elements = rawElements;
-                CompactDockEvalResult frozen{};
-                ctrl.evaluate_and_apply(req, journal, frozen);
-                CHECK(!frozen.transformsPending && frozen.needStabilizationCheck);
-                frameInput.elements = elements;
-                const auto rejected = productionGate.observe(
-                    RgnCalculator::compute_layout_frame(frameInput), unarrangedInput, &productionBase);
-                CHECK(!rejected.accepted);
-                if (i + 1u < TapLayoutCommitGate::kMaxConsecutiveRejects) {
-                    CHECK(!rejected.stopRefresh && rejected.refreshDelayMs == 24u);
-                } else {
-                    CHECK(rejected.stopRefresh && rejected.usedFallback && rejected.refreshDelayMs == 0u);
-                }
-            }
-            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects);
-
-            req.hasUnarrangedElement = false;
-            elements = rawElements;
-            CompactDockEvalResult solverStabilization{};
-            ctrl.evaluate_and_apply(req, journal, solverStabilization);
-            CHECK(!solverStabilization.transformsPending && solverStabilization.needStabilizationCheck);
-            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects + 1u);
-            TapLayoutCommitInput stabilization{};
-            stabilization.needStabilizationCheck = true;
-            frameInput.elements = elements;
-            const auto solverRejected = productionGate.observe(
-                RgnCalculator::compute_layout_frame(frameInput), stabilization, &productionBase);
-            CHECK(!solverRejected.accepted && solverRejected.stopRefresh && solverRejected.refreshDelayMs == 0u);
-
-            elements = rawElements;
-            CompactDockEvalResult firstValid{};
-            ctrl.evaluate_and_apply(req, journal, firstValid);
-            CHECK(firstValid.transformsPending && !firstValid.needStabilizationCheck);
-            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects + 1u);
-            frameInput.elements = elements;
-            const auto productionTarget = RgnCalculator::compute_layout_frame(frameInput);
-            const auto firstValidDecision = productionGate.observe(productionTarget, valid, &productionBase);
-            CHECK(!firstValidDecision.accepted && !firstValidDecision.stopRefresh);
-            CHECK(firstValidDecision.refreshDelayMs == TapLayoutCommitGate::kAgreementRefreshDelayMs);
-            ++gateRefreshCount;
-            ctrl.discard_pending_transforms(req.rootH);
-
-            elements = rawElements;
-            CompactDockEvalResult secondValid{};
-            ctrl.evaluate_and_apply(req, journal, secondValid);
-            CHECK(secondValid.transformsPending && !secondValid.needStabilizationCheck);
-            frameInput.elements = elements;
-            CHECK(tap_layout_frames_equal(RgnCalculator::compute_layout_frame(frameInput), productionTarget));
-            const auto secondValidDecision = productionGate.observe(productionTarget, valid, &productionBase);
-            CHECK(secondValidDecision.accepted && secondValidDecision.changed);
-            CompactDockEvalResult productionCommit{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, productionCommit));
-            CHECK(productionCommit.transformsWritten && !productionCommit.transformCommitFailed);
-            CHECK(productionCommit.appliedAppsOffsetPx == secondValid.appliedAppsOffsetPx);
-            CHECK(productionCommit.appliedTrayOffsetPx == secondValid.appliedTrayOffsetPx);
-            CHECK(refreshCount == TapLayoutCommitGate::kMaxConsecutiveRejects + 1u);
-            CHECK(gateRefreshCount == 1u);
-
-            // Disabled rollback and an already-disabled no-op both preserve the reason.
-            req.compactRequested = false;
-            elements = rawElements;
-            CompactDockEvalResult disabledRollback{};
-            ctrl.evaluate_and_apply(req, journal, disabledRollback);
-            CHECK(disabledRollback.transformsPending && !disabledRollback.active);
-            CHECK(disabledRollback.fallbackReason == CompactDockFallbackReason::Disabled);
-            CompactDockEvalResult disabledCommit{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, disabledCommit));
-            CHECK(!disabledCommit.active && !disabledCommit.inFallback && !disabledCommit.transformsWritten);
-            CHECK(disabledCommit.fallbackReason == CompactDockFallbackReason::Disabled);
-            CHECK(disabledCommit.appliedAppsOffsetPx == 0 && disabledCommit.appliedTrayOffsetPx == 0);
-
-            ctrl.reset_root(req.rootH, journal);
-            elements = rawElements;
-            CompactDockEvalResult disabledNoop{};
-            ctrl.evaluate_and_apply(req, journal, disabledNoop);
-            CHECK(!disabledNoop.transformsPending && !disabledNoop.active);
-            CHECK(disabledNoop.fallbackReason == CompactDockFallbackReason::Disabled);
-            CompactDockEvalResult disabledNoopCommit{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, disabledNoopCommit));
-            CHECK(!disabledNoopCommit.active && !disabledNoopCommit.inFallback);
-            CHECK(disabledNoopCommit.fallbackReason == CompactDockFallbackReason::Disabled);
-
-            DestroyWindow(dummyHwnd);
-        }
-    }
-
-    // 5c. R13-06C: a mid-batch transform failure restores the last committed compact
-    // frame, not the pre-Compact-Dock originals, and a later commit can recover.
-    {
-        class TransformBackend final : public IPropertyRollbackBackend {
-        public:
-            std::unordered_map<uint64_t, std::unordered_map<std::wstring, PropertyValue>> state;
-            bool read_local_value(uint64_t h, const std::wstring& k, PropertyValue& out) noexcept override {
-                const auto itH = state.find(h);
-                if (itH == state.end()) { out = PropertyValue::unset(); return true; }
-                const auto itK = itH->second.find(k);
-                out = (itK == itH->second.end()) ? PropertyValue::unset() : itK->second;
-                return true;
-            }
-            bool set_value(uint64_t h, const std::wstring& k, const PropertyValue& v) noexcept override {
-                state[h][k] = v;
-                return true;
-            }
-            bool clear_value(uint64_t h, const std::wstring& k) noexcept override {
-                if (state.count(h)) state[h].erase(k);
-                return true;
-            }
-            bool get_child_visual(uint64_t, std::any& out) noexcept override { out.reset(); return true; }
-            bool set_child_visual(uint64_t, const std::any&) noexcept override { return true; }
-        };
-
-        HWND dummyHwnd = CreateWindowExW(
-            0, L"STATIC", L"RoundlyTransformRollbackTest",
-            0, 0, 0, 1920, 48, nullptr, nullptr, nullptr, nullptr);
-        CHECK(dummyHwnd != nullptr);
-        if (dummyHwnd) {
-            const RoundlyConfigSnapshot cfg = make_default_config();
-            const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
-            TransformBackend backend;
-            PropertyRollbackJournal journal(&backend);
-            CompactDockController ctrl;
-
-            std::vector<MeasuredElement> rawElements{
-                MeasuredElement{ TaskbarElementKind::StartButton, 620.0f, 0.0f, 48.0f, 48.0f, true, false, false,
-                    { 624.0f, 4.0f, 40.0f, 40.0f }, { 632.0f, 12.0f, 24.0f, 24.0f }, false, 11u },
-                MeasuredElement{ TaskbarElementKind::AppButton, 672.0f, 0.0f, 44.0f, 48.0f, true, false, false,
-                    { 676.0f, 4.0f, 36.0f, 40.0f }, { 682.0f, 12.0f, 24.0f, 24.0f }, false, 12u },
-                MeasuredElement{ TaskbarElementKind::AppButton, 716.0f, 0.0f, 44.0f, 48.0f, true, false, false,
-                    { 720.0f, 4.0f, 36.0f, 40.0f }, { 726.0f, 12.0f, 24.0f, 24.0f }, false, 13u },
-                MeasuredElement{ TaskbarElementKind::TrayArea, 1740.0f, 0.0f, 168.0f, 48.0f, true, false, false,
-                    { 1744.0f, 4.0f, 160.0f, 40.0f }, { 1750.0f, 12.0f, 24.0f, 24.0f }, false, 60u }
-            };
-            std::vector<MeasuredElement> elements = rawElements;
-            CompactDockRootRequest req{};
-            req.rootH = 3001u;
-            req.tbHwnd = dummyHwnd;
-            req.hasConfirmedHwndBinding = true;
-            req.monitorKey = 1u;
-            req.edge = TaskbarEdge::Bottom;
-            req.dpi = 96u;
-            req.dpiScale = 1.0f;
-            req.windowMainPx = 1920.0f;
-            req.windowCrossPx = 48.0f;
-            req.compactRequested = true;
-            req.deferTransforms = true;
-            req.configRevision = cfg.revision;
-            req.config = &cfg;
-            req.fitPlan = &plan;
-            req.repeaterHandle = 50u;
-            req.trayFrameHandle = 60u;
-            req.inRepeaterHandles = { 11u, 12u, 13u };
-            req.startGroupElements.emplace_back(11u, wux::FrameworkElement{ nullptr });
-            req.appGroupElements.emplace_back(12u, wux::FrameworkElement{ nullptr });
-            req.appGroupElements.emplace_back(13u, wux::FrameworkElement{ nullptr });
-            req.elements = &elements;
-            req.transformCommitHook = [&](
-                uint64_t rootH, uint64_t handle, wux::Media::TranslateTransform&,
-                double dx, double dy, PropertyRollbackJournal& targetJournal) {
-                const std::wstring value = std::to_wstring(dx) + L"," + std::to_wstring(dy);
-                return targetJournal.set_compact_property(
-                    rootH, handle, kPropRenderTransform, PropertyValue::from(value));
-            };
-            auto expectValue = [&](uint64_t handle, double x, double y) {
-                const auto itH = backend.state.find(handle);
-                CHECK(itH != backend.state.end());
-                if (itH == backend.state.end()) return;
-                const auto itK = itH->second.find(kPropRenderTransform);
-                CHECK(itK != itH->second.end());
-                if (itK == itH->second.end() || !itK->second.payload.has_value()) return;
-                const std::wstring expected = std::to_wstring(x) + L"," + std::to_wstring(y);
-                CHECK(std::any_cast<std::wstring>(itK->second.payload) == expected);
-            };
-
-            CompactDockEvalResult initial{};
-            ctrl.evaluate_and_apply(req, journal, initial);
-            CHECK(initial.active && initial.transformsPending && !initial.transformsWritten);
-            CompactDockEvalResult initialCommit{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, initialCommit));
-            CHECK(initialCommit.transformsWritten && !initialCommit.transformCommitFailed);
-            const std::vector<MeasuredElement> committedElements = elements;
-            const double committedApps = static_cast<double>(initialCommit.appliedAppsOffsetPx);
-            const double committedTray = static_cast<double>(initialCommit.appliedTrayOffsetPx);
-            const double committedStart = committedApps + static_cast<double>(initialCommit.appliedStartRelOffsetPx);
-            expectValue(11u, committedStart, 0.0);
-            expectValue(12u, committedApps, 0.0);
-            expectValue(13u, committedApps, 0.0);
-            expectValue(60u, committedTray, 0.0);
-
-            req.windowMainPx = 2000.0f;
-            elements = committedElements;
-            CompactDockEvalResult candidate{};
-            ctrl.evaluate_and_apply(req, journal, candidate);
-            CHECK(candidate.active && candidate.transformsPending && !candidate.transformsWritten);
-            CHECK(candidate.appliedAppsOffsetPx != initialCommit.appliedAppsOffsetPx ||
-                  candidate.appliedTrayOffsetPx != initialCommit.appliedTrayOffsetPx);
-
-            // Start and the first AppButton are written before AppButton 13 fails.
-            req.failTransformCommitForHandle = 13u;
-            CompactDockEvalResult failed{};
-            CHECK(!ctrl.apply_pending_transforms(req, journal, failed));
-            CHECK(failed.transformCommitFailed && failed.inFallback && !failed.active);
-            CHECK(failed.fallbackReason == CompactDockFallbackReason::InvalidGeometry);
-            CHECK(!failed.transformsPending && !failed.transformsWritten);
-            CHECK(failed.appliedAppsOffsetPx == initialCommit.appliedAppsOffsetPx);
-            CHECK(failed.appliedTrayOffsetPx == initialCommit.appliedTrayOffsetPx);
-            CHECK(failed.appliedStartRelOffsetPx == initialCommit.appliedStartRelOffsetPx);
-            CHECK(failed.appliedShowDesktopOffsetPx == initialCommit.appliedShowDesktopOffsetPx);
-            CHECK(failed.appliedClockRelOffsetPx == initialCommit.appliedClockRelOffsetPx);
-            expectValue(11u, committedStart, 0.0);
-            expectValue(12u, committedApps, 0.0);
-            expectValue(13u, committedApps, 0.0);
-            expectValue(60u, committedTray, 0.0);
-
-            // A no-op commit after rollback must keep inFallback/InvalidGeometry and
-            // report the restored committed offsets, not the rejected target offsets.
-            CompactDockEvalResult failedNoop{};
-            CHECK(ctrl.apply_pending_transforms(req, journal, failedNoop));
-            CHECK(!failedNoop.active && failedNoop.inFallback && failedNoop.transformCommitFailed == false);
-            CHECK(failedNoop.fallbackReason == CompactDockFallbackReason::InvalidGeometry);
-            CHECK(failedNoop.appliedAppsOffsetPx == initialCommit.appliedAppsOffsetPx);
-            CHECK(failedNoop.appliedTrayOffsetPx == initialCommit.appliedTrayOffsetPx);
-            CHECK(failedNoop.appliedStartRelOffsetPx == initialCommit.appliedStartRelOffsetPx);
-            CHECK(failedNoop.appliedShowDesktopOffsetPx == initialCommit.appliedShowDesktopOffsetPx);
-            CHECK(failedNoop.appliedClockRelOffsetPx == initialCommit.appliedClockRelOffsetPx);
-
-            req.failTransformCommitForHandle = 0u;
-            bool recovered = false;
-            CompactDockEvalResult recoveredCommit{};
-            for (uint32_t attempt = 0; attempt < 4u && !recovered; ++attempt) {
-                elements = committedElements;
-                CompactDockEvalResult retry{};
-                ctrl.evaluate_and_apply(req, journal, retry);
-                if (retry.transformsPending && !retry.needStabilizationCheck) {
-                    recovered = ctrl.apply_pending_transforms(req, journal, recoveredCommit) &&
-                        recoveredCommit.transformsWritten && !recoveredCommit.transformCommitFailed;
-                } else {
-                    ctrl.discard_pending_transforms(req.rootH);
-                }
-            }
-            CHECK(recovered);
-            const double recoveredApps = static_cast<double>(recoveredCommit.appliedAppsOffsetPx);
-            const double recoveredTray = static_cast<double>(recoveredCommit.appliedTrayOffsetPx);
-            const double recoveredStart = recoveredApps + static_cast<double>(recoveredCommit.appliedStartRelOffsetPx);
-            expectValue(11u, recoveredStart, 0.0);
-            expectValue(12u, recoveredApps, 0.0);
-            expectValue(13u, recoveredApps, 0.0);
-            expectValue(60u, recoveredTray, 0.0);
-
-            // ResetTaskbar/Safe Mode still unwind to the true originals.
-            ctrl.reset_root(req.rootH, journal);
-            for (uint64_t handle : { 11u, 12u, 13u, 60u }) {
-                const auto itH = backend.state.find(handle);
-                CHECK(itH == backend.state.end() || itH->second.count(kPropRenderTransform) == 0u);
-            }
-            DestroyWindow(dummyHwnd);
-        }
-    }
-
-    // 6. PropertyRollbackJournal compact root isolation + failure injection
-    {
-        class FailingCompactBackend final : public IPropertyRollbackBackend {
-        public:
-            std::unordered_map<uint64_t, std::unordered_map<std::wstring, PropertyValue>> state;
-            bool failOnRead = false;
-            int failOnSetCount = -1;
-            int setCalls = 0;
-            bool read_local_value(uint64_t h, const std::wstring& k, PropertyValue& out) noexcept override {
-                if (failOnRead) return false;
-                auto itH = state.find(h);
-                if (itH == state.end()) { out = PropertyValue::unset(); return true; }
-                auto itK = itH->second.find(k);
-                out = (itK == itH->second.end()) ? PropertyValue::unset() : itK->second;
-                return true;
-            }
-            bool set_value(uint64_t h, const std::wstring& k, const PropertyValue& v) noexcept override {
-                ++setCalls;
-                if (failOnSetCount > 0 && setCalls == failOnSetCount) {
-                    return false;
-                }
-                state[h][k] = v;
-                return true;
-            }
-            bool clear_value(uint64_t h, const std::wstring& k) noexcept override {
-                if (state.count(h)) state[h].erase(k);
-                return true;
-            }
-            bool get_child_visual(uint64_t, std::any& out) noexcept override { out.reset(); return true; }
-            bool set_child_visual(uint64_t, const std::any&) noexcept override { return true; }
-        };
-
-        FailingCompactBackend backend;
-        backend.state[201][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_root1"));
-        backend.state[301][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_root2"));
-
-        PropertyRollbackJournal j(&backend);
-        // Set regular style property + two isolated compact roots
-        CHECK(j.set_property(201, L"Margin", PropertyValue::from(std::wstring(L"2,2,2,2"))));
-        CHECK(j.set_compact_property(1, 201, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_1"))));
-        CHECK(j.set_compact_property(2, 301, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_2"))));
-
-        // Roll back only root 1: regular Margin & root 2 must remain untouched!
-        const RollbackStats rs1 = j.rollback_compact_root(1);
-        CHECK(rs1.restoredValues == 1 && rs1.failedOps == 0);
-        CHECK(std::any_cast<std::wstring>(backend.state[201][kPropRenderTransform].payload) == L"orig_root1");
-        CHECK(std::any_cast<std::wstring>(backend.state[301][kPropRenderTransform].payload) == L"shift_2");
-        CHECK(j.has_property(201, L"Margin"));
-
-        // Failure injection on read_local_value leaves element untracked
-        backend.failOnRead = true;
-        CHECK(!j.set_compact_property(1, 202, kPropRenderTransform, PropertyValue::from(std::wstring(L"fail_read"))));
-        CHECK(!j.has_compact_property(202, kPropRenderTransform));
-        backend.failOnRead = false;
-
-        // Failure injection during rollback_compact_all counts failedOps == 1 cleanly without crash
-        backend.state[302][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_root2_b"));
-        CHECK(j.set_compact_property(2, 302, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_2_b"))));
-        backend.failOnSetCount = backend.setCalls + 1;
-        const RollbackStats rsFail = j.rollback_compact_all();
-        CHECK(rsFail.failedOps == 1 && rsFail.restoredValues == 1);
-        CHECK(j.tracked_compact_property_count() == 0);
-        backend.failOnSetCount = -1;
-        CHECK(std::any_cast<std::wstring>(backend.state[301][kPropRenderTransform].payload) == L"orig_root2");
-
-        // Selective rollback_compact_root(root, &skip) skips foreign-clobbered handle ONLY,
-        // without stranding Roundly-owned handles or erasing non-compact properties, plus rollback_compact_element.
-        backend.state[201][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_201"));
-        backend.state[203][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_203"));
-        backend.state[204][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_204"));
-        backend.state[301][kPropRenderTransform] = PropertyValue::from(std::wstring(L"orig_301"));
-        CHECK(j.set_compact_property(1, 201, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_201"))));
-        CHECK(j.set_compact_property(1, 203, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_203"))));
-        CHECK(j.set_compact_property(1, 204, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_204"))));
-        CHECK(j.set_compact_property(2, 301, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_301"))));
-        backend.state[203][kPropRenderTransform] = PropertyValue::from(std::wstring(L"foreign_clobbered"));
-        std::unordered_set<uint64_t> skipForeign{ 203 };
-        const RollbackStats rsSkip = j.rollback_compact_root(1, &skipForeign);
-        CHECK(rsSkip.restoredValues == 2 && rsSkip.failedOps == 0);
-        CHECK(std::any_cast<std::wstring>(backend.state[201][kPropRenderTransform].payload) == L"orig_201");
-        CHECK(std::any_cast<std::wstring>(backend.state[204][kPropRenderTransform].payload) == L"orig_204");
-        CHECK(std::any_cast<std::wstring>(backend.state[203][kPropRenderTransform].payload) == L"foreign_clobbered");
-        CHECK(!j.has_compact_property(201, kPropRenderTransform));
-        CHECK(!j.has_compact_property(203, kPropRenderTransform));
-        CHECK(!j.has_compact_property(204, kPropRenderTransform));
-        CHECK(j.has_property(201, L"Margin"));
-        CHECK(std::any_cast<std::wstring>(backend.state[201][L"Margin"].payload) == L"2,2,2,2");
-        CHECK(j.has_compact_property(301, kPropRenderTransform));
-
-        const RollbackStats rsElem = j.rollback_compact_element(301);
-        CHECK(rsElem.restoredValues == 1 && rsElem.failedOps == 0);
-        CHECK(std::any_cast<std::wstring>(backend.state[301][kPropRenderTransform].payload) == L"orig_301");
-        CHECK(!j.has_compact_property(301, kPropRenderTransform));
-
-        CHECK(j.set_compact_property(2, 301, kPropRenderTransform, PropertyValue::from(std::wstring(L"shift_301_b"))));
-        j.forget_compact_element(301);
-        CHECK(!j.has_compact_property(301, kPropRenderTransform));
-        CHECK(std::any_cast<std::wstring>(backend.state[301][kPropRenderTransform].payload) == L"shift_301_b");
-    }
-
-    // 7. Individual-button Compact Dock parity (TaskbarFrameRepeater stays untouched even when SystemTray shares repeater parent)
-    {
-        HWND dummyHwnd = CreateWindowExW(
-            0, L"STATIC", L"RoundlyIndividualButtonsParityTest",
-            0, 0, 0, 48, 1440, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        CHECK(dummyHwnd != nullptr);
-        if (dummyHwnd) {
-            const RoundlyConfigSnapshot cfg = make_default_config();
-            const ChromeFitPlan plan = compute_chrome_fit(cfg.baseLayout, 96u, 48, 24.0f, 18.0f);
-            PropertyRollbackJournal journal;
-            CompactDockController ctrl;
-
-            XamlTreeIndex tree;
-            auto add_node = [&](uint64_t h, uint64_t parent, const wchar_t* type, const wchar_t* name) {
-                XamlNodeInfo n{};
-                n.handle = h;
-                n.parentHandle = parent;
-                n.type = type;
-                n.name = name;
-                n.visible = true;
-                tree.upsert(n);
-            };
-            add_node(1001, 0, L"Taskbar.TaskbarFrame", L"TaskbarFrame");
-            add_node(50, 1001, L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"TaskbarFrameRepeater");
-            add_node(11, 50, L"Taskbar.ExperienceToggleButton", L"LaunchListButton");
-            add_node(12, 50, L"Taskbar.TaskListButton", L"TaskListButton");
-            add_node(13, 50, L"Taskbar.TaskListButton", L"TaskListButton");
-            add_node(60, 50, L"SystemTray.SystemTrayFrame", L"");
-
-            auto make_vert_el = [&](uint64_t handle, TaskbarElementKind kind, float y, float h) {
-                MeasuredElement el{};
-                el.handle = handle;
-                el.kind = kind;
-                el.visible = true;
-                el.x = 0.0f; el.y = y; el.w = 48.0f; el.h = h;
-                el.chrome = { 4.0f, y + 4.0f, 40.0f, (std::max)(8.0f, h - 8.0f) };
-                el.content = { 12.0f, y + h * 0.5f - 12.0f, 24.0f, 24.0f };
-                return el;
-            };
-            std::vector<MeasuredElement> raw5{
-                make_vert_el(11, TaskbarElementKind::StartButton, 0.0f, 55.0f),
-                make_vert_el(12, TaskbarElementKind::AppButton, 55.0f, 44.0f),
-                make_vert_el(13, TaskbarElementKind::AppButton, 99.0f, 44.0f),
-                make_vert_el(60, TaskbarElementKind::TrayArea, 1248.0f, 192.0f)
-            };
-            std::vector<MeasuredElement> elements = raw5;
-
-            CompactDockRootRequest req{};
-            req.rootH = 1001;
-            req.tbHwnd = dummyHwnd;
-            req.hasConfirmedHwndBinding = true;
-            req.monitorKey = 1;
-            req.edge = TaskbarEdge::Left;
-            req.dpi = 96;
-            req.dpiScale = 1.0f;
-            req.windowMainPx = 1440.0f;
-            req.windowCrossPx = 48.0f;
-            req.compactRequested = true;
-            req.configRevision = cfg.revision;
-            req.config = &cfg;
-            req.fitPlan = &plan;
-            req.repeaterHandle = 50;
-            req.trayFrameHandle = 60;
-            req.treeIndex = &tree;
-            req.inRepeaterHandles = { 11, 12, 13 };
-            req.elements = &elements;
-
-            CompactDockEvalResult evalA{};
-            ctrl.evaluate_and_apply(req, journal, evalA);
-            CHECK(evalA.active && !evalA.inFallback);
-            CHECK(evalA.transformsWritten);
-            CHECK(!journal.has_compact_property(50, kPropRenderTransform));
-            // Direct tray offset without repeater subtraction (~-480..-550, never ~-965..-1100)
-            CHECK(evalA.appliedAppsOffsetPx > 450 && evalA.appliedAppsOffsetPx < 650);
-            CHECK(evalA.appliedTrayOffsetPx < -450 && evalA.appliedTrayOffsetPx > -650);
-            const float expectedStartY = 0.0f + static_cast<float>(evalA.appliedAppsOffsetPx + evalA.appliedStartRelOffsetPx);
-            const float expectedTrayY = 1248.0f + static_cast<float>(evalA.appliedTrayOffsetPx);
-            CHECK(std::fabs(elements[0].y - expectedStartY) <= 0.5f);
-            CHECK(std::fabs(elements[3].y - expectedTrayY) <= 0.5f);
-
-            // Simulate closing AppButton 13 -> re-centers around shorter span and detects structural delta
-            std::vector<MeasuredElement> raw4{
-                make_vert_el(11, TaskbarElementKind::StartButton, 0.0f, 55.0f),
-                make_vert_el(12, TaskbarElementKind::AppButton, 55.0f, 44.0f),
-                make_vert_el(60, TaskbarElementKind::TrayArea, 1248.0f, 192.0f)
-            };
-            elements = raw4;
-            req.inRepeaterHandles = { 11, 12 };
-            CompactDockEvalResult evalB{};
-            ctrl.evaluate_and_apply(req, journal, evalB);
-            CHECK(evalB.active && !evalB.inFallback);
-            CHECK(evalB.transformsWritten);
-            CHECK(evalB.appliedAppsOffsetPx > evalA.appliedAppsOffsetPx);
-            CHECK(!journal.has_compact_property(50, kPropRenderTransform));
-
-            // Frame C: subpixel 0.2 px jitter on identical layout quantizes to same 1 px integer bucket (0 redundant writes)
-            std::vector<MeasuredElement> jitter4 = raw4;
-            for (auto& el : jitter4) {
-                el.y += 0.2f;
-                el.chrome.y += 0.2f;
-            }
-            elements = jitter4;
-            CompactDockEvalResult evalC{};
-            ctrl.evaluate_and_apply(req, journal, evalC);
-            CHECK(evalC.active && !evalC.inFallback);
-            CHECK(!evalC.transformsWritten);
-            CHECK(evalC.appliedAppsOffsetPx == evalB.appliedAppsOffsetPx);
-            CHECK(evalC.appliedTrayOffsetPx == evalB.appliedTrayOffsetPx);
-
-            // Single outer ShowDesktop handle parity: keep ShowDesktop at trailing end without triggering oscillation
-            std::vector<MeasuredElement> withSd = raw4;
-            withSd.push_back(make_vert_el(61, TaskbarElementKind::ShowDesktop, 1436.0f, 4.0f));
-            elements = withSd;
-            req.showDesktopHandle = 61;
-            CompactDockEvalResult evalSd1{};
-            ctrl.evaluate_and_apply(req, journal, evalSd1);
-            CHECK(evalSd1.active && !evalSd1.inFallback);
-            CHECK(evalSd1.appliedAppsOffsetPx == evalB.appliedAppsOffsetPx);
-            CHECK(evalSd1.appliedTrayOffsetPx == evalB.appliedTrayOffsetPx);
-            elements = withSd;
-            CompactDockEvalResult evalSd2{};
-            ctrl.evaluate_and_apply(req, journal, evalSd2);
-            CHECK(!evalSd2.transformsWritten);
-            CHECK(evalSd2.appliedTrayOffsetPx == evalSd1.appliedTrayOffsetPx);
-
-            // ShowDesktop trailing parity & single-handle guard: outer ShowDesktop at trailing edge [1436..1440]
-            // extends t1 to 1440 cleanly without pulling t0 upward or perturbing evalB offsets!
-            std::vector<MeasuredElement> trailingSd{
-                make_vert_el(11, TaskbarElementKind::StartButton, 0.0f, 55.0f),
-                make_vert_el(12, TaskbarElementKind::AppButton, 55.0f, 44.0f),
-                make_vert_el(60, TaskbarElementKind::TrayArea, 1248.0f, 188.0f),
-                make_vert_el(61, TaskbarElementKind::ShowDesktop, 1436.0f, 4.0f),
-                make_vert_el(62, TaskbarElementKind::ShowDesktop, 1432.0f, 4.0f)
-            };
-            elements = trailingSd;
-            req.showDesktopHandle = 61;
-            CompactDockEvalResult evalSdTrailing{};
-            ctrl.evaluate_and_apply(req, journal, evalSdTrailing);
-            CHECK(evalSdTrailing.active && !evalSdTrailing.inFallback);
-            CHECK(evalSdTrailing.appliedAppsOffsetPx == evalB.appliedAppsOffsetPx);
-            CHECK(evalSdTrailing.appliedTrayOffsetPx == evalB.appliedTrayOffsetPx);
-            CHECK(std::fabs(elements[3].y - (1436.0f + static_cast<float>(evalSdTrailing.appliedTrayOffsetPx))) <= 0.5f);
-
-            DestroyWindow(dummyHwnd);
-        }
-    }
-
-    // 8. Left 48 DIP Islands TrayChevron capClear (4 px) preservation: Apps <-> Tray gap must stay >= 8 px
-    {
-        HWND dummyHwnd = CreateWindowExW(
-            0, L"STATIC", L"RoundlyIslandsTrayGapTest",
-            0, 0, 0, 48, 1440, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        CHECK(dummyHwnd != nullptr);
-        if (dummyHwnd) {
-            RoundlyConfigSnapshot cfg = make_default_config();
-            cfg.baseLayout.mode = static_cast<uint32_t>(LayoutMode::Islands);
-            cfg.baseLayout.islandGap = 8.0f;
-            cfg.baseLayout.outerMarginEnds = 8.0f;
-            cfg.baseLayout.trayArea.shape = static_cast<uint32_t>(ElementShapeKind::Squircle);
-            cfg.baseLayout.trayArea.padding = 0.0f;
-
-            LayoutCalcInput planIn{};
-            planIn.edge = TaskbarEdge::Left;
-            planIn.dpi = 96u;
-            planIn.widthPx = 48u;
-            planIn.heightPx = 1440u;
-            planIn.layout = cfg.baseLayout;
-            const ChromeFitPlan plan = RgnCalculator::compute_chrome_fit_plan(planIn);
-
-            XamlTreeIndex tree;
-            auto add_node = [&](uint64_t h, uint64_t parent, const wchar_t* type, const wchar_t* name) {
-                XamlNodeInfo n{};
-                n.handle = h;
-                n.parentHandle = parent;
-                n.type = type;
-                n.name = name;
-                n.visible = true;
-                tree.upsert(n);
-            };
-            add_node(1001, 0, L"Taskbar.TaskbarFrame", L"TaskbarFrame");
-            add_node(50, 1001, L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"TaskbarFrameRepeater");
-            add_node(11, 50, L"Taskbar.ExperienceToggleButton", L"LaunchListButton");
-            add_node(12, 50, L"Taskbar.TaskListButton", L"TaskListButton");
-            add_node(13, 50, L"Taskbar.TaskListButton", L"TaskListButton");
-            add_node(60, 1001, L"SystemTray.SystemTrayFrame", L"SystemTrayFrame");
-            add_node(61, 60, L"SystemTray.ChevronIconView", L"");
-            add_node(62, 60, L"SystemTray.OmniButton", L"ControlCenterButton");
-            add_node(63, 60, L"SystemTray.OmniButton", L"NotificationCenterButton");
-
-            auto make_el = [&](uint64_t handle, TaskbarElementKind kind, float y, float h, float cyOff, float ch) {
-                MeasuredElement el{};
-                el.handle = handle;
-                el.kind = kind;
-                el.visible = true;
-                el.x = 0.0f; el.y = y; el.w = 48.0f; el.h = h;
-                el.chrome = { 5.0f, y + cyOff, 38.0f, ch };
-                el.content = { 12.0f, y + h * 0.5f - 10.0f, 24.0f, 20.0f };
-                return el;
-            };
-
-            MeasuredElement chevron = make_el(61, TaskbarElementKind::TrayChevron, 1260.0f, 28.0f, 0.0f, 28.0f);
-            const auto chevSpan = RgnCalculator::compute_protected_main_span(chevron, cfg.baseLayout, plan, true);
-            CHECK(std::fabs(chevSpan.first - 1256.0f) <= 0.1f); // 1260 - ceil(4 * 1.0) capClear
-
-            std::vector<MeasuredElement> elements{
-                make_el(11, TaskbarElementKind::StartButton, 0.0f, 55.0f, 8.0f, 38.0f),
-                make_el(12, TaskbarElementKind::AppButton, 55.0f, 44.0f, 6.0f, 32.0f),
-                make_el(13, TaskbarElementKind::AppButton, 99.0f, 44.0f, 6.0f, 32.0f),
-                chevron,
-                make_el(62, TaskbarElementKind::TrayArea, 1288.0f, 84.0f, 4.0f, 76.0f),
-                make_el(63, TaskbarElementKind::Clock, 1372.0f, 64.0f, 4.0f, 56.0f)
-            };
-
-            PropertyRollbackJournal journal;
-            CompactDockController ctrl;
-            CompactDockRootRequest req{};
-            req.rootH = 1001;
-            req.tbHwnd = dummyHwnd;
-            req.hasConfirmedHwndBinding = true;
-            req.monitorKey = 1;
-            req.edge = TaskbarEdge::Left;
-            req.dpi = 96;
-            req.dpiScale = 1.0f;
-            req.windowMainPx = 1440.0f;
-            req.windowCrossPx = 48.0f;
-            req.compactRequested = true;
-            req.configRevision = cfg.revision;
-            req.config = &cfg;
-            req.fitPlan = &plan;
-            req.repeaterHandle = 50;
-            req.trayFrameHandle = 60;
-            req.treeIndex = &tree;
-            req.inRepeaterHandles = { 11, 12, 13 };
-            req.elements = &elements;
-
-            CompactDockEvalResult eval{};
-            ctrl.evaluate_and_apply(req, journal, eval);
-            CHECK(eval.active && !eval.inFallback);
-
-            LayoutCalcInput frameIn = planIn;
-            frameIn.compactDockActive = eval.active;
-            frameIn.elements = elements;
-            const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(frameIn);
-            CHECK(frame.shapeCount == 3u);
-            if (frame.shapeCount >= 3u) {
-                const float gap01 = frame.shapes[1].y - (frame.shapes[0].y + frame.shapes[0].h);
-                const float gap12 = frame.shapes[2].y - (frame.shapes[1].y + frame.shapes[1].h);
-                CHECK(gap01 >= 8.0f);
-                CHECK(gap12 >= 8.0f);
-            }
-
-            DestroyWindow(dummyHwnd);
+        LayoutCalcInput leftEdge = in;
+        leftEdge.elements.clear();
+        leftEdge.elements.push_back(make_button(TaskbarElementKind::AppButton, 120.0f, 88.0f, 12u, -20.0f));
+        const RoundlyLayoutFrame fLeft = RgnCalculator::compute_layout_frame(leftEdge);
+        CHECK(fLeft.shapeCount == 1u);
+        if (fLeft.shapeCount == 1u) {
+            CHECK(std::fabs(fLeft.shapes[0].x - 4.0f) <= 0.5f);
         }
     }
 }
 
+void test_vertical_pill_gap_decomposition() {
+    std::printf("--- test_vertical_pill_gap_decomposition (no full-height empty pipe) ---\n");
+    LayoutCalcInput in{};
+    in.edge = TaskbarEdge::Left;
+    in.dpi = 192u;
+    in.widthPx = 96u;
+    in.heightPx = 1800u;
+    in.shadowExpandPx = kVisualBleedDips;
+    in.layout = make_default_layout(LayoutMode::ChromebookPill);
+    in.layout.clickThroughBetweenIslands = 1u;
+    in.layout.clickThroughBetweenIcons = 0u;
+    auto make_el = [](TaskbarElementKind kind, float y, float h, uint64_t handle) {
+        MeasuredElement el{};
+        el.kind = kind;
+        el.handle = handle;
+        el.visible = true;
+        el.x = 0.0f; el.y = y; el.w = 96.0f; el.h = h;
+        el.chrome = { 10.0f, y + 4.0f, 76.0f, h - 8.0f };
+        el.content = { 24.0f, y + h * 0.5f - 24.0f, 48.0f, 48.0f };
+        return el;
+    };
+    in.elements = {
+        make_el(TaskbarElementKind::StartButton, 8.0f, 88.0f, 11u),
+        make_el(TaskbarElementKind::AppButton, 100.0f, 88.0f, 12u),
+        make_el(TaskbarElementKind::AppButton, 188.0f, 88.0f, 13u),
+        make_el(TaskbarElementKind::TrayArea, 1680.0f, 104.0f, 20u)
+    };
+    const ChromeFitPlan plan = RgnCalculator::compute_chrome_fit_plan(in);
+    const float band = static_cast<float>(plan.bandPx);
+    const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+    CHECK(frame.shapeCount >= 2u);
+    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+        CHECK(frame.shapes[i].h < 1800.0f - 3.0f * band); // no full-height empty pipe
+    }
+    bool coveredAtMiddle = false;
+    for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+        const auto& s = frame.shapes[i];
+        if (900.0f >= s.y && 900.0f <= s.y + s.h) coveredAtMiddle = true;
+    }
+    CHECK(!coveredAtMiddle);
+    const RgnResult rgn = RgnCalculator::compute_window_rgn(in, frame);
+    CHECK(rgn.useCustomRgn && rgn.hrgn != nullptr);
+    CHECK(!RgnCalculator::hit_test(rgn, 48, 900, in.widthPx, in.heightPx));
+    CHECK(RgnCalculator::hit_test(rgn, 48, 40, in.widthPx, in.heightPx));
+    CHECK(RgnCalculator::hit_test(rgn, 48, 1720, in.widthPx, in.heightPx));
+
+    // Small gap (< 3x band) keeps a single vertical capsule.
+    {
+        LayoutCalcInput nearIn = in;
+        nearIn.elements.clear();
+        nearIn.elements.push_back(make_el(TaskbarElementKind::StartButton, 8.0f, 88.0f, 11u));
+        nearIn.elements.push_back(make_el(TaskbarElementKind::TrayArea, 220.0f, 104.0f, 20u));
+        const RoundlyLayoutFrame nearFrame = RgnCalculator::compute_layout_frame(nearIn);
+        CHECK(nearFrame.shapeCount == 1u);
+    }
+
+    // Horizontal ChromebookPill remains a single full-width capsule.
+    {
+        LayoutCalcInput horiz{};
+        horiz.edge = TaskbarEdge::Bottom;
+        horiz.dpi = 96u;
+        horiz.widthPx = 1920u;
+        horiz.heightPx = 48u;
+        horiz.layout = make_default_layout(LayoutMode::ChromebookPill);
+        MeasuredElement st{}; st.kind = TaskbarElementKind::StartButton; st.visible = true;
+        st.x = 600.0f; st.y = 0.0f; st.w = 48.0f; st.h = 48.0f; st.content = { 612, 12, 24, 24 };
+        MeasuredElement tr{}; tr.kind = TaskbarElementKind::TrayArea; tr.visible = true;
+        tr.x = 1200.0f; tr.y = 0.0f; tr.w = 80.0f; tr.h = 48.0f; tr.content = { 1210, 14, 60, 20 };
+        horiz.elements = { st, tr };
+        const RoundlyLayoutFrame hFrame = RgnCalculator::compute_layout_frame(horiz);
+        CHECK(hFrame.shapeCount == 1u);
+    }
+}
+
+void test_islands_start_apps_tight_gap_merge() {
+    std::printf("--- test_islands_start_apps_tight_gap_merge ---\n");
+    auto build = [](float appGapPx) {
+        LayoutCalcInput in{};
+        in.edge = TaskbarEdge::Bottom;
+        in.dpi = 96u;
+        in.widthPx = 1200u;
+        in.heightPx = 48u;
+        in.shadowExpandPx = kVisualBleedDips;
+        in.layout = make_default_layout(LayoutMode::Islands);
+        in.layout.islandGap = 12.0f;
+        in.layout.clickThroughBetweenIslands = 1u;
+        in.layout.clickThroughBetweenIcons = 0u;
+        MeasuredElement st{};
+        st.kind = TaskbarElementKind::StartButton;
+        st.visible = true;
+        st.x = 100.0f; st.y = 0.0f; st.w = 48.0f; st.h = 48.0f;
+        st.content = { 112.0f, 12.0f, 24.0f, 24.0f };
+        MeasuredElement ap{};
+        ap.kind = TaskbarElementKind::AppButton;
+        ap.visible = true;
+        ap.x = 148.0f + appGapPx; ap.y = 0.0f; ap.w = 44.0f; ap.h = 48.0f;
+        ap.content = { ap.x + 10.0f, 12.0f, 24.0f, 24.0f };
+        MeasuredElement tr{};
+        tr.kind = TaskbarElementKind::TrayArea;
+        tr.visible = true;
+        tr.x = 600.0f; tr.y = 0.0f; tr.w = 120.0f; tr.h = 48.0f;
+        tr.content = { 610.0f, 12.0f, 24.0f, 24.0f };
+        in.elements = { st, ap, tr };
+        return in;
+    };
+    // Native gap 6 px < max(minGap=4, 12*0.85=10.2) -> Start and Apps merge into one clean island.
+    {
+        LayoutCalcInput tight = build(6.0f);
+        const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(tight);
+        CHECK(frame.shapeCount == 2u);
+        if (frame.shapeCount >= 2u) {
+            CHECK(frame.shapes[0].x <= 100.0f + 0.5f);
+            CHECK(frame.shapes[0].x + frame.shapes[0].w >= 198.0f - 0.5f);
+            CHECK(frame.shapes[1].x >= 600.0f - 0.5f);
+            const float gap = frame.shapes[1].x - (frame.shapes[0].x + frame.shapes[0].w);
+            CHECK(gap >= 10.0f); // no pinched 4-DIP slit between Start and Apps
+        }
+    }
+    // Gap 30 px >= threshold -> Start and Apps stay separate islands.
+    {
+        LayoutCalcInput wide = build(30.0f);
+        const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(wide);
+        CHECK(frame.shapeCount == 3u);
+        if (frame.shapeCount >= 3u) {
+            CHECK(frame.shapes[1].x - (frame.shapes[0].x + frame.shapes[0].w) >= 4.0f - 0.5f);
+        }
+    }
+}
+
+void test_native_background_fill_sanitized_all_modes() {
+    std::printf("--- test_native_background_fill_sanitized_all_modes ---\n");
+    const LayoutMode modes[4] = {
+        LayoutMode::Docked, LayoutMode::Islands,
+        LayoutMode::ChromebookPill, LayoutMode::IndividualElements
+    };
+    for (LayoutMode mode : modes) {
+        // Untracked opacity or any visible native opacity must be sanitized in every mode,
+        // including Docked (no skip around BackgroundElement suppression).
+        CHECK(native_background_fill_needs_sanitize(mode, false, 1.0));
+        CHECK(native_background_fill_needs_sanitize(mode, true, 1.0));
+        CHECK(native_background_fill_needs_sanitize(mode, true, 0.5));
+        CHECK(native_background_fill_needs_sanitize(
+            mode, true, std::numeric_limits<double>::quiet_NaN()));
+        // Already sanitized (journal-owned at 0 opacity) is idempotent.
+        CHECK(!native_background_fill_needs_sanitize(mode, true, kNativeBackgroundFillOpacity));
+        double zeroOpacity = kNativeBackgroundFillOpacity;
+        CHECK(zeroOpacity == 0.0);
+    }
+}
+
 void test_tap_geometry_and_isolation() {
-    std::printf("--- test_tap_geometry_and_isolation (RunningIndicator math, TrayChevron, Clock chord, Docked Compact HRGN, Foreign root) ---\n");
+    std::printf("--- test_tap_geometry_and_isolation (RunningIndicator math, TrayChevron, Clock chord, Docked full-window HRGN, Foreign root) ---\n");
 
     // 1. RunningIndicator Margin formula across all 4 edges & DPIs + [7,10) vs icon [12,36) -> +4 px offset
     {
@@ -4237,29 +3613,27 @@ void test_tap_geometry_and_isolation() {
         CHECK(actualAppTrayGapWide >= actualAppTrayGapNarrow);
     }
 
-    // 3. Docked && compactDockActive click-through HRGN
+    // 3. Docked click-through HRGN: Docked always keeps the full window clickable (no custom HRGN)
     {
-        LayoutCalcInput cdDocked{};
-        cdDocked.edge = TaskbarEdge::Bottom;
-        cdDocked.dpi = 96;
-        cdDocked.widthPx = 1920;
-        cdDocked.heightPx = 48;
-        cdDocked.layout = make_default_layout(LayoutMode::Docked);
-        cdDocked.layout.clickThroughBetweenIslands = 1;
-        cdDocked.compactDockActive = true;
+        LayoutCalcInput docked{};
+        docked.edge = TaskbarEdge::Bottom;
+        docked.dpi = 96;
+        docked.widthPx = 1920;
+        docked.heightPx = 48;
+        docked.layout = make_default_layout(LayoutMode::Docked);
+        docked.layout.clickThroughBetweenIslands = 1;
+        docked.layout.clickThroughBetweenIcons = 1;
         MeasuredElement st{}; st.kind = TaskbarElementKind::StartButton; st.x = 760; st.y = 0; st.w = 48; st.h = 48; st.content = { 772, 12, 24, 24 };
         MeasuredElement tr{}; tr.kind = TaskbarElementKind::TrayArea;    tr.x = 1060; tr.y = 0; tr.w = 100; tr.h = 48; tr.content = { 1070, 14, 80, 20 };
-        cdDocked.elements = { st, tr };
+        docked.elements = { st, tr };
 
-        const RoundlyLayoutFrame lf = RgnCalculator::compute_layout_frame(cdDocked);
-        const RgnResult rgnCompact = RgnCalculator::compute_window_rgn(cdDocked, lf);
-        CHECK(rgnCompact.useCustomRgn && rgnCompact.hrgn != nullptr);
-        CHECK(!RgnCalculator::hit_test(rgnCompact, 100, 24, 1920, 48)); // empty left bar click-through!
-        CHECK(RgnCalculator::hit_test(rgnCompact, 784, 24, 1920, 48));  // start area solid!
-
-        cdDocked.compactDockActive = false;
-        const RgnResult rgnFull = RgnCalculator::compute_window_rgn(cdDocked, lf);
+        const RoundlyLayoutFrame lf = RgnCalculator::compute_layout_frame(docked);
+        CHECK(lf.shapeCount == 1u);
+        CHECK(lf.shapes[0].w == 1920.0f && lf.shapes[0].h == 48.0f);
+        const RgnResult rgnFull = RgnCalculator::compute_window_rgn(docked, lf);
         CHECK(!rgnFull.useCustomRgn && rgnFull.hrgn == nullptr);
+        CHECK(RgnCalculator::hit_test(rgnFull, 100, 24, 1920, 48));
+        CHECK(RgnCalculator::hit_test(rgnFull, 784, 24, 1920, 48));
     }
 
     // 4. Synthetic XAML tree isolation: matching BackgroundControl / ScreenEdgeStroke / OverflowBackgroundBorder
@@ -4391,7 +3765,7 @@ void test_tap_geometry_and_isolation() {
 }
 
 void test_wave2_material_first() {
-    std::printf("--- test_wave2_material_first (Clock split, Schema v4 compact dock, T1 Mica/Acrylic/Blur/Liquid, T2 hide) ---\n");
+    std::printf("--- test_wave2_material_first (Clock split, Schema v4 codec, T1 Mica/Acrylic/Blur/Liquid, T2 hide) ---\n");
 
     // 1. should_split_clock_island invariance across ALL 5 primary materials + layout contract
     {
@@ -4436,22 +3810,22 @@ void test_wave2_material_first() {
         }
     }
 
-    // 2. 2-arg resolve_compact_dock_enabled across Schema v4 x 5 materials x 4 shapes
+    // 2. R13: Compact Dock is inert; resolve_compact_dock_enabled is always false across codecs/shapes.
     {
         for (MaterialId matId : kPrimaryMaterials) {
             const uint32_t autoCode = encode_preset_schema4(matId, 35u, CompactDockPref::ThemeDefault, true);
             const uint32_t onCode   = encode_preset_schema4(matId, 35u, CompactDockPref::ExplicitOn, false);
             const uint32_t offCode  = encode_preset_schema4(matId, 35u, CompactDockPref::ExplicitOff, true);
 
-            CHECK(resolve_compact_dock_enabled(autoCode, LayoutMode::Islands));
-            CHECK(resolve_compact_dock_enabled(autoCode, LayoutMode::IndividualElements));
-            CHECK(!resolve_compact_dock_enabled(autoCode, LayoutMode::ChromebookPill));
-            CHECK(!resolve_compact_dock_enabled(autoCode, LayoutMode::Docked));
-
-            CHECK(resolve_compact_dock_enabled(onCode, LayoutMode::Docked));
-            CHECK(resolve_compact_dock_enabled(onCode, LayoutMode::ChromebookPill));
-            CHECK(!resolve_compact_dock_enabled(offCode, LayoutMode::Islands));
-            CHECK(!resolve_compact_dock_enabled(offCode, LayoutMode::IndividualElements));
+            const LayoutMode modes[4] = {
+                LayoutMode::Islands, LayoutMode::IndividualElements,
+                LayoutMode::ChromebookPill, LayoutMode::Docked
+            };
+            for (LayoutMode mode : modes) {
+                CHECK(!resolve_compact_dock_enabled(autoCode, mode));
+                CHECK(!resolve_compact_dock_enabled(onCode, mode));
+                CHECK(!resolve_compact_dock_enabled(offCode, mode));
+            }
         }
     }
 
@@ -5485,9 +4859,6 @@ void test_anim_sync_contracts() {
         CHECK(anim_sync::resolve_running_indicator_main_limit(nativeExplicit, 10.0, 18.0) == 16.0);
         CHECK(anim_sync::resolve_running_indicator_main_limit(nativeExplicit, 10.0, 8.0) == 8.0);
 
-        CHECK(anim_sync::compact_drag_freeze_allowed(true, true, true, false, false, false, false, false));
-        CHECK(!anim_sync::compact_drag_freeze_allowed(true, true, true, false, false, false, true, false));
-        CHECK(!anim_sync::compact_drag_freeze_allowed(true, true, true, false, false, false, false, true));
         CHECK(anim_sync::make_transition_id(0x1111ull, 7ull) != anim_sync::make_transition_id(0x2222ull, 7ull));
         CHECK(anim_sync::make_transition_id(0x1111ull, 7ull) != anim_sync::make_transition_id(0x1111ull, 8ull));
     }
@@ -8288,30 +7659,30 @@ void test_r13_calm_physics_and_clean_motion() {
         };
         TranslationBackend backend;
         PropertyRollbackJournal journal(&backend);
-        CHECK(journal.set_compact_property(1u, 10u, kPropRenderTransform,
-            PropertyValue::from(std::wstring(L"tx"))));
-        CHECK(journal.set_compact_property(1u, 10u, kPropVisualTranslation,
+        CHECK(journal.set_property(10u, kPropVisualTranslation,
             PropertyValue::from(std::wstring(L"translation"))));
+        CHECK(journal.set_property(10u, L"UIElement.Opacity", PropertyValue::from(0.5)));
         backend.ops.clear();
-        const RollbackStats stats = journal.rollback_compact_root(1u);
+        const RollbackStats stats = journal.rollback_all();
         CHECK(stats.clearedValues == 2u);
         CHECK(backend.ops.size() == 2u);
         if (backend.ops.size() == 2u) {
-            CHECK(backend.ops[0] == std::wstring(L"clear:") + kPropVisualTranslation);
-            CHECK(backend.ops[1] == std::wstring(L"clear:") + kPropRenderTransform);
+            // LIFO: Opacity (written last) is cleared before Translation.
+            CHECK(backend.ops[0] == std::wstring(L"clear:UIElement.Opacity"));
+            CHECK(backend.ops[1] == std::wstring(L"clear:") + kPropVisualTranslation);
         }
-        CHECK(journal.tracked_compact_property_count() == 0u);
+        CHECK(journal.tracked_property_count() == 0u);
 
-        CHECK(journal.set_compact_property(1u, 11u, kPropVisualTranslation,
+        CHECK(journal.set_property(11u, kPropVisualTranslation,
             PropertyValue::from(std::wstring(L"translation"))));
         backend.ops.clear();
-        const RollbackStats elemStats = journal.rollback_compact_element(11u);
+        const RollbackStats elemStats = journal.rollback_element(11u);
         CHECK(elemStats.clearedValues == 1u);
         CHECK(backend.ops.size() == 1u &&
               backend.ops[0] == std::wstring(L"clear:") + kPropVisualTranslation);
     }
 
-    // 10. Text corridor flags (bit 6) and post-CompactDock anchor accuracy <= 4 px.
+    // 10. Text corridor flags (bit 6) and anchor accuracy <= 4 px.
     {
         auto makeElements = [](float startShift, float appsShift, float trayShift) {
             std::vector<MeasuredElement> els;
@@ -8547,44 +7918,11 @@ void test_r13_calm_physics_and_clean_motion() {
             wp.apply(mk(MotionPointerPhase::Move, 420.0f, 20.0f, t0 + motion_ms_to_qpc(20u, hz)), shapes, 2u, t0 + motion_ms_to_qpc(20u, hz), hz);
             CHECK(std::fabs(wp.x() - 420.0f) < 1e-3f);
         }
-
-        // P2: rollback_compact_root with skipHandles protects foreign RenderTransform but still clears kPropVisualTranslation.
-        {
-            struct SkipBackend final : public IPropertyRollbackBackend {
-                std::unordered_map<std::wstring, PropertyValue> values;
-                std::vector<std::wstring> cleared;
-                static std::wstring key(uint64_t h, const std::wstring& p) { return std::to_wstring(h) + L"|" + p; }
-                bool read_local_value(uint64_t h, const std::wstring& p, PropertyValue& out) noexcept override {
-                    auto it = values.find(key(h, p));
-                    out = (it != values.end()) ? it->second : PropertyValue::unset();
-                    return true;
-                }
-                bool set_value(uint64_t h, const std::wstring& p, const PropertyValue& v) noexcept override {
-                    values[key(h, p)] = v;
-                    return true;
-                }
-                bool clear_value(uint64_t h, const std::wstring& p) noexcept override {
-                    values.erase(key(h, p));
-                    cleared.push_back(p);
-                    return true;
-                }
-                bool get_child_visual(uint64_t, std::any&) noexcept override { return true; }
-                bool set_child_visual(uint64_t, const std::any&) noexcept override { return true; }
-            } sb;
-            PropertyRollbackJournal j(&sb);
-            CHECK(j.set_compact_property(1u, 42u, kPropVisualTranslation, PropertyValue::from(std::wstring(L"tx"))));
-            CHECK(j.set_compact_property(1u, 42u, kPropRenderTransform, PropertyValue::from(std::wstring(L"rt"))));
-            std::unordered_set<uint64_t> skip{ 42u };
-            const RollbackStats st = j.rollback_compact_root(1u, &skip);
-            CHECK(st.clearedValues == 1u);
-            CHECK(sb.cleared.size() == 1u && sb.cleared[0] == kPropVisualTranslation);
-            CHECK(sb.values.count(SkipBackend::key(42u, kPropRenderTransform)) == 1u);
-        }
     }
 
     // 12. Live desktop bug regressions:
     //     - Bug 1: off-center / edge-clipped / shrunk Chrome icon hides empty glass circle.
-    //     - Bug 2: configRevision / LayoutMode / CompactDock toggle bypasses commit=0 freeze.
+    //     - Bug 2: configRevision / LayoutMode toggle bypasses commit=0 freeze.
     //     - Bug 3: tightened Calm durations + 55 ms live tracking window <= 80 ms.
     {
         // Bug 1 (Screenshot 1 repro: left vertical taskbar, 200% DPI, 96px wide).
@@ -8655,7 +7993,7 @@ void test_r13_calm_physics_and_clean_motion() {
                   anim_sync::GlyphVisibility::Hidden);
         }
 
-        // Bug 2 (Screenshot 4 repro: theme/shape/CompactDock toggle bypasses commit=0 freeze).
+        // Bug 2 (Screenshot 4 repro: theme/shape toggle bypasses commit=0 freeze).
         {
             auto makePosFrame = [](float y0) {
                 RoundlyLayoutFrame frame{};
@@ -8669,35 +8007,35 @@ void test_r13_calm_physics_and_clean_motion() {
                 return frame;
             };
             TapLayoutCommitGate gate;
-            const RoundlyLayoutFrame compactFrame = makePosFrame(500.0f);
+            const RoundlyLayoutFrame frozenFrame = makePosFrame(500.0f);
             const RoundlyLayoutFrame expandedFrame = makePosFrame(0.0f);
             TapLayoutCommitInput valid{};
-            CHECK(gate.observe(compactFrame, valid).accepted);
-            gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements), true, false);
+            CHECK(gate.observe(frozenFrame, valid).accepted);
+            gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements));
 
-            // Without bypass, coverage/firstFrame failure freezes at compactFrame (500.0f).
+            // Without bypass, coverage/firstFrame failure freezes at frozenFrame (500.0f).
             TapLayoutCommitInput badCoverage{};
             badCoverage.animFirstFrameOk = false;
-            const auto stuck = gate.observe(expandedFrame, badCoverage, &compactFrame);
-            CHECK(!stuck.accepted && tap_layout_frames_equal(stuck.committedFrame, compactFrame));
+            const auto stuck = gate.observe(expandedFrame, badCoverage, &frozenFrame);
+            CHECK(!stuck.accepted && tap_layout_frames_equal(stuck.committedFrame, frozenFrame));
 
-            // CompactDock toggle detected: bypass commits expandedFrame (0.0f, 1400.0f) immediately!
+            // LayoutMode/shape toggle detected: bypass commits expandedFrame (0.0f, 1400.0f) immediately!
             CHECK(gate.transition_state().changed_from(
-                1u, static_cast<uint32_t>(LayoutMode::IndividualElements), false, false));
-            CHECK(gate.transition_state().compact_entered_fallback_or_disabled(false, false));
+                1u, static_cast<uint32_t>(LayoutMode::Islands)));
             TapLayoutCommitInput bypass = badCoverage;
             bypass.forceImmediateCommit = true;
-            const auto forced = gate.observe(expandedFrame, bypass, &compactFrame);
+            const auto forced = gate.observe(expandedFrame, bypass, &frozenFrame);
             CHECK(forced.accepted && forced.changed && forced.refreshDelayMs == 0u);
             CHECK(tap_layout_frames_equal(forced.committedFrame, expandedFrame));
-            gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements), false, false);
+            gate.transition_state().update(1u, static_cast<uint32_t>(LayoutMode::IndividualElements));
 
             // Config revision or LayoutMode changes also trigger bypass.
             CHECK(gate.transition_state().changed_from(
-                2u, static_cast<uint32_t>(LayoutMode::IndividualElements), false, false));
+                2u, static_cast<uint32_t>(LayoutMode::IndividualElements)));
             CHECK(gate.transition_state().changed_from(
-                1u, static_cast<uint32_t>(LayoutMode::Islands), false, false));
-            CHECK(!gate.transition_state().compact_entered_fallback_or_disabled(true, false));
+                1u, static_cast<uint32_t>(LayoutMode::Islands)));
+            CHECK(!gate.transition_state().changed_from(
+                1u, static_cast<uint32_t>(LayoutMode::IndividualElements)));
         }
 
         // Bug 3: tightened Calm Physics durations + 55 ms live tracking duration.
@@ -8767,7 +8105,11 @@ int wmain(int argc, wchar_t** argv) {
     test_m4_persistent_composition_tree();
     test_geometry_invariants();
     test_f1_f12_live_tapdump_contract();
-    test_compact_dock_solver_and_controller();
+    test_hwnd_region_and_docked_guard();
+    test_vertical_circles_centered_alignment();
+    test_vertical_pill_gap_decomposition();
+    test_islands_start_apps_tight_gap_merge();
+    test_native_background_fill_sanitized_all_modes();
     test_tap_geometry_and_isolation();
     test_wave2_material_first();
     test_fitcheck_settle_window();

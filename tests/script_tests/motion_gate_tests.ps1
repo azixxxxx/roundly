@@ -168,22 +168,37 @@ for i in range(N_FRAMES):
     frames.append(img)
 write_case('clean-close-app', frames, scenario='CloseApp')
 
-# --- 4. clean-popup-start: static cells + popup anchored above button ---
+# --- 4. invalid-open-app-static: static pre-opened window in OpenApp -> INVALID_SCENARIO ---
 frames = []
-button_cx = 160
 for i in range(N_FRAMES):
     img = new_frame()
     d = ImageDraw.Draw(img)
     for cx in (60, 160, 260):
         draw_glass_cell(d, cx, DOCK_CY)
-    # popup: 200x50, bottom-center at button_cx, above dock band
-    pw, ph = 200, 50
-    px = button_cx - pw // 2
-    py = DOCK_CY - 30 - ph  # bottom at DOCK_CY-30 (top of dock band)
-    draw_popup(d, px, py, pw, ph)
     frames.append(img)
-write_case('clean-popup-start', frames, scenario='CompactDockPopupStart',
-           meta_extra={'buttonRect': {'x': button_cx - 22, 'y': DOCK_CY - 22, 'w': CELL, 'h': CELL}})
+write_case('invalid-open-app-static', frames, scenario='OpenApp')
+
+# --- 4b. invalid-close-app-static: zero slot change and zero motion in CloseApp -> INVALID_SCENARIO ---
+frames = []
+for i in range(N_FRAMES):
+    img = new_frame()
+    d = ImageDraw.Draw(img)
+    for cx in (60, 160, 260):
+        draw_glass_cell(d, cx, DOCK_CY)
+    frames.append(img)
+write_case('invalid-close-app-static', frames, scenario='CloseApp')
+
+# --- 4c. valid-open-app-slot-added: 4th icon cell added mid-sequence -> PASS ---
+frames = []
+for i in range(N_FRAMES):
+    img = new_frame()
+    d = ImageDraw.Draw(img)
+    for cx in (60, 160, 260):
+        draw_glass_cell(d, cx, DOCK_CY)
+    if i >= 4:
+        draw_glass_cell(d, 360, DOCK_CY, icon_color=ICON2)
+    frames.append(img)
+write_case('valid-open-app-slot-added', frames, scenario='OpenApp')
 
 # --- 5. defect-empty-glass-circle: one cell has hollow interior ---
 frames = []
@@ -227,22 +242,6 @@ for i in range(N_FRAMES):
     frames.append(img)
 write_case('defect-flying-cell-on-close', frames, scenario='CloseApp')
 
-# --- 8. defect-misanchored-popup-400px: popup 400px away from button ---
-frames = []
-button_cx = 160
-for i in range(N_FRAMES):
-    img = new_frame()
-    d = ImageDraw.Draw(img)
-    for cx in (60, 160, 260):
-        draw_glass_cell(d, cx, DOCK_CY)
-    pw, ph = 200, 50
-    px = button_cx + 400 - pw // 2   # 400px to the right
-    py = DOCK_CY - 30 - ph
-    draw_popup(d, px, py, pw, ph)
-    frames.append(img)
-write_case('defect-misanchored-popup-400px', frames, scenario='CompactDockPopupStart',
-           meta_extra={'buttonRect': {'x': button_cx - 22, 'y': DOCK_CY - 22, 'w': CELL, 'h': CELL}})
-
 # --- 11. timing-p95-and-dropped: 33ms spikes in timestamps ---
 frames = []
 for i in range(N_FRAMES):
@@ -266,7 +265,7 @@ for i, img in enumerate(frames):
         ts += 8.333
 meta = {
     'schemaVersion': '1.0',
-    'scenario': 'OpenApp',
+    'scenario': 'Hover',
     'backend': 'Synthetic',
     'targetFps': 120,
     'durationMs': 200,
@@ -304,7 +303,7 @@ for i in range(N_FRAMES):
     draw_glass_cell(d, 160, DOCK_CY)
     draw_glass_cell(d, 260, DOCK_CY)
     frames.append(img)
-write_case('composite-start-icon', frames, scenario='OpenApp')
+write_case('composite-start-icon', frames, scenario='Hover')
 
 # --- 13. monochrome-glyph-circle: white monochrome icon glyph inside glass cell ---
 frames = []
@@ -316,17 +315,7 @@ for i in range(N_FRAMES):
     d.ellipse([52, DOCK_CY - 8, 68, DOCK_CY + 8], fill=(245, 245, 245))
     draw_glass_cell(d, 160, DOCK_CY)
     frames.append(img)
-write_case('monochrome-glyph-circle', frames, scenario='OpenApp')
-
-# --- 14. defect-popup-missing: CompactDockPopupStart with no popup panel ---
-frames = []
-for i in range(N_FRAMES):
-    img = new_frame()
-    d = ImageDraw.Draw(img)
-    for cx in (60, 160, 260):
-        draw_glass_cell(d, cx, DOCK_CY)
-    frames.append(img)
-write_case('defect-popup-missing', frames, scenario='CompactDockPopupStart')
+write_case('monochrome-glyph-circle', frames, scenario='Hover')
 
 print('fixtures generated in ' + OUT)
 '@
@@ -386,14 +375,34 @@ print('fixtures generated in ' + OUT)
     }
 
     # -----------------------------------------------------------------------
-    # Test 4: clean-popup-start
+    # Test 4: invalid-open-app-static (pre-opened window -> INVALID_SCENARIO)
     # -----------------------------------------------------------------------
-    $r = Invoke-Analyzer -CaseDir (Join-Path $temp 'clean-popup-start')
-    if ($r.ExitCode -eq 0 -and $r.Json -and $r.Json.metrics.popupAnchorOffsetPx -ne $null -and
-        $r.Json.metrics.popupAnchorOffsetPx -le 8.0) {
-        Write-CasePass 'clean-popup-start' "popupOffset=$($r.Json.metrics.popupAnchorOffsetPx)"
+    $r = Invoke-Analyzer -CaseDir (Join-Path $temp 'invalid-open-app-static')
+    if ($r.ExitCode -eq 3 -and $r.Json -and $r.Json.verdict -eq 'INVALID_SCENARIO' -and $r.Json.passed -eq $false -and
+        $r.Json.metrics.slotDelta -eq 0 -and $r.Json.metrics.maxCellMotionPx -eq 0) {
+        Write-CasePass 'invalid-open-app-static' "verdict=$($r.Json.verdict) exit=$($r.ExitCode)"
     } else {
-        Write-CaseFail 'clean-popup-start' "exit=$($r.ExitCode) output=$($r.Output)"
+        Write-CaseFail 'invalid-open-app-static' "exit=$($r.ExitCode) output=$($r.Output)"
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 4b: invalid-close-app-static (no removal/motion -> INVALID_SCENARIO)
+    # -----------------------------------------------------------------------
+    $r = Invoke-Analyzer -CaseDir (Join-Path $temp 'invalid-close-app-static')
+    if ($r.ExitCode -eq 3 -and $r.Json -and $r.Json.verdict -eq 'INVALID_SCENARIO' -and $r.Json.passed -eq $false) {
+        Write-CasePass 'invalid-close-app-static' "verdict=$($r.Json.verdict) exit=$($r.ExitCode)"
+    } else {
+        Write-CaseFail 'invalid-close-app-static' "exit=$($r.ExitCode) output=$($r.Output)"
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 4c: valid-open-app-slot-added (slotDelta >= 1 -> PASS)
+    # -----------------------------------------------------------------------
+    $r = Invoke-Analyzer -CaseDir (Join-Path $temp 'valid-open-app-slot-added')
+    if ($r.ExitCode -eq 0 -and $r.Json -and $r.Json.verdict -eq 'PASS' -and $r.Json.metrics.slotDelta -ge 1) {
+        Write-CasePass 'valid-open-app-slot-added' "verdict=$($r.Json.verdict) slotDelta=$($r.Json.metrics.slotDelta)"
+    } else {
+        Write-CaseFail 'valid-open-app-slot-added' "exit=$($r.ExitCode) output=$($r.Output)"
     }
 
     # -----------------------------------------------------------------------
@@ -424,16 +433,6 @@ print('fixtures generated in ' + OUT)
         Write-CasePass 'defect-flying-cell-on-close' "strays=$($r.Json.metrics.flyingDetachedCells)"
     } else {
         Write-CaseFail 'defect-flying-cell-on-close' "exit=$($r.ExitCode) output=$($r.Output)"
-    }
-
-    # -----------------------------------------------------------------------
-    # Test 8: defect-misanchored-popup-400px
-    # -----------------------------------------------------------------------
-    $r = Invoke-Analyzer -CaseDir (Join-Path $temp 'defect-misanchored-popup-400px')
-    if ($r.ExitCode -eq 1 -and $r.Json -and $r.Json.metrics.popupAnchorOffsetPx -ge 390.0) {
-        Write-CasePass 'defect-misanchored-popup-400px' "popupOffset=$($r.Json.metrics.popupAnchorOffsetPx)"
-    } else {
-        Write-CaseFail 'defect-misanchored-popup-400px' "exit=$($r.ExitCode) offset=$($r.Json.metrics.popupAnchorOffsetPx) output=$($r.Output)"
     }
 
     # -----------------------------------------------------------------------
@@ -513,13 +512,14 @@ print('fixtures generated in ' + OUT)
     }
 
     # -----------------------------------------------------------------------
-    # Test 14: defect-popup-missing (CompactDockPopupStart without popup must fail)
+    # Test 14: capture-rejects-compact-popup-scenario
     # -----------------------------------------------------------------------
-    $r = Invoke-Analyzer -CaseDir (Join-Path $temp 'defect-popup-missing')
-    if ($r.ExitCode -eq 1 -and $r.Json -and ($r.Json.failures -join ' ') -match 'no popup panel detected') {
-        Write-CasePass 'defect-popup-missing' "failures=$($r.Json.failures -join '; ')"
+    $rejectOut = & pwsh -NoProfile -File $CaptureScript -Scenario CompactDockPopupStart -DryRun 2>&1 | Out-String
+    $rejectCode = $LASTEXITCODE
+    if ($rejectCode -ne 0) {
+        Write-CasePass 'capture-rejects-compact-popup-scenario' "exit=$rejectCode"
     } else {
-        Write-CaseFail 'defect-popup-missing' "exit=$($r.ExitCode) output=$($r.Output)"
+        Write-CaseFail 'capture-rejects-compact-popup-scenario' "expected non-zero exit, got 0 out=$rejectOut"
     }
 
     # -----------------------------------------------------------------------
@@ -527,7 +527,7 @@ print('fixtures generated in ' + OUT)
     # -----------------------------------------------------------------------
     $dpiOutDir = Join-Path $temp 'dryrun-dpi'
     $dpiLock = Join-Path $temp 'dpi-locks' 'live-desktop.lock'
-    $dpiOut = & pwsh -NoProfile -File $CaptureScript -Scenario CompactDockPopupStart -DryRun -EnforceTiming -OutDir $dpiOutDir -LockPath $dpiLock 2>&1 | Out-String
+    $dpiOut = & pwsh -NoProfile -File $CaptureScript -Scenario OpenApp -DryRun -EnforceTiming -OutDir $dpiOutDir -LockPath $dpiLock 2>&1 | Out-String
     $dpiCode = $LASTEXITCODE
     $dpiPlanPath = Join-Path $dpiOutDir 'dryrun-plan.json'
     $dpiPlan = if (Test-Path $dpiPlanPath) { Get-Content -Raw -Path $dpiPlanPath | ConvertFrom-Json } else { $null }

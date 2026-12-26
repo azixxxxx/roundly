@@ -858,9 +858,6 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                     ++m_treeGeneration;
                     genAfter = m_treeGeneration;
                 }
-                if (nodeRootH != 0) {
-                    m_compactController.notify_structural_change(nodeRootH);
-                }
                 roundly::transition_trace().record(
                     roundly::TransitionStage::LocalXamlMutation,
                     0u, static_cast<uint32_t>(genAfter), 0ull, tap_qpc_now(),
@@ -870,7 +867,6 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
         } else if (mutationType == Remove) {
             const uint64_t h = static_cast<uint64_t>(element.Handle);
             cleanup_persistent_tree_for_handle(h);
-            m_compactController.on_element_removed(h);
             m_animGeometry.note_removed(h, static_cast<uint64_t>(GetTickCount64()));
             m_pipOriginByHandle.erase(h);
             m_loggedPipOverlapHandles.erase(h);
@@ -879,22 +875,15 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
 
             bool wasTracked = false;
             bool signalHealth = false;
-            uint64_t removedRootHwndCleanup = 0;
-            uint64_t removedRootHandle = 0;
             HWND removedRootHwnd = nullptr;
             uint64_t genAfterRemove = 0;
             {
                 std::lock_guard<std::mutex> lock(m_treeMutex);
-                const uint64_t parentRootH = m_treeIndex.root_handle(h);
                 m_treeIndex.remove(h);
                 auto rhit = m_rootToHwnd.find(h);
                 if (rhit != m_rootToHwnd.end()) {
-                    removedRootHwndCleanup = h;
-                    removedRootHandle = h;
                     removedRootHwnd = rhit->second;
                     m_rootToHwnd.erase(rhit);
-                } else if (parentRootH != 0 && parentRootH != h) {
-                    removedRootHwndCleanup = parentRootH;
                 }
                 m_liveObjects.erase(h);
                 auto it = m_handleRole.find(h);
@@ -920,14 +909,10 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                 0u, static_cast<uint32_t>(genAfterRemove), 0ull, tap_qpc_now(),
                 static_cast<float>(anim_sync::kRemovalOutlineMs), roundly::kTraceFlagLocal);
             if (removedRootHwnd != nullptr) {
-                m_compactController.on_root_removed(h, m_rollback);
                 m_animGeometry.invalidate_root(h);
                 m_rgnDedup.restore_hwnd(removedRootHwnd);
                 m_dockedRegionGuard.forget(removedRootHwnd);
-            } else if (removedRootHwndCleanup != 0 && wasTracked) {
-                m_compactController.notify_structural_change(removedRootHwndCleanup);
             }
-            (void)removedRootHandle;
             if (signalHealth && m_sendEvent) {
                 SetEvent(m_sendEvent);
             }
@@ -997,7 +982,6 @@ void RoundlyTapSite::register_xaml_properties() noexcept {
         m_xamlBackend.register_property(kPropBorderCornerRadius, wux::Controls::Border::CornerRadiusProperty());
         m_xamlBackend.register_property(kPropControlCornerRadius, wux::Controls::Control::CornerRadiusProperty());
         m_xamlBackend.register_property(kPropBorderThickness, wux::Controls::Border::BorderThicknessProperty());
-        m_xamlBackend.register_property(kPropRenderTransform, wux::UIElement::RenderTransformProperty());
     } catch (...) {
     }
 }
@@ -1147,7 +1131,6 @@ void RoundlyTapSite::perform_ui_teardown_on_current_thread(bool drainSurfaceStat
         begin_surface_state_drain();
         wait_surface_state_drain(drainWaitMs);
     }
-    m_compactController.reset_all(m_rollback);
     reset_anim_sync_state();
     remove_all_subclasses_and_restore_rgn();
     m_rollback.rollback_all();
@@ -1382,7 +1365,6 @@ void RoundlyTapSite::apply_reset_on_ui_thread() noexcept {
         // then Released becomes eligible for the normal outbound sender.
         cleanup_all_persistent_trees();
         release_all_motion_and_clear(true);
-        m_compactController.reset_all(m_rollback);
         reset_anim_sync_state();
         m_rollback.rollback_all();
         for (const auto& [sh, obj] : m_syntheticObjects) {
@@ -1578,7 +1560,6 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
         pass.animEnabled = should_enable_implicit_animations(
             query_system_animations_enabled(),
             pass.batterySaverActive);
-        pass.compactRequested = resolve_compact_dock_enabled(pass.cfg.activePresetIndex, pass.mode);
 
         if (m_needRefreshWallpaperBrush.exchange(false, std::memory_order_acq_rel)) {
             for (auto& [treeH, treeSlot] : m_persistentTrees) {
@@ -1611,7 +1592,6 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                 is_valid_taskbar_hwnd_for_current_process(tbHwnd) &&
                 (confirmedHwndRefCount[tbHwnd] == 1u);
             if (!hasConfirmedHwndBinding) {
-                m_compactController.reset_root(rootH, m_rollback);
                 m_animGeometry.invalidate_root(rootH);
                 for (const auto& [h, fe] : pass.get_role_elements(rolesMap, TaskbarNodeRole::BackgroundControl)) {
                     (void)fe;

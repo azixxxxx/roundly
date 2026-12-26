@@ -65,7 +65,6 @@ struct LayoutCalcInput {
     float cursorX = -1.0f;
     float cursorY = -1.0f;
     bool autoHideActive = false;
-    bool compactDockActive = false;
     float shadowExpandPx = 4.0f;
     LayoutGeometryParams layout{};
     std::vector<MeasuredElement> elements;

@@ -821,7 +821,7 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                 retrySt.pipRetryCount = 0;
             }
             if (ctx.hasUnarrangedElement) {
-                if (!ctx.cdRes.needStabilizationCheck && retrySt.unarrangedRetryCount < 6) {
+                if (retrySt.unarrangedRetryCount < 6) {
                     ++retrySt.unarrangedRetryCount;
                     schedule_layout_refresh(40);
                 }
@@ -829,8 +829,7 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                 retrySt.unarrangedRetryCount = 0;
             }
         }
-        if (pass.mode == LayoutMode::Docked && !ctx.cdRes.needStabilizationCheck &&
-            (ctx.cdRes.transformsWritten || ctx.anyLayoutPropWritten)) {
+        if (pass.mode == LayoutMode::Docked && ctx.anyLayoutPropWritten) {
             schedule_layout_refresh(24);
         }
     } else {
@@ -851,6 +850,26 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
         apply_element_corner_radius(pass.get_role_elements(rolesMap, TaskbarNodeRole::StartButton), pass.cfg.baseLayout.startButton);
         apply_element_corner_radius(pass.get_role_elements(rolesMap, TaskbarNodeRole::ControlCenterButton), pass.cfg.baseLayout.trayArea);
         apply_element_corner_radius(pass.get_role_elements(rolesMap, TaskbarNodeRole::NotificationCenterButton), pass.cfg.baseLayout.notificationArea);
+    }
+
+    // Suppress opaque native BackgroundElement fill in ALL 4 modes (including Docked) so
+    // active apps never show a muddy native circle or sharp square on top of Roundly glass.
+    for (const auto& [h, fe] : ctx.appChromeTargets) {
+        (void)fe;
+        try {
+            double curOpacity = 1.0;
+            if (auto ui = fe.try_as<wux::UIElement>()) {
+                curOpacity = ui.Opacity();
+            }
+            const bool trackedOpacity = m_rollback.has_property(h, kPropOpacity);
+            if (native_background_fill_needs_sanitize(pass.mode, trackedOpacity, curOpacity)) {
+                ctx.anyLayoutPropWritten = true;
+                m_rollback.set_property(
+                    h, kPropOpacity,
+                    PropertyValue::from(winrt::box_value(kNativeBackgroundFillOpacity)));
+            }
+        } catch (...) {
+        }
     }
 }
 
@@ -878,13 +897,13 @@ void RoundlyTapSite::run_root_fitcheck_ui(TapRootApplyContext& ctx) {
         settleIn.configRev = pass.configRev;
         settleIn.mode = static_cast<uint32_t>(pass.mode);
         settleIn.shapeCount = ctx.layoutFrame.shapeCount;
-        settleIn.mutatingState = ctx.cdRes.transformsWritten || ctx.anyLayoutPropWritten || ctx.cdRes.needStabilizationCheck;
+        settleIn.mutatingState = ctx.anyLayoutPropWritten;
         settleIn.nowTickMs = static_cast<uint64_t>(GetTickCount64());
         settleIn.boxSig = std::move(boxSig);
         settleIn.sampleFirstFrame = ctx.animNewTransition;
         settleIn.firstFrameOk = ctx.animFirstFrameOk;
         const FitSettleDecision settleDec = evaluate_fitcheck_settle(fitSettle, settleIn);
-        if (settleDec.needRefresh && !ctx.cdRes.needStabilizationCheck) {
+        if (settleDec.needRefresh) {
             schedule_layout_refresh((std::max)(static_cast<DWORD>(settleDec.refreshDelayMs), static_cast<DWORD>(200u)));
         }
         const bool readyForFitcheck = settleDec.readyForFitcheck;

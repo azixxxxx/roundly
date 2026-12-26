@@ -903,26 +903,11 @@ public static class PresetCatalog
         {
             DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
             cfg.ActivePresetIndex = PresetCodec.EncodeSchema4(
-                d.MaterialId, d.Variant, d.CompactPref, d.AdaptiveWallpaperColor, d.MotionProfile);
+                d.MaterialId, d.Variant, CompactDockPref.ThemeDefault, d.AdaptiveWallpaperColor, d.MotionProfile);
         }
         else
         {
-            var actualMode = cfg.BaseLayout.Mode <= (uint)LayoutMode.IndividualElements
-                ? (LayoutMode)cfg.BaseLayout.Mode
-                : LayoutMode.Islands;
-            bool prevEffectiveCompact = PresetCodec.ResolveCompactDockEnabled(cfg.ActivePresetIndex, actualMode);
-            CompactDockPref prevCompactPref = preSchema == PresetCodec.PresetSchemaV3
-                ? PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex).CompactPref
-                : CompactDockPref.ThemeDefault;
-
-            CompactDockPref newCompactPref = prevCompactPref;
-            if (newCompactPref == CompactDockPref.ThemeDefault &&
-                prevEffectiveCompact != PresetCodec.DefaultCompactForLayout(actualMode))
-            {
-                newCompactPref = prevEffectiveCompact
-                    ? CompactDockPref.ExplicitOn
-                    : CompactDockPref.ExplicitOff;
-            }
+            CompactDockPref newCompactPref = CompactDockPref.ThemeDefault;
 
             MaterialId targetMaterial = MaterialId.LiquidGlass;
             uint targetVariant = PresetCodec.VariantCustom;

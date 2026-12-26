@@ -433,35 +433,7 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 4. Compact Dock Segmented Control -->
-                <Border Style="{StaticResource SettingsCardBorderStyle}" Padding="14,12">
-                    <Grid ColumnSpacing="12">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                            <TextBlock x:Uid="AppearanceCompactTitle" Text="Compact Dock" FontWeight="SemiBold" />
-                            <TextBlock x:Name="CompactDockStatusText" Style="{StaticResource CaptionMutedStyle}" />
-                        </StackPanel>
-                        <Border
-                            Grid.Column="1"
-                            VerticalAlignment="Center"
-                            Padding="3"
-                            CornerRadius="8"
-                            Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
-                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1">
-                            <StackPanel Orientation="Horizontal" Spacing="2">
-                                <Button x:Name="CompactAutoBtn" Tag="0" x:Uid="AppearanceCompactAuto" Content="Auto" Padding="10,4" FontSize="12" CornerRadius="6" BorderThickness="0" Click="CompactPrefBtn_Click" />
-                                <Button x:Name="CompactOnBtn" Tag="2" x:Uid="AppearanceCompactOn" Content="On" Padding="10,4" FontSize="12" CornerRadius="6" BorderThickness="0" Click="CompactPrefBtn_Click" />
-                                <Button x:Name="CompactOffBtn" Tag="1" x:Uid="AppearanceCompactOff" Content="Off" Padding="10,4" FontSize="12" CornerRadius="6" BorderThickness="0" Click="CompactPrefBtn_Click" />
-                            </StackPanel>
-                        </Border>
-                    </Grid>
-                </Border>
-
-                <!-- 4b. Motion & Feel Segmented Control -->
+                <!-- 4. Motion & Feel Segmented Control -->
                 <Border Style="{StaticResource SettingsCardBorderStyle}" Padding="14,12">
                     <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>

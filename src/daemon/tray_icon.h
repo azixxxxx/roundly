@@ -13,7 +13,6 @@ struct TrayCallbacks {
     std::function<void()> onOpenSettings;
     std::function<void(uint32_t materialId)> onSelectMaterial;
     std::function<void(uint32_t layoutMode)> onSelectLayoutMode;
-    std::function<void(uint32_t compactPref)> onSelectCompactPref;
     std::function<void(bool adaptiveEnabled)> onToggleAdaptiveColor;
     std::function<void()> onToggleEnabled;
     std::function<void()> onResetTaskbar;
@@ -67,9 +66,6 @@ public:
         kCmdOpenSettings        = 1001,
         kCmdMaterialBase        = 1100, // kCmdMaterialBase + static_cast<uint32_t>(MaterialId)
         kCmdLayoutBase          = 1120, // kCmdLayoutBase + static_cast<uint32_t>(LayoutMode)
-        kCmdCompactAuto         = 1140,
-        kCmdCompactOn           = 1141,
-        kCmdCompactOff          = 1142,
         kCmdToggleAdaptiveColor = 1150,
         kCmdToggleEnable        = 1201,
         kCmdResetTaskbar        = 1202,

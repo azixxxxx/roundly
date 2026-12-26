@@ -1127,7 +1127,6 @@ public static class PreviewShapeLayoutHelper
         var mode = (LayoutMode)l.Mode;
         bool isVertical = edge is TaskbarEdge.Left or TaskbarEdge.Right;
         bool isDocked = mode == LayoutMode.Docked;
-        bool isCompact = PresetCodec.ResolveCompactDockEnabled(cfg.ActivePresetIndex, mode);
 
         float mainLen = isVertical ? hDip : wDip;
         float crossLen = isVertical ? wDip : hDip;
@@ -1216,25 +1215,16 @@ public static class PreviewShapeLayoutHelper
             float appsSpan = isVertical
                 ? barThick * 2.4f
                 : Math.Clamp(barThick * 4.8f, barThick * 3.2f, Math.Max(barThick * 3.2f, mainLen - 2.0f * pad - startLen - outTrayLen - 2.0f * gap));
-            float appsOrigin = isCompact
-                ? (mainLen - appsSpan) * 0.5f
-                : Math.Clamp((mainLen - appsSpan) * 0.5f, pad + startLen + gap, mainLen - pad - outTrayLen - gap - appsSpan);
+            float appsOrigin = Math.Clamp((mainLen - appsSpan) * 0.5f, pad + startLen + gap, mainLen - pad - outTrayLen - gap - appsSpan);
             appsArea = MakeRect(appsOrigin, appsSpan, 0.0f);
         }
-        else if (mode == LayoutMode.ChromebookPill)
+        else if (mode == LayoutMode.ChromebookPill && !isVertical)
         {
-            bool isStadiumCap = (l.CapsuleCornerRadius * uiScale) >= (barThick * 0.45f);
-            float pillR = isStadiumCap ? (barThick * 0.5f) : Math.Clamp(l.CapsuleCornerRadius * uiScale, 0.0f, barThick * 0.5f);
-            outTrayLen = isVertical ? barThick * 1.25f : Math.Clamp(barThick * 2.45f, 90.0f, 120.0f);
+            bool isStadiumCap = l.CapsuleCornerRadius >= (barThick * 0.45f);
+            float pillR = isStadiumCap ? (barThick * 0.5f) : Math.Clamp(l.CapsuleCornerRadius, 0.0f, barThick * 0.5f);
+            outTrayLen = Math.Clamp(barThick * 2.45f, 90.0f, 120.0f);
             float pillStart = endMargin;
             float pillLen = availMain;
-            if (isCompact)
-            {
-                pillLen = isVertical
-                    ? Math.Min(availMain * 0.88f, Math.Max(barThick * 3.8f, mainLen * 0.66f) + gap)
-                    : Math.Min(availMain, Math.Max(barThick * 7.2f, mainLen * 0.52f) + gap * 2.0f);
-                pillStart = (mainLen - pillLen) * 0.5f;
-            }
             PreviewRectDip bar = MakeRect(pillStart, pillLen, pillR);
             bgShapes.Add(bar);
             barBounds = bar;
@@ -1247,9 +1237,13 @@ public static class PreviewShapeLayoutHelper
             float appsSpan = Math.Max(barThick, (pillStart + pillLen - pad - outTrayLen - gap * 0.5f) - appsStart);
             appsArea = MakeRect(appsStart, appsSpan, pillR);
         }
-        else if (mode == LayoutMode.Islands)
+        else if (mode == LayoutMode.Islands || (mode == LayoutMode.ChromebookPill && isVertical))
         {
-            float radius = Math.Clamp(l.CapsuleCornerRadius * uiScale, 0.0f, barThick * 0.5f);
+            float scaledCapsR = isVertical ? (l.CapsuleCornerRadius * uiScale) : l.CapsuleCornerRadius;
+            bool isPillVertStadium = (mode == LayoutMode.ChromebookPill) && (scaledCapsR >= (barThick * 0.45f));
+            float radius = isPillVertStadium
+                ? (barThick * 0.5f)
+                : Math.Clamp(scaledCapsR, 0.0f, barThick * 0.5f);
             float startLen = isVertical
                 ? Math.Clamp(barThick * 0.88f, 22.0f, availMain * 0.18f)
                 : Math.Clamp(barThick * 1.10f, 28.0f, availMain * 0.20f);
@@ -1258,27 +1252,14 @@ public static class PreviewShapeLayoutHelper
                 : Math.Clamp(barThick * 2.45f, 90.0f, 120.0f);
             float maxApps = Math.Max(24.0f, availMain - startLen - outTrayLen - 2.0f * gap);
             float appsLen = isVertical
-                ? Math.Min(maxApps * 0.82f, isCompact ? (barThick * 2.25f) : (availMain * 0.44f))
-                : Math.Min(maxApps, isCompact ? (barThick * 4.6f) : (availMain * 0.48f));
+                ? Math.Min(maxApps * 0.82f, availMain * 0.44f)
+                : Math.Min(maxApps, availMain * 0.48f);
 
-            float s0;
-            float s1;
-            float s2;
-            if (isCompact)
-            {
-                float totalCluster = startLen + gap + appsLen + gap + outTrayLen;
-                s0 = (mainLen - totalCluster) * 0.5f;
-                s1 = s0 + startLen + gap;
-                s2 = s1 + appsLen + gap;
-            }
-            else
-            {
-                s0 = endMargin;
-                s2 = mainLen - endMargin - outTrayLen;
-                float minCenter = s0 + startLen + gap;
-                float maxCenter = Math.Max(minCenter, s2 - gap - appsLen);
-                s1 = Math.Clamp((mainLen - appsLen) * 0.5f, minCenter, maxCenter);
-            }
+            float s0 = endMargin;
+            float s2 = mainLen - endMargin - outTrayLen;
+            float minCenter = s0 + startLen + gap;
+            float maxCenter = Math.Max(minCenter, s2 - gap - appsLen);
+            float s1 = Math.Clamp((mainLen - appsLen) * 0.5f, minCenter, maxCenter);
 
             startArea = MakeRect(s0, startLen, radius);
             appsArea = MakeRect(s1, appsLen, radius);
@@ -1335,7 +1316,7 @@ public static class PreviewShapeLayoutHelper
             };
 
             float maxAppsSpan = Math.Max(btnSize, availMain - btnSize - outTrayLen - 2.0f * grpGap);
-            int desiredMax = isVertical ? 3 : (isCompact ? 5 : 6);
+            int desiredMax = isVertical ? 3 : 5;
             int maxFit = Math.Max(1, (int)((maxAppsSpan + btnGap) / (btnSize + btnGap)));
             int cap = requestedAppCount.HasValue
                 ? Math.Min(maxFit, PreviewAppCountMath.Clamp(requestedAppCount.Value))
@@ -1344,21 +1325,10 @@ public static class PreviewShapeLayoutHelper
             float appsSpan = nApps * btnSize + (nApps - 1) * btnGap;
 
             float startPos = endMargin;
-            float appsStart;
             float trayPos = mainLen - endMargin - outTrayLen;
-            if (isCompact)
-            {
-                float clusterLen = btnSize + grpGap + appsSpan + grpGap + outTrayLen;
-                startPos = (mainLen - clusterLen) * 0.5f;
-                appsStart = startPos + btnSize + grpGap;
-                trayPos = appsStart + appsSpan + grpGap;
-            }
-            else
-            {
-                float minApps = startPos + btnSize + grpGap;
-                float maxApps = Math.Max(minApps, trayPos - grpGap - appsSpan);
-                appsStart = Math.Clamp((mainLen - appsSpan) * 0.5f, minApps, maxApps);
-            }
+            float minApps = startPos + btnSize + grpGap;
+            float maxApps = Math.Max(minApps, trayPos - grpGap - appsSpan);
+            float appsStart = Math.Clamp((mainLen - appsSpan) * 0.5f, minApps, maxApps);
 
             startArea = MakeBtn(startPos, ResolveElemRadiusDip(in l.StartButton, btnSize, btnSize));
             bgShapes.Add(startArea);

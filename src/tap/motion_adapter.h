@@ -9,7 +9,7 @@
 #include "roundly_motion.h"
 #include "anim_sync.h"
 #include "composition_tree.h"
-#include "compact_dock_controller.h"
+#include "hwnd_region.h"
 #include "rgn_calculator.h"
 
 #include <algorithm>
@@ -246,39 +246,21 @@ struct TapLayoutTransitionState {
     bool initialized = false;
     uint32_t configRevision = 0u;
     uint32_t layoutMode = 0u;
-    bool compactActive = false;
-    bool compactInFallback = false;
 
     bool changed_from(
         uint32_t newConfigRevision,
-        uint32_t newLayoutMode,
-        bool newCompactActive,
-        bool newCompactInFallback) const noexcept {
+        uint32_t newLayoutMode) const noexcept {
         if (!initialized) return false;
         return configRevision != newConfigRevision ||
-               layoutMode != newLayoutMode ||
-               compactActive != newCompactActive ||
-               compactInFallback != newCompactInFallback;
-    }
-
-    bool compact_entered_fallback_or_disabled(
-        bool newCompactActive,
-        bool newCompactInFallback) const noexcept {
-        if (!initialized) return false;
-        return (compactActive && !newCompactActive) ||
-               (!compactInFallback && newCompactInFallback);
+               layoutMode != newLayoutMode;
     }
 
     void update(
         uint32_t newConfigRevision,
-        uint32_t newLayoutMode,
-        bool newCompactActive,
-        bool newCompactInFallback) noexcept {
+        uint32_t newLayoutMode) noexcept {
         initialized = true;
         configRevision = newConfigRevision;
         layoutMode = newLayoutMode;
-        compactActive = newCompactActive;
-        compactInFallback = newCompactInFallback;
     }
 };
 
@@ -363,7 +345,7 @@ public:
         out.committedFrame = committedFrame_;
         out.consecutiveRejects = consecutiveRejects_ + candidateChanges_;
         if (input.forceImmediateCommit) {
-            // Theme/shape/CompactDock transition: unconditionally commit the actual
+            // Theme/shape transition: unconditionally commit the actual
             // measured frame so glass never stays frozen at stale coordinates.
             consecutiveRejects_ = 0u;
             candidateChanges_ = 0u;
@@ -1906,6 +1888,19 @@ public:
 private:
     std::unordered_set<HWND> active_;
 };
+
+// Native BackgroundElement fill must be suppressed in ALL layout modes (including Docked)
+// so active apps never show a muddy native circle or sharp square on top of Roundly glass.
+inline constexpr double kNativeBackgroundFillOpacity = 0.0;
+
+inline bool native_background_fill_needs_sanitize(
+    LayoutMode mode,
+    bool rollbackTracksOpacity,
+    double currentOpacity) noexcept {
+    (void)mode;
+    if (!rollbackTracksOpacity) return true;
+    return !std::isfinite(currentOpacity) || currentOpacity > 0.01;
+}
 
 inline bool tap_pointer_to_background_px(
     float hostXDip,

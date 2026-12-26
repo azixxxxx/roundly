@@ -35,11 +35,10 @@
 #include "roundly_types.h"
 
 #include "anim_sync.h"
-#include "compact_dock_controller.h"
-#include "compact_dock_solver.h"
 #include "composition_tree.h"
 #include "appearance_epoch_cache.h"
 #include "fitcheck_settle.h"
+#include "hwnd_region.h"
 #include "motion_adapter.h"
 #include "property_rollback.h"
 #include "rgn_calculator.h"
@@ -131,7 +130,6 @@ struct TapApplyPassContext {
     bool autoHideActive = false;
     bool batterySaverActive = false;
     bool animEnabled = true;
-    bool compactRequested = false;
     SelectorEngine::RootRoleMap rootRoles;
     std::unordered_map<uint64_t, wux::DependencyObject> liveSnap;
     XamlTreeIndex treeSnap;
@@ -195,7 +193,6 @@ struct TapRootApplyContext {
     std::unordered_set<uint64_t> inRepeaterHandles;
     LayoutCalcInput bgCalcInput;
     ChromeFitPlan fitPlan{};
-    CompactDockEvalResult cdRes{};
     RoundlyLayoutFrame layoutFrame{};
     TapLayoutCommitDecision layoutCommit{};
     uint64_t animTid = 0;
@@ -572,7 +569,6 @@ private:
     PropertyRollbackJournal m_rollback;
     HwndRgnDeduplicator m_rgnDedup;
     TapDockedRegionGuard m_dockedRegionGuard;
-    CompactDockController m_compactController;
 
     // Stream A (anim-sync): per-root/HWND/instance/generation geometry store,
     // reveal lifecycle trackers, and local transition trace state. UI-thread only

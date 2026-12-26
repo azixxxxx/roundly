@@ -21,7 +21,7 @@
     pwsh -File scripts/capture_motion_gate.ps1 -Scenario OpenApp -TargetFps 120 -DurationMs 1200 -RunAnalyzer
 #>
 param(
-    [ValidateSet('OpenApp', 'CloseApp', 'Hover', 'CompactDockPopupStart', 'All')]
+    [ValidateSet('OpenApp', 'CloseApp', 'Hover', 'All')]
     [string]$Scenario = 'All',
 
     [string]$OutDir = '',
@@ -292,31 +292,6 @@ if ($CaptureX -ge 0 -and $CaptureY -ge 0 -and $CaptureWidth -gt 0 -and $CaptureH
     $rectSource = 'taskbar-auto'
 }
 
-# For CompactDockPopupStart, extend away from the docked edge to include the popup region.
-$popupRegionRect = $null
-if ($Scenario -eq 'CompactDockPopupStart' -or $Scenario -eq 'All') {
-    $popupExtent = [int][Math]::Round(340 * $dpiScale)
-    if ($captureRect.Height -gt $captureRect.Width) {
-        # Vertical taskbar: extend horizontally away from the docked edge.
-        $px = if ($taskbarRect.X -gt 0) { [Math]::Max(0, $captureRect.X - $popupExtent) } else { $captureRect.X }
-        $popupRegionRect = @{
-            X      = $px
-            Y      = $captureRect.Y
-            Width  = $captureRect.Width + $popupExtent
-            Height = $captureRect.Height
-        }
-    } else {
-        # Horizontal taskbar: extend vertically away from the docked edge.
-        $py = if ($taskbarRect.Y -gt 0) { [Math]::Max(0, $captureRect.Y - $popupExtent) } else { $captureRect.Y }
-        $popupRegionRect = @{
-            X      = $captureRect.X
-            Y      = $py
-            Width  = $captureRect.Width
-            Height = $captureRect.Height + $popupExtent
-        }
-    }
-}
-
 # ---------------------------------------------------------------------------
 # Probe backends
 # ---------------------------------------------------------------------------
@@ -380,7 +355,6 @@ $metadataSchema = @{
     captureRect     = @{ x = $captureRect.X; y = $captureRect.Y; w = $captureRect.Width; h = $captureRect.Height }
     taskbarRect     = @{ x = $taskbarRect.X; y = $taskbarRect.Y; w = $taskbarRect.Width; h = $taskbarRect.Height }
     buttonRect      = $null
-    popupRegionRect = $popupRegionRect
     createdUtc      = '<ISO-8601 UTC timestamp>'
     frames          = @(@{ index = 0; file = 'frame_0001.png'; qpcTicks = 0; timestampMs = 0.0 })
 }
@@ -404,7 +378,6 @@ if ($DryRun) {
         rectSource       = $rectSource
         captureRect      = $captureRect
         taskbarRect      = $taskbarRect
-        popupRegionRect  = $popupRegionRect
         lockPath         = $LockPath
         lockStatus       = if (Test-Path $LockPath) { 'exists (not acquired in dry-run)' } else { 'absent (would be acquired in real run)' }
         plannedCommand   = Get-PlannedCaptureCommand -BackendName $resolvedBackend -OutPath $resolvedOutDir
@@ -420,9 +393,6 @@ if ($DryRun) {
     Write-Host ("  rectSource     : {0}" -f $rectSource)
     Write-Host ("  captureRect    : x={0} y={1} w={2} h={3}" -f $captureRect.X, $captureRect.Y, $captureRect.Width, $captureRect.Height)
     Write-Host ("  taskbarRect    : x={0} y={1} w={2} h={3}" -f $taskbarRect.X, $taskbarRect.Y, $taskbarRect.Width, $taskbarRect.Height)
-    if ($popupRegionRect) {
-        Write-Host ("  popupRegion    : x={0} y={1} w={2} h={3}" -f $popupRegionRect.X, $popupRegionRect.Y, $popupRegionRect.Width, $popupRegionRect.Height)
-    }
     Write-Host ("  lockPath       : {0}" -f $LockPath)
     Write-Host ("  lockStatus     : {0}" -f $plan.lockStatus)
     Write-Host ("  plannedCommand : {0}" -f $plan.plannedCommand)
@@ -459,7 +429,7 @@ try {
     # Determine concrete scenarios to run.
     $scenariosToRun = @()
     if ($Scenario -eq 'All') {
-        $scenariosToRun = @('OpenApp', 'CloseApp', 'Hover', 'CompactDockPopupStart')
+        $scenariosToRun = @('OpenApp', 'CloseApp', 'Hover')
     } else {
         $scenariosToRun = @($Scenario)
     }
@@ -470,13 +440,7 @@ try {
         New-Item -ItemType Directory -Force -Path $scenDir | Out-Null
         $capDir = $scenDir
 
-        # Adjust capture rect for popup scenario.
         $scenRect = $captureRect
-        $scenPopupRect = $null
-        if ($scen -eq 'CompactDockPopupStart' -and $popupRegionRect) {
-            $scenRect = $popupRegionRect
-            $scenPopupRect = $popupRegionRect
-        }
 
         Write-Host ("[capture] Scenario={0} backend={1} fps={2} durationMs={3} dpi={4}" -f $scen, $resolvedBackend, $TargetFps, $DurationMs, $taskbarDpi)
         Write-Host ("[capture] Rect: x={0} y={1} w={2} h={3}" -f $scenRect.X, $scenRect.Y, $scenRect.Width, $scenRect.Height)
@@ -661,7 +625,6 @@ public static class GdiCapture {
             captureRect     = @{ x = $scenRect.X; y = $scenRect.Y; w = $scenRect.Width; h = $scenRect.Height }
             taskbarRect     = @{ x = $taskbarRect.X; y = $taskbarRect.Y; w = $taskbarRect.Width; h = $taskbarRect.Height }
             buttonRect      = $metaButtonRect
-            popupRegionRect = $scenPopupRect
             createdUtc      = [DateTime]::UtcNow.ToString('o')
             frames          = $frames
         }

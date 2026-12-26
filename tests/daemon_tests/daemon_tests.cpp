@@ -1,6 +1,5 @@
 #include "config_store.h"
 #include "ipc_server.h"
-#include "popup_anchor.h"
 #include "profile_loader.h"
 #include "resource.h"
 #include "roundly_appearance.h"
@@ -458,10 +457,12 @@ void test_config_store() {
     CHECK(preset_schema(loaded.activePresetIndex) == kPresetSchemaV4);
 
     // Construct heavily customized RoundlyConfigSnapshot to test every field (Schema 4 custom)
+    // R13 Wave 1B: use ThemeDefault for compact pref — ConfigStore::load runs migration
+    // which normalizes compact bits (16..17) to ThemeDefault.
     const uint32_t customCode = encode_preset_schema4(
-        MaterialId::LiquidGlass, kVariantCustom, CompactDockPref::ExplicitOn, true);
+        MaterialId::LiquidGlass, kVariantCustom, CompactDockPref::ThemeDefault, true);
     RoundlyConfigSnapshot custom = make_material_config(
-        MaterialId::LiquidGlass, LayoutMode::IndividualElements, kVariantCustom, CompactDockPref::ExplicitOn, true);
+        MaterialId::LiquidGlass, LayoutMode::IndividualElements, kVariantCustom, CompactDockPref::ThemeDefault, true);
     custom.revision = 42;
     custom.enabled = 1;
     custom.activePresetIndex = customCode;
@@ -1505,7 +1506,6 @@ void test_m5_daemon_resources() {
         IDS_MENU_OPEN_SETTINGS,
         IDS_MENU_MATERIAL,
         IDS_MENU_SHAPE,
-        IDS_MENU_COMPACT_DOCK,
         IDS_MENU_ADAPTIVE_COLOR,
         IDS_MENU_MOTION_ACTIVE,
         IDS_MENU_MOTION_STATIC,
@@ -1523,9 +1523,6 @@ void test_m5_daemon_resources() {
         IDS_SHAPE_CAPSULE,
         IDS_SHAPE_CIRCLES,
         IDS_SHAPE_FULL_WIDTH,
-        IDS_COMPACT_AUTO,
-        IDS_COMPACT_ON,
-        IDS_COMPACT_OFF,
         IDS_TIP_SAFE_MODE,
         IDS_TIP_CONFLICT,
         IDS_TIP_PAUSED,
@@ -1588,18 +1585,31 @@ void test_phase3_and_schema4_migration() {
         }
     }
 
-    // CompactDock defaults + 2-arg Material-First resolution + ApplyPreset legacy validation + Liquid frost 0/50/100%
-    CHECK(resolve_compact_dock_enabled(0x03000000u, LayoutMode::Islands) == true);
+    // R13 Wave 1B: resolve_compact_dock_enabled is inert — always false across all schemas/modes/prefs.
+    // Bits 16..17 still decode safely (Reserved->ThemeDefault) without error.
+    CHECK(resolve_compact_dock_enabled(0x03000000u, LayoutMode::Islands) == false);
     CHECK(resolve_compact_dock_enabled(0x03000002u, LayoutMode::ChromebookPill) == false);
-    CHECK(resolve_compact_dock_enabled(0x03000003u, LayoutMode::Islands) == true);
-    CHECK(resolve_compact_dock_enabled(0x03000004u, LayoutMode::IndividualElements) == true);
+    CHECK(resolve_compact_dock_enabled(0x03000003u, LayoutMode::Islands) == false);
+    CHECK(resolve_compact_dock_enabled(0x03000004u, LayoutMode::IndividualElements) == false);
     CHECK(resolve_compact_dock_enabled(0x03000005u, LayoutMode::Docked) == false);
-    CHECK(resolve_compact_dock_enabled(0x03000006u, LayoutMode::ChromebookPill) == true);
+    CHECK(resolve_compact_dock_enabled(0x03000006u, LayoutMode::ChromebookPill) == false);
     CHECK(resolve_compact_dock_enabled(with_compact_pref(0x03000000u, CompactDockPref::ExplicitOff), LayoutMode::Islands) == false);
-    CHECK(resolve_compact_dock_enabled(with_compact_pref(0x03000002u, CompactDockPref::ExplicitOn), LayoutMode::ChromebookPill) == true);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::LiquidGlass, 35u, CompactDockPref::ThemeDefault, false), LayoutMode::Islands) == true);
+    CHECK(resolve_compact_dock_enabled(with_compact_pref(0x03000002u, CompactDockPref::ExplicitOn), LayoutMode::ChromebookPill) == false);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::LiquidGlass, 35u, CompactDockPref::ThemeDefault, false), LayoutMode::Islands) == false);
     CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ThemeDefault, false), LayoutMode::ChromebookPill) == false);
-    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ExplicitOn, false), LayoutMode::ChromebookPill) == true);
+    CHECK(resolve_compact_dock_enabled(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ExplicitOn, false), LayoutMode::ChromebookPill) == false);
+    CHECK(resolve_compact_dock_enabled(0x00000000u, LayoutMode::Islands) == false);
+    CHECK(resolve_compact_dock_enabled(0x05000000u, LayoutMode::Islands) == false);
+    CHECK(default_compact_for_layout(LayoutMode::Islands) == false);
+    CHECK(default_compact_for_layout(LayoutMode::Docked) == false);
+    CHECK(default_compact_for_layout(LayoutMode::ChromebookPill) == false);
+    CHECK(default_compact_for_layout(LayoutMode::IndividualElements) == false);
+    // Bits 16..17 decode safely as inert: Reserved(3) -> ThemeDefault, all values decode without error.
+    CHECK(decode_material_code(0x04030000u).compactPref == CompactDockPref::ThemeDefault); // Reserved 3 -> ThemeDefault
+    CHECK(decode_material_code(0x04010000u).compactPref == CompactDockPref::ExplicitOff);  // bits still decode
+    CHECK(decode_material_code(0x04020000u).compactPref == CompactDockPref::ExplicitOn);   // bits still decode
+    CHECK(decode_material_code(0x05030000u).compactPref == CompactDockPref::ThemeDefault); // future schema Reserved -> ThemeDefault
+    CHECK(decode_material_code(0x05020000u).isFutureSchema == true);                        // future schema preserved
 
     CHECK(is_valid_apply_preset_code(0u));
     CHECK(is_valid_apply_preset_code(7u));
@@ -2105,14 +2115,12 @@ void test_wave2_orthogonal_tray_menu() {
 
     uint32_t pickedMaterial = 999u;
     uint32_t pickedLayout = 999u;
-    uint32_t pickedCompact = 999u;
     int adaptiveToggleCount = 0;
     bool lastAdaptiveVal = false;
 
     TrayCallbacks cb{};
     cb.onSelectMaterial = [&](uint32_t id) { pickedMaterial = id; };
     cb.onSelectLayoutMode = [&](uint32_t m) { pickedLayout = m; };
-    cb.onSelectCompactPref = [&](uint32_t p) { pickedCompact = p; };
     cb.onToggleAdaptiveColor = [&](bool a) {
         ++adaptiveToggleCount;
         lastAdaptiveVal = a;
@@ -2131,9 +2139,9 @@ void test_wave2_orthogonal_tray_menu() {
     HMENU hMenu = tray.build_context_menu(hDaemonRes);
     CHECK(hMenu != nullptr);
     if (hMenu) {
-        // Items: Open Settings (0), Material (1), Taskbar Shape (2), Compact Dock (3), Adaptive Color (4),
-        // Motion indicator (5), Separator (6), Pause (7), Reset (8), Separator (9), Exit (10)
-        CHECK(GetMenuItemCount(hMenu) == 11);
+        // Items: Open Settings (0), Material (1), Taskbar Shape (2), Adaptive Color (3),
+        // Motion indicator (4), Separator (5), Pause (6), Reset (7), Separator (8), Exit (9)
+        CHECK(GetMenuItemCount(hMenu) == 10);
 
         HMENU hMaterial = GetSubMenu(hMenu, 1);
         CHECK(hMaterial != nullptr && GetMenuItemCount(hMaterial) == 5);
@@ -2145,11 +2153,7 @@ void test_wave2_orthogonal_tray_menu() {
         CHECK((GetMenuState(hShape, 1, MF_BYPOSITION) & MF_CHECKED) != 0u); // Capsule at index 1
         CHECK((GetMenuState(hShape, 0, MF_BYPOSITION) & MF_CHECKED) == 0u);
 
-        HMENU hCompact = GetSubMenu(hMenu, 3);
-        CHECK(hCompact != nullptr && GetMenuItemCount(hCompact) == 3);
-        CHECK((GetMenuState(hCompact, 0, MF_BYPOSITION) & MF_CHECKED) != 0u); // Auto checked
-
-        CHECK((GetMenuState(hMenu, 4, MF_BYPOSITION) & MF_CHECKED) != 0u); // Adaptive checked
+        CHECK((GetMenuState(hMenu, 3, MF_BYPOSITION) & MF_CHECKED) != 0u); // Adaptive checked
         const UINT motionState = GetMenuState(hMenu, TrayIcon::kCmdMotionIndicator, MF_BYCOMMAND);
         CHECK((motionState & MF_DISABLED) != 0u);
         CHECK((motionState & MF_GRAYED) != 0u);
@@ -2161,9 +2165,6 @@ void test_wave2_orthogonal_tray_menu() {
 
     tray.dispatch_command(TrayIcon::kCmdLayoutBase + static_cast<UINT>(LayoutMode::Docked));
     CHECK(pickedLayout == static_cast<uint32_t>(LayoutMode::Docked));
-
-    tray.dispatch_command(TrayIcon::kCmdCompactOn);
-    CHECK(pickedCompact == static_cast<uint32_t>(CompactDockPref::ExplicitOn));
 
     tray.dispatch_command(TrayIcon::kCmdToggleAdaptiveColor);
     CHECK(adaptiveToggleCount == 1);
@@ -5725,10 +5726,6 @@ void test_v13_r13_04_surface_release_isolation() {
 // R13: popup anchor, persistent IPC pool, lazy render, --try mode, modern tray
 // ============================================================================
 
-bool rect_equals(const RECT& a, const RECT& b) noexcept {
-    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
-}
-
 std::wstring make_test_pipe_name(const wchar_t* tag) {
     static std::atomic<uint32_t> seq{ 0 };
     const uint32_t n = seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
@@ -5961,378 +5958,6 @@ private:
     std::mutex mtx_;
     std::vector<RoundlyIpcMsgType> received_;
 };
-
-void test_r13_popup_anchor() {
-    std::printf("[TEST] R13 compact-dock popup anchor engine...\n");
-
-    // 1. Popup window classification
-    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"StartMenuExperienceHost.exe") == PopupKind::StartMenu);
-    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"startmenuexperiencehost.exe") == PopupKind::StartMenu);
-    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"STARTMENUEXPERIENCEHOST.EXE") == PopupKind::StartMenu);
-    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"ShellExperienceHost.exe") == PopupKind::TaskbarPopup);
-    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"shellexperiencehost.exe") == PopupKind::TaskbarPopup);
-    CHECK(classify_taskbar_popup_window(L"XamlExplorerHostIslandWindow", L"explorer.exe") == PopupKind::TaskbarPopup);
-    CHECK(classify_taskbar_popup_window(L"XamlExplorerHostIslandWindow", L"EXPLORER.EXE") == PopupKind::TaskbarPopup);
-    CHECK(classify_taskbar_popup_window(L"Windows.UI.Core.CoreWindow", L"notepad.exe") == PopupKind::None);
-    CHECK(classify_taskbar_popup_window(L"Chrome_WidgetWin_1", L"explorer.exe") == PopupKind::None);
-    CHECK(classify_taskbar_popup_window(L"XamlExplorerHostIslandWindow", L"notepad.exe") == PopupKind::None);
-    CHECK(classify_taskbar_popup_window(L"", L"") == PopupKind::None);
-
-    const RECT monitor{ 0, 0, 1920, 1080 };
-    const RECT work{ 0, 0, 1920, 1040 };
-
-    auto make_bottom_frame = [](float startX, float startW, float appsX, float appsW, float trayX, float trayW) {
-        RoundlyLayoutFrame f{};
-        f.protocolVersion = kProtocolVersion;
-        f.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        f.dpi = 96;
-        f.widthPx = 1920;
-        f.heightPx = 40;
-        f.shapeCount = 3;
-        f.shapes[0] = RoundlyShapeRect{ startX, 4.0f, startW, 32.0f, 16.0f, 2.0f, 1u, 0u };
-        f.shapes[1] = RoundlyShapeRect{ appsX, 4.0f, appsW, 32.0f, 16.0f, 2.0f, 2u, 0u };
-        f.shapes[2] = RoundlyShapeRect{ trayX, 4.0f, trayW, 32.0f, 16.0f, 2.0f, 3u, 0u };
-        return f;
-    };
-
-    // 2. Bottom edge: centered dock vs left-aligned dock
-    {
-        const RoundlyLayoutFrame frame = make_bottom_frame(700.0f, 120.0f, 840.0f, 240.0f, 1600.0f, 240.0f);
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, work, true);
-        CHECK(snap.monitorKey == roundly::compute_monitor_rect_key(monitor));
-        CHECK(snap.edge == TaskbarEdge::Bottom);
-        CHECK(snap.dpi == 96u);
-        CHECK(snap.hasStartIsland && snap.hasAppsIsland && snap.hasTrayIsland && snap.hasDockUnion);
-        CHECK(rect_equals(snap.taskbarRect, RECT{ 0, 1040, 1920, 1080 }));
-        CHECK(rect_equals(snap.startIslandRect, RECT{ 700, 1044, 820, 1076 }));
-        CHECK(rect_equals(snap.appsIslandRect, RECT{ 840, 1044, 1080, 1076 }));
-        CHECK(rect_equals(snap.trayIslandRect, RECT{ 1600, 1044, 1840, 1076 }));
-        CHECK(rect_equals(snap.dockUnionRect, RECT{ 700, 1044, 1080, 1076 }));
-
-        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor, RECT{ 700, 1044, 1080, 1076 }));
-
-        const RECT target = compute_anchored_popup_rect(RECT{ 0, 0, 600, 400 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target, RECT{ 590, 628, 1190, 1028 }));
-
-        // Deviation threshold boundary: <= 24 px no-op, > 24 px reposition
-        const PopupAnchorDecision d0 = evaluate_popup_reposition(
-            RECT{ 590, 628, 1190, 1028 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, true);
-        CHECK(!d0.shouldReposition);
-        CHECK(d0.deltaX == 0 && d0.deltaY == 0);
-        CHECK(rect_equals(d0.targetRect, RECT{ 590, 628, 1190, 1028 }));
-
-        const PopupAnchorDecision d24 = evaluate_popup_reposition(
-            RECT{ 614, 628, 1214, 1028 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, true);
-        CHECK(!d24.shouldReposition);
-        CHECK(d24.deltaX == -24);
-
-        const PopupAnchorDecision d25 = evaluate_popup_reposition(
-            RECT{ 615, 628, 1215, 1028 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, true);
-        CHECK(d25.shouldReposition);
-        CHECK(d25.deltaX == -25);
-        CHECK(rect_equals(d25.targetRect, RECT{ 590, 628, 1190, 1028 }));
-
-        // Non-compact strictly no-op
-        const RECT offPopup{ 100, 200, 700, 600 };
-        const PopupAnchorDecision dOff = evaluate_popup_reposition(
-            offPopup, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 }, false);
-        CHECK(!dOff.shouldReposition);
-        CHECK(rect_equals(dOff.targetRect, offPopup));
-        CHECK(dOff.deltaX == 0 && dOff.deltaY == 0);
-
-        // Right-click JumpList: cursor-anchored along taskbar edge (nearest tray)
-        const RECT jlAnchor = select_popup_anchor_rect(snap, false, POINT{ 1600, 1060 });
-        CHECK(rect_equals(jlAnchor, snap.trayIslandRect));
-        const RECT jlTarget = compute_anchored_popup_rect(
-            RECT{ 0, 0, 300, 200 }, jlAnchor, work, TaskbarEdge::Bottom, false, POINT{ 1600, 1060 });
-        CHECK(rect_equals(jlTarget, RECT{ 1450, 834, 1750, 1034 }));
-
-        // Stale cursor to the right: clamped to island edge and workArea right
-        const RECT jlStaleRight = compute_anchored_popup_rect(
-            RECT{ 0, 0, 300, 200 }, jlAnchor, work, TaskbarEdge::Bottom, false, POINT{ 5000, 1060 });
-        CHECK(rect_equals(jlStaleRight, RECT{ 1620, 834, 1920, 1034 }));
-
-        // Oversized popup height clamps top inside workArea
-        const RECT clampedTop = compute_anchored_popup_rect(
-            RECT{ 0, 0, 600, 1040 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
-        CHECK(clampedTop.top == 0);
-        CHECK(clampedTop.bottom == 1040);
-        CHECK(clampedTop.left >= 0 && clampedTop.right <= 1920);
-    }
-
-    // 2b. Left-aligned dock (Start Menu aligns left edge), plus stale left cursor clamp
-    {
-        const RoundlyLayoutFrame frame = make_bottom_frame(20.0f, 120.0f, 160.0f, 600.0f, 1500.0f, 300.0f);
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, work, true);
-        CHECK(rect_equals(snap.dockUnionRect, RECT{ 20, 1044, 760, 1076 }));
-        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor, RECT{ 20, 1044, 140, 1076 }));
-        const RECT target = compute_anchored_popup_rect(
-            RECT{ 0, 0, 600, 400 }, anchor, work, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target, RECT{ 20, 628, 620, 1028 }));
-
-        const RECT jlAnchor = select_popup_anchor_rect(snap, false, POINT{ -100, 1060 });
-        CHECK(rect_equals(jlAnchor, snap.startIslandRect));
-        const RECT jlTarget = compute_anchored_popup_rect(
-            RECT{ 0, 0, 300, 200 }, jlAnchor, work, TaskbarEdge::Bottom, false, POINT{ -100, 1060 });
-        CHECK(rect_equals(jlTarget, RECT{ 0, 834, 300, 1034 }));
-    }
-
-    // 2c. Group 0 (Docked) union fallback + groupId 4 tray union + cursor from frame
-    {
-        RoundlyLayoutFrame frame{};
-        frame.protocolVersion = kProtocolVersion;
-        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        frame.dpi = 96;
-        frame.widthPx = 1920;
-        frame.heightPx = 40;
-        frame.cursorX = 960.0f;
-        frame.cursorY = 20.0f;
-        frame.shapeCount = 1;
-        frame.shapes[0] = RoundlyShapeRect{ 0.0f, 0.0f, 1920.0f, 40.0f, 0.0f, 2.0f, 0u, 0u };
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, work, true);
-        CHECK(!snap.hasStartIsland && !snap.hasAppsIsland && !snap.hasTrayIsland);
-        CHECK(snap.hasDockUnion);
-        CHECK(rect_equals(snap.dockUnionRect, RECT{ 0, 1040, 1920, 1080 }));
-        CHECK(snap.hasCursorPt);
-        CHECK(snap.lastCursorScreenPt.x == 960 && snap.lastCursorScreenPt.y == 1060);
-        const RECT anchorStart = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchorStart, snap.dockUnionRect));
-        const RECT anchorCtx = select_popup_anchor_rect(snap, false, POINT{ 500, 1060 });
-        CHECK(rect_equals(anchorCtx, snap.dockUnionRect));
-
-        RoundlyLayoutFrame trayFrame{};
-        trayFrame.protocolVersion = kProtocolVersion;
-        trayFrame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        trayFrame.dpi = 96;
-        trayFrame.widthPx = 1920;
-        trayFrame.heightPx = 40;
-        trayFrame.shapeCount = 2;
-        trayFrame.shapes[0] = RoundlyShapeRect{ 1000.0f, 4.0f, 50.0f, 32.0f, 16.0f, 2.0f, 4u, 0u };
-        trayFrame.shapes[1] = RoundlyShapeRect{ 1100.0f, 4.0f, 80.0f, 32.0f, 16.0f, 2.0f, 3u, 0u };
-        const MonitorDockSnapshot traySnap = extract_monitor_dock_snapshot(trayFrame, monitor, work, true);
-        CHECK(traySnap.hasTrayIsland);
-        CHECK(rect_equals(traySnap.trayIslandRect, RECT{ 1000, 1044, 1180, 1076 }));
-        CHECK(traySnap.hasDockUnion);
-        CHECK(rect_equals(traySnap.dockUnionRect, RECT{ 1000, 1044, 1180, 1076 }));
-
-        // Negative / zero shape dimensions are ignored (never produce inverted island rects)
-        RoundlyLayoutFrame badFrame{};
-        badFrame.protocolVersion = kProtocolVersion;
-        badFrame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        badFrame.dpi = 96;
-        badFrame.widthPx = 1920;
-        badFrame.heightPx = 40;
-        badFrame.shapeCount = 3;
-        badFrame.shapes[0] = RoundlyShapeRect{ 500.0f, 4.0f, -100.0f, 32.0f, 8.0f, 2.0f, 1u, 0u };
-        badFrame.shapes[1] = RoundlyShapeRect{ 600.0f, 4.0f, 80.0f, 0.0f, 8.0f, 2.0f, 2u, 0u };
-        badFrame.shapes[2] = RoundlyShapeRect{ 700.0f, 4.0f, 120.0f, 32.0f, 8.0f, 2.0f, 2u, 0u };
-        const MonitorDockSnapshot badSnap = extract_monitor_dock_snapshot(badFrame, monitor, work, true);
-        CHECK(!badSnap.hasStartIsland);
-        CHECK(badSnap.hasAppsIsland);
-        CHECK(rect_equals(badSnap.appsIslandRect, RECT{ 700, 1044, 820, 1076 }));
-
-        // Inverted anchorRect passed directly to compute_anchored_popup_rect never triggers UB
-        const RECT invertedAnchor{ 900, 1076, 700, 1044 };
-        const RECT safeRect = compute_anchored_popup_rect(
-            RECT{ 0, 0, 200, 150 }, invertedAnchor, work, TaskbarEdge::Bottom, false, POINT{ 800, 1060 });
-        CHECK(safeRect.right - safeRect.left == 200);
-        CHECK(safeRect.bottom - safeRect.top == 150);
-        CHECK(safeRect.left >= work.left && safeRect.right <= work.right);
-        CHECK(safeRect.top >= work.top && safeRect.bottom <= work.bottom);
-    }
-
-    // 3. Top edge
-    {
-        const RECT topWork{ 0, 40, 1920, 1080 };
-        RoundlyLayoutFrame frame{};
-        frame.protocolVersion = kProtocolVersion;
-        frame.edge = static_cast<uint32_t>(TaskbarEdge::Top);
-        frame.dpi = 96;
-        frame.widthPx = 1920;
-        frame.heightPx = 40;
-        frame.shapeCount = 2;
-        frame.shapes[0] = RoundlyShapeRect{ 800.0f, 4.0f, 120.0f, 32.0f, 16.0f, 2.0f, 1u, 0u };
-        frame.shapes[1] = RoundlyShapeRect{ 920.0f, 4.0f, 200.0f, 32.0f, 16.0f, 2.0f, 2u, 0u };
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, topWork, true);
-        CHECK(rect_equals(snap.taskbarRect, RECT{ 0, 0, 1920, 40 }));
-        CHECK(rect_equals(snap.startIslandRect, RECT{ 800, 4, 920, 36 }));
-        CHECK(rect_equals(snap.appsIslandRect, RECT{ 920, 4, 1120, 36 }));
-        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor, RECT{ 800, 4, 1120, 36 }));
-        const RECT target = compute_anchored_popup_rect(
-            RECT{ 0, 0, 600, 400 }, anchor, topWork, TaskbarEdge::Top, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target, RECT{ 660, 52, 1260, 452 }));
-        // Top edge oversized popup clamps bottom inside workArea
-        const RECT clampedBottom = compute_anchored_popup_rect(
-            RECT{ 0, 0, 600, 1040 }, anchor, topWork, TaskbarEdge::Top, true, POINT{ 0, 0 });
-        CHECK(clampedBottom.bottom == 1080);
-        CHECK(clampedBottom.top == 40);
-    }
-
-    // 4. Left edge
-    {
-        const RECT leftWork{ 60, 0, 1920, 1080 };
-        RoundlyLayoutFrame frame{};
-        frame.protocolVersion = kProtocolVersion;
-        frame.edge = static_cast<uint32_t>(TaskbarEdge::Left);
-        frame.dpi = 96;
-        frame.widthPx = 60;
-        frame.heightPx = 1080;
-        frame.shapeCount = 1;
-        frame.shapes[0] = RoundlyShapeRect{ 10.0f, 400.0f, 40.0f, 120.0f, 20.0f, 2.0f, 1u, 0u };
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, leftWork, true);
-        CHECK(rect_equals(snap.taskbarRect, RECT{ 0, 0, 60, 1080 }));
-        CHECK(rect_equals(snap.startIslandRect, RECT{ 10, 400, 50, 520 }));
-        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor, RECT{ 10, 400, 50, 520 }));
-        const RECT target = compute_anchored_popup_rect(
-            RECT{ 0, 0, 400, 300 }, anchor, leftWork, TaskbarEdge::Left, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target, RECT{ 72, 310, 472, 610 }));
-
-        // JumpList vertical cursor anchoring
-        const RECT jlTarget = compute_anchored_popup_rect(
-            RECT{ 0, 0, 200, 300 }, anchor, leftWork, TaskbarEdge::Left, false, POINT{ 30, 460 });
-        CHECK(rect_equals(jlTarget, RECT{ 66, 310, 266, 610 }));
-
-        // Vertical clamp on oversized popup
-        const RECT clamped = compute_anchored_popup_rect(
-            RECT{ 0, 0, 400, 1040 }, anchor, leftWork, TaskbarEdge::Left, false, POINT{ 30, 5000 });
-        CHECK(clamped.top >= 0 && clamped.bottom <= 1080);
-        CHECK(clamped.left == 66);
-    }
-
-    // 5. Right edge
-    {
-        const RECT rightWork{ 0, 0, 1860, 1080 };
-        RoundlyLayoutFrame frame{};
-        frame.protocolVersion = kProtocolVersion;
-        frame.edge = static_cast<uint32_t>(TaskbarEdge::Right);
-        frame.dpi = 96;
-        frame.widthPx = 60;
-        frame.heightPx = 1080;
-        frame.shapeCount = 1;
-        frame.shapes[0] = RoundlyShapeRect{ 10.0f, 400.0f, 40.0f, 120.0f, 20.0f, 2.0f, 1u, 0u };
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, monitor, rightWork, true);
-        CHECK(rect_equals(snap.taskbarRect, RECT{ 1860, 0, 1920, 1080 }));
-        CHECK(rect_equals(snap.startIslandRect, RECT{ 1870, 400, 1910, 520 }));
-        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        const RECT target = compute_anchored_popup_rect(
-            RECT{ 0, 0, 400, 300 }, anchor, rightWork, TaskbarEdge::Right, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target, RECT{ 1448, 310, 1848, 610 }));
-        CHECK(target.right <= rightWork.right);
-    }
-
-    // 6. Negative multi-monitor coordinates
-    {
-        const RECT negMon{ -1920, 0, 0, 1080 };
-        const RECT negWork{ -1920, 0, 0, 1040 };
-        RoundlyLayoutFrame frame{};
-        frame.protocolVersion = kProtocolVersion;
-        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        frame.dpi = 96;
-        frame.widthPx = 1920;
-        frame.heightPx = 40;
-        frame.shapeCount = 2;
-        frame.shapes[0] = RoundlyShapeRect{ 20.0f, 4.0f, 120.0f, 32.0f, 16.0f, 2.0f, 1u, 0u };
-        frame.shapes[1] = RoundlyShapeRect{ 160.0f, 4.0f, 400.0f, 32.0f, 16.0f, 2.0f, 2u, 0u };
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, negMon, negWork, true);
-        CHECK(snap.monitorKey == roundly::compute_monitor_rect_key(negMon));
-        CHECK(rect_equals(snap.taskbarRect, RECT{ -1920, 1040, 0, 1080 }));
-        CHECK(rect_equals(snap.startIslandRect, RECT{ -1900, 1044, -1780, 1076 }));
-        CHECK(rect_equals(snap.appsIslandRect, RECT{ -1760, 1044, -1360, 1076 }));
-        CHECK(rect_equals(snap.dockUnionRect, RECT{ -1900, 1044, -1360, 1076 }));
-        const RECT anchor = select_popup_anchor_rect(snap, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor, RECT{ -1900, 1044, -1780, 1076 }));
-        const RECT target = compute_anchored_popup_rect(
-            RECT{ 0, 0, 600, 400 }, anchor, negWork, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target, RECT{ -1900, 628, -1300, 1028 }));
-        CHECK(target.left >= negWork.left && target.right <= negWork.right);
-        CHECK(target.top >= negWork.top && target.bottom <= negWork.bottom);
-    }
-    {
-        const RECT negMon2{ -2560, -1440, 0, 0 };
-        const RECT negWork2{ -2560, -1440, 0, -40 };
-        RoundlyLayoutFrame frame{};
-        frame.protocolVersion = kProtocolVersion;
-        frame.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        frame.dpi = 96;
-        frame.widthPx = 2560;
-        frame.heightPx = 40;
-        frame.shapeCount = 1;
-        frame.shapes[0] = RoundlyShapeRect{ 100.0f, 4.0f, 200.0f, 32.0f, 16.0f, 2.0f, 2u, 0u };
-        const MonitorDockSnapshot snap = extract_monitor_dock_snapshot(frame, negMon2, negWork2, true);
-        CHECK(rect_equals(snap.taskbarRect, RECT{ -2560, -40, 0, 0 }));
-        CHECK(rect_equals(snap.appsIslandRect, RECT{ -2460, -36, -2260, -4 }));
-        const RECT anchor = select_popup_anchor_rect(snap, false, POINT{ -2300, -20 });
-        CHECK(rect_equals(anchor, RECT{ -2460, -36, -2260, -4 }));
-        const RECT target = compute_anchored_popup_rect(
-            RECT{ 0, 0, 300, 200 }, anchor, negWork2, TaskbarEdge::Bottom, false, POINT{ -2300, -20 });
-        CHECK(rect_equals(target, RECT{ -2450, -246, -2150, -46 }));
-        CHECK(target.left >= negWork2.left && target.right <= negWork2.right);
-        CHECK(target.top >= negWork2.top && target.bottom <= negWork2.bottom);
-    }
-
-    // 7. 150% / 200% DPI frames
-    {
-        RoundlyLayoutFrame frame150{};
-        frame150.protocolVersion = kProtocolVersion;
-        frame150.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        frame150.dpi = 144;
-        frame150.widthPx = 2880;
-        frame150.heightPx = 60;
-        frame150.shapeCount = 2;
-        frame150.shapes[0] = RoundlyShapeRect{ 1050.0f, 6.0f, 180.0f, 48.0f, 24.0f, 2.0f, 1u, 0u };
-        frame150.shapes[1] = RoundlyShapeRect{ 1260.0f, 6.0f, 360.0f, 48.0f, 24.0f, 2.0f, 2u, 0u };
-        const RECT mon150{ 0, 0, 2880, 1620 };
-        const RECT work150{ 0, 0, 2880, 1560 };
-        const MonitorDockSnapshot snap150 = extract_monitor_dock_snapshot(frame150, mon150, work150, true);
-        CHECK(snap150.dpi == 144u);
-        CHECK(rect_equals(snap150.startIslandRect, RECT{ 1050, 1566, 1230, 1614 }));
-        const RECT anchor150 = select_popup_anchor_rect(snap150, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor150, RECT{ 1050, 1566, 1620, 1614 }));
-        const RECT target150 = compute_anchored_popup_rect(
-            RECT{ 0, 0, 900, 600 }, anchor150, work150, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target150, RECT{ 885, 948, 1785, 1548 }));
-
-        RoundlyLayoutFrame frame200{};
-        frame200.protocolVersion = kProtocolVersion;
-        frame200.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
-        frame200.dpi = 192;
-        frame200.widthPx = 3840;
-        frame200.heightPx = 80;
-        frame200.shapeCount = 2;
-        frame200.shapes[0] = RoundlyShapeRect{ 1400.0f, 8.0f, 240.0f, 64.0f, 32.0f, 2.0f, 1u, 0u };
-        frame200.shapes[1] = RoundlyShapeRect{ 1680.0f, 8.0f, 480.0f, 64.0f, 32.0f, 2.0f, 2u, 0u };
-        const RECT mon200{ 0, 0, 3840, 2160 };
-        const RECT work200{ 0, 0, 3840, 2080 };
-        const MonitorDockSnapshot snap200 = extract_monitor_dock_snapshot(frame200, mon200, work200, true);
-        CHECK(snap200.dpi == 192u);
-        CHECK(rect_equals(snap200.taskbarRect, RECT{ 0, 2080, 3840, 2160 }));
-        CHECK(rect_equals(snap200.dockUnionRect, RECT{ 1400, 2088, 2160, 2152 }));
-        const RECT anchor200 = select_popup_anchor_rect(snap200, true, POINT{ 0, 0 });
-        CHECK(rect_equals(anchor200, RECT{ 1400, 2088, 2160, 2152 }));
-        const RECT target200 = compute_anchored_popup_rect(
-            RECT{ 0, 0, 1200, 800 }, anchor200, work200, TaskbarEdge::Bottom, true, POINT{ 0, 0 });
-        CHECK(rect_equals(target200, RECT{ 1180, 1268, 2380, 2068 }));
-    }
-
-    // 8. CompactPopupAnchor cache update/clear (no timers)
-    {
-        CompactPopupAnchor anchorCache;
-        anchorCache.set_compact_dock_active(true);
-        CHECK(anchorCache.compact_dock_active());
-        const RoundlyLayoutFrame frame = make_bottom_frame(700.0f, 120.0f, 840.0f, 240.0f, 1600.0f, 240.0f);
-        anchorCache.update_layout_frame(frame, monitor, work, true);
-        anchorCache.clear();
-        anchorCache.set_compact_dock_active(false);
-        CHECK(!anchorCache.compact_dock_active());
-        // Null hwnd fast path must be a safe no-op
-        anchorCache.handle_popup_win_event(EVENT_OBJECT_SHOW, nullptr, OBJID_WINDOW, CHILDID_SELF);
-        anchorCache.handle_popup_win_event(EVENT_SYSTEM_FOREGROUND, nullptr, 0, 0);
-    }
-}
 
 void test_r13_persistent_ipc_pool() {
     std::printf("[TEST] R13 persistent IPC client pool & zero-stall GetStatus...\n");
@@ -6908,7 +6533,6 @@ int main() {
     test_v13_d2_review_counterexample();
     test_v13_r13_04_surface_release_isolation();
     test_ipc_peer_role_offline();
-    test_r13_popup_anchor();
     test_r13_persistent_ipc_pool();
     test_r13_lazy_render_and_try_mode();
     test_r13_modern_tray_menu();

@@ -1393,18 +1393,6 @@
   <data name="AppearanceLiquidFrostCustomBadge.Text" xml:space="preserve">
     <value>Custom</value>
   </data>
-  <data name="AppearanceCompactTitle.Text" xml:space="preserve">
-    <value>Compact Dock</value>
-  </data>
-  <data name="AppearanceCompactAuto.Content" xml:space="preserve">
-    <value>Auto</value>
-  </data>
-  <data name="AppearanceCompactOn.Content" xml:space="preserve">
-    <value>On</value>
-  </data>
-  <data name="AppearanceCompactOff.Content" xml:space="preserve">
-    <value>Off</value>
-  </data>
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
     <value>Island / group spacing</value>
   </data>
@@ -1431,12 +1419,6 @@
   </data>
   <data name="Appearance_CanvasDesktopTierFormat" xml:space="preserve">
     <value>Desktop uses {0}</value>
-  </data>
-  <data name="Appearance_HeroCompactOn" xml:space="preserve">
-    <value>Compact Dock</value>
-  </data>
-  <data name="Appearance_HeroCompactOff" xml:space="preserve">
-    <value>Full Width</value>
   </data>
   <data name="Appearance_RadiusAuto" xml:space="preserve">
     <value>Auto</value>
@@ -1476,15 +1458,6 @@
   </data>
   <data name="Behavior_ExpandRuleTooltip" xml:space="preserve">
     <value>Configure rule</value>
-  </data>
-  <data name="Compact_StateOn" xml:space="preserve">
-    <value>On</value>
-  </data>
-  <data name="Compact_StateOff" xml:space="preserve">
-    <value>Off</value>
-  </data>
-  <data name="Appearance_CompactStatusFormat" xml:space="preserve">
-    <value>Currently {0} (shape default: {1})</value>
   </data>
   <data name="AppearanceSizeNote.Text" xml:space="preserve">
     <value>Adjusts the inner taskbar bar layout inside the native Windows taskbar strip.</value>

@@ -1060,7 +1060,7 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
         }
     }
 
-    // Log active render tier / external surface / Compact Dock offsets on state transitions
+    // Log active render tier / external surface on state transitions
     if (ctx.layoutCommit.accepted) {
         const RenderTier effectiveShowTier = ctx.optApp ? ctx.appReqTier : ctx.prefTier;
         const char* tierName = "T1";
@@ -1071,30 +1071,16 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
         else if (effectiveShowTier == RenderTier::T2_BakedExact) tierName = "T2->T1";
         else if (effectiveShowTier == RenderTier::T3_LiveExact) tierName = "T3->T1";
 
-        const char* reasonName = ctx.cdRes.active
-            ? "Active"
-            : compact_fallback_reason_name(ctx.cdRes.fallbackReason);
         const std::string stateKey =
             "m=" + std::to_string(static_cast<uint32_t>(pass.mode)) +
             " tier=" + tierName +
             " hasExt=" + std::to_string(ctx.extSurface ? 1 : 0) +
             " useExt=" + std::to_string(ctx.useExternalSurface ? 1 : 0) +
-            " mica=" + std::to_string(ctx.nativeMicaActive ? 1 : 0) +
-            " cd=" + std::to_string(ctx.cdRes.active ? 1 : 0) +
-            " reason=" + reasonName +
-            " appsOff=" + std::to_string(ctx.cdRes.appliedAppsOffsetPx) +
-            " trayOff=" + std::to_string(ctx.cdRes.appliedTrayOffsetPx) +
-            " startOff=" + std::to_string(ctx.cdRes.appliedStartRelOffsetPx) +
-            " sdOff=" + std::to_string(ctx.cdRes.appliedShowDesktopOffsetPx) +
-            " clkOff=" + std::to_string(ctx.cdRes.appliedClockRelOffsetPx);
+            " mica=" + std::to_string(ctx.nativeMicaActive ? 1 : 0);
         auto itSt = m_lastStateLogByMonitor.find(ctx.monitorKey);
         if (itSt == m_lastStateLogByMonitor.end() || itSt->second != stateKey) {
             m_lastStateLogByMonitor[ctx.monitorKey] = stateKey;
-            std::string logLine = "[STATE] mon=" + std::to_string(ctx.monitorKey) + " " + stateKey;
-            if (!ctx.cdRes.diagNote.empty()) {
-                logLine += " note=" + ctx.cdRes.diagNote;
-            }
-            queue_tap_log(logLine);
+            queue_tap_log("[STATE] mon=" + std::to_string(ctx.monitorKey) + " " + stateKey);
         }
     }
 }

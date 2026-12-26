@@ -331,7 +331,6 @@ public:
     using StateCallback = std::function<void(const StateSignals&, DynamicStateId)>;
     using TaskbarCreatedCallback = std::function<void()>;
     using WallpaperChangedCallback = std::function<void()>;
-    using PopupEventCallback = std::function<void(DWORD event, HWND hwnd, LONG idObject, LONG idChild)>;
 
     EventDrivenStateMonitor() = default;
     ~EventDrivenStateMonitor();
@@ -343,8 +342,7 @@ public:
         HWND hostHwnd,
         StateCallback onStateChanged,
         TaskbarCreatedCallback onTaskbarCreated = nullptr,
-        WallpaperChangedCallback onWallpaperChanged = nullptr,
-        PopupEventCallback onPopupEvent = nullptr);
+        WallpaperChangedCallback onWallpaperChanged = nullptr);
     void stop();
 
     // Forward host window messages here from WndProc. Returns true if handled.
@@ -402,7 +400,6 @@ private:
     StateCallback onStateChanged_;
     TaskbarCreatedCallback onTaskbarCreated_;
     WallpaperChangedCallback onWallpaperChanged_;
-    PopupEventCallback onPopupEvent_;
 
     static EventDrivenStateMonitor* activeInstance_;
 };

@@ -102,47 +102,9 @@ public static class PresetCodec
         return bits == 3u ? MotionProfile.Fluid : (MotionProfile)bits;
     }
 
-    public static bool DefaultCompactForLayout(LayoutMode mode) => mode switch
-    {
-        LayoutMode.Islands or LayoutMode.IndividualElements => true,
-        LayoutMode.Docked or LayoutMode.ChromebookPill or _ => false
-    };
+    public static bool DefaultCompactForLayout(LayoutMode mode) => false;
 
     private static bool IsValidLegacySlot(uint id) => id is 0u or 2u or 3u or 4u or 5u or 6u;
-
-    private static bool DefaultCompactForLegacyCode(uint code)
-    {
-        uint schema = (code >> PresetSchemaShift) & 0xFFu;
-        uint slot = schema switch
-        {
-            PresetSchemaV3 => (code & PresetThemeIdMask) switch
-            {
-                0u or 2u or 3u or 4u or 5u or 6u => code & PresetThemeIdMask,
-                _ => 0u
-            },
-            PresetSchemaV1 or PresetSchemaV2 => (code & PresetThemeIdMask) switch
-            {
-                0u => 0u,
-                1u or 6u => 6u,
-                2u => 2u,
-                3u => 3u,
-                4u => 4u,
-                5u => 5u,
-                _ => 0u
-            },
-            _ => code switch
-            {
-                0u or 1u => 0u,
-                2u or 7u => 6u,
-                3u => 2u,
-                4u => 3u,
-                5u => 4u,
-                6u => 5u,
-                _ => IsValidLegacySlot(code & PresetThemeIdMask) ? (code & PresetThemeIdMask) : 0u
-            }
-        };
-        return slot is 0u or 3u or 4u or 6u;
-    }
 
     public static uint EncodeSchema4(
         MaterialId id,
@@ -157,13 +119,13 @@ public static class PresetCodec
                         variant > LiquidFrostMax)
             ? LiquidFrostMax
             : (variant & 0xFFu);
-        CompactDockPref safeCompact = SanitizeCompactPref((uint)compactPref);
+        _ = compactPref;
         MotionProfile safeMotion = SanitizeMotionProfile((uint)motionProfile);
         uint adaptBit = adaptiveWallpaperColor ? PresetAdaptiveMask : 0u;
+        // Compact Dock bits 16..17 are retired; Settings always writes 0 (ThemeDefault).
         return (PresetSchemaV4 << PresetSchemaShift)
              | ((uint)safeMotion << PresetMotionProfileShift)
              | adaptBit
-             | ((uint)safeCompact << PresetCompactPrefShift)
              | (safeVar << PresetVariantShift)
              | safeId;
     }
@@ -249,34 +211,7 @@ public static class PresetCodec
         return new DecodedMaterialCode(schema, MaterialId.LiquidGlass, VariantCustom, CompactDockPref.ThemeDefault, AdaptiveWallpaperColor: false, Valid: false, IsFutureSchema: false);
     }
 
-    public static bool ResolveCompactDockEnabled(uint activePresetIndex, LayoutMode mode)
-    {
-        uint schema = (activePresetIndex >> PresetSchemaShift) & 0xFFu;
-        if (schema < PresetSchemaV4)
-        {
-            DecodedMaterialCode legacy = DecodeMaterialCode(activePresetIndex);
-            if (legacy.CompactPref == CompactDockPref.ExplicitOff)
-            {
-                return false;
-            }
-            if (legacy.CompactPref == CompactDockPref.ExplicitOn)
-            {
-                return true;
-            }
-            return DefaultCompactForLegacyCode(activePresetIndex);
-        }
-
-        DecodedMaterialCode d = DecodeMaterialCode(activePresetIndex);
-        if (d.CompactPref == CompactDockPref.ExplicitOff)
-        {
-            return false;
-        }
-        if (d.CompactPref == CompactDockPref.ExplicitOn)
-        {
-            return true;
-        }
-        return DefaultCompactForLayout(mode);
-    }
+    public static bool ResolveCompactDockEnabled(uint activePresetIndex, LayoutMode mode) => false;
 
     public static uint WithAdaptiveWallpaperColor(uint code, bool adaptive)
     {
@@ -285,7 +220,7 @@ public static class PresetCodec
         {
             return code;
         }
-        return EncodeSchema4(d.MaterialId, d.Variant, d.CompactPref, adaptive, d.MotionProfile);
+        return EncodeSchema4(d.MaterialId, d.Variant, CompactDockPref.ThemeDefault, adaptive, d.MotionProfile);
     }
 
     public static uint WithMaterial(uint code, MaterialId id, uint variant = VariantDefault)
@@ -295,17 +230,18 @@ public static class PresetCodec
         {
             return code;
         }
-        return EncodeSchema4(id, variant, d.CompactPref, d.AdaptiveWallpaperColor, d.MotionProfile);
+        return EncodeSchema4(id, variant, CompactDockPref.ThemeDefault, d.AdaptiveWallpaperColor, d.MotionProfile);
     }
 
     public static uint WithCompactPref(uint code, CompactDockPref pref)
     {
+        _ = pref;
         DecodedMaterialCode d = DecodeMaterialCode(code);
         if (d.IsFutureSchema)
         {
             return code;
         }
-        return EncodeSchema4(d.MaterialId, d.Variant, pref, d.AdaptiveWallpaperColor, d.MotionProfile);
+        return EncodeSchema4(d.MaterialId, d.Variant, CompactDockPref.ThemeDefault, d.AdaptiveWallpaperColor, d.MotionProfile);
     }
 
     public static uint WithMotionProfile(uint code, MotionProfile profile)
@@ -318,7 +254,7 @@ public static class PresetCodec
         return EncodeSchema4(
             d.MaterialId,
             d.Variant,
-            d.CompactPref,
+            CompactDockPref.ThemeDefault,
             d.AdaptiveWallpaperColor,
             SanitizeMotionProfile((uint)profile));
     }

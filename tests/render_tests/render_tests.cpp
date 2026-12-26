@@ -2124,7 +2124,7 @@ bool test_phase3_t2_and_preview_gates() {
         CHECK(kName, ipcOk, "Isolated roundly_render.exe --pipe T2 worker verification failed");
     }
 
-    // 5. BuildPreviewShapes across all 4 edges + Compact Dock (50% stadium pill vs custom 9 DIP rounded-rect)
+    // 5. BuildPreviewShapes across all 4 edges (legacy CompactDockPref inert; vertical Pill uses Islands decomposition)
     {
         const roundly::RoundlyConfigSnapshot pillCompact = roundly::make_material_config(
             roundly::MaterialId::Acrylic, roundly::LayoutMode::ChromebookPill, 0u, roundly::CompactDockPref::ExplicitOn);
@@ -2142,12 +2142,21 @@ bool test_phase3_t2_and_preview_gates() {
             GlassRenderer::BuildPreviewShapes(pillCompact, 640, 220, cShapes, edge);
             GlassRenderer::BuildPreviewShapes(pillWide, 640, 220, wShapes, edge);
             GlassRenderer::BuildPreviewShapes(customCapsule, 640, 220, fShapes, edge);
-            CHECK(kName, cShapes.size() == 1 && wShapes.size() == 1 && fShapes.size() == 1, "Expected 1 capsule shape");
 
             const bool vert = (edge == roundly::TaskbarEdge::Left || edge == roundly::TaskbarEdge::Right);
-            const float cMain = vert ? cShapes[0].h : cShapes[0].w;
-            const float wMain = vert ? wShapes[0].h : wShapes[0].w;
-            CHECK(kName, cMain < wMain, "Compact Dock capsule must be narrower than full-width Pill");
+            const size_t expectedCount = vert ? 3u : 1u;
+            CHECK(kName, cShapes.size() == expectedCount && wShapes.size() == expectedCount && fShapes.size() == expectedCount,
+                  "Unexpected ChromebookPill preview shape count for edge orientation");
+
+            // Legacy CompactDockPref ExplicitOn/ExplicitOff must produce identical native preview geometry.
+            for (size_t i = 0; i < expectedCount; ++i) {
+                CHECK(kName,
+                    near_eq(cShapes[i].x, wShapes[i].x, 0.05f) &&
+                    near_eq(cShapes[i].y, wShapes[i].y, 0.05f) &&
+                    near_eq(cShapes[i].w, wShapes[i].w, 0.05f) &&
+                    near_eq(cShapes[i].h, wShapes[i].h, 0.05f),
+                    "Legacy CompactDockPref must not alter preview geometry");
+            }
 
             const float pillThick = std::min(cShapes[0].w, cShapes[0].h);
             CHECK(kName, near_eq(cShapes[0].cornerRadius, pillThick * 0.5f, 0.25f), "Stadium Pill must keep 50% stadium corner radius");
@@ -2159,7 +2168,7 @@ bool test_phase3_t2_and_preview_gates() {
             if (edge == roundly::TaskbarEdge::Right)  CHECK(kName, cShapes[0].x > 500.0f, "Right edge placement wrong");
         }
 
-        // Verify #33/#36 vertical preview compact fit at Settings preview size (780x212) on Left/Right edges
+        // Verify #33/#36 vertical preview fit at Settings preview size (780x212) on Left/Right edges
         const roundly::RoundlyConfigSnapshot liquidCfg = roundly::make_default_config();
         const roundly::RoundlyConfigSnapshot circlesCfg = roundly::make_material_config(
             roundly::MaterialId::Acrylic, roundly::LayoutMode::IndividualElements);
@@ -2168,7 +2177,7 @@ bool test_phase3_t2_and_preview_gates() {
             GlassRenderer::BuildPreviewShapes(liquidCfg, 780, 212, liqShapes, vertEdge);
             GlassRenderer::BuildPreviewShapes(circlesCfg, 780, 212, cirShapes, vertEdge);
             CHECK(kName, liqShapes.size() == 3, "Vertical Liquid preview must emit 3 islands");
-            CHECK(kName, liqShapes[0].y >= 12.0f && (liqShapes[2].y + liqShapes[2].h) <= 200.0f,
+            CHECK(kName, liqShapes[0].y >= 8.0f && (liqShapes[2].y + liqShapes[2].h) <= 204.0f,
                   "Vertical Liquid preview islands must fit inside 212px height with margins");
             CHECK(kName, liqShapes[1].y > (liqShapes[0].y + liqShapes[0].h) &&
                          liqShapes[2].y > (liqShapes[1].y + liqShapes[1].h),
@@ -2176,9 +2185,9 @@ bool test_phase3_t2_and_preview_gates() {
             const float midY = 0.5f * (liqShapes[0].y + (liqShapes[2].y + liqShapes[2].h));
             CHECK(kName, std::fabs(midY - 106.0f) <= 4.0f, "Vertical Liquid preview must be centered vertically");
 
-            // Circles compact mode uses 3 app icons on short vertical host (<360px) so total shapes stay bounded (1 Start + 3 Apps + 1 Tray)
-            CHECK(kName, cirShapes.size() == 5, "Vertical Circles compact preview must emit 5 shapes (Start + 3 Apps + Tray)");
-            CHECK(kName, cirShapes.front().y >= 12.0f && (cirShapes.back().y + cirShapes.back().h) <= 200.0f,
+            // Circles uses 3 app icons on short vertical host (<360px) so total shapes stay bounded (1 Start + 3 Apps + 1 Tray)
+            CHECK(kName, cirShapes.size() == 5, "Vertical Circles preview must emit 5 shapes (Start + 3 Apps + Tray)");
+            CHECK(kName, cirShapes.front().y >= 8.0f && (cirShapes.back().y + cirShapes.back().h) <= 204.0f,
                   "Vertical Circles preview must fit inside 212px height with margins");
 
             // Wave 3C.0: Vertical 150% (144 dpi) & 200% (192 dpi) DPI scaling parity
@@ -4682,6 +4691,52 @@ bool test_v13_worker_readiness_gate() {
             "settled T2 explicit Prepare did not emit Ready");
         CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 610u),
             "settled T2 explicit Prepare incorrectly emitted Failed");
+    }
+
+    // Direct T2 startup (no prior T1->T2 Prepare): once wallpaper is bound, a MotionPlan
+    // without Prepare must apply immediately and never emit Failed at the 500 ms deadline.
+    {
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "direct-t2 fake daemon start failed");
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "direct-t2 test wallpaper creation failed");
+        Fix5TestWorker worker;
+        CHECK(kName, worker.Start(workerArgs(fake.name, wallpaper.path, L"")),
+            "direct-t2 readiness worker start failed");
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        const auto frame = makeFrame(640u, 100.0f);
+        CHECK(kName, sendLayout(worker, frame, hdr, payload), "direct-t2 LayoutUpdate failed");
+        CHECK(kName, fake.WaitForAnalysisGen(2u, 2000u), "direct-t2 wallpaper preparation did not complete");
+        Sleep(100u);
+
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        RoundlyMotionPlanHeader plan{};
+        plan.monitorKey = 1u;
+        plan.epoch = 1u;
+        plan.generation = 1u;
+        plan.durationMs = 50u;
+        plan.count = 1u;
+        plan.transitionId = 611u;
+        plan.startQpc = static_cast<uint64_t>(qpc.QuadPart);
+        RoundlyMotionPlanRecord record{};
+        record.token = 9u;
+        record.role = static_cast<uint32_t>(MotionRole::AppButton);
+        record.action = static_cast<uint32_t>(MotionAction::Move);
+        record.from = frame.shapes[0];
+        record.to = frame.shapes[0];
+        const auto bytes = motion_encode_plan(plan, &record);
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::MotionPlan, bytes.data(),
+                     static_cast<uint32_t>(bytes.size())) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "direct-t2 MotionPlan without Prepare must be accepted");
+        Sleep(700u);
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Failed), 611u),
+            "direct-t2 plan without Prepare must not emit Failed at the 500 ms deadline");
+        CHECK(kName, !fake.HasState(static_cast<uint32_t>(SurfaceStateKind::Ready), 611u),
+            "direct-t2 plan without Prepare must not fabricate Ready");
     }
 
     // Cold start: a 600 ms preparation exceeds the 500 ms Prepare deadline.

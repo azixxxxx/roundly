@@ -746,52 +746,11 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
 
     ctx.fitPlan = RgnCalculator::compute_chrome_fit_plan(ctx.bgCalcInput);
 
-    // Compact Dock physical-pixel RenderTransform solver (single source of truth before geometry)
+    // Resolve effective motion profile for compositor motion planning.
     const bool appHighContrast = ctx.optApp.has_value() &&
         ((ctx.optApp->flags & kAppearanceHighContrast) != 0u);
     ctx.motionProfile = resolve_effective_motion_profile(
         pass.cfg.activePresetIndex, pass.animEnabled, pass.batterySaverActive, appHighContrast);
-    CompactDockRootRequest cdReq{};
-    cdReq.rootH = ctx.rootH;
-    cdReq.motionProfile = ctx.motionProfile;
-    cdReq.animationsEnabled = pass.animEnabled;
-    cdReq.tbHwnd = ctx.tbHwnd;
-    cdReq.hasConfirmedHwndBinding = ctx.hasConfirmedHwndBinding;
-    cdReq.monitorKey = ctx.monitorKey;
-    cdReq.edge = ctx.edge;
-    cdReq.dpi = ctx.bgCalcInput.dpi;
-    cdReq.dpiScale = ctx.dpiScale;
-    cdReq.windowMainPx = ctx.vertical ? static_cast<float>(ctx.winH) : static_cast<float>(ctx.winW);
-    cdReq.windowCrossPx = ctx.vertical ? static_cast<float>(ctx.winW) : static_cast<float>(ctx.winH);
-    cdReq.bgOriginMainPx = ctx.vertical ? ctx.bgOriginY : ctx.bgOriginX;
-    cdReq.isRtl = ctx.isRtl;
-    cdReq.autoHideActive = pass.autoHideActive;
-    cdReq.hasNativeOverflow = ctx.hasNativeOverflow;
-    cdReq.compactRequested = pass.compactRequested;
-    cdReq.hasUnarrangedElement = ctx.hasUnarrangedElement;
-    cdReq.deferTransforms = true;
-    cdReq.treeGeneration = pass.treeGen;
-    cdReq.configRevision = pass.configRev;
-    cdReq.config = &pass.cfg;
-    cdReq.fitPlan = &ctx.fitPlan;
-    cdReq.taskbarFrame = ctx.taskbarFrame;
-    cdReq.bgControl = ctx.bgControl;
-    cdReq.repeaterHandle = ctx.repeaterHandle;
-    cdReq.repeaterEl = ctx.repeaterEl;
-    cdReq.trayFrameHandle = ctx.trayFrameHandle;
-    cdReq.trayFrameEl = ctx.trayFrameEl;
-    cdReq.showDesktopHandle = ctx.showDesktopHandle;
-    cdReq.showDesktopEl = ctx.showDesktopEl;
-    cdReq.clockHandle = ctx.clockHandle;
-    cdReq.clockEl = ctx.clockEl;
-    cdReq.treeIndex = &pass.treeSnap;
-    cdReq.elements = &ctx.winElements;
-    cdReq.startGroupElements = std::move(ctx.startGroupElements);
-    cdReq.appGroupElements = std::move(ctx.appGroupElements);
-    cdReq.inRepeaterHandles = std::move(ctx.inRepeaterHandles);
-    cdReq.scheduleRefresh = [this](DWORD delayMs) { schedule_layout_refresh(delayMs); };
-
-    m_compactController.evaluate_and_apply(cdReq, m_rollback, ctx.cdRes);
 
     // Stream A (anim-sync): stable target, previous/current/target geometry
     // per root/HWND/instance/generation, reveal decisions and local trace.
@@ -807,7 +766,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     roundly::transition_trace().record(
         roundly::TransitionStage::SolverTarget,
         ctx.monitorKey, static_cast<uint32_t>(pass.treeGen), ctx.animTid, tap_qpc_now(),
-        static_cast<float>(ctx.cdRes.appliedAppsOffsetPx), roundly::kTraceFlagLocal);
+        0.0f, roundly::kTraceFlagLocal);
 
     std::vector<anim_sync::ElementFrameInput> animInputs;
     animInputs.reserve(ctx.winElements.size());
@@ -886,8 +845,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             ++itR;
         }
     }
-    // Shift post-solver coordinates into BackgroundControl-local frame for layout & T1/T2
-    ctx.bgCalcInput.compactDockActive = ctx.cdRes.active;
+    // Shift measured coordinates into BackgroundControl-local frame for layout & T1/T2
     ctx.bgCalcInput.elements.clear();
     ctx.bgCalcInput.elements.reserve(ctx.winElements.size());
     for (MeasuredElement me : ctx.winElements) {
@@ -986,9 +944,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     const auto& prevTrans = layoutCommitGate.transition_state();
     const uint32_t curLayoutMode = static_cast<uint32_t>(pass.mode);
     const bool transitionBypass = prevTrans.changed_from(
-        pass.configRev, curLayoutMode, ctx.cdRes.active, ctx.cdRes.inFallback);
-    const bool compactResetMotion = prevTrans.compact_entered_fallback_or_disabled(
-        ctx.cdRes.active, ctx.cdRes.inFallback);
+        pass.configRev, curLayoutMode);
     if (ctx.prepareSurface && !unchangedFromCommitted && !transitionBypass) {
         const auto coverageReadyElements = build_ready_motion_elements(
             ctx.rootH, ctx.bgCalcInput.elements, ctx.animReadyTokens);
@@ -1045,63 +1001,19 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     TapLayoutCommitInput commitInput{};
     commitInput.hasUnarrangedElement = ctx.hasUnarrangedElement;
     commitInput.animFirstFrameOk = ctx.animFirstFrameOk;
-    commitInput.needStabilizationCheck = ctx.cdRes.needStabilizationCheck;
     commitInput.allVisibleBoxesValid = tap_visible_elements_have_valid_boxes(ctx.bgCalcInput.elements);
     commitInput.forceImmediateCommit = transitionBypass;
-    const auto gateCheckpoint = layoutCommitGate.checkpoint();
     ctx.layoutCommit = layoutCommitGate.observe(
         ctx.layoutFrame, commitInput, fallbackFrame);
-    bool compactEnteredFallbackOrDisabled = compactResetMotion;
-    if (ctx.layoutCommit.accepted) {
-        CompactDockEvalResult cdCommit{};
-        const bool transformsApplied = m_compactController.apply_pending_transforms(
-            cdReq, m_rollback, cdCommit);
-        ctx.cdRes.transformsWritten = cdCommit.transformsWritten;
-        ctx.cdRes.transformsPending = false;
-        ctx.cdRes.transformCommitFailed = cdCommit.transformCommitFailed;
-        ctx.cdRes.active = cdCommit.active;
-        ctx.cdRes.inFallback = cdCommit.inFallback;
-        ctx.cdRes.fallbackReason = cdCommit.fallbackReason;
-        ctx.cdRes.showDesktopCounterShifted = cdCommit.showDesktopCounterShifted;
-        ctx.cdRes.appliedAppsOffsetPx = cdCommit.appliedAppsOffsetPx;
-        ctx.cdRes.appliedTrayOffsetPx = cdCommit.appliedTrayOffsetPx;
-        ctx.cdRes.appliedStartRelOffsetPx = cdCommit.appliedStartRelOffsetPx;
-        ctx.cdRes.appliedShowDesktopOffsetPx = cdCommit.appliedShowDesktopOffsetPx;
-        ctx.cdRes.appliedClockRelOffsetPx = cdCommit.appliedClockRelOffsetPx;
-        if (prevTrans.compact_entered_fallback_or_disabled(ctx.cdRes.active, ctx.cdRes.inFallback)) {
-            compactEnteredFallbackOrDisabled = true;
-        }
-        if (!transformsApplied) {
-            ctx.cdRes.diagNote = cdCommit.diagNote;
-        }
-        if (!transformsApplied && !transitionBypass) {
-            // The gate accepted the target, but the native batch rolled back.
-            // Restore the previous committed frame and count this as a bounded rejection.
-            layoutCommitGate.restore(gateCheckpoint);
-            TapLayoutCommitInput failedCommit = commitInput;
-            failedCommit.needStabilizationCheck = true;
-            ctx.layoutCommit = layoutCommitGate.observe(
-                ctx.layoutFrame, failedCommit, fallbackFrame);
-        }
-    }
-    if (compactEnteredFallbackOrDisabled) {
-        m_lastMotionLayoutByMonitor.erase(ctx.monitorKey);
-        m_lastMotionSigByMonitor.erase(ctx.monitorKey);
-    }
     if (!ctx.layoutCommit.accepted) {
-        m_compactController.discard_pending_transforms(ctx.rootH);
         queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +
             " commit=0 reason=" + (ctx.layoutCommit.rejectReason != nullptr
                 ? ctx.layoutCommit.rejectReason : "unknown") +
             " rejects=" + std::to_string(ctx.layoutCommit.consecutiveRejects) +
             " stop=" + std::to_string(ctx.layoutCommit.stopRefresh ? 1 : 0) +
             " fallback=" + std::to_string(ctx.layoutCommit.usedFallback ? 1 : 0) +
-            " transformCommitFailed=" + std::to_string(ctx.cdRes.transformCommitFailed ? 1 : 0) +
-            " inFallback=" + std::to_string(ctx.cdRes.inFallback ? 1 : 0) +
-            " fallbackReason=" + compact_fallback_reason_name(ctx.cdRes.fallbackReason) +
             " unarr=" + std::to_string(ctx.hasUnarrangedElement ? 1 : 0) +
             " ff=" + std::to_string(ctx.animFirstFrameOk ? 1 : 0) +
-            " stabil=" + std::to_string(ctx.cdRes.needStabilizationCheck ? 1 : 0) +
             " frame=" + format_layout_frame_diag(ctx.layoutFrame), ctx.monitorKey);
         if (ctx.layoutCommit.usedFallback && fallbackFrame != nullptr) {
             queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +
@@ -1112,7 +1024,7 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         }
     } else {
         layoutCommitGate.transition_state().update(
-            pass.configRev, curLayoutMode, ctx.cdRes.active, ctx.cdRes.inFallback);
+            pass.configRev, curLayoutMode);
         if (ctx.layoutCommit.changed || transitionBypass) {
             m_lastValidLayoutByMonitor[ctx.monitorKey] = ctx.layoutFrame;
             queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +

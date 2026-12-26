@@ -2296,14 +2296,26 @@ private:
         return ResolveMonitorTier(pipe);
     }
 
-    // True when the external surface is already settled on a real T2/T3 backdrop
-    // (e.g. wallpaper) and a new layout/morph plan can be applied immediately without
-    // entering the T1->T2 Prepare gate and its 500 ms readiness timeout.
+    // True when the external surface is already active on a real T2/T3 backdrop
+    // (either after a settled T1->T2 handoff or after direct T2 startup with
+    // wallpaper/fallback already bound and no prep pending), so a new
+    // layout/morph plan can apply immediately without arming the 500 ms Prepare
+    // deadline.
     bool PipelineSurfaceActiveSettledT2(const MonitorPipeline& pipe) const noexcept {
         const roundly::RenderTier tier = EffectiveRenderTierForPipeline(pipe);
         if (tier != roundly::RenderTier::T2_BakedExact &&
             tier != roundly::RenderTier::T3_LiveExact) {
             return false;
+        }
+        const roundly::SourceSwitchPhase phase = pipe.surfaceLifecycle.phase();
+        if (phase == roundly::SourceSwitchPhase::Preparing) {
+            return false;
+        }
+        if (pipe.hasFrameSource &&
+            pipe.frameSource != WorkerFrameSource::None &&
+            pipe.frameSource != WorkerFrameSource::Transparent &&
+            !pipe.prepPending) {
+            return true;
         }
         if (!pipe.hasSettledSource ||
             pipe.settledSource == WorkerFrameSource::None ||
@@ -2316,7 +2328,6 @@ private:
         if (pipe.surfaceLifecycle.active_transition_id() == 0u) {
             return false;
         }
-        const roundly::SourceSwitchPhase phase = pipe.surfaceLifecycle.phase();
         return phase == roundly::SourceSwitchPhase::Ready ||
                phase == roundly::SourceSwitchPhase::Blending ||
                phase == roundly::SourceSwitchPhase::Settled;

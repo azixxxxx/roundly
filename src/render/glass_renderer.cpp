@@ -2498,37 +2498,29 @@ void GlassRenderer::BuildPreviewShapes(
     const float gapDip = vertical
         ? std::clamp(lay.islandGap * uiScale, 4.0f * uiScale, availMainDip * 0.055f)
         : std::clamp(std::max(lay.islandGap, 6.0f), 6.0f, 10.0f);
-    const bool isCompact = roundly::resolve_compact_dock_enabled(cfg.activePresetIndex, mode);
 
     if (mode == LayoutMode::Docked) {
         outShapes.push_back(make_rect(0.0f, mainLenDip, 0.0f, 2.0f, 1u, 1u));
         return;
     }
 
-    if (mode == LayoutMode::ChromebookPill) {
+    if (mode == LayoutMode::ChromebookPill && !vertical) {
         // Honor custom capsuleCornerRadius when < halfThickness (Fluent 9 DIP rounded-rect vs ChromeOS 50% stadium cap)
-        const float scaledCapsRDip = vertical ? (lay.capsuleCornerRadius * uiScale) : lay.capsuleCornerRadius;
+        const float scaledCapsRDip = lay.capsuleCornerRadius;
         const bool isStadiumCap = scaledCapsRDip >= (barThickDip * 0.45f);
         const float pillRDip = isStadiumCap ? (barThickDip * 0.5f) : std::clamp(scaledCapsRDip, 0.0f, barThickDip * 0.5f);
         const float pillExp = isStadiumCap ? 2.0f : baseExp;
-
-        if (isCompact) {
-            const float targetClusterDip = vertical
-                ? std::min(availMainDip * 0.88f, std::max(barThickDip * 3.8f, mainLenDip * 0.66f) + gapDip)
-                : std::min(availMainDip, std::max(barThickDip * 7.2f, mainLenDip * 0.52f) + gapDip * 2.0f);
-            const float startMDip = (mainLenDip - targetClusterDip) * 0.5f;
-            outShapes.push_back(make_rect(startMDip, targetClusterDip, pillRDip, pillExp, 1u, 1u));
-        } else {
-            outShapes.push_back(make_rect(endMarginDip, availMainDip, pillRDip, pillExp, 1u, 1u));
-        }
+        outShapes.push_back(make_rect(endMarginDip, availMainDip, pillRDip, pillExp, 1u, 1u));
         return;
     }
 
-    if (mode == LayoutMode::Islands) {
-        const float radiusDip = std::clamp(
-            vertical ? (lay.capsuleCornerRadius * uiScale) : lay.capsuleCornerRadius,
-            0.0f,
-            barThickDip * 0.5f);
+    if (mode == LayoutMode::Islands || (mode == LayoutMode::ChromebookPill && vertical)) {
+        const float scaledCapsRDip = vertical ? (lay.capsuleCornerRadius * uiScale) : lay.capsuleCornerRadius;
+        const bool isPillVertStadium = (mode == LayoutMode::ChromebookPill) && (scaledCapsRDip >= (barThickDip * 0.45f));
+        const float radiusDip = isPillVertStadium
+            ? (barThickDip * 0.5f)
+            : std::clamp(scaledCapsRDip, 0.0f, barThickDip * 0.5f);
+        const float shapeExp = isPillVertStadium ? 2.0f : baseExp;
         const float startLenDip = vertical
             ? std::clamp(barThickDip * 0.88f, 22.0f, availMainDip * 0.18f)
             : std::clamp(barThickDip * 1.10f, 28.0f, availMainDip * 0.20f);
@@ -2537,27 +2529,17 @@ void GlassRenderer::BuildPreviewShapes(
             : std::clamp(barThickDip * 2.45f, 90.0f, 120.0f);
         const float maxAppsDip = std::max(24.0f, availMainDip - startLenDip - trayLenDip - 2.0f * gapDip);
         const float appsLenDip = vertical
-            ? std::min(maxAppsDip * 0.82f, isCompact ? (barThickDip * 2.25f) : (availMainDip * 0.44f))
-            : std::min(maxAppsDip, isCompact ? (barThickDip * 4.6f) : (availMainDip * 0.48f));
+            ? std::min(maxAppsDip * 0.82f, availMainDip * 0.44f)
+            : std::min(maxAppsDip, availMainDip * 0.48f);
 
-        if (isCompact) {
-            const float totalClusterDip = startLenDip + gapDip + appsLenDip + gapDip + trayLenDip;
-            const float s0 = (mainLenDip - totalClusterDip) * 0.5f;
-            const float s1 = s0 + startLenDip + gapDip;
-            const float s2 = s1 + appsLenDip + gapDip;
-            outShapes.push_back(make_rect(s0, startLenDip, radiusDip, baseExp, 1u, 1u));
-            outShapes.push_back(make_rect(s1, appsLenDip, radiusDip, baseExp, 2u, 1u));
-            outShapes.push_back(make_rect(s2, trayLenDip, radiusDip, baseExp, 3u, 1u));
-        } else {
-            const float s0 = endMarginDip;
-            const float s2 = mainLenDip - endMarginDip - trayLenDip;
-            const float minCenter = s0 + startLenDip + gapDip;
-            const float maxCenter = std::max(minCenter, s2 - gapDip - appsLenDip);
-            const float s1 = std::clamp((mainLenDip - appsLenDip) * 0.5f, minCenter, maxCenter);
-            outShapes.push_back(make_rect(s0, startLenDip, radiusDip, baseExp, 1u, 1u));
-            outShapes.push_back(make_rect(s1, appsLenDip, radiusDip, baseExp, 2u, 1u));
-            outShapes.push_back(make_rect(s2, trayLenDip, radiusDip, baseExp, 3u, 1u));
-        }
+        const float s0 = endMarginDip;
+        const float s2 = mainLenDip - endMarginDip - trayLenDip;
+        const float minCenter = s0 + startLenDip + gapDip;
+        const float maxCenter = std::max(minCenter, s2 - gapDip - appsLenDip);
+        const float s1 = std::clamp((mainLenDip - appsLenDip) * 0.5f, minCenter, maxCenter);
+        outShapes.push_back(make_rect(s0, startLenDip, radiusDip, shapeExp, 1u, 1u));
+        outShapes.push_back(make_rect(s1, appsLenDip, radiusDip, shapeExp, 2u, 1u));
+        outShapes.push_back(make_rect(s2, trayLenDip, radiusDip, shapeExp, 3u, 1u));
         return;
     }
 
@@ -2608,23 +2590,15 @@ void GlassRenderer::BuildPreviewShapes(
     };
 
     const float maxAppsSpanDip = std::max(btnDip, availMainDip - btnDip - trayDip - 2.0f * grpGapDip);
-    const int desiredMax = vertical ? 3 : (isCompact ? 5 : 6);
+    const int desiredMax = vertical ? 3 : 5;
     const int nApps = std::clamp(static_cast<int>((maxAppsSpanDip + btnGapDip) / (btnDip + btnGapDip)), 1, desiredMax);
     const float appsSpanDip = nApps * btnDip + (nApps - 1) * btnGapDip;
 
-    float startPosDip = endMarginDip;
-    float appsStartDip = endMarginDip + btnDip + grpGapDip;
-    float trayPosDip = mainLenDip - endMarginDip - trayDip;
-    if (isCompact) {
-        const float clusterLenDip = btnDip + grpGapDip + appsSpanDip + grpGapDip + trayDip;
-        startPosDip = (mainLenDip - clusterLenDip) * 0.5f;
-        appsStartDip = startPosDip + btnDip + grpGapDip;
-        trayPosDip = appsStartDip + appsSpanDip + grpGapDip;
-    } else {
-        const float minAppsDip = startPosDip + btnDip + grpGapDip;
-        const float maxAppsDip = std::max(minAppsDip, trayPosDip - grpGapDip - appsSpanDip);
-        appsStartDip = std::clamp((mainLenDip - appsSpanDip) * 0.5f, minAppsDip, maxAppsDip);
-    }
+    const float startPosDip = endMarginDip;
+    const float trayPosDip = mainLenDip - endMarginDip - trayDip;
+    const float minAppsDip = startPosDip + btnDip + grpGapDip;
+    const float maxAppsDip = std::max(minAppsDip, trayPosDip - grpGapDip - appsSpanDip);
+    const float appsStartDip = std::clamp((mainLenDip - appsSpanDip) * 0.5f, minAppsDip, maxAppsDip);
 
     // Start button (group 1, kShapeFlagElement = 2)
     outShapes.push_back(make_btn_rect(

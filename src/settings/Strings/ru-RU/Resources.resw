@@ -1393,18 +1393,6 @@
   <data name="AppearanceLiquidFrostCustomBadge.Text" xml:space="preserve">
     <value>Свои параметры</value>
   </data>
-  <data name="AppearanceCompactTitle.Text" xml:space="preserve">
-    <value>Компактный док</value>
-  </data>
-  <data name="AppearanceCompactAuto.Content" xml:space="preserve">
-    <value>Авто</value>
-  </data>
-  <data name="AppearanceCompactOn.Content" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="AppearanceCompactOff.Content" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
     <value>Зазор между группами</value>
   </data>
@@ -1431,12 +1419,6 @@
   </data>
   <data name="Appearance_CanvasDesktopTierFormat" xml:space="preserve">
     <value>На рабочем столе используется {0}</value>
-  </data>
-  <data name="Appearance_HeroCompactOn" xml:space="preserve">
-    <value>Компактный док</value>
-  </data>
-  <data name="Appearance_HeroCompactOff" xml:space="preserve">
-    <value>Во всю ширину</value>
   </data>
   <data name="Appearance_RadiusAuto" xml:space="preserve">
     <value>Авто</value>
@@ -1476,15 +1458,6 @@
   </data>
   <data name="Behavior_ExpandRuleTooltip" xml:space="preserve">
     <value>Настроить правило</value>
-  </data>
-  <data name="Compact_StateOn" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="Compact_StateOff" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="Appearance_CompactStatusFormat" xml:space="preserve">
-    <value>Сейчас: {0} (по умолчанию для формы: {1})</value>
   </data>
   <data name="AppearanceSizeNote.Text" xml:space="preserve">
     <value>Настраивает внутреннюю высоту панели внутри штатной полосы задач Windows.</value>

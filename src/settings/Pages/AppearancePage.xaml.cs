@@ -368,9 +368,6 @@ public sealed partial class AppearancePage : Page, IDisposable
         RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
         UpdateMaterialCardsUi(decoded.MaterialId);
         UpdateShapeButtons((LayoutMode)cfg.BaseLayout.Mode);
-        SetSegmentButtonState(CompactAutoBtn, decoded.CompactPref == CompactDockPref.ThemeDefault);
-        SetSegmentButtonState(CompactOnBtn, decoded.CompactPref == CompactDockPref.ExplicitOn);
-        SetSegmentButtonState(CompactOffBtn, decoded.CompactPref == CompactDockPref.ExplicitOff);
         SetSegmentButtonState(MotionFluidBtn, decoded.MotionProfile == MotionProfile.Fluid);
         SetSegmentButtonState(MotionCalmBtn, decoded.MotionProfile == MotionProfile.Calm);
         SetSegmentButtonState(MotionInstantBtn, decoded.MotionProfile == MotionProfile.Instant);
@@ -929,16 +926,6 @@ public sealed partial class AppearancePage : Page, IDisposable
             var layoutMode = (LayoutMode)l.Mode;
             UpdateShapeButtons(layoutMode);
 
-            // Compact Dock segmented selector (Schema v4 layout-aware default)
-            bool effectiveCompact = PresetCodec.ResolveCompactDockEnabled(cfg.ActivePresetIndex, layoutMode);
-            bool defaultCompact = PresetCodec.DefaultCompactForLayout(layoutMode);
-            SetSegmentButtonState(CompactAutoBtn, decoded.CompactPref == CompactDockPref.ThemeDefault);
-            SetSegmentButtonState(CompactOnBtn, decoded.CompactPref == CompactDockPref.ExplicitOn);
-            SetSegmentButtonState(CompactOffBtn, decoded.CompactPref == CompactDockPref.ExplicitOff);
-            string stateLabel = StringsService.Get(effectiveCompact ? "Compact_StateOn" : "Compact_StateOff");
-            string defLabel = StringsService.Get(defaultCompact ? "Compact_StateOn" : "Compact_StateOff");
-            CompactDockStatusText.Text = StringsService.Format("Appearance_CompactStatusFormat", stateLabel, defLabel);
-
             // Motion & Feel segmented selector (Schema v4 bits 19..20)
             SetSegmentButtonState(MotionFluidBtn, decoded.MotionProfile == MotionProfile.Fluid);
             SetSegmentButtonState(MotionCalmBtn, decoded.MotionProfile == MotionProfile.Calm);
@@ -1351,7 +1338,6 @@ public sealed partial class AppearancePage : Page, IDisposable
         var mode = (LayoutMode)l.Mode;
         bool isVertical = _previewEdge is TaskbarEdge.Left or TaskbarEdge.Right;
         bool isDocked = mode == LayoutMode.Docked;
-        bool isCompact = PresetCodec.ResolveCompactDockEnabled(cfg.ActivePresetIndex, mode);
 
         double wDip = PreviewHostGrid.ActualWidth;
         double hDip = PreviewHostGrid.ActualHeight;
@@ -2011,7 +1997,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             cfg.ActivePresetIndex = PresetCodec.EncodeSchema4(
                 d.MaterialId,
                 PresetCodec.VariantCustom,
-                d.CompactPref,
+                CompactDockPref.ThemeDefault,
                 d.AdaptiveWallpaperColor,
                 d.MotionProfile);
         }
@@ -2263,19 +2249,6 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.SyncUntouchedStateRules(ref cfg, in oldMat, in oldLay);
             return cfg;
         }, debouncePush: true);
-    }
-
-    private void CompactPrefBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is null) return;
-        if (!uint.TryParse(fe.Tag.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint rawPref)) return;
-        CompactDockPref pref = PresetCodec.SanitizeCompactPref(rawPref);
-
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            cfg.ActivePresetIndex = PresetCodec.WithCompactPref(cfg.ActivePresetIndex, pref);
-            return cfg;
-        }, debouncePush: false);
     }
 
     private void MotionProfileBtn_Click(object sender, RoutedEventArgs e)

@@ -9,10 +9,8 @@ add_library(roundly_tap_core STATIC
     property_rollback.cpp
     composition_tree.h
     composition_tree.cpp
-    compact_dock_solver.h
-    compact_dock_solver.cpp
-    compact_dock_controller.h
-    compact_dock_controller.cpp
+    hwnd_region.h
+    hwnd_region.cpp
 )
 
 target_include_directories(roundly_tap_core PUBLIC

@@ -1379,7 +1379,7 @@ try {
     )
     foreach ($sc in $shapeChecks) {
         [LiveSoakNative]::ApplySchema4($sc.Mat, $sc.Var, $false, $sc.Mode, [uint32]0, $true)
-        # Account for CompactDock 2-frame hysteresis + fitcheck_settle 360ms + threadpool coalescing (~930ms on Circles m=3)
+        # Account for fitcheck_settle 360ms + threadpool coalescing (~930ms on Circles m=3)
         Start-Sleep -Milliseconds ($(if ($sc.Floating) { 1350 } else { 700 }))
         $fst = [LiveSoakNative]::GetStatus()
         $fWinSummary = [LiveSoakNative]::GetWindowSummary('Shell_TrayWnd')

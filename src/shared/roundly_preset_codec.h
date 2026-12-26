@@ -115,16 +115,11 @@ inline constexpr bool is_legacy_preset(uint32_t v) noexcept {
     return (v >> kPresetSchemaShift) == 0u && v <= 7u;
 }
 
-inline constexpr bool default_compact_for_layout(LayoutMode mode) noexcept {
-    switch (mode) {
-        case LayoutMode::Islands:
-        case LayoutMode::IndividualElements:
-            return true;
-        case LayoutMode::Docked:
-        case LayoutMode::ChromebookPill:
-        default:
-            return false;
-    }
+// R13 Wave 1B: Compact Dock is removed. Bits 16..17 remain reserved/inert for
+// schema v4 compatibility — existing configs with ExplicitOn/ExplicitOff/ThemeDefault
+// still decode without error, but the resolved value is always false.
+inline constexpr bool default_compact_for_layout(LayoutMode /*mode*/) noexcept {
+    return false;
 }
 
 inline constexpr uint32_t encode_preset_schema4(
@@ -278,37 +273,11 @@ inline constexpr DecodedMaterialCode decode_material_code(uint32_t code) noexcep
     return d;
 }
 
-inline constexpr bool resolve_compact_dock_enabled(uint32_t activePresetIndex, LayoutMode mode) noexcept {
-    const uint32_t schema = (activePresetIndex >> kPresetSchemaShift) & 0xFFu;
-    if (schema == kPresetSchemaV3) {
-        const CompactDockPref cp = sanitize_compact_pref((activePresetIndex >> kPresetCompactPrefShift) & 0x3u);
-        if (cp == CompactDockPref::ExplicitOff) {
-            return false;
-        }
-        if (cp == CompactDockPref::ExplicitOn) {
-            return true;
-        }
-        const uint32_t rawId = activePresetIndex & kPresetThemeIdMask;
-        return (rawId == 0u || rawId == 3u || rawId == 4u || rawId == 6u);
-    }
-    if (schema == kPresetSchemaV1 || schema == kPresetSchemaV2) {
-        const uint32_t rawId = activePresetIndex & kPresetThemeIdMask;
-        return (rawId != 2u && rawId != 5u);
-    }
-    if (schema == kPresetSchemaLegacy) {
-        if (activePresetIndex <= 7u) {
-            return (activePresetIndex != 3u && activePresetIndex != 6u);
-        }
-        return default_compact_for_layout(mode);
-    }
-    const DecodedMaterialCode d = decode_material_code(activePresetIndex);
-    if (d.compactPref == CompactDockPref::ExplicitOff) {
-        return false;
-    }
-    if (d.compactPref == CompactDockPref::ExplicitOn) {
-        return true;
-    }
-    return default_compact_for_layout(mode);
+// R13 Wave 1B: Compact Dock is removed. Always returns false regardless of
+// preset bits or layout mode. Bits 16..17 remain reserved/inert for schema
+// compatibility — decoding still succeeds for all legacy pref values.
+inline constexpr bool resolve_compact_dock_enabled(uint32_t /*activePresetIndex*/, LayoutMode /*mode*/) noexcept {
+    return false;
 }
 
 inline constexpr bool is_valid_apply_preset_code(uint32_t rawCode) noexcept {
@@ -414,10 +383,18 @@ static_assert(decode_material_code(0x04063200u).materialId == MaterialId::Liquid
               decode_material_code(0x04063200u).variant == 50u &&
               decode_material_code(0x04063200u).compactPref == CompactDockPref::ExplicitOn &&
               decode_material_code(0x04063200u).adaptiveWallpaperColor == true);
-static_assert(resolve_compact_dock_enabled(0x04000008u, LayoutMode::Islands) == true);
+// R13 Wave 1B: resolve_compact_dock_enabled is inert — always false for all inputs.
+static_assert(resolve_compact_dock_enabled(0x04000008u, LayoutMode::Islands) == false);
 static_assert(resolve_compact_dock_enabled(0x04000008u, LayoutMode::Docked) == false);
 static_assert(resolve_compact_dock_enabled(0x04010007u, LayoutMode::Islands) == false);
-static_assert(resolve_compact_dock_enabled(0x04063200u, LayoutMode::Docked) == true);
+static_assert(resolve_compact_dock_enabled(0x04063200u, LayoutMode::Docked) == false);
+static_assert(resolve_compact_dock_enabled(0x03000000u, LayoutMode::Islands) == false);
+static_assert(resolve_compact_dock_enabled(0x00000000u, LayoutMode::Islands) == false);
+static_assert(resolve_compact_dock_enabled(0x05000000u, LayoutMode::Islands) == false);
+static_assert(default_compact_for_layout(LayoutMode::Islands) == false);
+static_assert(default_compact_for_layout(LayoutMode::Docked) == false);
+static_assert(default_compact_for_layout(LayoutMode::ChromebookPill) == false);
+static_assert(default_compact_for_layout(LayoutMode::IndividualElements) == false);
 static_assert(decode_material_code(0x05000000u).isFutureSchema == true);
 static_assert(with_compact_pref_v4(0x05000000u, CompactDockPref::ExplicitOn) == 0x05000000u);
 static_assert(with_adaptive_wallpaper_color(0x05000000u, true) == 0x05000000u);

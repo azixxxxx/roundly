@@ -14,7 +14,6 @@ BEGIN
     IDS_MENU_EXIT_SAFE_MODE    "Exit Safe Mode"
     IDS_MENU_EXIT              "Exit"
     IDS_MENU_SHAPE             "Taskbar Shape"
-    IDS_MENU_COMPACT_DOCK      "Compact Dock"
     IDS_MENU_ADAPTIVE_COLOR    "Adapt color to wallpaper"
     IDS_MENU_MOTION_ACTIVE     "Motion: Active"
     IDS_MENU_MOTION_STATIC     "Motion: Static"
@@ -36,10 +35,6 @@ BEGIN
     IDS_SHAPE_CAPSULE          "Capsule"
     IDS_SHAPE_CIRCLES          "Circles"
     IDS_SHAPE_FULL_WIDTH       "Full Width"
-
-    IDS_COMPACT_AUTO           "Auto"
-    IDS_COMPACT_ON             "On"
-    IDS_COMPACT_OFF            "Off"
 END
 
 LANGUAGE LANG_RUSSIAN, SUBLANG_RUSSIAN_RUSSIA
@@ -54,7 +49,6 @@ BEGIN
     IDS_MENU_EXIT_SAFE_MODE    "Выйти из безопасного режима"
     IDS_MENU_EXIT              "Выход"
     IDS_MENU_SHAPE             "Форма панели"
-    IDS_MENU_COMPACT_DOCK      "Компактная панель"
     IDS_MENU_ADAPTIVE_COLOR    "Подстраивать цвет под обои"
     IDS_MENU_MOTION_ACTIVE     "Движение: активно"
     IDS_MENU_MOTION_STATIC     "Движение: статично"
@@ -76,8 +70,4 @@ BEGIN
     IDS_SHAPE_CAPSULE          "Капсула"
     IDS_SHAPE_CIRCLES          "Круги"
     IDS_SHAPE_FULL_WIDTH       "Во всю ширину"
-
-    IDS_COMPACT_AUTO           "Авто"
-    IDS_COMPACT_ON             "Вкл."
-    IDS_COMPACT_OFF            "Выкл."
 END

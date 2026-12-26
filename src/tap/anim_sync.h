@@ -907,20 +907,6 @@ inline double resolve_running_indicator_main_limit(
     return maxDips;
 }
 
-inline bool compact_drag_freeze_allowed(
-    bool pointerHeld,
-    bool hasLastHash,
-    bool lastSolutionActive,
-    bool appsClobbered,
-    bool startClobbered,
-    bool trayClobbered,
-    bool showDesktopClobbered,
-    bool clockClobbered) noexcept {
-    return pointerHeld && hasLastHash && lastSolutionActive &&
-        !appsClobbered && !startClobbered && !trayClobbered &&
-        !showDesktopClobbered && !clockClobbered;
-}
-
 inline uint64_t make_transition_id(uint64_t sessionKey, uint64_t sequence) noexcept {
     uint64_t z = sessionKey + 0x9e3779b97f4a7c15ull * (sequence + 1ull);
     z = (z ^ (z >> 30ull)) * 0xbf58476d1ce4e5b9ull;
