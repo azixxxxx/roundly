@@ -19,10 +19,12 @@
 
 namespace roundly::tap::anim_sync {
 
-// Proposal v1.2 §2 timing envelope (milliseconds).
-inline constexpr uint64_t kRevealDurationMs       = 160ull; // 140..180
+// Proposal v1.2 §2 timing envelope (milliseconds), R14-W3 native-first close:
+// Appear reveal is a clean ~100 ms ease-out with zero overshoot; element close is
+// synchronous with glyph loss and never lingers longer than 65 ms.
+inline constexpr uint64_t kRevealDurationMs       = 100ull; // clean ~100 ms reveal
 inline constexpr uint64_t kNeutralBackingMaxMs    = 120ull; // 100..150
-inline constexpr uint64_t kRemovalOutlineMs       = 145ull; // calm exit 1.00 -> 0.94, presence 1 -> 0
+inline constexpr uint64_t kRemovalOutlineMs       = 60ull;  // fast close <= 65 ms
 inline constexpr float    kT1RemoveScaleTo        = 0.94f;
 inline constexpr float    kT1RemoveScaleDelta     = 1.0f - kT1RemoveScaleTo;
 inline constexpr uint64_t kCompensationDurationMs = 190ull; // 160..220
@@ -30,6 +32,8 @@ inline constexpr uint64_t kStaggerStepMs          = 20ull;  // 18..24
 inline constexpr uint64_t kStaggerMaxMs           = 72ull;
 inline constexpr float    kRevealStartScale       = 0.94f;
 inline constexpr uint32_t kMaxGeometryRecords     = 512u;
+// Slot collapse / glyph-loss ratio: ext < 0.92 * median closes synchronously.
+inline constexpr float    kSlotCollapseExtentRatio = 0.92f;
 
 struct RectF {
     float x = 0.0f;
@@ -56,6 +60,12 @@ inline float clamp01(float v) noexcept {
 inline float ease_out_cubic(float p) noexcept {
     const float u = 1.0f - clamp01(p);
     return 1.0f - u * u * u;
+}
+
+// Steep rim alpha falloff for the synchronous fast-close window (<= 65 ms).
+inline float removal_outline_opacity(float p) noexcept {
+    const float u = 1.0f - clamp01(p);
+    return u * u * u;
 }
 
 // FNV-1a identity fingerprint for a XAML node (type/name/automationId). Used
@@ -185,7 +195,9 @@ inline GlyphVisibility evaluate_slot_glyph_visibility(
         ? geom.dpiScale : 1.0f;
     if (geom.checkMainAxisExtent && geom.medianAppMainExtentPx > 16.0f * safeDpi) {
         const float mainExtent = geom.isVerticalEdge ? geom.outerBox.h : geom.outerBox.w;
-        if (mainExtent < 0.75f * geom.medianAppMainExtentPx) {
+        // Slot collapse is synchronous with close: below 0.92 * median the icon is
+        // already shrinking away and must not keep an empty glass circle alive.
+        if (mainExtent < kSlotCollapseExtentRatio * geom.medianAppMainExtentPx) {
             return GlyphVisibility::Hidden;
         }
     }
@@ -238,6 +250,9 @@ struct RevealInput {
     bool glyphAlreadyVisible = false;
     bool animationSuppressed = false; // initial bind, DPI change, reorder, wake
     bool removing = false;
+    // Circles mode: hold presence = 0 (no neutral/empty backing) until the native
+    // glyph is confirmed visible, so an opening orb never waits empty off-screen.
+    bool requireGlyphBeforeReveal = false;
     uint32_t staggerIndex = 0;
     uint64_t nowMs = 0;
 };
@@ -267,6 +282,11 @@ public:
         }
 
         if (in.removing) {
+            if (in.requireGlyphBeforeReveal) {
+                m_removing = true;
+                m_revealStarted = false;
+                return out;
+            }
             if (!m_removing) {
                 m_removing = true;
                 m_removeStartMs = in.nowMs;
@@ -278,7 +298,7 @@ public:
             if (elapsed <= kRemovalOutlineMs) {
                 const float p = clamp01(static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
                 out.mode = BackingMode::RemovalOutline;
-                out.opacity = clamp01(1.0f - p);
+                out.opacity = removal_outline_opacity(p);
                 out.coverage = out.opacity;
                 out.scale = 1.0f - kT1RemoveScaleDelta * ease_out_cubic(p);
             } else {
@@ -319,14 +339,17 @@ public:
         const uint64_t stagger = m_startedAsNew ? m_staggerMs : 0ull;
         const uint64_t elapsedSinceFirst = (in.nowMs >= m_firstSeenMs) ? (in.nowMs - m_firstSeenMs) : 0ull;
         const bool delayPassed = elapsedSinceFirst >= stagger;
+        if (in.requireGlyphBeforeReveal &&
+            (!in.validContentBox || in.glyph != GlyphVisibility::Visible || !delayPassed)) {
+            m_revealStarted = false;
+            m_hiddenTerminal = elapsedSinceFirst > kNeutralBackingMaxMs + stagger;
+            out.timedOut = m_hiddenTerminal;
+            return out;
+        }
         const bool newElementHiddenGrace = m_startedAsNew && !m_revealStarted && in.validContentBox;
-
         if (in.glyph == GlyphVisibility::Hidden && !newElementHiddenGrace) {
             m_revealStarted = false;
             m_hiddenTerminal = true;
-            out.mode = BackingMode::Hidden;
-            out.opacity = 0.0f;
-            out.hitTestActive = false;
             return out;
         }
 
@@ -403,6 +426,10 @@ public:
         const uint64_t elapsed = (nowMs >= m_firstSeenMs) ? (nowMs - m_firstSeenMs) : 0ull;
         return elapsed <= (kNeutralBackingMaxMs + kStaggerMaxMs);
     }
+
+    // True once the glyph-ready reveal has started (or the element settled hidden).
+    bool reveal_started() const noexcept { return m_revealStarted; }
+    bool awaiting_glyph(uint64_t nowMs) const noexcept { return pending(nowMs); }
 
     void reset() noexcept { *this = RevealTracker{}; }
 
@@ -609,6 +636,14 @@ struct ElementFrameInput {
     bool glyphUnknown = false;
 };
 
+struct RunningIndicatorLimitState {
+    int nativeThickPx = 0;
+    double nativeMainDips = -1.0; // -1 means native Auto (NaN)
+    double appliedMainDips = -1.0;
+    int appliedCirclePx = 0;      // circlePx that last wrote MaxWidth/MaxHeight
+    double appliedMaxMainDips = -1.0;
+};
+
 struct GeometryRecord {
     uint64_t token = 0;               // unique instance token
     uint64_t rootH = 0;
@@ -769,12 +804,26 @@ public:
             }
         }
         m_rootHwnd.erase(rootH);
+        for (auto it = m_indicatorLimits.begin(); it != m_indicatorLimits.end();) {
+            if (it->first.rootH == rootH) it = m_indicatorLimits.erase(it);
+            else ++it;
+        }
     }
 
     void invalidate_all() noexcept {
         m_records.clear();
         m_byToken.clear();
         m_rootHwnd.clear();
+        m_indicatorLimits.clear();
+    }
+
+    // A native indicator can precede discovery of its parent button.
+    RunningIndicatorLimitState& indicator_limit(uint64_t rootH, uint64_t handle) {
+        const Key key{ rootH, handle };
+        if (m_indicatorLimits.size() >= kMaxGeometryRecords && !m_indicatorLimits.count(key)) {
+            m_indicatorLimits.erase(m_indicatorLimits.begin());
+        }
+        return m_indicatorLimits[key];
     }
 
     const GeometryRecord* find(uint64_t rootH, uint64_t handle) const noexcept {
@@ -800,7 +849,8 @@ public:
             o.token = rec.token;
             o.rootH = rec.rootH;
             o.rect = rec.target;
-            o.opacity = clamp01(1.0f - static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
+            o.opacity = removal_outline_opacity(
+                static_cast<float>(elapsed) / static_cast<float>(kRemovalOutlineMs));
             o.remainingMs = kRemovalOutlineMs - elapsed;
             out.push_back(o);
         }
@@ -866,6 +916,7 @@ private:
     }
 
     std::unordered_map<Key, GeometryRecord, KeyHash> m_records;
+    std::unordered_map<Key, RunningIndicatorLimitState, KeyHash> m_indicatorLimits;
     std::unordered_map<uint64_t, Key> m_byToken;
     std::unordered_map<uint64_t, uint64_t> m_rootHwnd;
     uint64_t m_nextToken = 1ull;
@@ -876,12 +927,6 @@ inline bool dip_values_equal(double a, double b, double eps = 0.05) noexcept {
     if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
     return std::fabs(a - b) <= eps;
 }
-
-struct RunningIndicatorLimitState {
-    int nativeThickPx = 0;
-    double nativeMainDips = -1.0; // -1 means native Auto (NaN)
-    double appliedMainDips = -1.0;
-};
 
 inline int resolve_running_indicator_thickness(
     const RunningIndicatorLimitState& state,
@@ -905,6 +950,32 @@ inline double resolve_running_indicator_main_limit(
         return currentExplicitDips;
     }
     return maxDips;
+}
+
+// Convert the safe chord to the native XAML property units.
+inline double running_indicator_max_main_from_chord(int chordMaxPx, float dpiScale) noexcept {
+    const float s = (std::isfinite(dpiScale) && dpiScale >= 0.5f) ? dpiScale : 1.0f;
+    return (std::max)(2.0, static_cast<double>(chordMaxPx) / static_cast<double>(s));
+}
+
+inline bool running_indicator_max_main_needs_write(
+    double currentMaxDips,
+    double desiredDips) noexcept {
+    if (!std::isfinite(desiredDips) || desiredDips <= 0.0) return false;
+    return !std::isfinite(currentMaxDips) ||
+        std::fabs(currentMaxDips - desiredDips) > 0.05;
+}
+
+// Stable per-circlePx limit: once written for a given circlePx, subsequent frames
+// with the same circlePx reuse the applied limit instead of re-writing.
+inline double resolve_running_indicator_max_main(
+    const RunningIndicatorLimitState& state,
+    int circlePx,
+    double desiredDips) noexcept {
+    if (state.appliedCirclePx == circlePx && state.appliedMaxMainDips > 0.0) {
+        return state.appliedMaxMainDips;
+    }
+    return desiredDips;
 }
 
 inline uint64_t make_transition_id(uint64_t sessionKey, uint64_t sequence) noexcept {

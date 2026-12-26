@@ -6,6 +6,7 @@
 
 #include "roundly_motion.h"
 #include "roundly_ipc.h"
+#include "roundly_appearance.h"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +30,7 @@ inline bool motion_plan_should_clear_after_frame(
     return hasPlan && !active && deadlineQpc != 0u;
 }
 
-// The render loop restores the final layout before its deferred Present. Keep that frame
+// The render loop submits the exact committed target for its final Present. Keep that frame
 // armed until Present succeeds; otherwise an expired plan can clear pending Ready first.
 class WorkerMotionFinalFrame {
 public:
@@ -886,8 +887,7 @@ public:
         if (source_.phase != SourceSwitchPhase::Preparing || pendingReady_ || readySent_) return false;
         pendingReady_ = true;
         failed_ = false;
-        // Prepare starts its own 500 ms budget. The earlier MotionPlan deadline only
-        // detects a missing Prepare while the worker is processing timers.
+        // The Ready budget starts at explicit Prepare, independently of motion.
         source_.prepareStartQpc = nowQpc;
         readyDeadlineQpc_ = add_timeout(nowQpc);
         return true;
@@ -955,6 +955,7 @@ public:
         return source_switch_sample(source_, nowQpc, qpcHz);
     }
 
+    const SourceSwitchState& source() const noexcept { return source_; }
     bool pending_ready() const noexcept { return pendingReady_; }
     bool ready_sent() const noexcept { return readySent_; }
     bool is_failed() const noexcept { return failed_; }
@@ -1100,6 +1101,200 @@ inline uint32_t worker_motion_hit_shapes(
     }
     return count;
 }
+
+static_assert(kMotionElementFlag == liquid_optics::kShapeFlagElement);
+
+struct WorkerSceneFrame {
+    RoundlyLayoutFrame geometry{};
+    std::array<float, kMaxShapes> presence{};
+    uint64_t revision = 0u;
+    bool active = false;
+};
+
+// LayoutUpdate has no generation on the wire. A plan may annotate the
+// committed slots only when its live endpoints match that layout. Delayed
+// plans therefore cannot resurrect a removed slot or replace a newer target.
+class SceneSnapshot {
+public:
+    uint64_t sceneRevision = 0u;
+    RoundlyLayoutFrame committedLayout{};
+    bool hasLayout = false;
+
+    void queue_layout(const RoundlyLayoutFrame& layout) noexcept {
+        pendingLayout_ = layout;
+        layoutDirty_ = true;
+    }
+
+    void queue_plan(const RoundlyMotionPlanHeader& header,
+                    std::vector<RoundlyMotionPlanRecord> records) noexcept {
+        pendingHeader_ = header;
+        pendingRecords_ = std::move(records);
+    }
+
+    void cancel_transition() noexcept {
+        optionalTransition_.clear();
+        pendingHeader_ = {};
+        pendingRecords_.clear();
+    }
+
+    bool has_transition() const noexcept { return optionalTransition_.has_plan(); }
+    uint64_t sample_count() const noexcept { return sampleCount_; }
+
+    // Consume only after the presentation gate opens. Keep repeated layout
+    // notifications (including cursor-only changes) on the original clock.
+    void consume(uint32_t monitorKey, uint64_t now, uint64_t hz, bool animate) noexcept {
+        if (!animate) cancel_transition();
+        const auto& next = pendingLayout_;
+        const bool compatible = hasLayout && committedLayout.widthPx == next.widthPx &&
+            committedLayout.heightPx == next.heightPx && committedLayout.dpi == next.dpi &&
+            committedLayout.edge == next.edge;
+        const bool sameTarget = compatible && committedLayout.shapeCount == next.shapeCount &&
+            std::memcmp(committedLayout.shapes, next.shapes,
+                        next.shapeCount * sizeof(RoundlyShapeRect)) == 0;
+        if (!layoutDirty_ || sameTarget) {
+            // A plan may arrive before its layout, or after the corresponding
+            // layout has already been presented. Neither case rewinds motion.
+            if (layoutDirty_) committedLayout = next;
+            if (hasLayout && plan_matches()) {
+                if (pendingHeader_.flags & kMotionPlanFlagProfileInstant) optionalTransition_.clear();
+                pendingHeader_ = {};
+                pendingRecords_.clear();
+            }
+            layoutDirty_ = false;
+            return;
+        }
+        layoutDirty_ = false;
+
+        ++sceneRevision;
+        if (!compatible || !animate || next.shapeCount == 0u) {
+            cancel_transition();
+            for (uint32_t i = 0; i < next.shapeCount; ++i) tokens_[i] = ++nextToken_;
+        } else {
+            retarget(monitorKey, now, hz);
+        }
+        committedLayout = next;
+        hasLayout = true;
+    }
+
+    WorkerSceneFrame sample(uint64_t now) noexcept {
+        WorkerSceneFrame frame{};
+        frame.revision = sceneRevision;
+        frame.geometry = committedLayout;
+        frame.presence.fill(1.0f);
+        if (!has_transition()) return frame;
+        ++sampleCount_;
+        const MotionSample visual = optionalTransition_.sample(now);
+        // Keep the exact packed target on the final frame and all later
+        // redraws. Floating point center/extent reconstruction is transient.
+        if (!visual.active || visual.count != committedLayout.shapeCount) return frame;
+        frame.active = true;
+        for (uint32_t i = 0; i < visual.count; ++i) {
+            if (!(committedLayout.shapes[i].flags & liquid_optics::kShapeFlagElement)) {
+                frame.geometry.shapes[i] = visual.shapes[i].shape;
+            }
+            frame.presence[i] = visual.shapes[i].presence;
+        }
+        return frame;
+    }
+
+    void presented(const WorkerSceneFrame& frame) noexcept {
+        if (frame.revision == sceneRevision && !frame.active) optionalTransition_.clear();
+    }
+
+private:
+    bool plan_matches() const noexcept {
+        if (!pendingHeader_.transitionId) return false;
+        uint32_t index = 0u;
+        for (const auto& record : pendingRecords_) {
+            if (record.action == static_cast<uint32_t>(MotionAction::Remove)) continue;
+            if (index >= pendingLayout_.shapeCount ||
+                !motion_shape_rect_equal(record.to, pendingLayout_.shapes[index++], 0.0f)) return false;
+        }
+        return index == pendingLayout_.shapeCount;
+    }
+
+    void retarget(uint32_t monitorKey, uint64_t now, uint64_t hz) noexcept {
+        const bool matched = plan_matches();
+        RoundlyMotionPlanHeader header{};
+        header.monitorKey = monitorKey;
+        header.epoch = 1u;
+        header.generation = 1u;
+        header.transitionId = sceneRevision;
+        header.startQpc = now;
+        header.durationMs = kNativeRevealMs;
+        header.count = pendingLayout_.shapeCount;
+        if (matched) header.flags = pendingHeader_.flags;
+
+        // Surface v2 also runs without MotionCaps. Use local identities for
+        // both paths so a late plan cannot restart an inferred transition.
+        std::array<RoundlyMotionPlanRecord, kMaxShapes> records{};
+        std::array<bool, kMaxShapes> used{};
+        std::array<bool, kMaxShapes> opening{};
+        size_t planIndex = 0u;
+        for (uint32_t i = 0; i < header.count; ++i) {
+            auto& record = records[i];
+            record.to = pendingLayout_.shapes[i];
+            if (matched) {
+                while (pendingRecords_[planIndex].action == static_cast<uint32_t>(MotionAction::Remove)) ++planIndex;
+                opening[i] = pendingRecords_[planIndex++].action == static_cast<uint32_t>(MotionAction::Appear);
+            }
+            // Reserve unchanged slots before distance matching. Inserting a
+            // new app at the front must not transfer its fade to the last app.
+            if (opening[i]) continue;
+            for (uint32_t j = 0; j < committedLayout.shapeCount; ++j) {
+                if (used[j] || !motion_shape_rect_equal(committedLayout.shapes[j], record.to)) continue;
+                used[j] = true;
+                record.token = tokens_[j];
+                record.from = record.to;
+                break;
+            }
+        }
+        for (uint32_t i = 0; i < header.count; ++i) {
+            auto& record = records[i];
+            const bool element = (record.to.flags & liquid_optics::kShapeFlagElement) != 0u;
+            uint32_t best = kMaxShapes;
+            float distance = std::numeric_limits<float>::max();
+            for (uint32_t j = 0; !record.token && !opening[i] && j < committedLayout.shapeCount; ++j) {
+                const auto& old = committedLayout.shapes[j];
+                if (used[j] || old.groupId != record.to.groupId ||
+                    ((old.flags ^ record.to.flags) & (liquid_optics::kShapeFlagElement | liquid_optics::kShapeFlagIsland))) continue;
+                const float d = std::fabs(old.x - record.to.x) + std::fabs(old.y - record.to.y);
+                if (d < distance) {
+                    best = j;
+                    distance = d;
+                }
+            }
+            if (best != kMaxShapes) {
+                used[best] = true;
+                record.token = tokens_[best];
+                record.from = element ? record.to : committedLayout.shapes[best];
+            }
+            const bool reveal = element && record.to.groupId == 2u && !record.token;
+            if (!record.token) {
+                record.token = ++nextToken_;
+                record.from = record.to;
+            }
+            record.role = static_cast<uint32_t>(element ? MotionRole::AppButton : MotionRole::Background);
+            record.action = static_cast<uint32_t>(reveal ? MotionAction::Appear :
+                (element ? MotionAction::Move : MotionAction::Morph));
+        }
+        for (uint32_t i = 0; i < header.count; ++i) tokens_[i] = records[i].token;
+        if (!optionalTransition_.submit_native(header, records.data(), now, hz)) {
+            optionalTransition_.clear();
+        }
+        pendingHeader_ = {};
+        pendingRecords_.clear();
+    }
+
+    RoundlyLayoutFrame pendingLayout_{};
+    bool layoutDirty_ = false;
+    RoundlyMotionPlanHeader pendingHeader_{};
+    std::vector<RoundlyMotionPlanRecord> pendingRecords_;
+    MotionSampler optionalTransition_;
+    std::array<uint64_t, kMaxShapes> tokens_{};
+    uint64_t nextToken_ = 0u;
+    uint64_t sampleCount_ = 0u;
+};
 
 // Surface v2 publication helper (R14-W2).
 // Maps WorkerFrameSource to PresentedBackdropSource (wire enum in roundly_ipc.h).

@@ -383,9 +383,8 @@ void RoundlyTapSite::maybe_emit_motion_plan(
             m_lastMotionSigByMonitor.clear();
             m_lastMotionLayoutByMonitor.clear();
         }
-        if (!motion_plan_enabled()) {
-            m_lastMotionSigByMonitor.erase(monitorKey);
-            m_lastMotionLayoutByMonitor.erase(monitorKey);
+        const bool sendPlan = motion_plan_enabled();
+        if (!sendPlan) {
             bool requestRetry = false;
             {
                 std::lock_guard<std::mutex> lock(m_outboundMutex);
@@ -395,12 +394,14 @@ void RoundlyTapSite::maybe_emit_motion_plan(
                 }
             }
             if (requestRetry && m_sendEvent) SetEvent(m_sendEvent);
-            return;
+            // Local T1 motion must work even when the daemon has no motion
+            // channel. Never arm a legacy surface handoff in this case.
+            prepareSurface = false;
         }
         if (!surfaceRequested) {
             clear_departed_external_source_ui(monitorKey);
         }
-        if (surfaceRequested && surface_handoff_pending(monitorKey)) {
+        if (prepareSurface && surface_handoff_pending(monitorKey)) {
             return;
         }
         const std::vector<TapMotionElement> readyElements = build_ready_motion_elements(
@@ -415,8 +416,8 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         }
         // Cold-start readiness (first plan or external surface not yet settled) keeps
         // static geometry. Once T2 is settled the plan morphs smoothly on GPU.
-        bool externalSettled = !surfaceRequested;
-        if (surfaceRequested) {
+        bool externalSettled = !prepareSurface;
+        if (prepareSurface) {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             const auto swIt = m_sourceSwitchByMonitor.find(monitorKey);
             externalSettled = swIt != m_sourceSwitchByMonitor.end() &&
@@ -426,25 +427,28 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         const std::vector<RoundlyMotionPlanRecord> records = build_tap_layout_motion_records(
             previous, current, monitorKey, staticExternalGeometry);
         m_lastMotionLayoutByMonitor[monitorKey] = current;
-        if (records.empty()) return;
+        if (records.empty()) {
+            std::lock_guard<std::mutex> lock(m_motionMutex);
+            m_motionSamplers.erase(monitorKey);
+            m_lastMotionSigByMonitor.erase(monitorKey);
+            return;
+        }
         const uint64_t sig = motion_plan_records_signature(records);
         auto lastSigIt = m_lastMotionSigByMonitor.find(monitorKey);
         const bool sigChanged = (lastSigIt == m_lastMotionSigByMonitor.end()) || (lastSigIt->second != sig);
         if (!animNewTransition && !sigChanged) return;
         uint64_t transitionId = animNewTransition ? animTid : 0ull;
         uint64_t lastTid = 0ull;
-        uint64_t lastStartQpc = 0ull;
         {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             lastTid = m_motionPlanState.last_transition_for(monitorKey);
-            lastStartQpc = m_motionPlanState.last_start_qpc_for(monitorKey);
         }
         if (transitionId == 0ull || transitionId == lastTid) {
             transitionId = next_anim_transition_id();
         }
         const uint64_t startQpc = tap_qpc_now();
         const uint64_t qpcHz = tap_qpc_frequency();
-        const uint32_t planDurationMs = motion_calm_plan_duration_ms(lastStartQpc, startQpc, qpcHz);
+        constexpr uint32_t planDurationMs = kNativeRevealMs;
         RoundlyMotionPlanHeader header{};
         std::vector<RoundlyMotionPlanRecord> built;
         bool builtOk = false;
@@ -457,8 +461,7 @@ void RoundlyTapSite::maybe_emit_motion_plan(
                 planFlags);
             if (builtOk) {
                 auto& sampler = m_motionSamplers[monitorKey];
-                sampler.submit(
-                    header, built.data(), startQpc, qpcHz, true, true);
+                sampler.submit_native(header, built.data(), startQpc, qpcHz);
                 planDeadlineQpc = sampler.next_deadline_qpc();
                 if (prepareSurface) {
                     const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
@@ -490,7 +493,7 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         }
         if (!builtOk) return;
         m_lastMotionSigByMonitor[monitorKey] = sig;
-        queue_motion_plan(header, built, prepareSurface);
+        if (sendPlan) queue_motion_plan(header, built, prepareSurface);
         uint32_t refreshDelayMs = planDurationMs + 48u;
         if (planDeadlineQpc > startQpc) {
             const uint64_t deltaMs = (planDeadlineQpc - startQpc) * 1000ull / (qpcHz != 0u ? qpcHz : 1ull);
@@ -544,8 +547,8 @@ void RoundlyTapSite::maybe_emit_static_surface_plan(
                     startQpc, records, header, built)) {
                 return;
             }
-            m_motionSamplers[monitorKey].submit(
-                header, built.data(), startQpc, tap_qpc_frequency(), true, true);
+            m_motionSamplers[monitorKey].submit_native(
+                header, built.data(), startQpc, tap_qpc_frequency());
             const auto bindingIt = m_surfaceBindingByMonitor.find(monitorKey);
             const uint64_t serial = bindingIt != m_surfaceBindingByMonitor.end()
                 ? bindingIt->second.serial() : 0u;

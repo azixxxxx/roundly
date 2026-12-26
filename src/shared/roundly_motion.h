@@ -53,7 +53,9 @@ inline MotionProfile resolve_effective_motion_profile(
     if (!systemAnimationsEnabled || batterySaver || highContrast) {
         return MotionProfile::Instant;
     }
-    return decode_motion_profile(activePresetIndex);
+    // Keep both codec values, but run a single native-follow policy.
+    return decode_motion_profile(activePresetIndex) == MotionProfile::Instant
+        ? MotionProfile::Instant : MotionProfile::Fluid;
 }
 
 inline uint32_t motion_profile_plan_flags(MotionProfile profile) noexcept {
@@ -1425,15 +1427,43 @@ inline RoundlyShapeRect motion_limit_start_for_speed(
     return out;
 }
 
+// Shape flags live above the motion wire layer. The worker checks this bit
+// against the appearance contract at compile time.
+inline constexpr uint32_t kMotionElementFlag = 1u << 1;
+inline constexpr uint32_t kNativeRevealMs = 100u;
+inline constexpr uint32_t kNativeIslandMs = 95u;
+
 class MotionSampler {
 public:
+    // Live TAP and worker plans share this policy. Legacy timeline sampling
+    // remains available for wire compatibility and offline timeline tools.
+    bool submit_native(RoundlyMotionPlanHeader header, const RoundlyMotionPlanRecord* records,
+                       uint64_t nowQpc, uint64_t qpcHz) noexcept {
+        if (!is_valid_motion_plan_header(header) || (header.count && !records)) return false;
+        RoundlyMotionPlanRecord live[kMotionMaxPlanRecords]{};
+        uint32_t count = 0u;
+        for (uint32_t i = 0; i < header.count; ++i) {
+            if (!is_valid_motion_plan_record(records[i])) return false;
+            const auto& r = records[i];
+            if (r.action == static_cast<uint32_t>(MotionAction::Remove)) continue;
+            live[count] = r;
+            if (r.to.flags & kMotionElementFlag) live[count].from = r.to;
+            ++count;
+        }
+        header.count = count;
+        header.flags = kMotionPlanFlagCalmSpring | (header.flags & kMotionPlanFlagProfileInstant);
+        header.durationMs = kNativeRevealMs;
+        return submit(header, live, nowQpc, qpcHz, false, false, true);
+    }
+
     bool submit(
         const RoundlyMotionPlanHeader& header,
         const RoundlyMotionPlanRecord* records,
         uint64_t nowQpc,
         uint64_t qpcHz = kMotionQpcHzDefault,
         bool preferCommittedFrom = false,
-        bool retainActiveRemovals = false) noexcept {
+        bool retainActiveRemovals = false,
+        bool nativeFollow = false) noexcept {
         if (!is_valid_motion_plan_header(header) || (header.count > 0u && records == nullptr)) {
             return false;
         }
@@ -1473,6 +1503,7 @@ public:
         // A static-geometry barrier is different: it must snap an in-flight prior plan
         // to the committed target even when that target is unchanged.
         if (!hasStaticGeometryBarrier && hasPlan_ && calmMode_ == wantCalmMode &&
+            header.flags == plan_.flags &&
             plan_.monitorKey == header.monitorKey &&
             plan_.epoch == header.epoch && plan_same_target(records, header.count)) {
             plan_ = header;
@@ -1480,7 +1511,7 @@ public:
         }
 
         if (wantCalmMode) {
-            return submit_calm(header, records, nowQpc, qpcHz, preferCommittedFrom, retainActiveRemovals, previousQpcHz);
+            return submit_calm(header, records, nowQpc, qpcHz, preferCommittedFrom, retainActiveRemovals, previousQpcHz, nativeFollow);
         }
 
         try {
@@ -1861,11 +1892,13 @@ private:
         uint64_t qpcHz,
         bool preferCommittedFrom,
         bool retainActiveRemovals,
-        uint64_t previousQpcHz) noexcept {
+        uint64_t previousQpcHz,
+        bool nativeFollow) noexcept {
         try {
         const bool profileCalm = (header.flags & kMotionPlanFlagProfileCalm) != 0u;
         const bool profileInstant = (header.flags & kMotionPlanFlagProfileInstant) != 0u;
-        const bool priorCalm = hasPlan_ && calmMode_;
+        const bool priorCalm = hasPlan_ && calmMode_ && plan_.epoch == header.epoch &&
+            plan_.monitorKey == header.monitorKey;
         const uint64_t prevStart = startQpc_;
         const uint64_t prevHz = (previousQpcHz != 0u) ? previousQpcHz : qpcHz_;
         std::vector<CalmShapeState> priorShapes;
@@ -1932,7 +1965,7 @@ private:
         for (uint32_t i = 0; i < header.count && i < kMotionMaxPlanRecords; ++i) {
             const RoundlyMotionPlanRecord& r = records[i];
             const MotionAction action = static_cast<MotionAction>(r.action);
-            const uint32_t delayMs = motion_record_delay_ms(r.action, appearIndex, r.from, r.to);
+            const uint32_t delayMs = nativeFollow ? 0u : motion_record_delay_ms(r.action, appearIndex, r.from, r.to);
             if (action == MotionAction::Appear) ++appearIndex;
             uint32_t durMs = motion_calm_record_duration_ms(r.action);
             if (header.durationMs >= kMotionPlanDurationMinMs && header.durationMs < durMs) {
@@ -1971,6 +2004,9 @@ private:
                 const float pt = calm_elapsed_sec(nowQpc, prior->startQpc, prior->sampled.delayMs, prevHz);
                 const CalmShapeSpringSample ps = prior->spring.sample_at(pt);
                 initialPresence = ps.presence;
+                // The old curve has already advanced to now. Do not advance it
+                // again by the transit time of the incoming IPC message.
+                if (nativeFollow) st.startQpc = nowQpc;
                 if (!preferCommittedFrom) {
                     startShape = ps.shape;
                     vcx = ps.cxVel;
@@ -2040,6 +2076,35 @@ private:
                 st.sampled.fromPresence = targetPresence;
                 st.sampled.progress = 1.0f;
                 st.sampled.carriedPresence = false;
+            } else if (nativeFollow) {
+                const bool element = (r.to.flags & kMotionElementFlag) != 0u;
+                if (element) {
+                    startShape = r.to;
+                    vcx = vcy = vw = vh = vr = 0.0f;
+                }
+                // A critical step reaches 99.9% at omega*t = 9.24. Bound
+                // incoming velocity only when it would cross the new target.
+                constexpr float periodRatio = 6.2831853f / 9.24f;
+                st.spring.configure_timing(kNativeIslandMs * periodRatio, kCalmSpringDampingCritical,
+                                           kNativeRevealMs * periodRatio, kCalmSpringDampingCritical);
+                st.spring.set_state(startShape, initialPresence, r.to, targetPresence,
+                                    vcx, vcy, vw, vh, vr, vp);
+                const auto bound = [](SpringDamper& d) {
+                    const float limit = (d.target - d.anchorValue) * d.omega;
+                    if (limit == 0.0f || (d.anchorVelocity * limit > 0.0f &&
+                        std::fabs(d.anchorVelocity) > std::fabs(limit))) {
+                        d.anchorVelocity = d.velocity = limit;
+                    }
+                };
+                bound(st.spring.cx);
+                bound(st.spring.cy);
+                bound(st.spring.width);
+                bound(st.spring.height);
+                bound(st.spring.cornerRadius);
+                bound(st.spring.presence);
+                st.sampled.from = startShape;
+                st.sampled.shape = startShape;
+                st.sampled.durationMs = element ? kNativeRevealMs : kNativeIslandMs;
             } else if (profileCalm) {
                 // Calm: no spatial shift/scale, only a subtle 110 ms presence fade.
                 st.spring.configure_timing(
@@ -2064,10 +2129,11 @@ private:
             calmCount_ = static_cast<uint32_t>(calmShapes_.size());
             if (!profileInstant) {
                 const float settleSec = st.spring.settle_time_sec(2.0f);
+                if (nativeFollow && settleSec == 0.0f) continue;
                 const uint64_t delayQpc = motion_ms_to_qpc(delayMs, qpcHz);
                 const uint64_t settleQpc = motion_ms_to_qpc(
                     static_cast<uint32_t>(std::ceil(settleSec * 1000.0f)) + 1u, qpcHz);
-                const uint64_t shapeEnd = sat_add_u64(header.startQpc, sat_add_u64(delayQpc, settleQpc));
+                const uint64_t shapeEnd = sat_add_u64(st.startQpc, sat_add_u64(delayQpc, settleQpc));
                 maxEnd = (std::max)(maxEnd, shapeEnd);
             }
         }

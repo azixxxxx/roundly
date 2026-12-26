@@ -727,70 +727,89 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                         PropertyValue::from(winrt::box_value(thickDips)));
                 }
             } else if (m_rollback.has_property(h, pipThickProp)) {
-                // Space became available again: release our thickness cap
-                // instead of feeding the compressed value back into the solver.
-                m_rollback.rollback_element(h);
-                m_pipOriginByHandle.erase(h);
-                schedule_layout_refresh(20);
-                continue;
+                // Space became available again: release our thickness cap without
+                // clearing the stable MaxWidth/MaxHeight limit (rollback_element would
+                // wipe it and cause per-frame re-write jitter). Restore native thickness.
+                const double nativeThickDips =
+                    static_cast<double>(itOrigin->second.nativeThickPx) / ctx.dpiScale;
+                double curThick = -1.0;
+                try {
+                    curThick = (pipThickProp == kPropWidth) ? fe.Width() : fe.Height();
+                } catch (...) {
+                }
+                if (!std::isfinite(curThick) || std::fabs(curThick - nativeThickDips) > 0.05) {
+                    ctx.anyLayoutPropWritten = true;
+                    m_rollback.set_property(
+                        h, pipThickProp,
+                        PropertyValue::from(winrt::box_value(nativeThickDips)));
+                }
             }
 
             if (isCircleApps) {
-                const Box chromeBox = (ownerMe && ownerMe->chrome.valid()) ? ownerMe->chrome : Box{};
-                const int plannedFromCircle = (std::max)(0, target - static_cast<int>(std::lround(dFittedChrome)));
-                int actualFromCircle = plannedFromCircle;
-                if (curPip.valid() && chromeBox.valid()) {
-                    float measEdge = static_cast<float>(plannedFromCircle);
-                    switch (ctx.edge) {
-                        case TaskbarEdge::Left:   measEdge = curPip.x - chromeBox.x; break;
-                        case TaskbarEdge::Right:  measEdge = (chromeBox.x + chromeBox.w) - (curPip.x + curPip.w); break;
-                        case TaskbarEdge::Top:    measEdge = curPip.y - chromeBox.y; break;
-                        case TaskbarEdge::Bottom: measEdge = (chromeBox.y + chromeBox.h) - (curPip.y + curPip.h); break;
+                // Capture native VSM scale and the safe chord once per diameter.
+                // Re-reading fitted bounds after writing MaxWidth feeds back into layout.
+                auto& limit = m_animGeometry.indicator_limit(ctx.rootH, h);
+                const bool owned = m_rollback.has_property(h, pipMaxMainProp);
+                const int circlePx = ctx.fitPlan.circlePx;
+                double maxMainDips = owned
+                    ? anim_sync::resolve_running_indicator_max_main(limit, circlePx, -1.0) : -1.0;
+                if (maxMainDips <= 0.0) {
+                    const Box chromeBox = (ownerMe && ownerMe->chrome.valid()) ? ownerMe->chrome : Box{};
+                    const int plannedFromCircle = (std::max)(0, target - static_cast<int>(std::lround(dFittedChrome)));
+                    int actualFromCircle = plannedFromCircle;
+                    if (curPip.valid() && chromeBox.valid()) {
+                        float measEdge = static_cast<float>(plannedFromCircle);
+                        switch (ctx.edge) {
+                            case TaskbarEdge::Left:   measEdge = curPip.x - chromeBox.x; break;
+                            case TaskbarEdge::Right:  measEdge = (chromeBox.x + chromeBox.w) - (curPip.x + curPip.w); break;
+                            case TaskbarEdge::Top:    measEdge = curPip.y - chromeBox.y; break;
+                            case TaskbarEdge::Bottom: measEdge = (chromeBox.y + chromeBox.h) - (curPip.y + curPip.h); break;
+                        }
+                        actualFromCircle = (std::max)(0, (std::min)(
+                            plannedFromCircle, static_cast<int>(std::floor(measEdge))));
                     }
-                    actualFromCircle = (std::max)(0, (std::min)(
-                        plannedFromCircle, static_cast<int>(std::floor(measEdge))));
-                }
-                const int chordMaxPx = roundly::compute_circle_pip_max_len_px(
-                    ctx.fitPlan.circlePx, actualFromCircle, finalThickPx, ctx.fitPlan.pipLenPx, ctx.dpiScale);
-                float deltaCenter = 0.0f;
-                float scaleFactor = 1.0f;
-                if (curPip.valid()) {
-                    const Box& refCenterBox = chromeBox.valid() ? chromeBox : parentBox;
-                    const float pipCenterMain = ctx.vertical ? (curPip.y + curPip.h * 0.5f) : (curPip.x + curPip.w * 0.5f);
-                    const float refCenterMain = ctx.vertical ? (refCenterBox.y + refCenterBox.h * 0.5f) : (refCenterBox.x + refCenterBox.w * 0.5f);
-                    deltaCenter = std::fabs(pipCenterMain - refCenterMain);
-                    const float rawMainPx = static_cast<float>(ctx.vertical ? fe.ActualHeight() : fe.ActualWidth()) * ctx.dpiScale;
-                    const float renderedMainPx = ctx.vertical ? curPip.h : curPip.w;
-                    if (rawMainPx > 0.5f && renderedMainPx > rawMainPx * 1.05f) {
-                        scaleFactor = renderedMainPx / rawMainPx;
+                    const int chordMaxPx = roundly::compute_circle_pip_max_len_px(
+                        ctx.fitPlan.circlePx, actualFromCircle, finalThickPx, ctx.fitPlan.pipLenPx, ctx.dpiScale);
+                    float deltaCenter = 0.0f;
+                    float scaleFactor = 1.0f;
+                    if (curPip.valid()) {
+                        const Box& refCenterBox = chromeBox.valid() ? chromeBox : parentBox;
+                        const float pipCenterMain = ctx.vertical ? (curPip.y + curPip.h * 0.5f) : (curPip.x + curPip.w * 0.5f);
+                        const float refCenterMain = ctx.vertical ? (refCenterBox.y + refCenterBox.h * 0.5f) : (refCenterBox.x + refCenterBox.w * 0.5f);
+                        deltaCenter = std::fabs(pipCenterMain - refCenterMain);
+                        const float rawMainPx = static_cast<float>(ctx.vertical ? fe.ActualHeight() : fe.ActualWidth()) * ctx.dpiScale;
+                        const float renderedMainPx = ctx.vertical ? curPip.h : curPip.w;
+                        if (rawMainPx > 0.5f && renderedMainPx > rawMainPx * 1.05f) {
+                            scaleFactor = renderedMainPx / rawMainPx;
+                        }
                     }
+                    int targetLenPx = chordMaxPx;
+                    if (deltaCenter > 0.5f) {
+                        const float rOuter = static_cast<float>(ctx.fitPlan.circlePx) * 0.5f;
+                        const float rTarget = (std::max)(2.0f, rOuter - 0.5f * ctx.dpiScale);
+                        const float dxOuter = (std::max)(0.0f, rOuter - static_cast<float>(actualFromCircle));
+                        const float halfChordOuter = (rTarget > dxOuter) ? std::sqrt(rTarget * rTarget - dxOuter * dxOuter) : 0.0f;
+                        const int safeSpan = (std::max)(4, static_cast<int>(std::floor(2.0f * (std::max)(2.0f, halfChordOuter - deltaCenter))));
+                        targetLenPx = (std::min)(targetLenPx, safeSpan);
+                    }
+                    maxMainDips = anim_sync::running_indicator_max_main_from_chord(
+                        targetLenPx, ctx.dpiScale * scaleFactor);
+                    const double current = (pipMaxMainProp == kPropMaxHeight) ? fe.MaxHeight() : fe.MaxWidth();
+                    const bool write = !owned || anim_sync::running_indicator_max_main_needs_write(current, maxMainDips);
+                    if (write && !m_rollback.set_property(
+                            h, pipMaxMainProp, PropertyValue::from(winrt::box_value(maxMainDips)))) {
+                        continue;
+                    }
+                    if (write) ctx.anyLayoutPropWritten = true;
+                    limit.appliedCirclePx = circlePx;
+                    limit.appliedMaxMainDips = maxMainDips;
                 }
-                int targetLenPx = chordMaxPx;
-                if (deltaCenter > 0.5f) {
-                    const float rOuter = static_cast<float>(ctx.fitPlan.circlePx) * 0.5f;
-                    const float rTarget = (std::max)(2.0f, rOuter - 0.5f * ctx.dpiScale);
-                    const float dxOuter = (std::max)(0.0f, rOuter - static_cast<float>(actualFromCircle));
-                    const float halfChordOuter = (rTarget > dxOuter) ? std::sqrt(rTarget * rTarget - dxOuter * dxOuter) : 0.0f;
-                    const int safeSpan = (std::max)(4, static_cast<int>(std::floor(2.0f * (std::max)(2.0f, halfChordOuter - deltaCenter))));
-                    targetLenPx = (std::min)(targetLenPx, safeSpan);
-                }
-                const double maxMainDips = (std::max)(
-                    2.0,
-                    (static_cast<double>(targetLenPx) / ctx.dpiScale) / static_cast<double>(scaleFactor));
-                double curMaxMain = -1.0;
                 double curExplicitMain = -1.0;
                 double curActualMain = 0.0;
                 try {
-                    curMaxMain = (pipMaxMainProp == kPropMaxHeight) ? fe.MaxHeight() : fe.MaxWidth();
                     curExplicitMain = (pipMainProp == kPropHeight) ? fe.Height() : fe.Width();
                     curActualMain = (pipMainProp == kPropHeight) ? fe.ActualHeight() : fe.ActualWidth();
                 } catch (...) {
-                }
-                if (!m_rollback.has_property(h, pipMaxMainProp) || !std::isfinite(curMaxMain) || std::fabs(curMaxMain - maxMainDips) > 0.05) {
-                    ctx.anyLayoutPropWritten = true;
-                    m_rollback.set_property(
-                        h, pipMaxMainProp,
-                        PropertyValue::from(winrt::box_value(maxMainDips)));
                 }
                 if ((std::isfinite(curActualMain) && curActualMain > maxMainDips + 0.05) ||
                     (std::isfinite(curExplicitMain) && curExplicitMain > maxMainDips + 0.05) ||
