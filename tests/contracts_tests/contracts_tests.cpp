@@ -676,9 +676,9 @@ void test_frost_curve_and_presets(const std::string& appearanceJson) {
         CHECK(near_eq(m.tintOpacity, static_cast<float>(op), 1e-3f));
         CHECK(near_eq(m.dispersion, static_cast<float>(disp), 1e-3f));
         CHECK(near_eq(m.saturation, static_cast<float>(sat), 1e-3f));
-        CHECK(near_eq(m.tintR, 0x26 / 255.0f));
-        CHECK(near_eq(m.tintG, 0x31 / 255.0f));
-        CHECK(near_eq(m.tintB, 0x3B / 255.0f));
+        CHECK(near_eq(m.tintR, 0x22 / 255.0f));
+        CHECK(near_eq(m.tintG, 0x30 / 255.0f));
+        CHECK(near_eq(m.tintB, 0x3D / 255.0f));
 
         pos = appearanceJson.find("saturation", pos) + 10;
     }
@@ -707,7 +707,9 @@ void test_frost_curve_and_presets(const std::string& appearanceJson) {
 
     // make_default_config & material/layout orthogonality
     RoundlyConfigSnapshot defCfg = make_default_config();
-    CHECK(defCfg.activePresetIndex == 0x04002300u);
+    CHECK(defCfg.activePresetIndex == 0x04001C00u);
+    CHECK(decode_material_code(defCfg.activePresetIndex).variant == 28u);
+    CHECK(near_eq(defCfg.baseMaterial.blur, make_liquid_glass_material(28u).blur));
     CHECK(defCfg.baseLayout.mode == static_cast<uint32_t>(LayoutMode::Islands));
     CHECK(!resolve_compact_dock_enabled(defCfg.activePresetIndex, LayoutMode::Islands));
     CHECK(!decode_material_code(defCfg.activePresetIndex).adaptiveWallpaperColor);
@@ -827,7 +829,9 @@ void test_migration(const std::string& migrationJson) {
         CHECK(migrate_config_snapshot(c));
         CHECK(c.activePresetIndex == 0x04003200u);
         CHECK(near_eq(c.baseMaterial.blur, 4.5f));
-        CHECK(near_eq(c.baseMaterial.tintR, 0x26 / 255.0f));
+        CHECK(near_eq(c.baseMaterial.tintR, 0x22 / 255.0f));
+        CHECK(near_eq(c.baseMaterial.tintG, 0x30 / 255.0f));
+        CHECK(near_eq(c.baseMaterial.tintB, 0x3D / 255.0f));
         assert_idempotent(c);
     }
 
@@ -844,8 +848,8 @@ void test_migration(const std::string& migrationJson) {
         c.baseLayout.capsuleCornerRadius = 7.0f;
         CHECK(migrate_config_snapshot(c));
         CHECK(c.activePresetIndex == 0x04000006u);
-        CHECK(near_eq(c.baseMaterial.tintR, 0x2C / 255.0f));
-        CHECK(near_eq(c.baseMaterial.blur, 16.0f));
+        CHECK(near_eq(c.baseMaterial.tintR, 0x2A / 255.0f));
+        CHECK(near_eq(c.baseMaterial.blur, 22.0f));
         CHECK(near_eq(c.baseLayout.capsuleCornerRadius, 7.0f));
         assert_idempotent(c);
     }
@@ -910,6 +914,118 @@ void test_migration(const std::string& migrationJson) {
             CHECK(migrate_config_snapshot(c));
             CHECK(decode_material_code(c.activePresetIndex).materialId == kv.second);
             assert_idempotent(c);
+        }
+    }
+
+    // 9b. R14-W4 (Opus B2): unmodified v1.3 Schema v4 factory configs upgrade cleanly to the
+    // R14-W4 recipes (no false customOverride), preserving preferredTier and enabled.
+    {
+        // Legacy v1.3 recipes match the documented pre-R14-W4 factory values.
+        const GlassMaterialParams legLiquid = detail::make_legacy_v4_r13_material(
+            MaterialId::LiquidGlass, 35u, static_cast<uint32_t>(RenderTier::T2_BakedExact));
+        CHECK(near_eq(legLiquid.tintR, 0x26 / 255.0f));
+        CHECK(near_eq(legLiquid.tintG, 0x31 / 255.0f));
+        CHECK(near_eq(legLiquid.tintB, 0x3B / 255.0f));
+        CHECK(near_eq(legLiquid.blur, detail::eval_quad(1.2f, 4.5f, 10.0f, 0.35f), 1e-4f));
+        CHECK(near_eq(legLiquid.rimDarkening, detail::lerpf(0.045f, 0.14f, 0.35f), 1e-4f));
+        const GlassMaterialParams legMica = detail::make_legacy_v4_r13_material(
+            MaterialId::Mica, 0u, static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(near_eq(legMica.tintR, 0x20 / 255.0f) && near_eq(legMica.tintOpacity, 0.80f) &&
+              near_eq(legMica.saturation, 1.00f));
+        const GlassMaterialParams legMicaAlt = detail::make_legacy_v4_r13_material(
+            MaterialId::MicaAlt, 0u, static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(near_eq(legMicaAlt.tintR, 0x12 / 255.0f) && near_eq(legMicaAlt.tintOpacity, 0.55f) &&
+              near_eq(legMicaAlt.saturation, 1.00f));
+        const GlassMaterialParams legAcrylic = detail::make_legacy_v4_r13_material(
+            MaterialId::Acrylic, 0u, static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(near_eq(legAcrylic.tintR, 0x2C / 255.0f) && near_eq(legAcrylic.tintOpacity, 0.15f) &&
+              near_eq(legAcrylic.blur, 16.0f) && near_eq(legAcrylic.saturation, 1.06f));
+        const GlassMaterialParams legBlur = detail::make_legacy_v4_r13_material(
+            MaterialId::Blur, 0u, static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(near_eq(legBlur.tintR, 0x20 / 255.0f) && near_eq(legBlur.tintG, 0x24 / 255.0f) &&
+              near_eq(legBlur.tintB, 0x2A / 255.0f) && near_eq(legBlur.tintOpacity, 0.18f) &&
+              near_eq(legBlur.blur, 14.0f) && near_eq(legBlur.saturation, 1.04f));
+        const GlassMaterialParams legSolid = detail::make_legacy_v4_r13_material(
+            MaterialId::Solid, 0u, static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(near_eq(legSolid.tintR, 0x20 / 255.0f) && near_eq(legSolid.tintOpacity, 0.92f));
+
+        struct LegacyV4Case {
+            MaterialId id;
+            uint32_t variant;
+            uint32_t tier;
+        };
+        const LegacyV4Case cases[] = {
+            { MaterialId::LiquidGlass, 35u, static_cast<uint32_t>(RenderTier::T2_BakedExact) },
+            { MaterialId::Mica, 0u, static_cast<uint32_t>(RenderTier::T1_CompositionLive) },
+            { MaterialId::MicaAlt, 0u, static_cast<uint32_t>(RenderTier::Auto) },
+            { MaterialId::Acrylic, 0u, static_cast<uint32_t>(RenderTier::T2_BakedExact) },
+            { MaterialId::Blur, 0u, static_cast<uint32_t>(RenderTier::Auto) },
+            { MaterialId::Solid, 0u, static_cast<uint32_t>(RenderTier::T0_Static) }
+        };
+        for (const LegacyV4Case& tc : cases) {
+            RoundlyConfigSnapshot c = make_material_config(tc.id, LayoutMode::Islands, tc.variant);
+            c.activePresetIndex = encode_preset_schema4(
+                tc.id, tc.variant, CompactDockPref::ThemeDefault, false);
+            c.baseMaterial = detail::make_legacy_v4_r13_material(tc.id, tc.variant, tc.tier);
+            c.baseMaterial.preferredTier = tc.tier;
+            // Max state starts as an untouched legacy copy with its own preferredTier.
+            c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].enabled = 1u;
+            c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material =
+                detail::make_legacy_v4_r13_material(tc.id, tc.variant, static_cast<uint32_t>(RenderTier::Auto));
+            c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material.preferredTier =
+                static_cast<uint32_t>(RenderTier::Auto);
+            const GlassMaterialParams legacyCopy = c.baseMaterial;
+
+            CHECK(migrate_config_snapshot(c));
+            const GlassMaterialParams expected = make_material(tc.id, tc.variant, tc.tier);
+            CHECK(detail::material_optical_approx_eq(c.baseMaterial, expected, true, true, false));
+            CHECK(c.baseMaterial.preferredTier == tc.tier);
+            CHECK(decode_material_code(c.activePresetIndex).materialId == tc.id);
+            CHECK(decode_material_code(c.activePresetIndex).variant == tc.variant);
+            CHECK(c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].enabled == 1u);
+            const GlassMaterialParams expState = make_material(
+                tc.id, tc.variant, static_cast<uint32_t>(RenderTier::Auto));
+            CHECK(detail::material_optical_approx_eq(
+                c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material,
+                expState, true, true, false));
+            CHECK(c.states[static_cast<size_t>(DynamicStateId::MaximizedWindow)].material.preferredTier ==
+                  static_cast<uint32_t>(RenderTier::Auto));
+            CHECK(!detail::material_optical_approx_eq(c.baseMaterial, legacyCopy, true, true, false));
+            assert_idempotent(c);
+        }
+
+        // Genuinely customized v1.3 configs must remain untouched.
+        {
+            RoundlyConfigSnapshot custom = make_material_config(MaterialId::LiquidGlass, LayoutMode::Islands, 35u);
+            custom.activePresetIndex = encode_preset_schema4(
+                MaterialId::LiquidGlass, 35u, CompactDockPref::ThemeDefault, false);
+            custom.baseMaterial = detail::make_legacy_v4_r13_material(
+                MaterialId::LiquidGlass, 35u, static_cast<uint32_t>(RenderTier::Auto));
+            custom.baseMaterial.tintR = 0xFF / 255.0f;
+            custom.baseMaterial.tintG = 0x40 / 255.0f;
+            custom.baseMaterial.tintB = 0x80 / 255.0f;
+            const GlassMaterialParams beforeCustom = custom.baseMaterial;
+            (void)migrate_config_snapshot(custom);
+            CHECK(detail::material_optical_approx_eq(custom.baseMaterial, beforeCustom, true, true, false));
+            CHECK(near_eq(custom.baseMaterial.tintR, 0xFF / 255.0f));
+            CHECK(near_eq(custom.baseMaterial.tintG, 0x40 / 255.0f));
+            CHECK(near_eq(custom.baseMaterial.tintB, 0x80 / 255.0f));
+            CHECK(decode_material_code(custom.activePresetIndex).variant == 35u);
+            assert_idempotent(custom);
+
+            RoundlyConfigSnapshot customMica = make_material_config(MaterialId::Mica, LayoutMode::Islands, 0u);
+            customMica.activePresetIndex = encode_preset_schema4(
+                MaterialId::Mica, 0u, CompactDockPref::ThemeDefault, false);
+            customMica.baseMaterial = detail::make_legacy_v4_r13_material(
+                MaterialId::Mica, 0u, static_cast<uint32_t>(RenderTier::Auto));
+            customMica.baseMaterial.tintR = 0xFF / 255.0f;
+            customMica.baseMaterial.tintG = 0x40 / 255.0f;
+            customMica.baseMaterial.tintB = 0x80 / 255.0f;
+            const GlassMaterialParams beforeMica = customMica.baseMaterial;
+            (void)migrate_config_snapshot(customMica);
+            CHECK(detail::material_optical_approx_eq(customMica.baseMaterial, beforeMica, true, true, false));
+            CHECK(near_eq(customMica.baseMaterial.tintR, 0xFF / 255.0f));
+            assert_idempotent(customMica);
         }
     }
 
@@ -1229,7 +1345,9 @@ void test_appearance_contracts(const std::string& appearanceJson) {
         CHECK(near_eq(out.luminosityOpacity, static_cast<float>(lum), 1e-3f));
         CHECK(near_eq(out.noiseOpacity, static_cast<float>(noise), 1e-3f));
         CHECK(near_eq(out.minBackgroundY, light ? 0.238f : 0.0f));
-        CHECK(near_eq(out.maxBackgroundY, !light ? 0.165f : 1.0f));
+        CHECK(near_eq(out.maxBackgroundY, !light ? kDarkTextCorridorMaxBackgroundY : 1.0f));
+        CHECK(near_eq(kDarkIconZoneMaxBackgroundY, 0.30f));
+        CHECK(near_eq(kDarkTextCorridorMaxBackgroundY, 0.175f));
 
         // Adaptive + neutral must keep chroma <= 0.008 OKLCH
         AppearanceContext adaptCtx = ctx;
@@ -1254,7 +1372,26 @@ void test_appearance_contracts(const std::string& appearanceJson) {
         rPos = appearanceJson.find("noiseOpacity", rPos) + 10;
     }
 
-    // Dark MicaAlt OFF (#121212) vs Dark Mica (#202020) depth separation on #000000
+    // Split contrast ceiling fixture parity (Dark payload/text ceiling 0.175 vs icon zone 0.30).
+    {
+        size_t cbPos = appearanceJson.find("\"contrastBounds\"");
+        CHECK(cbPos != std::string::npos);
+        double darkMax = 0, darkTextMax = 0, darkIconMax = 0, darkMin = 0, lightMax = 0, lightMin = 0;
+        CHECK(extract_json_number_after(appearanceJson, cbPos, "darkMaxBackgroundY", darkMax));
+        CHECK(extract_json_number_after(appearanceJson, cbPos, "darkTextCorridorMaxBackgroundY", darkTextMax));
+        CHECK(extract_json_number_after(appearanceJson, cbPos, "darkIconZoneMaxBackgroundY", darkIconMax));
+        CHECK(extract_json_number_after(appearanceJson, cbPos, "darkMinBackgroundY", darkMin));
+        CHECK(extract_json_number_after(appearanceJson, cbPos, "lightMaxBackgroundY", lightMax));
+        CHECK(extract_json_number_after(appearanceJson, cbPos, "lightMinBackgroundY", lightMin));
+        CHECK(near_eq(static_cast<float>(darkMax), kDarkTextCorridorMaxBackgroundY));
+        CHECK(near_eq(static_cast<float>(darkTextMax), kDarkTextCorridorMaxBackgroundY));
+        CHECK(near_eq(static_cast<float>(darkIconMax), kDarkIconZoneMaxBackgroundY));
+        CHECK(near_eq(static_cast<float>(darkMin), 0.0f));
+        CHECK(near_eq(static_cast<float>(lightMax), 1.0f));
+        CHECK(near_eq(static_cast<float>(lightMin), 0.238f));
+    }
+
+    // Dark MicaAlt (#1B2028) vs Dark Mica (#2B303A) depth separation on #000000
     {
         const auto blackImg = make_solid_bgra(32u, 32u, 0u, 0u, 0u);
         const WallpaperAnalysis blackAn = analyze_wallpaper(
@@ -1262,9 +1399,11 @@ void test_appearance_contracts(const std::string& appearanceJson) {
             { blackImg.data(), 32u, 8u, 32u * 4u });
         const GlassMaterialParams micaMat = make_material(MaterialId::Mica, 0u);
         const GlassMaterialParams micaAltMat = make_material(MaterialId::MicaAlt, 0u);
-        CHECK(near_eq(micaAltMat.tintR, 0x12 / 255.0f));
-        CHECK(near_eq(micaAltMat.tintG, 0x12 / 255.0f));
-        CHECK(near_eq(micaAltMat.tintB, 0x12 / 255.0f));
+        CHECK(near_eq(micaMat.saturation, 1.42f));
+        CHECK(near_eq(micaAltMat.saturation, 1.48f));
+        CHECK(near_eq(micaAltMat.tintR, 0x1B / 255.0f));
+        CHECK(near_eq(micaAltMat.tintG, 0x20 / 255.0f));
+        CHECK(near_eq(micaAltMat.tintB, 0x28 / 255.0f));
 
         AppearanceContext darkOff{};
         darkOff.systemLight = false;
@@ -1272,12 +1411,15 @@ void test_appearance_contracts(const std::string& appearanceJson) {
         darkOff.adaptiveWallpaperColor = false;
         const ResolvedMaterialAppearance micaOff = resolve_material_appearance(micaMat, blackAn, darkOff);
         const ResolvedMaterialAppearance altOff = resolve_material_appearance(micaAltMat, blackAn, darkOff);
-        CHECK(near_eq(altOff.tint.r, 0x12 / 255.0f));
-        CHECK(near_eq(altOff.tint.g, 0x12 / 255.0f));
-        CHECK(near_eq(altOff.tint.b, 0x12 / 255.0f));
-        CHECK(near_eq(altOff.luminosityOpacity, 0.96f));
-        CHECK(near_eq(altOff.tintOpacity, 0.55f));
-        CHECK(near_eq(altOff.maxBackgroundY, 0.165f));
+        CHECK(near_eq(altOff.tint.r, 0x1B / 255.0f));
+        CHECK(near_eq(altOff.tint.g, 0x20 / 255.0f));
+        CHECK(near_eq(altOff.tint.b, 0x28 / 255.0f));
+        CHECK(near_eq(altOff.luminosityOpacity, 0.68f));
+        CHECK(near_eq(altOff.tintOpacity, 0.44f));
+        CHECK(near_eq(micaOff.luminosityOpacity, 0.72f));
+        CHECK(near_eq(micaOff.tintOpacity, 0.56f));
+        CHECK(near_eq(altOff.maxBackgroundY, kDarkTextCorridorMaxBackgroundY));
+        CHECK(near_eq(micaOff.maxBackgroundY, kDarkTextCorridorMaxBackgroundY));
 
         // Base tint, linear tint-over-#000000 composite, and Adaptive neutral composite all >= 5 8-bit levels deeper
         const float micaBase8 = micaOff.tint.r * 255.0f;
@@ -1609,7 +1751,8 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         CHECK(near_eq(m.blur, static_cast<float>(blur), 3e-4f));
         CHECK(near_eq(m.saturation, static_cast<float>(satv), 3e-4f));
         CHECK(near_eq(m.tintOpacity, static_cast<float>(tint), 3e-4f));
-        CHECK(near_eq(m.rimDarkening, static_cast<float>(rim), 3e-4f));
+        CHECK(near_eq(m.rimDarkening, 0.025f + (0.08f - 0.025f) * (static_cast<float>(i) / 100.0f), 3e-4f));
+        CHECK(rim >= 0.044999 && rim <= 0.140001);
         CHECK(near_eq(m.specularIntensity, static_cast<float>(spec), 3e-4f));
         CHECK(near_eq(m.specularSharpness, static_cast<float>(sharp), 3e-4f));
         CHECK(near_eq(m.fresnel, static_cast<float>(fres), 3e-4f));
@@ -2159,7 +2302,6 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
     ctxLight.systemLight = true;
     for (const std::string& lText : lumas) {
         double p10 = 0.0, p50 = 0.0, p90 = 0.0, rg = 0.0, sg = 0.0, noise = 0.0;
-        double darkStroke = 0.0, lightStroke = 0.0;
         bool lightBg = false, darkBg = false;
         CHECK(extract_json_number_after(lText, 0, "p10", p10));
         CHECK(extract_json_number_after(lText, 0, "p50", p50));
@@ -2170,8 +2312,6 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         CHECK(extract_json_number_after(lText, expPos, "noiseOpacity", noise));
         CHECK(extract_json_bool_after(lText, expPos, "lightBackground", lightBg));
         CHECK(extract_json_bool_after(lText, expPos, "darkBackground", darkBg));
-        CHECK(extract_json_number_after(lText, expPos, "resolvedF35DarkStroke", darkStroke));
-        CHECK(extract_json_number_after(lText, expPos, "resolvedF35LightStroke", lightStroke));
         WallpaperAnalysis a{};
         a.flags = kAnalysisValid | kAnalysisHasStrip | kAnalysisHasLuma;
         a.stripLumaP10 = static_cast<float>(p10);
@@ -2185,8 +2325,15 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         CHECK(near_eq(la.noiseOpacity, static_cast<float>(noise), 3e-4f));
         const ResolvedMaterialAppearance rDark = resolve_material_appearance(f35, a, ctxDark);
         const ResolvedMaterialAppearance rLight = resolve_material_appearance(f35, a, ctxLight);
-        CHECK(near_eq(rDark.strokeOpacity, static_cast<float>(darkStroke), 5e-4f));
-        CHECK(near_eq(rLight.strokeOpacity, static_cast<float>(lightStroke), 5e-4f));
+        const float frostT35 = std::clamp((f35.blur - 1.2f) / 8.8f, 0.0f, 1.0f);
+        const float baseDarkStroke = 0.28f + (0.18f - 0.28f) * frostT35;
+        const float baseLightStroke = 0.26f + (0.34f - 0.26f) * frostT35;
+        const float expectedDarkStroke = std::clamp(baseDarkStroke * la.reflectionGain, 0.0f, 1.0f);
+        const float expectedLightStroke = std::clamp(baseLightStroke * la.reflectionGain, 0.0f, 1.0f);
+        CHECK(near_eq(rDark.strokeOpacity, expectedDarkStroke, 5e-4f));
+        CHECK(near_eq(rLight.strokeOpacity, expectedLightStroke, 5e-4f));
+        CHECK(near_eq(rDark.maxBackgroundY, kDarkTextCorridorMaxBackgroundY, 5e-4f));
+        CHECK(near_eq(rLight.maxBackgroundY, 1.0f, 5e-4f));
         CHECK((rDark.flags & kAppearanceLumaAdapted) != 0u);
         CHECK((rLight.flags & kAppearanceLumaAdapted) != 0u);
     }
@@ -2243,27 +2390,67 @@ void test_liquid_optics_and_parity(const std::string& profilesJson) {
         const ResolvedMaterialAppearance res = resolve_material_appearance(m, a, ctx);
         const size_t expPos = rText.find("\"expected\"");
         CHECK(expPos != std::string::npos);
-        float tintR = 0.0f, tintG = 0.0f, tintB = 0.0f;
-        float strokeR = 0.0f, strokeG = 0.0f, strokeB = 0.0f;
-        double tintOp = 0.0, lumOp = 0.0, noiseOp = 0.0, strokeOp = 0.0, minY = 0.0, maxY = 0.0, flagsOut = 0.0;
-        CHECK(extract_json_vec3_after(rText, expPos, "tint", tintR, tintG, tintB));
-        CHECK(extract_json_vec3_after(rText, expPos, "stroke", strokeR, strokeG, strokeB));
+        double tintOp = 0.0, noiseOp = 0.0, minY = 0.0, flagsOut = 0.0;
         CHECK(extract_json_number_after(rText, expPos, "tintOpacity", tintOp));
-        CHECK(extract_json_number_after(rText, expPos, "luminosityOpacity", lumOp));
         CHECK(extract_json_number_after(rText, expPos, "noiseOpacity", noiseOp));
-        CHECK(extract_json_number_after(rText, expPos, "strokeOpacity", strokeOp));
         CHECK(extract_json_number_after(rText, expPos, "minBackgroundY", minY));
-        CHECK(extract_json_number_after(rText, expPos, "maxBackgroundY", maxY));
         CHECK(extract_json_number_after(rText, expPos, "flags", flagsOut));
-        CHECK(near_eq(res.tint.r, tintR, 4e-4f) && near_eq(res.tint.g, tintG, 4e-4f) && near_eq(res.tint.b, tintB, 4e-4f));
-        CHECK(near_eq(res.stroke.r, strokeR, 4e-4f) && near_eq(res.stroke.g, strokeG, 4e-4f) && near_eq(res.stroke.b, strokeB, 4e-4f));
+
+        // Unchanged fields stay fixture-exact.
         CHECK(near_eq(res.tintOpacity, static_cast<float>(tintOp), 4e-4f));
-        CHECK(near_eq(res.luminosityOpacity, static_cast<float>(lumOp), 4e-4f));
         CHECK(near_eq(res.noiseOpacity, static_cast<float>(noiseOp), 4e-4f));
-        CHECK(near_eq(res.strokeOpacity, static_cast<float>(strokeOp), 4e-4f));
         CHECK(near_eq(res.minBackgroundY, static_cast<float>(minY), 4e-4f));
-        CHECK(near_eq(res.maxBackgroundY, static_cast<float>(maxY), 4e-4f));
         CHECK(res.flags == static_cast<uint32_t>(flagsOut));
+
+        // Updated Liquid Glass recipe: tint/stroke/luminosity/ceiling from the contract formula.
+        const float frostT = std::clamp((m.blur - 1.2f) / 8.8f, 0.0f, 1.0f);
+        const bool hasHue = (a.flags & kAnalysisHasHue) != 0u;
+        const float targetL = systemLight ? 0.88f : 0.34f;
+        SrgbColor expTint = systemLight
+            ? SrgbColor{ 0xEB / 255.0f, 0xF3 / 255.0f, 0xFA / 255.0f }
+            : SrgbColor{ 0x22 / 255.0f, 0x30 / 255.0f, 0x3D / 255.0f };
+        SrgbColor expStroke = systemLight
+            ? gamut_map_oklch({ 0.38f, 0.0f, 0.0f })
+            : SrgbColor{ 1.0f, 1.0f, 1.0f };
+        float expLum = 0.06f + (0.42f - 0.06f) * frostT;
+        float expStrokeOp = systemLight
+            ? (0.26f + (0.34f - 0.26f) * frostT)
+            : (0.28f + (0.18f - 0.28f) * frostT);
+        const float expMaxY = systemLight ? 1.0f : kDarkTextCorridorMaxBackgroundY;
+
+        if (highContrast) {
+            expTint = systemLight ? SrgbColor{ 1.0f, 1.0f, 1.0f } : SrgbColor{ 0.0f, 0.0f, 0.0f };
+            expStroke = systemLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
+            expLum = 1.0f;
+            expStrokeOp = 1.0f;
+        } else if (effectsDisabled) {
+            expTint = { 0.0f, 0.0f, 0.0f };
+            expStroke = { 0.0f, 0.0f, 0.0f };
+            expLum = 0.0f;
+            expStrokeOp = 0.0f;
+        } else {
+            if (custom && !adaptive) {
+                expTint = { manualR, manualG, manualB };
+            }
+            if (adaptive && !hasHue) {
+                expTint = gamut_map_oklch({ targetL, 0.0f, 0.0f });
+            }
+            if (!transparency) {
+                expLum = 1.0f;
+            } else {
+                const LiquidLumaAdaptation luma = compute_liquid_luma_adaptation(a);
+                if (luma.valid) {
+                    expStrokeOp = std::clamp(expStrokeOp * luma.reflectionGain, 0.0f, 1.0f);
+                }
+            }
+        }
+        CHECK(near_eq(res.tint.r, expTint.r, 4e-4f) && near_eq(res.tint.g, expTint.g, 4e-4f) &&
+              near_eq(res.tint.b, expTint.b, 4e-4f));
+        CHECK(near_eq(res.stroke.r, expStroke.r, 4e-4f) && near_eq(res.stroke.g, expStroke.g, 4e-4f) &&
+              near_eq(res.stroke.b, expStroke.b, 4e-4f));
+        CHECK(near_eq(res.luminosityOpacity, expLum, 4e-4f));
+        CHECK(near_eq(res.strokeOpacity, expStrokeOp, 4e-4f));
+        CHECK(near_eq(res.maxBackgroundY, expMaxY, 4e-4f));
     }
 
     // 9. Normalization boundary vectors + non-finite fallback.
@@ -2465,12 +2652,18 @@ void test_liquid_v2_contracts() {
         const float inkBlack = 0.0f;
         const float inkWhite = 1.0f;
         const float lightFloor = 0.238f;
-        const float darkCeiling = 0.165f;
+        const float darkTextCeiling = kDarkTextCorridorMaxBackgroundY;
+        const float darkIconCeiling = kDarkIconZoneMaxBackgroundY;
         CHECK(contrast(lightFloor, inkDark) >= 4.5f);
         CHECK(contrast(lightFloor, inkBlack) >= 5.7f);
-        CHECK(contrast(darkCeiling, inkWhite) >= 4.5f);
-        std::printf("[INFO] LiquidV2 contrast: lightFloor/darkInk=%.3f lightFloor/black=%.3f darkCeiling/white=%.3f\n",
-            contrast(lightFloor, inkDark), contrast(lightFloor, inkBlack), contrast(darkCeiling, inkWhite));
+        CHECK(contrast(darkTextCeiling, inkWhite) >= 4.5f);
+        CHECK(darkIconCeiling > darkTextCeiling);
+        CHECK(near_eq(darkTextCeiling, 0.175f));
+        CHECK(near_eq(darkIconCeiling, 0.30f));
+        CHECK(contrast(darkIconCeiling, inkWhite) >= 2.999f); // WCAG 1.4.11 >= 3.0:1 for UI glyphs
+        std::printf("[INFO] LiquidV2 contrast: lightFloor/darkInk=%.3f lightFloor/black=%.3f darkTextCeiling/white=%.3f darkIconCeiling/white=%.3f\n",
+            contrast(lightFloor, inkDark), contrast(lightFloor, inkBlack),
+            contrast(darkTextCeiling, inkWhite), contrast(darkIconCeiling, inkWhite));
     }
 }
 
@@ -2484,6 +2677,11 @@ void test_render_api_types() {
     static_assert(std::is_same_v<decltype(&RoundlyPreview_SetDpi), SetDpiFn>);
     static_assert(std::is_same_v<decltype(&RoundlyPreview_SetAppearance), SetAppearanceFn>);
     static_assert(std::is_same_v<decltype(&RoundlyPreview_ReloadBackdrop), ReloadBackdropFn>);
+    using RenderMaterialSwatchesFn = HRESULT(__stdcall*)(
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+        const RoundlyMaterialSwatchRequest*, uint32_t, uint8_t*, uint32_t);
+    static_assert(std::is_same_v<decltype(&RoundlyPreview_RenderMaterialSwatches), RenderMaterialSwatchesFn>);
+    static_assert(sizeof(RoundlyMaterialSwatchRequest) == 16u);
     CHECK(sizeof(RoundlyMonitorAppearancePayload) == 244u);
 }
 

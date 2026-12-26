@@ -85,7 +85,7 @@
     <value>Acrylic (Акрил)</value>
   </data>
   <data name="MaterialTierLabel.Text" xml:space="preserve">
-    <value>Режим качества</value>
+    <value>Движок рендеринга</value>
   </data>
   <data name="MaterialTierAuto.Content" xml:space="preserve">
     <value>Авто</value>
@@ -173,7 +173,7 @@
     <value>Во всю ширину</value>
   </data>
   <data name="LayoutModePill.Content" xml:space="preserve">
-    <value>Капсула</value>
+    <value>Плавающая полоса</value>
   </data>
   <data name="LayoutModeIslands.Content" xml:space="preserve">
     <value>Островки</value>
@@ -203,7 +203,7 @@
     <value>Отступы, зазоры и скругление</value>
   </data>
   <data name="LayoutOuterMarginEdgeLabel.Text" xml:space="preserve">
-    <value>Отступ от края экрана (px)</value>
+    <value>Отступ от края</value>
   </data>
   <data name="LayoutOuterMarginEndsLabel.Text" xml:space="preserve">
     <value>Отступ по бокам (px)</value>
@@ -944,7 +944,7 @@
     <value>Во всю ширину</value>
   </data>
   <data name="Enum_Layout_ChromebookPill" xml:space="preserve">
-    <value>Капсула</value>
+    <value>Плавающая полоса</value>
   </data>
   <data name="Enum_Layout_Islands" xml:space="preserve">
     <value>Островки</value>
@@ -983,13 +983,16 @@
     <value>Авто</value>
   </data>
   <data name="Enum_Tier_T0" xml:space="preserve">
-    <value>Экономия батареи</value>
+    <value>Статичный (экономия заряда)</value>
   </data>
   <data name="Enum_Tier_T1" xml:space="preserve">
-    <value>Сбалансированный</value>
+    <value>Композиция Windows (T1)</value>
   </data>
   <data name="Enum_Tier_T2" xml:space="preserve">
-    <value>Оптическая отрисовка</value>
+    <value>Direct3D 11 HLSL (T2)</value>
+  </data>
+  <data name="Enum_Tier_T3" xml:space="preserve">
+    <value>Живой точный (эксперимент. T3)</value>
   </data>
   <data name="Enum_State_0" xml:space="preserve">
     <value>Рабочий стол</value>
@@ -1091,7 +1094,7 @@
     <value>Форма панели</value>
   </data>
   <data name="AppearanceShapePill.Text" xml:space="preserve">
-    <value>Капсула</value>
+    <value>Плавающая полоса</value>
   </data>
   <data name="AppearanceSizeLabel.Text" xml:space="preserve">
     <value>Размер</value>
@@ -1103,7 +1106,7 @@
     <value>Блик стекла</value>
   </data>
   <data name="AppearanceSliderOpacity.Text" xml:space="preserve">
-    <value>Плотность оттенка</value>
+    <value>Непрозрачность оттенка</value>
   </data>
   <data name="AppearanceSliderRoundness.Text" xml:space="preserve">
     <value>Скругление углов</value>
@@ -1112,13 +1115,13 @@
     <value>Готовые стили</value>
   </data>
   <data name="AppearanceTintLabel.Text" xml:space="preserve">
-    <value>Оттенок</value>
+    <value>Свой оттенок</value>
   </data>
   <data name="AppPageSubtitle.Text" xml:space="preserve">
     <value>Автозапуск с Windows, быстрый возврат стандартной панели и диагностика.</value>
   </data>
   <data name="AppPageTitle.Text" xml:space="preserve">
-    <value>Приложение</value>
+    <value>Система</value>
   </data>
   <data name="AppRestoreButton.Content" xml:space="preserve">
     <value>Вернуть стандартную панель</value>
@@ -1139,34 +1142,34 @@
     <value>Все состояния окон и тонкие правила</value>
   </data>
   <data name="BehaviorBatteryDesc.Text" xml:space="preserve">
-    <value>Переключаться в лёгкий прозрачный режим для сохранения заряда.</value>
+    <value>Переключаться на лёгкое покрытие для сохранения заряда.</value>
   </data>
   <data name="BehaviorBatteryTitle.Text" xml:space="preserve">
-    <value>В режиме экономии заряда</value>
+    <value>Экономия заряда</value>
   </data>
   <data name="BehaviorFullscreenDesc.Text" xml:space="preserve">
-    <value>Отключать сложные эффекты стекла в полноэкранных окнах.</value>
+    <value>Отключать сложные эффекты стекла в полноэкранных приложениях и играх.</value>
   </data>
   <data name="BehaviorFullscreenTitle.Text" xml:space="preserve">
-    <value>В играх и на полном экране</value>
+    <value>Полный экран / игра</value>
   </data>
   <data name="BehaviorMaxDesc.Text" xml:space="preserve">
-    <value>Переключать панель в классический вид вдоль края экрана.</value>
+    <value>Аккуратно менять вид панели, когда окно развёрнуто.</value>
   </data>
   <data name="BehaviorMaxTitle.Text" xml:space="preserve">
-    <value>Когда окно развёрнуто</value>
+    <value>Развёрнутое окно</value>
   </data>
   <data name="BehaviorPageSubtitle.Text" xml:space="preserve">
-    <value>Автоматические правила для развёрнутых окон, экономии заряда и полноэкранного режима.</value>
+    <value>Автоматические правила панели при развороте окон, полном экране, экономии заряда или открытии меню «Пуск».</value>
   </data>
   <data name="BehaviorPageTitle.Text" xml:space="preserve">
-    <value>Поведение</value>
+    <value>Автоматика</value>
   </data>
   <data name="BehaviorStartDesc.Text" xml:space="preserve">
-    <value>Использовать мягкий матовый стиль при открытом меню «Пуск».</value>
+    <value>Использовать мягкий стиль, пока открыт «Пуск» или поиск.</value>
   </data>
   <data name="BehaviorStartTitle.Text" xml:space="preserve">
-    <value>Когда открыто меню «Пуск»</value>
+    <value>Открыто меню «Пуск» / поиск</value>
   </data>
   <data name="FinishAcrylic.Content" xml:space="preserve">
     <value>Акрил</value>
@@ -1229,7 +1232,7 @@
     <value>Вкл</value>
   </data>
   <data name="MainConflictOpenAppBtn.Content" xml:space="preserve">
-    <value>Открыть раздел «Приложение»</value>
+    <value>Открыть раздел «Система»</value>
   </data>
   <data name="MaterialEdgeWidthLabel.Text" xml:space="preserve">
     <value>Ширина преломления по краю</value>
@@ -1238,7 +1241,7 @@
     <value>Сбросить эффект</value>
   </data>
   <data name="MatItemAcrylic.Content" xml:space="preserve">
-    <value>WinUI 3 Акрил</value>
+    <value>Матовое стекло</value>
   </data>
   <data name="MatItemClear.Content" xml:space="preserve">
     <value>Прозрачный</value>
@@ -1247,13 +1250,13 @@
     <value>Сплошной цвет</value>
   </data>
   <data name="NavApp.Content" xml:space="preserve">
-    <value>Приложение</value>
+    <value>Система</value>
   </data>
   <data name="NavAppearance.Content" xml:space="preserve">
     <value>Оформление</value>
   </data>
   <data name="NavBehavior.Content" xml:space="preserve">
-    <value>Поведение</value>
+    <value>Автоматика</value>
   </data>
   <data name="RulesClickIslandsSwitch.Header" xml:space="preserve">
     <value>Сквозной клик в зазорах</value>
@@ -1274,7 +1277,7 @@
     <value>Вкл</value>
   </data>
   <data name="RulesMaterialLabel.Text" xml:space="preserve">
-    <value>Тип стекла</value>
+    <value>Материал</value>
   </data>
   <data name="RulesOverrideSwitch.OffContent" xml:space="preserve">
     <value>Базовый</value>
@@ -1352,13 +1355,13 @@
     <value>Авто (рекомендуется)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>Экономия батареи</value>
+    <value>Статичный (экономия заряда)</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>Сбалансированный</value>
+    <value>Композиция Windows (T1)</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>Оптическая отрисовка</value>
+    <value>Direct3D 11 HLSL (T2)</value>
   </data>
   <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
     <value>Демо шейдерного материала (на живых обоях используется стандартная композиция)</value>
@@ -1394,7 +1397,7 @@
     <value>Свои параметры</value>
   </data>
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
-    <value>Зазор между группами</value>
+    <value>Зазор между островками</value>
   </data>
   <data name="AppearancePreviewPill.Text" xml:space="preserve">
     <value>Предпросмотр</value>
@@ -1430,10 +1433,10 @@
     <value>Сплошной</value>
   </data>
   <data name="MatItemAcrylicText.Text" xml:space="preserve">
-    <value>WinUI 3 Акрил</value>
+    <value>Матовое стекло</value>
   </data>
   <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
-    <value>WinUI 3 Размытие</value>
+    <value>Размытие</value>
   </data>
   <data name="MatItemMicaText.Text" xml:space="preserve">
     <value>Mica</value>
@@ -1463,7 +1466,7 @@
     <value>Настраивает внутреннюю высоту панели внутри штатной полосы задач Windows.</value>
   </data>
   <data name="MatItemWindowsBlur.Content" xml:space="preserve">
-    <value>WinUI 3 Размытие</value>
+    <value>Размытие</value>
   </data>
   <data name="MatItemMica.Content" xml:space="preserve">
     <value>Mica</value>
@@ -1565,7 +1568,7 @@
     <value>Включён адаптивный цвет по обоям. Выключите его выше, чтобы выбрать цвет вручную.</value>
   </data>
   <data name="MatCardBlurLabel.Text" xml:space="preserve">
-    <value>WinUI&#160;3 Размытие</value>
+    <value>Размытие</value>
   </data>
   <data name="Appearance_MetaTierT2" xml:space="preserve">
     <value>Оптическая отрисовка</value>
@@ -1595,7 +1598,7 @@
     <value>Оффлайн</value>
   </data>
   <data name="Material_WinUiAcrylicName" xml:space="preserve">
-    <value>WinUI 3 Акрил</value>
+    <value>Матовое стекло</value>
   </data>
   <data name="Appearance_AdaptiveSourcePending" xml:space="preserve">
     <value>Анализ обоев...</value>
@@ -1607,13 +1610,13 @@
     <value>Нейтральный фон</value>
   </data>
   <data name="Material_WinUiBlurName" xml:space="preserve">
-    <value>WinUI 3 Размытие</value>
+    <value>Размытие</value>
   </data>
   <data name="Material_Desc_Blur" xml:space="preserve">
     <value>Чистое размытие фона в реальном времени без зернистости.</value>
   </data>
   <data name="MatCardAcrylicLabel.Text" xml:space="preserve">
-    <value>WinUI&#160;3 Акрил</value>
+    <value>Матовое стекло</value>
   </data>
   <data name="MatCardMicaAltLabel.Text" xml:space="preserve">
     <value>Mica Alt</value>
@@ -1665,5 +1668,74 @@
   </data>
   <data name="PreviewAppsMore" xml:space="preserve">
     <value>Больше приложений в предпросмотре</value>
+  </data>
+  <data name="AppearanceDensityPresetTitle.Text" xml:space="preserve">
+    <value>Плотность отступов</value>
+  </data>
+  <data name="AppearanceDensityPresetDesc.Text" xml:space="preserve">
+    <value>Задаёт внешние отступы и зазор между группами панели.</value>
+  </data>
+  <data name="AppearanceDensityTight.Content" xml:space="preserve">
+    <value>Плотно</value>
+  </data>
+  <data name="AppearanceDensityBalanced.Content" xml:space="preserve">
+    <value>Сбалансированно</value>
+  </data>
+  <data name="AppearanceDensityAiry.Content" xml:space="preserve">
+    <value>Просторно</value>
+  </data>
+  <data name="AppearanceFineTuneHeader.Text" xml:space="preserve">
+    <value>Тонкая настройка</value>
+  </data>
+  <data name="Behavior_NowBadgeText.Text" xml:space="preserve">
+    <value>Сейчас</value>
+  </data>
+  <data name="LayoutClickIslandsSwitch.Text" xml:space="preserve">
+    <value>Сквозной клик между островками</value>
+  </data>
+  <data name="Fallback_BannerTitle" xml:space="preserve">
+    <value>Активен резервный режим рендеринга</value>
+  </data>
+  <data name="FallbackReason_LiveWallpaper" xml:space="preserve">
+    <value>Обнаружены живые обои; используется композиция Windows (T1).</value>
+  </data>
+  <data name="FallbackReason_BatterySaver" xml:space="preserve">
+    <value>Включена экономия заряда; эффекты стекла упрощены.</value>
+  </data>
+  <data name="FallbackReason_SoftwareAdapter" xml:space="preserve">
+    <value>Обнаружен программный видеоадаптер; используется композиция Windows (T1).</value>
+  </data>
+  <data name="FallbackReason_GpuBudget" xml:space="preserve">
+    <value>Превышен бюджет времени кадра GPU; используется композиция Windows (T1).</value>
+  </data>
+  <data name="FallbackReason_NoStaticImage" xml:space="preserve">
+    <value>Статические обои недоступны; используется композиция Windows (T1).</value>
+  </data>
+  <data name="FallbackReason_WallpaperBrushUnavailable" xml:space="preserve">
+    <value>Кисть фона обоев недоступна; используется резервный рендеринг.</value>
+  </data>
+  <data name="FallbackReason_HostBackdropUnavailable" xml:space="preserve">
+    <value>Системная композиция фона недоступна; используется резервный рендеринг.</value>
+  </data>
+  <data name="FallbackReason_TransparencyDisabled" xml:space="preserve">
+    <value>Эффекты прозрачности отключены в параметрах Windows.</value>
+  </data>
+  <data name="FallbackReason_HighContrast" xml:space="preserve">
+    <value>Включён режим высокой контрастности Windows.</value>
+  </data>
+  <data name="FallbackReason_SurfaceUnavailable" xml:space="preserve">
+    <value>Поверхность Direct3D недоступна; используется композиция Windows (T1).</value>
+  </data>
+  <data name="FallbackReason_LegacyComponent" xml:space="preserve">
+    <value>Обнаружен устаревший компонент панели задач; используется резервный режим.</value>
+  </data>
+  <data name="FallbackReason_DeviceLost" xml:space="preserve">
+    <value>Графическое устройство сброшено; восстановление через резервный режим.</value>
+  </data>
+  <data name="FallbackReason_AnalysisUnavailable" xml:space="preserve">
+    <value>Анализ обоев временно недоступен.</value>
+  </data>
+  <data name="FallbackReason_UnknownFormat" xml:space="preserve">
+    <value>Активен резервный режим рендеринга (код причины {0}).</value>
   </data>
 </root>

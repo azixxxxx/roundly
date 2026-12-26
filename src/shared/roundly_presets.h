@@ -85,11 +85,11 @@ inline GlassMaterialParams make_liquid_glass_material(
     m.blur = detail::eval_quad(1.2f, 4.5f, 10.0f, f);
     m.saturation = detail::eval_quad(1.08f, 1.03f, 1.00f, f);
     m.smoothK = 0.0f;
-    m.tintR = 0x26 / 255.0f;
-    m.tintG = 0x31 / 255.0f;
-    m.tintB = 0x3B / 255.0f;
+    m.tintR = 0x22 / 255.0f;
+    m.tintG = 0x30 / 255.0f;
+    m.tintB = 0x3D / 255.0f;
     m.tintOpacity = detail::eval_quad(0.08f, 0.18f, 0.38f, f);
-    m.rimDarkening = detail::lerpf(0.045f, 0.14f, f);
+    m.rimDarkening = detail::lerpf(0.025f, 0.08f, f);
     m.specularIntensity = detail::lerpf(0.45f, 0.20f, f);
     m.specularSharpness = detail::lerpf(24.0f, 14.0f, f);
     m.fresnel = detail::lerpf(1.00f, 0.60f, f);
@@ -159,7 +159,7 @@ inline GlassMaterialParams make_material(
     m.lightDirY = -0.85f;
     switch (id) {
         case MaterialId::LiquidGlass: {
-            const uint8_t frost = (variant <= kLiquidFrostMax) ? static_cast<uint8_t>(variant) : 35u;
+            const uint8_t frost = (variant <= kLiquidFrostMax) ? static_cast<uint8_t>(variant) : 28u;
             return make_liquid_glass_material(frost, preferredTier);
         }
         case MaterialId::Clear:
@@ -172,11 +172,11 @@ inline GlassMaterialParams make_material(
         case MaterialId::Mica:
             m.material = static_cast<uint32_t>(MaterialKind::MicaEmulated);
             m.blur = 0.0f;
-            m.saturation = 1.00f;
-            m.tintR = 0x20 / 255.0f;
-            m.tintG = 0x20 / 255.0f;
-            m.tintB = 0x20 / 255.0f;
-            m.tintOpacity = 0.80f;
+            m.saturation = 1.42f;
+            m.tintR = 0x2B / 255.0f;
+            m.tintG = 0x30 / 255.0f;
+            m.tintB = 0x3A / 255.0f;
+            m.tintOpacity = 0.56f;
             m.specularIntensity = 0.08f;
             m.specularSharpness = 16.0f;
             m.fresnel = 0.16f;
@@ -184,23 +184,23 @@ inline GlassMaterialParams make_material(
         case MaterialId::MicaAlt:
             m.material = static_cast<uint32_t>(MaterialKind::MicaAltEmulated);
             m.blur = 0.0f;
-            m.saturation = 1.00f;
-            m.tintR = 0x12 / 255.0f;
-            m.tintG = 0x12 / 255.0f;
-            m.tintB = 0x12 / 255.0f;
-            m.tintOpacity = 0.55f;
+            m.saturation = 1.48f;
+            m.tintR = 0x1B / 255.0f;
+            m.tintG = 0x20 / 255.0f;
+            m.tintB = 0x28 / 255.0f;
+            m.tintOpacity = 0.44f;
             m.specularIntensity = 0.09f;
             m.specularSharpness = 16.0f;
             m.fresnel = 0.18f;
             return m;
         case MaterialId::Blur:
             m.material = static_cast<uint32_t>(MaterialKind::WindowsBlur);
-            m.blur = 14.0f;
-            m.saturation = 1.04f;
-            m.tintR = 0x20 / 255.0f;
-            m.tintG = 0x24 / 255.0f;
-            m.tintB = 0x2A / 255.0f;
-            m.tintOpacity = 0.18f;
+            m.blur = 18.0f;
+            m.saturation = 1.12f;
+            m.tintR = 0x1E / 255.0f;
+            m.tintG = 0x26 / 255.0f;
+            m.tintB = 0x32 / 255.0f;
+            m.tintOpacity = 0.14f;
             m.specularIntensity = 0.08f;
             m.specularSharpness = 14.0f;
             m.fresnel = 0.16f;
@@ -209,23 +209,23 @@ inline GlassMaterialParams make_material(
             m.material = static_cast<uint32_t>(MaterialKind::Solid);
             m.blur = 0.0f;
             m.saturation = 1.00f;
-            m.tintR = 0x20 / 255.0f;
-            m.tintG = 0x20 / 255.0f;
-            m.tintB = 0x20 / 255.0f;
-            m.tintOpacity = 0.92f;
+            m.tintR = 0x18 / 255.0f;
+            m.tintG = 0x1B / 255.0f;
+            m.tintB = 0x22 / 255.0f;
+            m.tintOpacity = 0.96f;
             return m;
         case MaterialId::Acrylic:
         default:
             m.material = static_cast<uint32_t>(MaterialKind::Acrylic);
-            m.blur = 16.0f;
-            m.saturation = 1.06f;
-            m.tintR = 0x2C / 255.0f;
-            m.tintG = 0x2C / 255.0f;
-            m.tintB = 0x2C / 255.0f;
-            m.tintOpacity = 0.15f;
-            m.specularIntensity = 0.09f;
+            m.blur = 22.0f;
+            m.saturation = 1.18f;
+            m.tintR = 0x2A / 255.0f;
+            m.tintG = 0x31 / 255.0f;
+            m.tintB = 0x3C / 255.0f;
+            m.tintOpacity = 0.22f;
+            m.specularIntensity = 0.10f;
             m.specularSharpness = 16.0f;
-            m.fresnel = 0.20f;
+            m.fresnel = 0.22f;
             return m;
     }
 }
@@ -360,7 +360,7 @@ inline RoundlyConfigSnapshot make_default_config() noexcept {
     return make_material_config(
         MaterialId::LiquidGlass,
         LayoutMode::Islands,
-        35u,
+        28u,
         CompactDockPref::ThemeDefault,
         false);
 }
@@ -1167,6 +1167,118 @@ inline bool matches_legacy_swatch_material(const GlassMaterialParams& m, const L
     return material_optical_approx_eq(m, make_v1001_swatch_acrylic(sw), true, false, false);
 }
 
+// R14-W4: previous v1.3 Schema v4 factory material recipes (used only to detect unmodified
+// configs during migration so they upgrade cleanly instead of flipping to customOverride).
+inline GlassMaterialParams make_legacy_v4_r13_material(
+    MaterialId id,
+    uint32_t variant,
+    uint32_t preferredTier) noexcept {
+    if (id == MaterialId::LiquidGlass) {
+        const uint8_t frost = (variant <= kLiquidFrostMax) ? static_cast<uint8_t>(variant) : 35u;
+        const float f = static_cast<float>(frost) / 100.0f;
+        GlassMaterialParams m{};
+        m.material = static_cast<uint32_t>(
+            (frost >= 50u) ? MaterialKind::LiquidGlassIos27 : MaterialKind::LiquidGlassIos26);
+        m.preferredTier = preferredTier;
+        m.refraction = eval_quad(1.00f, 0.72f, 0.32f, f);
+        m.edgeWidth = lerpf(12.0f, 8.0f, f);
+        m.dispersion = eval_quad(0.55f, 0.30f, 0.08f, f);
+        m.blur = eval_quad(1.2f, 4.5f, 10.0f, f);
+        m.saturation = eval_quad(1.08f, 1.03f, 1.00f, f);
+        m.smoothK = 0.0f;
+        m.tintR = 0x26 / 255.0f;
+        m.tintG = 0x31 / 255.0f;
+        m.tintB = 0x3B / 255.0f;
+        m.tintOpacity = eval_quad(0.08f, 0.18f, 0.38f, f);
+        m.rimDarkening = lerpf(0.045f, 0.14f, f);
+        m.specularIntensity = lerpf(0.45f, 0.20f, f);
+        m.specularSharpness = lerpf(24.0f, 14.0f, f);
+        m.fresnel = lerpf(1.00f, 0.60f, f);
+        m.lightDirX = -0.52f;
+        m.lightDirY = -0.85f;
+        m.aeroReflections = 0u;
+        return m;
+    }
+    GlassMaterialParams m{};
+    m.preferredTier = preferredTier;
+    m.lightDirX = -0.52f;
+    m.lightDirY = -0.85f;
+    switch (id) {
+        case MaterialId::Clear:
+            return make_material(MaterialId::Clear, kVariantDefault, preferredTier);
+        case MaterialId::Mica:
+            m.material = static_cast<uint32_t>(MaterialKind::MicaEmulated);
+            m.blur = 0.0f;
+            m.saturation = 1.00f;
+            m.tintR = 0x20 / 255.0f;
+            m.tintG = 0x20 / 255.0f;
+            m.tintB = 0x20 / 255.0f;
+            m.tintOpacity = 0.80f;
+            m.specularIntensity = 0.08f;
+            m.specularSharpness = 16.0f;
+            m.fresnel = 0.16f;
+            return m;
+        case MaterialId::MicaAlt:
+            m.material = static_cast<uint32_t>(MaterialKind::MicaAltEmulated);
+            m.blur = 0.0f;
+            m.saturation = 1.00f;
+            m.tintR = 0x12 / 255.0f;
+            m.tintG = 0x12 / 255.0f;
+            m.tintB = 0x12 / 255.0f;
+            m.tintOpacity = 0.55f;
+            m.specularIntensity = 0.09f;
+            m.specularSharpness = 16.0f;
+            m.fresnel = 0.18f;
+            return m;
+        case MaterialId::Blur:
+            m.material = static_cast<uint32_t>(MaterialKind::WindowsBlur);
+            m.blur = 14.0f;
+            m.saturation = 1.04f;
+            m.tintR = 0x20 / 255.0f;
+            m.tintG = 0x24 / 255.0f;
+            m.tintB = 0x2A / 255.0f;
+            m.tintOpacity = 0.18f;
+            m.specularIntensity = 0.08f;
+            m.specularSharpness = 14.0f;
+            m.fresnel = 0.16f;
+            return m;
+        case MaterialId::Solid:
+            m.material = static_cast<uint32_t>(MaterialKind::Solid);
+            m.blur = 0.0f;
+            m.saturation = 1.00f;
+            m.tintR = 0x20 / 255.0f;
+            m.tintG = 0x20 / 255.0f;
+            m.tintB = 0x20 / 255.0f;
+            m.tintOpacity = 0.92f;
+            return m;
+        case MaterialId::Acrylic:
+        default:
+            m.material = static_cast<uint32_t>(MaterialKind::Acrylic);
+            m.blur = 16.0f;
+            m.saturation = 1.06f;
+            m.tintR = 0x2C / 255.0f;
+            m.tintG = 0x2C / 255.0f;
+            m.tintB = 0x2C / 255.0f;
+            m.tintOpacity = 0.15f;
+            m.specularIntensity = 0.09f;
+            m.specularSharpness = 16.0f;
+            m.fresnel = 0.20f;
+            return m;
+    }
+}
+
+inline bool upgrade_legacy_v4_r13_material(
+    GlassMaterialParams& mat,
+    MaterialId id,
+    uint32_t variant) noexcept {
+    if (!material_optical_approx_eq(
+            mat, make_legacy_v4_r13_material(id, variant, mat.preferredTier), true, false, false)) {
+        return false;
+    }
+    mat = make_material(id, variant, mat.preferredTier);
+    return true;
+}
+
 inline uint32_t preserve_custom_tier(
     uint32_t oldTier,
     uint32_t expectedOldFactoryTier,
@@ -1205,6 +1317,45 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
         // R13 Wave 1B: normalize compact bits to ThemeDefault (inert/reserved).
         cfg.activePresetIndex = encode_preset_schema4(
             d.materialId, d.variant, CompactDockPref::ThemeDefault, d.adaptiveWallpaperColor, d.motionProfile);
+
+        // R14-W4 (Opus B2): upgrade unmodified v1.3 Schema v4 factory configs to the R14-W4
+        // recipes so the daemon does not misclassify them as customOverride. Genuinely
+        // customized materials (different tint/optics or variant 0xFF) stay untouched.
+        if (d.variant != kVariantCustom) {
+            const MaterialId id = d.materialId;
+            uint32_t legacyVariant = d.variant;
+            bool matchesLegacy = detail::material_optical_approx_eq(
+                cfg.baseMaterial,
+                detail::make_legacy_v4_r13_material(id, legacyVariant, cfg.baseMaterial.preferredTier),
+                true, false, false);
+            if (!matchesLegacy && id == MaterialId::LiquidGlass &&
+                (d.variant == kVariantDefault || d.variant == 35u)) {
+                const uint8_t estFrost = compute_liquid_frost_level(
+                    cfg.baseMaterial.blur, cfg.baseMaterial.tintOpacity);
+                if (estFrost <= kLiquidFrostMax &&
+                    detail::material_optical_approx_eq(
+                        cfg.baseMaterial,
+                        detail::make_legacy_v4_r13_material(id, estFrost, cfg.baseMaterial.preferredTier),
+                        true, false, false)) {
+                    legacyVariant = estFrost;
+                    matchesLegacy = true;
+                }
+            }
+            if (matchesLegacy) {
+                cfg.baseMaterial = make_material(id, legacyVariant, cfg.baseMaterial.preferredTier);
+            }
+        }
+        // Keep Schema v4 state-rule legacy upgrade unconditional (1:1 with C# PresetCatalog.MigrateConfigSnapshot):
+        // any untouched legacy v1.3 factory material in states[0..6] upgrades cleanly regardless of baseMaterial.
+        for (size_t i = 0; i < 7; ++i) {
+            GlassMaterialParams& sm = cfg.states[i].material;
+            const MaterialId stateId =
+                material_id_from_kind(static_cast<MaterialKind>(sm.material));
+            const uint32_t stateVariant = (stateId == MaterialId::LiquidGlass)
+                ? static_cast<uint32_t>(compute_liquid_frost_level(sm.blur, sm.tintOpacity))
+                : kVariantDefault;
+            (void)detail::upgrade_legacy_v4_r13_material(sm, stateId, stateVariant);
+        }
     } else {
         // R13 Wave 1B: Compact Dock removed. Always write ThemeDefault (0) so no
         // migrated config carries legacy compact bits. Bits 16..17 stay reserved/inert.
@@ -1232,9 +1383,15 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
                 }
             } else {
                 const GlassMaterialParams factoryMat = make_material(targetMaterial, kVariantDefault, oldMat.preferredTier);
-                targetVariant = detail::material_optical_approx_eq(oldMat, factoryMat, true, false, false)
-                    ? kVariantDefault
-                    : kVariantCustom;
+                const GlassMaterialParams legacyFactoryMat =
+                    detail::make_legacy_v4_r13_material(targetMaterial, kVariantDefault, oldMat.preferredTier);
+                if (detail::material_optical_approx_eq(oldMat, factoryMat, true, false, false) ||
+                    detail::material_optical_approx_eq(oldMat, legacyFactoryMat, true, false, false)) {
+                    cfg.baseMaterial = make_material(targetMaterial, kVariantDefault, oldMat.preferredTier);
+                    targetVariant = kVariantDefault;
+                } else {
+                    targetVariant = kVariantCustom;
+                }
             }
         } else if (preSchema == kPresetSchemaLegacy) {
             if (cfg.activePresetIndex <= 7u) {
@@ -1300,10 +1457,20 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
             if (rawLow == 0u) {
                 targetMaterial = MaterialId::LiquidGlass;
                 if (savedVariant <= kLiquidFrostMax &&
-                    detail::material_optical_approx_eq(
-                        oldMat,
-                        make_liquid_glass_material(static_cast<uint8_t>(savedVariant), oldMat.preferredTier),
-                        true, false, false)) {
+                    (detail::material_optical_approx_eq(
+                         oldMat,
+                         make_liquid_glass_material(static_cast<uint8_t>(savedVariant), oldMat.preferredTier),
+                         true, false, false) ||
+                     detail::material_optical_approx_eq(
+                         oldMat,
+                         detail::make_legacy_v4_r13_material(
+                             MaterialId::LiquidGlass, savedVariant, oldMat.preferredTier),
+                         true, false, false))) {
+                    const uint32_t tier = detail::preserve_custom_tier(
+                        oldMat.preferredTier,
+                        static_cast<uint32_t>(RenderTier::Auto),
+                        static_cast<uint32_t>(RenderTier::Auto));
+                    cfg.baseMaterial = make_liquid_glass_material(static_cast<uint8_t>(savedVariant), tier);
                     targetVariant = savedVariant;
                 } else if (savedVariant <= kLiquidFrostMax &&
                            detail::material_optical_approx_eq(
@@ -1350,8 +1517,11 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
                 targetMaterial = MaterialId::Acrylic;
                 const GlassMaterialParams vAero = detail::make_v1001_id1();
                 const GlassMaterialParams lAero = detail::make_legacy0_id2();
+                const GlassMaterialParams r13Acrylic =
+                    detail::make_legacy_v4_r13_material(MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier);
                 if (detail::material_optical_approx_eq(oldMat, vAero, true, false, false) ||
-                    detail::material_optical_approx_eq(oldMat, lAero, true, false, false)) {
+                    detail::material_optical_approx_eq(oldMat, lAero, true, false, false) ||
+                    detail::material_optical_approx_eq(oldMat, r13Acrylic, true, false, false)) {
                     const uint32_t tier = detail::preserve_custom_tier(
                         oldMat.preferredTier,
                         static_cast<uint32_t>(RenderTier::Auto),
@@ -1366,6 +1536,17 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
                 if (detail::material_optical_approx_eq(
                         oldMat, make_material(MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier),
                         true, false, false)) {
+                    targetVariant = kVariantDefault;
+                } else if (detail::material_optical_approx_eq(
+                               oldMat,
+                               detail::make_legacy_v4_r13_material(
+                                   MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier),
+                               true, false, false)) {
+                    const uint32_t tier = detail::preserve_custom_tier(
+                        oldMat.preferredTier,
+                        static_cast<uint32_t>(RenderTier::Auto),
+                        static_cast<uint32_t>(RenderTier::Auto));
+                    cfg.baseMaterial = make_material(MaterialId::Acrylic, kVariantDefault, tier);
                     targetVariant = kVariantDefault;
                 } else if (detail::material_optical_approx_eq(
                                oldMat, detail::make_v3_id2_material(oldMat.preferredTier), true, false, false)) {
@@ -1396,6 +1577,16 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
                         true, false, false)) {
                     targetVariant = kVariantDefault;
                     matchedFactory = true;
+                } else if (detail::material_optical_approx_eq(
+                               oldMat,
+                               detail::make_legacy_v4_r13_material(
+                                   MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier),
+                               true, false, false)) {
+                    matchedFactory = true;
+                    const uint32_t tier = detail::preserve_custom_tier(
+                        oldMat.preferredTier, factoryTier, static_cast<uint32_t>(RenderTier::Auto));
+                    cfg.baseMaterial = make_material(MaterialId::Acrylic, kVariantDefault, tier);
+                    targetVariant = kVariantDefault;
                 } else if (detail::material_optical_approx_eq(
                                oldMat, detail::make_v3_id3_material(oldMat.preferredTier), true, false, false)) {
                     matchedFactory = true;
@@ -1432,6 +1623,17 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
                         oldMat, make_liquid_glass_material(0u, oldMat.preferredTier), true, false, false)) {
                     targetVariant = 0u;
                 } else if (detail::material_optical_approx_eq(
+                               oldMat,
+                               detail::make_legacy_v4_r13_material(
+                                   MaterialId::LiquidGlass, 0u, oldMat.preferredTier),
+                               true, false, false)) {
+                    const uint32_t tier = detail::preserve_custom_tier(
+                        oldMat.preferredTier,
+                        static_cast<uint32_t>(RenderTier::Auto),
+                        static_cast<uint32_t>(RenderTier::Auto));
+                    cfg.baseMaterial = make_liquid_glass_material(0u, tier);
+                    targetVariant = 0u;
+                } else if (detail::material_optical_approx_eq(
                                oldMat, detail::make_v3_id4_material(oldMat.preferredTier), true, false, false) ||
                            detail::material_optical_approx_eq(
                                oldMat, detail::make_v1001_id4_crystal(), true, false, false) ||
@@ -1454,7 +1656,18 @@ inline bool migrate_config_snapshot(RoundlyConfigSnapshot& cfg) noexcept {
                 const uint32_t oldT1 = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
                 if (detail::material_optical_approx_eq(
                         oldMat, make_material(MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier),
+                        true, false, false) ||
+                    detail::material_optical_approx_eq(
+                        oldMat,
+                        detail::make_legacy_v4_r13_material(MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier),
                         true, false, false)) {
+                    if (!detail::material_optical_approx_eq(
+                            oldMat, make_material(MaterialId::Acrylic, kVariantDefault, oldMat.preferredTier),
+                            true, false, false)) {
+                        const uint32_t tier = detail::preserve_custom_tier(
+                            oldMat.preferredTier, oldT1, static_cast<uint32_t>(RenderTier::Auto));
+                        cfg.baseMaterial = make_material(MaterialId::Acrylic, kVariantDefault, tier);
+                    }
                     targetVariant = kVariantDefault;
                 } else if (detail::material_optical_approx_eq(
                                oldMat, make_material_acrylic(oldMat.preferredTier), true, false, false) ||

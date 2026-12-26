@@ -206,10 +206,12 @@ struct CpuBakedBackdrop {
     uint32_t bw1 = 0, bh1 = 0;
     uint32_t bw2 = 0, bh2 = 0;
     uint32_t bw3 = 0, bh3 = 0;
+    uint32_t bw4 = 0, bh4 = 0;
     std::vector<uint32_t> mip0;
     std::vector<uint32_t> mip1;
     std::vector<uint32_t> mip2;
     std::vector<uint32_t> mip3;
+    std::vector<uint32_t> mip4;
     uint32_t micaWidth = 0;
     uint32_t micaHeight = 0;
     std::vector<uint32_t> micaPixels;

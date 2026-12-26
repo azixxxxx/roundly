@@ -99,6 +99,13 @@ inline constexpr float kLiquidDomePressFlatten      = 0.55f;
 inline constexpr float kLiquidMotionParallaxMinDip  = 0.4f;
 inline constexpr float kLiquidMotionParallaxMaxDip  = 0.8f;
 
+// Split contrast ceiling (Dark Mode): text corridors stay at WCAG AA (>= 4.5:1 against white ink)
+// while non-text icon zones are allowed a deeper, richer luminance band (WCAG 1.4.11 >= 3.0:1).
+// Payload maxBackgroundY carries the text-safe ceiling (0.175); the T2 HLSL lifts non-text icon
+// zones to 0.30 internally while holding text corridors strictly at <= 0.175.
+inline constexpr float kDarkTextCorridorMaxBackgroundY = 0.175f;
+inline constexpr float kDarkIconZoneMaxBackgroundY     = 0.30f;
+
 // Internal appearance flag bits for C3 strip-luma adaptation (bits 11..13 are free in roundly_ipc.h).
 inline constexpr uint32_t kAppearanceLumaAdapted = 1u << 11;
 inline constexpr uint32_t kAppearanceLumaLightBg = 1u << 12;
@@ -756,8 +763,10 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
     const AppearanceContext& context) noexcept {
     ResolvedMaterialAppearance res{};
     // Light floor 0.238 guarantees >= 4.5:1 against dark ink (#1A1A1A) and 5.76:1 against #000000.
+    // Dark payload ceiling stays at the text-safe 0.175 so T1 composition_tree never violates
+    // WCAG AA; the T2 HLSL lifts only non-text icon zones to 0.30 (WCAG 1.4.11 >= 3.0:1).
     res.minBackgroundY = context.systemLight ? 0.238f : 0.0f;
-    res.maxBackgroundY = !context.systemLight ? 0.165f : 1.0f;
+    res.maxBackgroundY = !context.systemLight ? kDarkTextCorridorMaxBackgroundY : 1.0f;
 
     uint32_t flags = 0u;
     if (context.adaptiveWallpaperColor) flags |= kAppearanceAdaptive;
@@ -813,83 +822,90 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
     const bool isLight = context.systemLight;
     switch (kind) {
         case MaterialKind::MicaEmulated:
-            r.baseTint = isLight ? SrgbColor{ 0xF3 / 255.0f, 0xF3 / 255.0f, 0xF3 / 255.0f }
-                                 : SrgbColor{ 0x20 / 255.0f, 0x20 / 255.0f, 0x20 / 255.0f };
-            r.tintOpacity = isLight ? 0.50f : 0.80f;
-            r.luminosityOpacity = 1.00f;
+            r.baseTint = isLight ? SrgbColor{ 0xED / 255.0f, 0xF0 / 255.0f, 0xF5 / 255.0f }
+                                 : SrgbColor{ 0x2B / 255.0f, 0x30 / 255.0f, 0x3A / 255.0f };
+            r.tintOpacity = isLight ? 0.48f : 0.56f;
+            r.luminosityOpacity = isLight ? 0.80f : 0.72f;
             r.noiseOpacity = 0.0f;
-            r.cMax = isLight ? 0.016f : 0.022f;
-            r.targetL = isLight ? 0.958f : 0.245f;
-            r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
-            r.strokeOpacity = isLight ? 0.06f : 0.08f;
-            break;
-
-        case MaterialKind::MicaAltEmulated:
-            r.baseTint = isLight ? SrgbColor{ 0xDA / 255.0f, 0xDA / 255.0f, 0xDA / 255.0f }
-                                 : SrgbColor{ 0x12 / 255.0f, 0x12 / 255.0f, 0x12 / 255.0f };
-            r.tintOpacity = isLight ? 0.35f : 0.55f;
-            r.luminosityOpacity = isLight ? 0.90f : 0.96f;
-            r.noiseOpacity = 0.0f;
-            r.cMax = isLight ? 0.030f : 0.038f;
-            r.targetL = isLight ? 0.895f : 0.205f;
-            r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
-            r.strokeOpacity = isLight ? 0.07f : 0.09f;
-            break;
-
-        case MaterialKind::Acrylic:
-        case MaterialKind::Aero7:
-            r.baseTint = isLight ? SrgbColor{ 0xFC / 255.0f, 0xFC / 255.0f, 0xFC / 255.0f }
-                                 : SrgbColor{ 0x2C / 255.0f, 0x2C / 255.0f, 0x2C / 255.0f };
-            r.tintOpacity = isLight ? 0.00f : 0.15f;
-            r.luminosityOpacity = isLight ? 0.85f : 0.96f;
-            r.noiseOpacity = 0.02f;
-            r.cMax = isLight ? 0.026f : 0.038f;
-            r.targetL = isLight ? 0.94f : 0.29f;
+            r.cMax = isLight ? 0.036f : 0.048f;
+            r.targetL = isLight ? 0.93f : 0.34f;
             r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
             r.strokeOpacity = isLight ? 0.08f : 0.12f;
             break;
 
-        case MaterialKind::WindowsBlur:
-            r.baseTint = isLight ? SrgbColor{ 0xF5 / 255.0f, 0xF7 / 255.0f, 0xFA / 255.0f }
-                                 : SrgbColor{ 0x20 / 255.0f, 0x24 / 255.0f, 0x2A / 255.0f };
-            r.tintOpacity = isLight ? 0.15f : 0.18f;
-            r.luminosityOpacity = 0.0f;
+        case MaterialKind::MicaAltEmulated:
+            r.baseTint = isLight ? SrgbColor{ 0xD8 / 255.0f, 0xDF / 255.0f, 0xE8 / 255.0f }
+                                 : SrgbColor{ 0x1B / 255.0f, 0x20 / 255.0f, 0x28 / 255.0f };
+            r.tintOpacity = isLight ? 0.36f : 0.44f;
+            r.luminosityOpacity = isLight ? 0.74f : 0.68f;
             r.noiseOpacity = 0.0f;
-            r.cMax = isLight ? 0.025f : 0.032f;
-            r.targetL = isLight ? 0.92f : 0.28f;
+            r.cMax = isLight ? 0.044f : 0.056f;
+            r.targetL = isLight ? 0.86f : 0.26f;
             r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
-            r.strokeOpacity = isLight ? 0.08f : 0.10f;
+            r.strokeOpacity = isLight ? 0.09f : 0.13f;
             break;
 
-        case MaterialKind::Solid:
-            r.baseTint = { std::clamp(material.tintR, 0.0f, 1.0f),
-                           std::clamp(material.tintG, 0.0f, 1.0f),
-                           std::clamp(material.tintB, 0.0f, 1.0f) };
+        case MaterialKind::Acrylic:
+        case MaterialKind::Aero7:
+            r.baseTint = isLight ? SrgbColor{ 0xF4 / 255.0f, 0xF7 / 255.0f, 0xFB / 255.0f }
+                                 : SrgbColor{ 0x2A / 255.0f, 0x31 / 255.0f, 0x3C / 255.0f };
+            r.tintOpacity = isLight ? 0.24f : 0.22f;
+            r.luminosityOpacity = 0.74f;
+            r.noiseOpacity = isLight ? 0.020f : 0.022f;
+            r.cMax = isLight ? 0.032f : 0.044f;
+            r.targetL = isLight ? 0.94f : 0.31f;
+            r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
+            r.strokeOpacity = isLight ? 0.12f : 0.16f;
+            break;
+
+        case MaterialKind::WindowsBlur:
+            r.baseTint = isLight ? SrgbColor{ 0xF5 / 255.0f, 0xF8 / 255.0f, 0xFC / 255.0f }
+                                 : SrgbColor{ 0x1E / 255.0f, 0x26 / 255.0f, 0x32 / 255.0f };
+            r.tintOpacity = 0.14f;
+            r.luminosityOpacity = 0.0f;
+            r.noiseOpacity = 0.0f;
+            r.cMax = isLight ? 0.028f : 0.036f;
+            r.targetL = isLight ? 0.93f : 0.29f;
+            r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
+            r.strokeOpacity = isLight ? 0.10f : 0.12f;
+            break;
+
+        case MaterialKind::Solid: {
+            const bool isDefaultDarkSolid =
+                std::fabs(material.tintR - (0x18 / 255.0f)) <= (1.0f / 255.0f) &&
+                std::fabs(material.tintG - (0x1B / 255.0f)) <= (1.0f / 255.0f) &&
+                std::fabs(material.tintB - (0x22 / 255.0f)) <= (1.0f / 255.0f);
+            r.baseTint = (!context.customOverride && isLight && isDefaultDarkSolid)
+                ? SrgbColor{ 0xF3 / 255.0f, 0xF5 / 255.0f, 0xF8 / 255.0f }
+                : SrgbColor{ std::clamp(material.tintR, 0.0f, 1.0f),
+                             std::clamp(material.tintG, 0.0f, 1.0f),
+                             std::clamp(material.tintB, 0.0f, 1.0f) };
             r.tintOpacity = std::clamp(material.tintOpacity, 0.0f, 1.0f);
             r.luminosityOpacity = 0.0f;
             r.noiseOpacity = 0.0f;
             r.cMax = 0.025f;
             r.targetL = isLight ? 0.90f : 0.24f;
             r.stroke = isLight ? SrgbColor{ 0.0f, 0.0f, 0.0f } : SrgbColor{ 1.0f, 1.0f, 1.0f };
-            r.strokeOpacity = 0.10f;
+            r.strokeOpacity = isLight ? 0.10f : 0.12f;
             r.supportsAdaptive = false;
             break;
+        }
 
         case MaterialKind::LiquidGlassIos26:
         case MaterialKind::LiquidGlassIos27:
         default: {
             const float frostT = appearance_detail::finite_clamp01((material.blur - 1.2f) / 8.8f);
             const float manualTintOpacity = appearance_detail::finite_or(material.tintOpacity, 0.0f);
-            r.baseTint = isLight ? SrgbColor{ 0xE5 / 255.0f, 0xEF / 255.0f, 0xF7 / 255.0f }
-                                 : SrgbColor{ 0x26 / 255.0f, 0x31 / 255.0f, 0x3B / 255.0f };
+            r.baseTint = isLight ? SrgbColor{ 0xEB / 255.0f, 0xF3 / 255.0f, 0xFA / 255.0f }
+                                 : SrgbColor{ 0x22 / 255.0f, 0x30 / 255.0f, 0x3D / 255.0f };
             r.tintOpacity = std::clamp(
                 (manualTintOpacity > 0.001f) ? manualTintOpacity : appearance_detail::lerpf(0.08f, 0.38f, frostT),
                 0.08f,
                 0.38f);
-            r.luminosityOpacity = appearance_detail::lerpf(0.08f, 0.55f, frostT);
+            r.luminosityOpacity = appearance_detail::lerpf(0.06f, 0.42f, frostT);
             r.noiseOpacity = 0.0f;
-            r.cMax = isLight ? 0.050f : 0.055f;
-            r.targetL = isLight ? 0.87f : 0.32f;
+            r.cMax = isLight ? 0.052f : 0.058f;
+            r.targetL = isLight ? 0.88f : 0.34f;
             if (isLight) {
                 const bool hasHue = context.adaptiveWallpaperColor && ((analysis.flags & kAnalysisHasHue) != 0u);
                 if (hasHue) {
@@ -904,7 +920,7 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
                 r.strokeOpacity = appearance_detail::lerpf(0.26f, 0.34f, frostT);
             } else {
                 r.stroke = SrgbColor{ 1.0f, 1.0f, 1.0f };
-                r.strokeOpacity = appearance_detail::lerpf(0.24f, 0.16f, frostT);
+                r.strokeOpacity = appearance_detail::lerpf(0.28f, 0.18f, frostT);
             }
             break;
         }
@@ -934,7 +950,7 @@ inline ResolvedMaterialAppearance resolve_material_appearance(
             const bool isLightLiquid = isLight &&
                 (kind == MaterialKind::LiquidGlassIos26 || kind == MaterialKind::LiquidGlassIos27);
             const float C = isLightLiquid
-                ? (std::clamp(0.85f * src.C, 0.018f, 0.050f) * conf)
+                ? (std::clamp(0.85f * src.C, 0.018f, 0.052f) * conf)
                 : ((std::min)(r.cMax, 0.65f * src.C) * conf);
             res.tint = gamut_map_oklch({ r.targetL, C, src.h });
             flags |= kAppearanceTintApplied;

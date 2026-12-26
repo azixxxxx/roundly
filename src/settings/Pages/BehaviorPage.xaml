@@ -5,236 +5,220 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     NavigationCacheMode="Required">
 
-    <ScrollViewer Padding="24,18,24,24" VerticalScrollBarVisibility="Auto">
+    <ScrollViewer Padding="24,18,24,28" VerticalScrollBarVisibility="Auto">
         <StackPanel
             x:Name="BehaviorRootPanel"
-            Spacing="16"
-            MaxWidth="1040"
-            HorizontalAlignment="Stretch"
-            SizeChanged="BehaviorRootPanel_SizeChanged">
+            Spacing="14"
+            MaxWidth="820"
+            HorizontalAlignment="Stretch">
 
             <StackPanel Spacing="4">
-                <TextBlock x:Uid="BehaviorPageTitle" Text="Behavior" Style="{StaticResource PageTitleStyle}" />
+                <TextBlock x:Uid="BehaviorPageTitle" Text="Automation" Style="{StaticResource PageTitleStyle}" />
                 <TextBlock
-                    x:Uid="BehaviorPrioritySubtitle"
-                    Text="States are checked from top to bottom. When a rule is off, the base appearance is used."
+                    x:Uid="BehaviorPageSubtitle"
+                    Text="Automatic taskbar rules when windows maximize, fullscreen apps run, Battery Saver turns on, or Start opens."
                     Style="{StaticResource CaptionMutedStyle}" />
             </StackPanel>
 
-            <!-- Unified 7-State Priority List Card -->
-            <Border
-                CornerRadius="10"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1">
-                <StackPanel x:Name="RulesListStack" />
+            <!-- 1. Maximized Window -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0" Glyph="&#xE922;" FontSize="18" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock x:Uid="BehaviorMaxTitle" Text="Maximized Window" FontWeight="SemiBold" />
+                                <Border x:Name="RuleNowMax" Style="{StaticResource BehaviorNowBadgeStyle}" CornerRadius="6" Padding="7,1" Visibility="Collapsed">
+                                    <TextBlock x:Uid="Behavior_NowBadgeText" Text="Now" FontSize="10" FontWeight="SemiBold" Style="{StaticResource BehaviorNowBadgeTextStyle}" />
+                                </Border>
+                            </StackPanel>
+                            <TextBlock x:Uid="BehaviorMaxDesc" Text="Switch the taskbar cleanly when an app fills the screen." Style="{StaticResource CaptionMutedStyle}" />
+                        </StackPanel>
+                        <ToggleSwitch x:Name="RuleMaxSwitch" Tag="2" Grid.Column="2" OnContent="" OffContent="" MinWidth="44" Margin="0,0,-8,0" VerticalAlignment="Center" Toggled="RuleSwitch_Toggled" />
+                    </Grid>
+
+                    <Grid x:Name="RuleMaxOptions" ColumnSpacing="12" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <TextBlock x:Uid="RulesMaterialLabel" Text="Material" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleMaxMaterialCombo" Tag="2" HorizontalAlignment="Stretch" SelectionChanged="RuleMaterialCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="MatItemLiquidGlass" Content="Liquid Glass" Tag="6" />
+                                <ComboBoxItem x:Uid="MatItemAcrylic" Content="Frosted" Tag="2" />
+                                <ComboBoxItem x:Uid="MatItemMica" Content="Mica" Tag="4" />
+                                <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
+                                <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock x:Uid="LayoutModeLabel" Text="Shape" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleMaxShapeCombo" Tag="2" HorizontalAlignment="Stretch" SelectionChanged="RuleShapeCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="LayoutModeIslands" Content="Islands" Tag="2" />
+                                <ComboBoxItem x:Uid="LayoutModeIndividual" Content="Circles" Tag="3" />
+                                <ComboBoxItem x:Uid="LayoutModePill" Content="Floating Bar" Tag="1" />
+                                <ComboBoxItem x:Uid="LayoutModeDocked" Content="Full Width" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
             </Border>
 
-            <!-- Hidden staging host; InlineRuleEditorPanel moves dynamically under the expanded priority row -->
-            <Grid x:Name="EditorStagingHost" Visibility="Collapsed">
-                <Border
-                    x:Name="InlineRuleEditorPanel"
-                    Visibility="Collapsed"
-                    Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
-                    BorderBrush="{ThemeResource RoundlySubtleDividerBrush}"
-                    BorderThickness="0,1,0,0"
-                    Padding="18,14">
-                    <StackPanel Spacing="12">
-                        <Grid x:Name="RuleCombosGrid" ColumnSpacing="12" RowSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition x:Name="RuleComboCol0" Width="*" />
-                                <ColumnDefinition x:Name="RuleComboCol1" Width="*" />
-                                <ColumnDefinition x:Name="RuleComboCol2" Width="*" />
-                                <ColumnDefinition x:Name="RuleComboCol3" Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-
-                            <StackPanel x:Name="RuleMatComboGroup" Grid.Row="0" Grid.Column="0" Spacing="4">
-                                <TextBlock x:Uid="RulesMaterialLabel" Text="Glass Finish" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ComboBox x:Name="RuleMaterialCombo" HorizontalAlignment="Stretch" SelectionChanged="RuleControl_Changed">
-                                    <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
-                                    <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
-                                    <ComboBoxItem x:Uid="MatItemAcrylic" Content="Acrylic" Tag="2" />
-                                    <ComboBoxItem x:Uid="MatItemWindowsBlur" Content="Windows Blur" Tag="3" />
-                                    <ComboBoxItem x:Uid="MatItemMica" Content="Mica" Tag="4" />
-                                    <ComboBoxItem x:Uid="MatItemMicaAlt" Content="Mica Alt" Tag="5" />
-                                    <ComboBoxItem x:Uid="MatItemLiquidGlass" Content="Liquid Glass" Tag="6" />
-                                </ComboBox>
+            <!-- 2. Fullscreen / Game -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0" Glyph="&#xE740;" FontSize="18" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock x:Uid="BehaviorFullscreenTitle" Text="Fullscreen / Game" FontWeight="SemiBold" />
+                                <Border x:Name="RuleNowFullscreen" Style="{StaticResource BehaviorNowBadgeStyle}" CornerRadius="6" Padding="7,1" Visibility="Collapsed">
+                                    <TextBlock x:Uid="Behavior_NowBadgeText" Text="Now" FontSize="10" FontWeight="SemiBold" Style="{StaticResource BehaviorNowBadgeTextStyle}" />
+                                </Border>
                             </StackPanel>
-
-                            <StackPanel x:Name="RuleTierComboGroup" Grid.Row="0" Grid.Column="1" Spacing="4">
-                                <TextBlock x:Uid="RulesTierLabel" Text="Quality Mode" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ComboBox x:Name="RuleTierCombo" HorizontalAlignment="Stretch" SelectionChanged="RuleControl_Changed">
-                                    <ComboBoxItem x:Uid="TierItemAuto" Content="Auto (Recommended)" Tag="0" />
-                                    <ComboBoxItem x:Uid="TierItemT0" Content="Battery Saver" Tag="1" />
-                                    <ComboBoxItem x:Uid="TierItemT1" Content="Balanced" Tag="2" />
-                                    <ComboBoxItem x:Uid="TierItemT2" Content="Optical GPU" Tag="3" />
-                                </ComboBox>
-                            </StackPanel>
-
-                            <StackPanel x:Name="RuleModeComboGroup" Grid.Row="0" Grid.Column="2" Spacing="4">
-                                <TextBlock x:Uid="LayoutModeLabel" Text="Shape" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ComboBox x:Name="RuleLayoutModeCombo" HorizontalAlignment="Stretch" SelectionChanged="RuleControl_Changed">
-                                    <ComboBoxItem x:Uid="LayoutModeDocked" Content="Docked" Tag="0" />
-                                    <ComboBoxItem x:Uid="LayoutModePill" Content="Floating pill" Tag="1" />
-                                    <ComboBoxItem x:Uid="LayoutModeIslands" Content="Islands" Tag="2" />
-                                    <ComboBoxItem x:Uid="LayoutModeIndividual" Content="Circles" Tag="3" />
-                                </ComboBox>
-                            </StackPanel>
-
-                            <StackPanel x:Name="RuleSizeComboGroup" Grid.Row="0" Grid.Column="3" Spacing="4">
-                                <TextBlock x:Uid="LayoutSizeLabel" Text="Size" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ComboBox x:Name="RuleSizeModeCombo" HorizontalAlignment="Stretch" SelectionChanged="RuleControl_Changed">
-                                    <ComboBoxItem x:Uid="LayoutSizeCompact" Content="Compact" Tag="0" />
-                                    <ComboBoxItem x:Uid="LayoutSizeStandard" Content="Standard" Tag="1" />
-                                    <ComboBoxItem x:Uid="LayoutSizeSpacious" Content="Spacious" Tag="2" />
-                                    <ComboBoxItem x:Uid="LayoutSizeCustom" Content="Custom Height" Tag="3" />
-                                </ComboBox>
-                            </StackPanel>
-                        </Grid>
-
-                        <Grid x:Name="RuleSubExpandersGrid" ColumnSpacing="12" RowSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition x:Name="RuleSubExpCol1" Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-
-                            <Expander
-                                x:Name="RuleMaterialOpticsExpander"
-                                Grid.Row="0"
-                                Grid.Column="0"
-                                HorizontalAlignment="Stretch"
-                                HorizontalContentAlignment="Stretch"
-                                IsExpanded="False">
-                                <Expander.Header>
-                                    <TextBlock x:Uid="BehaviorRuleOpticsHeader" Text="Material options" FontSize="13" FontWeight="SemiBold" />
-                                </Expander.Header>
-                                <StackPanel Spacing="8" Padding="0,4,0,0">
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="MaterialRefractionLabel" Grid.Column="0" Text="Refraction" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleRefractionText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleRefractionSlider" Minimum="0" Maximum="1.0" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="MaterialBlurLabel" Grid.Column="0" Text="Blur" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleBlurText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleBlurSlider" Minimum="0" Maximum="32" StepFrequency="0.5" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="MaterialTintOpacityLabel" Grid.Column="0" Text="Tint strength" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleTintOpacityText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleTintOpacitySlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="MaterialSpecularIntensityLabel" Grid.Column="0" Text="Glass highlight" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleSpecularText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleSpecularSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="MaterialRimDarkeningLabel" Grid.Column="0" Text="Rim Darkening" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleRimText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleRimSlider" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                </StackPanel>
-                            </Expander>
-
-                            <Expander
-                                x:Name="RuleGeometryClicksExpander"
-                                Grid.Row="0"
-                                Grid.Column="1"
-                                HorizontalAlignment="Stretch"
-                                HorizontalContentAlignment="Stretch"
-                                IsExpanded="False">
-                                <Expander.Header>
-                                    <TextBlock x:Uid="BehaviorRuleGeometryHeader" Text="Geometry &amp; clicks" FontSize="13" FontWeight="SemiBold" />
-                                </Expander.Header>
-                                <StackPanel Spacing="8" Padding="0,4,0,0">
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="LayoutOuterMarginEdgeLabel" Grid.Column="0" Text="Screen Edge Margin" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleOuterMarginText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleOuterMarginSlider" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="LayoutOuterMarginEndsLabel" Grid.Column="0" Text="Side Margin" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleOuterMarginEndsText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleOuterMarginEndsSlider" Minimum="0" Maximum="64" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel>
-                                        <Grid ColumnSpacing="8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock x:Uid="LayoutIslandGapLabel" Grid.Column="0" Text="Island Gap" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="RuleIslandGapText" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Typography.NumeralAlignment="Tabular" />
-                                        </Grid>
-                                        <Slider x:Name="RuleIslandGapSlider" Minimum="0" Maximum="32" StepFrequency="1" ValueChanged="RuleSlider_ValueChanged" />
-                                    </StackPanel>
-                                    <StackPanel Spacing="4">
-                                        <ToggleSwitch x:Name="RuleClickThroughSwitch" x:Uid="RulesClickIslandsSwitch" Header="Click-through gaps" Toggled="RuleToggle_Toggled" />
-                                        <ToggleSwitch x:Name="RuleClickThroughIconsSwitch" x:Uid="LayoutClickIconsSwitch" Header="Click-through between icons" Toggled="RuleToggle_Toggled" />
-                                        <ToggleSwitch x:Name="RuleFittsSwitch" x:Uid="RulesFittsSwitch" Header="Fitts edge click" Toggled="RuleToggle_Toggled" />
-                                    </StackPanel>
-                                </StackPanel>
-                            </Expander>
-                        </Grid>
-
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <Button x:Uid="RulesCopyFromBaseBtn" Content="Copy current look" Click="CopyFromBaseButton_Click" />
-                            <Button x:Uid="RulesResetBtn" Content="Reset rule" Click="ResetRuleButton_Click" />
+                            <TextBlock x:Uid="BehaviorFullscreenDesc" Text="Pause heavy glass effects while a fullscreen app or game is active." Style="{StaticResource CaptionMutedStyle}" />
                         </StackPanel>
-                    </StackPanel>
-                </Border>
-            </Grid>
+                        <ToggleSwitch x:Name="RuleFullscreenSwitch" Tag="6" Grid.Column="2" OnContent="" OffContent="" MinWidth="44" Margin="0,0,-8,0" VerticalAlignment="Center" Toggled="RuleSwitch_Toggled" />
+                    </Grid>
+
+                    <Grid x:Name="RuleFullscreenOptions" ColumnSpacing="12" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <TextBlock x:Uid="RulesMaterialLabel" Text="Material" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleFullscreenMaterialCombo" Tag="6" HorizontalAlignment="Stretch" SelectionChanged="RuleMaterialCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="MatItemLiquidGlass" Content="Liquid Glass" Tag="6" />
+                                <ComboBoxItem x:Uid="MatItemAcrylic" Content="Frosted" Tag="2" />
+                                <ComboBoxItem x:Uid="MatItemMica" Content="Mica" Tag="4" />
+                                <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
+                                <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock x:Uid="LayoutModeLabel" Text="Shape" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleFullscreenShapeCombo" Tag="6" HorizontalAlignment="Stretch" SelectionChanged="RuleShapeCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="LayoutModeIslands" Content="Islands" Tag="2" />
+                                <ComboBoxItem x:Uid="LayoutModeIndividual" Content="Circles" Tag="3" />
+                                <ComboBoxItem x:Uid="LayoutModePill" Content="Floating Bar" Tag="1" />
+                                <ComboBoxItem x:Uid="LayoutModeDocked" Content="Full Width" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 3. Battery Saver -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0" Glyph="&#xEBB8;" FontSize="18" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock x:Uid="BehaviorBatteryTitle" Text="Battery Saver" FontWeight="SemiBold" />
+                                <Border x:Name="RuleNowBattery" Style="{StaticResource BehaviorNowBadgeStyle}" CornerRadius="6" Padding="7,1" Visibility="Collapsed">
+                                    <TextBlock x:Uid="Behavior_NowBadgeText" Text="Now" FontSize="10" FontWeight="SemiBold" Style="{StaticResource BehaviorNowBadgeTextStyle}" />
+                                </Border>
+                            </StackPanel>
+                            <TextBlock x:Uid="BehaviorBatteryDesc" Text="Switch to a lightweight finish to save battery life." Style="{StaticResource CaptionMutedStyle}" />
+                        </StackPanel>
+                        <ToggleSwitch x:Name="RuleBatterySwitch" Tag="5" Grid.Column="2" OnContent="" OffContent="" MinWidth="44" Margin="0,0,-8,0" VerticalAlignment="Center" Toggled="RuleSwitch_Toggled" />
+                    </Grid>
+
+                    <Grid x:Name="RuleBatteryOptions" ColumnSpacing="12" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <TextBlock x:Uid="RulesMaterialLabel" Text="Material" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleBatteryMaterialCombo" Tag="5" HorizontalAlignment="Stretch" SelectionChanged="RuleMaterialCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="MatItemLiquidGlass" Content="Liquid Glass" Tag="6" />
+                                <ComboBoxItem x:Uid="MatItemAcrylic" Content="Frosted" Tag="2" />
+                                <ComboBoxItem x:Uid="MatItemMica" Content="Mica" Tag="4" />
+                                <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
+                                <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock x:Uid="LayoutModeLabel" Text="Shape" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleBatteryShapeCombo" Tag="5" HorizontalAlignment="Stretch" SelectionChanged="RuleShapeCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="LayoutModeIslands" Content="Islands" Tag="2" />
+                                <ComboBoxItem x:Uid="LayoutModeIndividual" Content="Circles" Tag="3" />
+                                <ComboBoxItem x:Uid="LayoutModePill" Content="Floating Bar" Tag="1" />
+                                <ComboBoxItem x:Uid="LayoutModeDocked" Content="Full Width" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 4. Start / Search Open -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0" Glyph="&#xE77B;" FontSize="18" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock x:Uid="BehaviorStartTitle" Text="Start / Search Open" FontWeight="SemiBold" />
+                                <Border x:Name="RuleNowStart" Style="{StaticResource BehaviorNowBadgeStyle}" CornerRadius="6" Padding="7,1" Visibility="Collapsed">
+                                    <TextBlock x:Uid="Behavior_NowBadgeText" Text="Now" FontSize="10" FontWeight="SemiBold" Style="{StaticResource BehaviorNowBadgeTextStyle}" />
+                                </Border>
+                            </StackPanel>
+                            <TextBlock x:Uid="BehaviorStartDesc" Text="Use a softer finish while Start menu or Search is open." Style="{StaticResource CaptionMutedStyle}" />
+                        </StackPanel>
+                        <ToggleSwitch x:Name="RuleStartSwitch" Tag="3" Grid.Column="2" OnContent="" OffContent="" MinWidth="44" Margin="0,0,-8,0" VerticalAlignment="Center" Toggled="RuleSwitch_Toggled" />
+                    </Grid>
+
+                    <Grid x:Name="RuleStartOptions" ColumnSpacing="12" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <TextBlock x:Uid="RulesMaterialLabel" Text="Material" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleStartMaterialCombo" Tag="3" HorizontalAlignment="Stretch" SelectionChanged="RuleMaterialCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="MatItemLiquidGlass" Content="Liquid Glass" Tag="6" />
+                                <ComboBoxItem x:Uid="MatItemAcrylic" Content="Frosted" Tag="2" />
+                                <ComboBoxItem x:Uid="MatItemMica" Content="Mica" Tag="4" />
+                                <ComboBoxItem x:Uid="MatItemSolid" Content="Solid" Tag="1" />
+                                <ComboBoxItem x:Uid="MatItemClear" Content="Clear" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock x:Uid="LayoutModeLabel" Text="Shape" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="RuleStartShapeCombo" Tag="3" HorizontalAlignment="Stretch" SelectionChanged="RuleShapeCombo_SelectionChanged">
+                                <ComboBoxItem x:Uid="LayoutModeIslands" Content="Islands" Tag="2" />
+                                <ComboBoxItem x:Uid="LayoutModeIndividual" Content="Circles" Tag="3" />
+                                <ComboBoxItem x:Uid="LayoutModePill" Content="Floating Bar" Tag="1" />
+                                <ComboBoxItem x:Uid="LayoutModeDocked" Content="Full Width" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
         </StackPanel>
     </ScrollViewer>
 </Page>

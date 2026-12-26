@@ -1,6 +1,6 @@
 // Unified single-draw-call 64-SDF HLSL shader (SM 5.0) for Roundly
 // Supports Material-First Liquid Glass, Mica, Mica Alt, Acrylic, Blur, Solid, and Clear
-// over a 288 B float4-aligned cbuffer with 64 B packed-flag SDF shapes, 4-level blur mip pyramid,
+// over a 288 B float4-aligned cbuffer with 64 B packed-flag SDF shapes, 5-level blur mip pyramid (mip0..4),
 // full-monitor Mica microtexture, one Snell rim ray, RGB dispersion, directed light,
 // ITU-R BT.709 luminosity + tint with linear contrast bounds, and exact 1-phys-px AA outline.
 
@@ -433,7 +433,7 @@ float3 sample9TapWithRect(Texture2D<float4> tex, float4 uvRect, bool tiled, floa
     return acc;
 }
 
-// Continuous 4-level mip pyramid sampling across sharp -> mip0..3 at blur levels 0, 3.5, 7.5, 14, 26 phys px.
+// Continuous 5-level mip pyramid sampling across sharp -> mip0..4 at blur levels 0, 4, 10, 22, 44, 72 phys px.
 float3 samplePyramidWithTex(
     Texture2D<float4> sharpTex,
     Texture2D<float4> blurTex,
@@ -447,18 +447,20 @@ float3 samplePyramidWithTex(
         result = sampleTexWithRectLod(sharpTex, uvRect, tiled, viewportUv, 0.0f);
     } else if (!hasBlur) {
         result = sample9TapWithRect(sharpTex, uvRect, tiled, viewportUv, blurPx);
-    } else if (blurPx <= 3.5f) {
+    } else if (blurPx <= 4.0f) {
         float3 sharp = sampleTexWithRectLod(sharpTex, uvRect, tiled, viewportUv, 0.0f);
         float3 m0 = sampleTexWithRectLod(blurTex, uvRect, tiled, viewportUv, 0.0f);
-        result = lerp(sharp, m0, saturate(blurPx / 3.5f));
+        result = lerp(sharp, m0, saturate(blurPx / 4.0f));
     } else {
         float lod = 0.0f;
-        if (blurPx <= 7.5f) {
-            lod = (blurPx - 3.5f) / 4.0f;
-        } else if (blurPx <= 14.0f) {
-            lod = 1.0f + (blurPx - 7.5f) / 6.5f;
+        if (blurPx <= 10.0f) {
+            lod = (blurPx - 4.0f) / 6.0f;
+        } else if (blurPx <= 22.0f) {
+            lod = 1.0f + (blurPx - 10.0f) / 12.0f;
+        } else if (blurPx <= 44.0f) {
+            lod = 2.0f + (blurPx - 22.0f) / 22.0f;
         } else {
-            lod = 2.0f + saturate((blurPx - 14.0f) / 12.0f);
+            lod = 3.0f + saturate((blurPx - 44.0f) / 28.0f);
         }
         result = sampleTexWithRectLod(blurTex, uvRect, tiled, viewportUv, lod);
     }
@@ -573,7 +575,9 @@ void intersectTextureUvBounds(
             bounds.valid = false;
             return;
         }
-        // The blur pyramid has four levels; mip3 has the largest half-texel footprint.
+        // The blur pyramid has five levels (mip0..4); mip4 has the largest half-texel footprint.
+        // Liquid clamps blur to 26 px (lod <= 2.18), so the 4.0f UV half-texel guard below
+        // remains exact for Liquid while covering mip3 for the non-Liquid clamp at 72 px.
         intersectUvDimensions(bounds, uvRect, float2(4.0f / float(blurWidth), 4.0f / float(blurHeight)));
     }
 }
@@ -959,6 +963,20 @@ float4 PSMain(VSOut inp) : SV_Target {
     const float textCorridor = scene.textCorridor;
     const float dpiScale = max(gDpiScale, 0.5f);
 
+    // Carbon B1 + Opus Round 2 B1: single elongated strips (Docked / horizontal Floating Bar)
+    // have no per-island text-corridor flag, so smoothly enforce textCorridor = 1.0 across
+    // the full trailing tray span (Clock 40..125 DIP, QuickSettings 120..195 DIP, InputIndicator
+    // 195..245 DIP -> full protection through 260 DIP, ramping smoothly to 300 DIP) while keeping
+    // the center app icon zone at the richer 0.30 ceiling.
+    float effTextCorridor = saturate(textCorridor);
+    if (gShapeCount == 1 && (shapeBits & 64u) == 0u && gAppearanceFlags.y < 0.5f &&
+        gMaterialOptics.w < 0.999f && max(rectSizePx.x, rectSizePx.y) > 3.5f * minDimPx) {
+        const float endDistDip = ((rectSizePx.x >= rectSizePx.y)
+            ? (1.0f - localUv.x) * rectSizePx.x
+            : (1.0f - localUv.y) * rectSizePx.y) / dpiScale;
+        effTextCorridor = max(effTextCorridor, 1.0f - smoothstep(260.0f, 300.0f, endDistDip));
+    }
+
     if (effectsDisabled) {
         if (drawPreviewBg) {
             return float4(saturate(sampleBackdropAt(inp.uv)), 1.0f);
@@ -1038,6 +1056,9 @@ float4 PSMain(VSOut inp) : SV_Target {
 
     float2 primaryUv = inp.uv;
     float blurPhysPx = gBlur * dpiScale;
+    if (!isLiquid) {
+        blurPhysPx = clamp(blurPhysPx, 0.0f, 72.0f);
+    }
     float rimRelax = 0.0f;
     float liquidSplitPx = 0.0f;
     float liquidPresence = 1.0f;
@@ -1053,7 +1074,7 @@ float4 PSMain(VSOut inp) : SV_Target {
         // blended with the smooth-min weight so merged glyph/island shapes have no blur seam.
         if (gShadowParams.w > 0.5f && liquid.blurPx > 0.001f) {
             liquid.blurPx = clamp(
-                lerp(liquid.blurPx, max(liquid.blurPx, 4.5f * dpiScale), saturate(textCorridor)),
+                lerp(liquid.blurPx, max(liquid.blurPx, 4.5f * dpiScale), effTextCorridor),
                 0.0f, 26.0f);
         }
         liquidPresence = liquid.presence;
@@ -1082,14 +1103,36 @@ float4 PSMain(VSOut inp) : SV_Target {
     }
 
     // Composite Material-First Luminosity + Tint + Contrast Bounds strictly in Linear RGB.
-    float3 satBgSrgb = adjustSaturation(sampledBg, max(gSaturation, 0.0f) * ((gMaterialKind == 5) ? 0.92f : 1.0f));
+    float3 satBgSrgb = adjustSaturation(sampledBg, max(gSaturation, 0.0f));
     float3 bgLin = srgbToLinear(satBgSrgb);
     float bgY = luma709(bgLin);
     float effMinY = lerp(gMaterialOptics.z, 0.0f, rimRelax * 0.65f);
-    float effMaxY = lerp(gMaterialOptics.w, 1.0f, rimRelax * 0.75f);
-    if (bgY > effMaxY && bgY > 1e-4f) {
+    // Dark Mode split contrast ceiling: text corridors keep the WCAG AA ceiling (<= 0.175)
+    // while non-text icon zones are allowed the richer 0.30 luminance band (WCAG 1.4.11 >= 3.0:1).
+    const float darkTextMaxY = min(gMaterialOptics.w, 0.175f);
+    const float darkIconMaxY = (gMaterialOptics.w > 0.001f && gMaterialOptics.w < 0.999f)
+        ? max(gMaterialOptics.w, 0.30f)
+        : gMaterialOptics.w;
+    const float splitMaxY = (gAppearanceFlags.y < 0.5f)
+        ? lerp(darkIconMaxY, darkTextMaxY, effTextCorridor)
+        : gMaterialOptics.w;
+    float effMaxY = lerp(splitMaxY, 1.0f, rimRelax * 0.75f);
+    if (effMaxY < 0.999f) {
+        // Smooth Reinhard-style soft shoulder above the knee so vibrant wallpaper colors glow
+        // with depth instead of clipping to a flat dark grey.
+        const float kneeStart = effMaxY * 0.62f;
+        if (bgY > kneeStart) {
+            const float span = max(effMaxY - kneeStart, 1e-4f);
+            const float excess = bgY - kneeStart;
+            const float targetY = kneeStart + span * (excess / (excess + span));
+            if (bgY > 1e-4f) {
+                bgLin *= (targetY / bgY);
+            }
+        }
+    } else if (bgY > effMaxY && bgY > 1e-4f) {
         bgLin *= (effMaxY / bgY);
-    } else if (bgY < effMinY) {
+    }
+    if (bgY < effMinY) {
         if (bgY > 1e-4f) {
             bgLin *= (effMinY / bgY);
         } else {
@@ -1141,7 +1184,11 @@ float4 PSMain(VSOut inp) : SV_Target {
     {
         const float glyphWeight = isLiquid ? smoothstep(4.5f, 5.2f, liquid.edgeDistDip) : 1.0f;
         const float loY = gMaterialOptics.z;
-        const float effMaxFinal = (isAcrylic && gMaterialOptics.y > 0.0005f) ? max(0.0f, gMaterialOptics.w - 0.015f) : gMaterialOptics.w;
+        const bool acrylicKnee = isAcrylic && gMaterialOptics.y > 0.0005f;
+        float effMaxFinal = acrylicKnee ? max(0.0f, gMaterialOptics.w - 0.015f) : gMaterialOptics.w;
+        if (gAppearanceFlags.y < 0.5f) {
+            effMaxFinal = acrylicKnee ? max(0.0f, splitMaxY - 0.015f) : splitMaxY;
+        }
         const float hiY = max(loY, effMaxFinal);
         const float knee = min(0.06f, 0.30f * max(hiY - loY, 1e-4f));
         // Measure the knee on the display-gamut-clamped colour so out-of-gamut channels
@@ -1260,9 +1307,20 @@ OpticsDiagnosticOut PSDiagnosticOpticsMain(VSOut inp) {
         inp.uv, scene.d, scene.nrm, scene.gradWeight, scene.blendActivity, scene.localUv, scene.minSide,
         scene.rectSize, scene.cornerRadius, scene.cornerBias, scene.presence,
         scene.hoverWeight, scene.pressWeight);
+    const float dpiScale = max(gDpiScale, 0.5f);
+    const uint shapeBits = shapeFlagBits(scene.flags);
+    float effTextCorridor = saturate(scene.textCorridor);
+    if (gShapeCount == 1 && (shapeBits & 64u) == 0u && gAppearanceFlags.y < 0.5f &&
+        gMaterialOptics.w < 0.999f &&
+        max(scene.rectSize.x, scene.rectSize.y) > 3.5f * scene.minSide) {
+        const float endDistDip = ((scene.rectSize.x >= scene.rectSize.y)
+            ? (1.0f - scene.localUv.x) * scene.rectSize.x
+            : (1.0f - scene.localUv.y) * scene.rectSize.y) / dpiScale;
+        effTextCorridor = max(effTextCorridor, 1.0f - smoothstep(260.0f, 300.0f, endDistDip));
+    }
     if (gShadowParams.w > 0.5f && optics.blurPx > 0.001f) {
         optics.blurPx = clamp(
-            lerp(optics.blurPx, max(optics.blurPx, 4.5f * max(gDpiScale, 0.5f)), saturate(scene.textCorridor)),
+            lerp(optics.blurPx, max(optics.blurPx, 4.5f * dpiScale), effTextCorridor),
             0.0f, 26.0f);
     }
     float2 uvR = inp.uv;

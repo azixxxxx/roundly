@@ -15,22 +15,24 @@
     { "name": "mid_gray",    "r": 128, "g": 128, "b": 128, "expectHue": false, "minConfidence": 0.0  }
   ],
   "contrastBounds": {
-    "darkMaxBackgroundY": 0.165,
+    "darkMaxBackgroundY": 0.175,
+    "darkTextCorridorMaxBackgroundY": 0.175,
+    "darkIconZoneMaxBackgroundY": 0.30,
     "darkMinBackgroundY": 0.0,
     "lightMaxBackgroundY": 1.0,
     "lightMinBackgroundY": 0.238
   },
   "recipes": [
-    { "materialKind": 4, "light": false, "hex": "#202020", "tintOpacity": 0.80, "luminosityOpacity": 1.00, "noiseOpacity": 0.00 },
-    { "materialKind": 4, "light": true,  "hex": "#F3F3F3", "tintOpacity": 0.50, "luminosityOpacity": 1.00, "noiseOpacity": 0.00 },
-    { "materialKind": 5, "light": false, "hex": "#121212", "tintOpacity": 0.55, "luminosityOpacity": 0.96, "noiseOpacity": 0.00 },
-    { "materialKind": 5, "light": true,  "hex": "#DADADA", "tintOpacity": 0.35, "luminosityOpacity": 0.90, "noiseOpacity": 0.00 },
-    { "materialKind": 2, "light": false, "hex": "#2C2C2C", "tintOpacity": 0.15, "luminosityOpacity": 0.96, "noiseOpacity": 0.02 },
-    { "materialKind": 2, "light": true,  "hex": "#FCFCFC", "tintOpacity": 0.00, "luminosityOpacity": 0.85, "noiseOpacity": 0.02 },
-    { "materialKind": 3, "light": false, "hex": "#20242A", "tintOpacity": 0.18, "luminosityOpacity": 0.00, "noiseOpacity": 0.00 },
-    { "materialKind": 3, "light": true,  "hex": "#F5F7FA", "tintOpacity": 0.15, "luminosityOpacity": 0.00, "noiseOpacity": 0.00 },
-    { "materialKind": 6, "light": false, "hex": "#26313B", "tintOpacity": 0.08, "luminosityOpacity": 0.08, "noiseOpacity": 0.00 },
-    { "materialKind": 6, "light": true,  "hex": "#E5EFF7", "tintOpacity": 0.08, "luminosityOpacity": 0.08, "noiseOpacity": 0.00 }
+    { "materialKind": 4, "light": false, "hex": "#2B303A", "tintOpacity": 0.56, "luminosityOpacity": 0.72, "noiseOpacity": 0.00 },
+    { "materialKind": 4, "light": true,  "hex": "#EDF0F5", "tintOpacity": 0.48, "luminosityOpacity": 0.80, "noiseOpacity": 0.00 },
+    { "materialKind": 5, "light": false, "hex": "#1B2028", "tintOpacity": 0.44, "luminosityOpacity": 0.68, "noiseOpacity": 0.00 },
+    { "materialKind": 5, "light": true,  "hex": "#D8DFE8", "tintOpacity": 0.36, "luminosityOpacity": 0.74, "noiseOpacity": 0.00 },
+    { "materialKind": 2, "light": false, "hex": "#2A313C", "tintOpacity": 0.22, "luminosityOpacity": 0.74, "noiseOpacity": 0.022 },
+    { "materialKind": 2, "light": true,  "hex": "#F4F7FB", "tintOpacity": 0.24, "luminosityOpacity": 0.74, "noiseOpacity": 0.020 },
+    { "materialKind": 3, "light": false, "hex": "#1E2632", "tintOpacity": 0.14, "luminosityOpacity": 0.00, "noiseOpacity": 0.00 },
+    { "materialKind": 3, "light": true,  "hex": "#F5F8FC", "tintOpacity": 0.14, "luminosityOpacity": 0.00, "noiseOpacity": 0.00 },
+    { "materialKind": 6, "light": false, "hex": "#22303D", "tintOpacity": 0.08, "luminosityOpacity": 0.06, "noiseOpacity": 0.00 },
+    { "materialKind": 6, "light": true,  "hex": "#EBF3FA", "tintOpacity": 0.08, "luminosityOpacity": 0.06, "noiseOpacity": 0.00 }
   ],
   "liquidLensShiftDip": {
     "orb38": {

@@ -345,6 +345,7 @@ void upload_blurred_mip_pyramid(
     const uint32_t* mip1, uint32_t bw1, uint32_t bh1,
     const uint32_t* mip2, uint32_t bw2, uint32_t bh2,
     const uint32_t* mip3, uint32_t bw3, uint32_t bh3,
+    const uint32_t* mip4, uint32_t bw4, uint32_t bh4,
     winrt::com_ptr<ID3D11Texture2D>& outTex,
     winrt::com_ptr<ID3D11ShaderResourceView>& outSrv,
     uint64_t& outVramBytes) noexcept {
@@ -353,17 +354,21 @@ void upload_blurred_mip_pyramid(
     outVramBytes = 0;
     if (!device || !mip0 || !mip1 || !mip2 || !mip3 || bw0 < 8u || bh0 < 8u) return;
 
+    // 5 mip levels are only valid when D3D11 can form a 16x8x4x2x1 chain.
+    const bool useFifthMip = (std::max(bw0, bh0) >= 16u) && mip4 != nullptr;
+    const UINT mipLevels = useFifthMip ? 5u : 4u;
+
     D3D11_TEXTURE2D_DESC td{};
     td.Width = bw0;
     td.Height = bh0;
-    td.MipLevels = 4;
+    td.MipLevels = mipLevels;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_IMMUTABLE;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SUBRESOURCE_DATA init[4]{};
+    D3D11_SUBRESOURCE_DATA init[5]{};
     init[0].pSysMem = mip0;
     init[0].SysMemPitch = bw0 * 4u;
     init[1].pSysMem = mip1;
@@ -372,6 +377,10 @@ void upload_blurred_mip_pyramid(
     init[2].SysMemPitch = bw2 * 4u;
     init[3].pSysMem = mip3;
     init[3].SysMemPitch = bw3 * 4u;
+    if (useFifthMip) {
+        init[4].pSysMem = mip4;
+        init[4].SysMemPitch = bw4 * 4u;
+    }
 
     winrt::com_ptr<ID3D11Texture2D> tex;
     HRESULT hr = device->CreateTexture2D(&td, init, tex.put());
@@ -381,7 +390,7 @@ void upload_blurred_mip_pyramid(
     srvd.Format = td.Format;
     srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     srvd.Texture2D.MostDetailedMip = 0;
-    srvd.Texture2D.MipLevels = 4;
+    srvd.Texture2D.MipLevels = mipLevels;
 
     winrt::com_ptr<ID3D11ShaderResourceView> srv;
     hr = device->CreateShaderResourceView(tex.get(), &srvd, srv.put());
@@ -393,7 +402,8 @@ void upload_blurred_mip_pyramid(
         (static_cast<uint64_t>(bw0) * bh0 +
          static_cast<uint64_t>(bw1) * bh1 +
          static_cast<uint64_t>(bw2) * bh2 +
-         static_cast<uint64_t>(bw3) * bh3) * 4ULL;
+         static_cast<uint64_t>(bw3) * bh3 +
+         (useFifthMip ? static_cast<uint64_t>(bw4) * bh4 : 0ULL)) * 4ULL;
 }
 
 void build_blurred_mip_pyramid_data(
@@ -403,7 +413,8 @@ void build_blurred_mip_pyramid_data(
     uint32_t& bw0, uint32_t& bh0, std::vector<uint32_t>& mip0,
     uint32_t& bw1, uint32_t& bh1, std::vector<uint32_t>& mip1,
     uint32_t& bw2, uint32_t& bh2, std::vector<uint32_t>& mip2,
-    uint32_t& bw3, uint32_t& bh3, std::vector<uint32_t>& mip3) {
+    uint32_t& bw3, uint32_t& bh3, std::vector<uint32_t>& mip3,
+    uint32_t& bw4, uint32_t& bh4, std::vector<uint32_t>& mip4) {
     // Require mip0 dimensions >= 8x8 so D3D11 4-level mipmap dimensions divide strictly by 2 (bw0 -> bw1 -> bw2 -> bw3).
     bw0 = std::max(8u, w / 2u);
     bh0 = std::max(8u, h / 2u);
@@ -413,6 +424,9 @@ void build_blurred_mip_pyramid_data(
     bh2 = std::max(2u, bh1 / 2u);
     bw3 = std::max(1u, bw2 / 2u);
     bh3 = std::max(1u, bh2 / 2u);
+    bw4 = 0u;
+    bh4 = 0u;
+    mip4.clear();
 
     std::vector<uint32_t> tmp;
     downsample_2x_box(srcBgra, w, h, mip0, bw0, bh0);
@@ -425,7 +439,16 @@ void build_blurred_mip_pyramid_data(
     blur_7tap_gaussian_passes(mip2, tmp, bw2, bh2, 2);
 
     downsample_2x_box(mip2.data(), bw2, bh2, mip3, bw3, bh3);
-    blur_7tap_gaussian_passes(mip3, tmp, bw3, bh3, 3);
+    // Deeper blur passes on mip3 (44 phys px) so the pyramid keeps attenuating toward mip4 (72 phys px).
+    blur_7tap_gaussian_passes(mip3, tmp, bw3, bh3, 4);
+
+    if (std::max(bw0, bh0) >= 16u) {
+        // D3D11 mip chain: level 4 = max(1, dim >> 4), strictly derived from bw0/bh0.
+        bw4 = std::max(1u, bw0 >> 4u);
+        bh4 = std::max(1u, bh0 >> 4u);
+        downsample_2x_box(mip3.data(), bw3, bh3, mip4, bw4, bh4);
+        blur_7tap_gaussian_passes(mip4, tmp, bw4, bh4, 4);
+    }
     std::vector<uint32_t>().swap(tmp);
 }
 
@@ -442,15 +465,22 @@ void create_blurred_mip_pyramid(
     outVramBytes = 0;
     if (!device || !srcBgra || w < 2 || h < 2) return;
 
-    uint32_t bw0 = 0, bh0 = 0, bw1 = 0, bh1 = 0, bw2 = 0, bh2 = 0, bw3 = 0, bh3 = 0;
-    std::vector<uint32_t> mip0, mip1, mip2, mip3;
-    build_blurred_mip_pyramid_data(srcBgra, w, h, bw0, bh0, mip0, bw1, bh1, mip1, bw2, bh2, mip2, bw3, bh3, mip3);
+    uint32_t bw0 = 0, bh0 = 0, bw1 = 0, bh1 = 0, bw2 = 0, bh2 = 0, bw3 = 0, bh3 = 0, bw4 = 0, bh4 = 0;
+    std::vector<uint32_t> mip0, mip1, mip2, mip3, mip4;
+    build_blurred_mip_pyramid_data(
+        srcBgra, w, h,
+        bw0, bh0, mip0,
+        bw1, bh1, mip1,
+        bw2, bh2, mip2,
+        bw3, bh3, mip3,
+        bw4, bh4, mip4);
     upload_blurred_mip_pyramid(
         device,
         mip0.data(), bw0, bh0,
         mip1.data(), bw1, bh1,
         mip2.data(), bw2, bh2,
         mip3.data(), bw3, bh3,
+        mip4.empty() ? nullptr : mip4.data(), bw4, bh4,
         outTex, outSrv, outVramBytes);
 }
 
@@ -462,10 +492,12 @@ struct SyntheticBackdropData {
     uint32_t bw1 = 0, bh1 = 0;
     uint32_t bw2 = 0, bh2 = 0;
     uint32_t bw3 = 0, bh3 = 0;
+    uint32_t bw4 = 0, bh4 = 0;
     std::vector<uint32_t> mip0;
     std::vector<uint32_t> mip1;
     std::vector<uint32_t> mip2;
     std::vector<uint32_t> mip3;
+    std::vector<uint32_t> mip4;
     uint32_t micaWidth = 0;
     uint32_t micaHeight = 0;
     std::vector<uint32_t> micaPixels;
@@ -531,7 +563,8 @@ std::shared_ptr<const SyntheticBackdropData> get_or_build_synthetic_backdrop(uin
         data->bw0, data->bh0, data->mip0,
         data->bw1, data->bh1, data->mip1,
         data->bw2, data->bh2, data->mip2,
-        data->bw3, data->bh3, data->mip3);
+        data->bw3, data->bh3, data->mip3,
+        data->bw4, data->bh4, data->mip4);
 
     compute_mica_dimensions(width, height, data->micaWidth, data->micaHeight);
     data->micaPixels.resize(static_cast<size_t>(data->micaWidth) * data->micaHeight);
@@ -1779,7 +1812,8 @@ void build_solid_cpu_backdrop(
         outCpu.bw0, outCpu.bh0, outCpu.mip0,
         outCpu.bw1, outCpu.bh1, outCpu.mip1,
         outCpu.bw2, outCpu.bh2, outCpu.mip2,
-        outCpu.bw3, outCpu.bh3, outCpu.mip3);
+        outCpu.bw3, outCpu.bh3, outCpu.mip3,
+        outCpu.bw4, outCpu.bh4, outCpu.mip4);
 
     outCpu.micaWidth = 16u;
     outCpu.micaHeight = 16u;
@@ -1829,6 +1863,7 @@ void build_synthetic_cpu_backdrop(
     outCpu.bw1 = data->bw1; outCpu.bh1 = data->bh1; outCpu.mip1 = data->mip1;
     outCpu.bw2 = data->bw2; outCpu.bh2 = data->bh2; outCpu.mip2 = data->mip2;
     outCpu.bw3 = data->bw3; outCpu.bh3 = data->bh3; outCpu.mip3 = data->mip3;
+    outCpu.bw4 = data->bw4; outCpu.bh4 = data->bh4; outCpu.mip4 = data->mip4;
     outCpu.micaWidth = data->micaWidth;
     outCpu.micaHeight = data->micaHeight;
     outCpu.micaPixels = data->micaPixels;
@@ -2296,9 +2331,11 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             outCpu.bw0, outCpu.bh0, outCpu.mip0,
             outCpu.bw1, outCpu.bh1, outCpu.mip1,
             outCpu.bw2, outCpu.bh2, outCpu.mip2,
-            outCpu.bw3, outCpu.bh3, outCpu.mip3);
+            outCpu.bw3, outCpu.bh3, outCpu.mip3,
+            outCpu.bw4, outCpu.bh4, outCpu.mip4);
         const uint64_t mipBytes =
-            static_cast<uint64_t>(outCpu.mip0.size() + outCpu.mip1.size() + outCpu.mip2.size() + outCpu.mip3.size()) * 4ULL;
+            static_cast<uint64_t>(outCpu.mip0.size() + outCpu.mip1.size() + outCpu.mip2.size() +
+                                  outCpu.mip3.size() + outCpu.mip4.size()) * 4ULL;
         add_scratch(mipBytes);
     }
     const double blurMs = qpc_now_ms() - tBlurStart;
@@ -2593,7 +2630,8 @@ HRESULT WallpaperBaker::DecodePreviewFromImageFileCpu(
         outCpu.bw0, outCpu.bh0, outCpu.mip0,
         outCpu.bw1, outCpu.bh1, outCpu.mip1,
         outCpu.bw2, outCpu.bh2, outCpu.mip2,
-        outCpu.bw3, outCpu.bh3, outCpu.mip3);
+        outCpu.bw3, outCpu.bh3, outCpu.mip3,
+        outCpu.bw4, outCpu.bh4, outCpu.mip4);
 
     outCpu.valid = true;
     outCpu.isTiled = false;
@@ -2644,7 +2682,8 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
             return w > 0u && h > 0u && pixels.size() >= static_cast<size_t>(w) * static_cast<size_t>(h);
         };
         if (!mipValid(cpu.mip0, cpu.bw0, cpu.bh0) || !mipValid(cpu.mip1, cpu.bw1, cpu.bh1) ||
-            !mipValid(cpu.mip2, cpu.bw2, cpu.bh2) || !mipValid(cpu.mip3, cpu.bw3, cpu.bh3)) {
+            !mipValid(cpu.mip2, cpu.bw2, cpu.bh2) || !mipValid(cpu.mip3, cpu.bw3, cpu.bh3) ||
+            (std::max(cpu.bw0, cpu.bh0) >= 16u && !mipValid(cpu.mip4, cpu.bw4, cpu.bh4))) {
             return E_INVALIDARG;
         }
     }
@@ -2667,6 +2706,7 @@ HRESULT WallpaperBaker::UploadCpuBackdropToGpu(
             cpu.mip1.data(), cpu.bw1, cpu.bh1,
             cpu.mip2.data(), cpu.bw2, cpu.bh2,
             cpu.mip3.data(), cpu.bw3, cpu.bh3,
+            cpu.mip4.empty() ? nullptr : cpu.mip4.data(), cpu.bw4, cpu.bh4,
             wp.blurredTexture,
             wp.blurredSrv,
             wp.blurredVramBytes);
@@ -2883,6 +2923,7 @@ HRESULT WallpaperBaker::CreateSyntheticBackdrop(
         data->mip1.data(), data->bw1, data->bh1,
         data->mip2.data(), data->bw2, data->bh2,
         data->mip3.data(), data->bw3, data->bh3,
+        data->mip4.empty() ? nullptr : data->mip4.data(), data->bw4, data->bh4,
         wp.blurredTexture,
         wp.blurredSrv,
         wp.blurredVramBytes);
@@ -3114,10 +3155,17 @@ uint64_t WallpaperBaker::ComputeBlurredPyramidBytes(uint32_t width, uint32_t hei
     const uint32_t bh2 = std::max(2u, bh1 / 2u);
     const uint32_t bw3 = std::max(1u, bw2 / 2u);
     const uint32_t bh3 = std::max(1u, bh2 / 2u);
-    return (static_cast<uint64_t>(bw0) * bh0 +
-            static_cast<uint64_t>(bw1) * bh1 +
-            static_cast<uint64_t>(bw2) * bh2 +
-            static_cast<uint64_t>(bw3) * bh3) * 4ULL;
+    uint64_t texels =
+        static_cast<uint64_t>(bw0) * bh0 +
+        static_cast<uint64_t>(bw1) * bh1 +
+        static_cast<uint64_t>(bw2) * bh2 +
+        static_cast<uint64_t>(bw3) * bh3;
+    if (std::max(bw0, bh0) >= 16u) {
+        const uint32_t bw4 = std::max(1u, bw0 >> 4u);
+        const uint32_t bh4 = std::max(1u, bh0 >> 4u);
+        texels += static_cast<uint64_t>(bw4) * bh4;
+    }
+    return texels * 4ULL;
 }
 
 uint64_t WallpaperBaker::ComputeBackdropVramBytes(const BakedWallpaper& wp) noexcept {

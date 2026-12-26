@@ -27,15 +27,15 @@ public sealed class MaterialDescriptor
 
 public static class PresetCatalog
 {
+    public const byte DefaultLiquidFrostVariant = 28;
     private const uint LegacyAeroReflectionBit = 1u << 0;
 
     public static IReadOnlyList<MaterialDescriptor> PrimaryMaterials { get; } =
     [
         new(MaterialId.LiquidGlass, MaterialKind.LiquidGlassIos26, "MatItemLiquidGlassText.Text", "Material_Desc_LiquidGlass"),
-        new(MaterialId.Mica, MaterialKind.MicaEmulated, "MatItemMicaText.Text", "Material_Desc_Mica"),
-        new(MaterialId.MicaAlt, MaterialKind.MicaAltEmulated, "MatItemMicaAltText.Text", "Material_Desc_MicaAlt"),
         new(MaterialId.Acrylic, MaterialKind.Acrylic, "Material_WinUiAcrylicName", "Material_Desc_Acrylic"),
-        new(MaterialId.Blur, MaterialKind.WindowsBlur, "Material_WinUiBlurName", "Material_Desc_Blur")
+        new(MaterialId.Mica, MaterialKind.MicaEmulated, "MatItemMicaText.Text", "Material_Desc_Mica"),
+        new(MaterialId.Solid, MaterialKind.Solid, "MatItemSolidText.Text", "Material_Desc_Solid")
     ];
 
     public static MaterialDescriptor? GetMaterialDescriptor(MaterialId id)
@@ -101,11 +101,11 @@ public static class PresetCatalog
             Blur = EvalQuad(1.2f, 4.5f, 10.0f, f),
             Saturation = EvalQuad(1.08f, 1.03f, 1.00f, f),
             SmoothK = 0.0f,
-            TintR = 0x26 / 255.0f,
-            TintG = 0x31 / 255.0f,
-            TintB = 0x3B / 255.0f,
+            TintR = 0x22 / 255.0f,
+            TintG = 0x30 / 255.0f,
+            TintB = 0x3D / 255.0f,
             TintOpacity = EvalQuad(0.08f, 0.18f, 0.38f, f),
-            RimDarkening = Lerp(0.045f, 0.14f, f),
+            RimDarkening = Lerp(0.025f, 0.08f, f),
             SpecularIntensity = Lerp(0.45f, 0.20f, f),
             SpecularSharpness = Lerp(24.0f, 14.0f, f),
             Fresnel = Lerp(1.00f, 0.60f, f),
@@ -135,7 +135,7 @@ public static class PresetCatalog
         {
             case MaterialId.LiquidGlass:
             {
-                byte frost = variant <= PresetCodec.LiquidFrostMax ? (byte)variant : (byte)35;
+                byte frost = variant <= PresetCodec.LiquidFrostMax ? (byte)variant : DefaultLiquidFrostVariant;
                 return MakeLiquidGlassMaterial(frost, preferredTier);
             }
             case MaterialId.Clear:
@@ -153,11 +153,11 @@ public static class PresetCatalog
                     Material = (uint)MaterialKind.MicaEmulated,
                     PreferredTier = preferredTier,
                     Blur = 0.0f,
-                    Saturation = 1.00f,
-                    TintR = 0x20 / 255.0f,
-                    TintG = 0x20 / 255.0f,
-                    TintB = 0x20 / 255.0f,
-                    TintOpacity = 0.80f,
+                    Saturation = 1.42f,
+                    TintR = 0x2B / 255.0f,
+                    TintG = 0x30 / 255.0f,
+                    TintB = 0x3A / 255.0f,
+                    TintOpacity = 0.56f,
                     SpecularIntensity = 0.08f,
                     SpecularSharpness = 16.0f,
                     Fresnel = 0.16f,
@@ -170,11 +170,11 @@ public static class PresetCatalog
                     Material = (uint)MaterialKind.MicaAltEmulated,
                     PreferredTier = preferredTier,
                     Blur = 0.0f,
-                    Saturation = 1.00f,
-                    TintR = 0x12 / 255.0f,
-                    TintG = 0x12 / 255.0f,
-                    TintB = 0x12 / 255.0f,
-                    TintOpacity = 0.55f,
+                    Saturation = 1.48f,
+                    TintR = 0x1B / 255.0f,
+                    TintG = 0x20 / 255.0f,
+                    TintB = 0x28 / 255.0f,
+                    TintOpacity = 0.44f,
                     SpecularIntensity = 0.09f,
                     SpecularSharpness = 16.0f,
                     Fresnel = 0.18f,
@@ -186,12 +186,12 @@ public static class PresetCatalog
                 {
                     Material = (uint)MaterialKind.WindowsBlur,
                     PreferredTier = preferredTier,
-                    Blur = 14.0f,
-                    Saturation = 1.04f,
-                    TintR = 0x20 / 255.0f,
-                    TintG = 0x24 / 255.0f,
-                    TintB = 0x2A / 255.0f,
-                    TintOpacity = 0.18f,
+                    Blur = 18.0f,
+                    Saturation = 1.12f,
+                    TintR = 0x1E / 255.0f,
+                    TintG = 0x26 / 255.0f,
+                    TintB = 0x32 / 255.0f,
+                    TintOpacity = 0.14f,
                     SpecularIntensity = 0.08f,
                     SpecularSharpness = 14.0f,
                     Fresnel = 0.16f,
@@ -205,10 +205,10 @@ public static class PresetCatalog
                     PreferredTier = preferredTier,
                     Blur = 0.0f,
                     Saturation = 1.00f,
-                    TintR = 0x20 / 255.0f,
-                    TintG = 0x20 / 255.0f,
-                    TintB = 0x20 / 255.0f,
-                    TintOpacity = 0.92f,
+                    TintR = 0x18 / 255.0f,
+                    TintG = 0x1B / 255.0f,
+                    TintB = 0x22 / 255.0f,
+                    TintOpacity = 0.96f,
                     LightDirX = -0.52f,
                     LightDirY = -0.85f
                 };
@@ -218,15 +218,15 @@ public static class PresetCatalog
                 {
                     Material = (uint)MaterialKind.Acrylic,
                     PreferredTier = preferredTier,
-                    Blur = 16.0f,
-                    Saturation = 1.06f,
-                    TintR = 0x2C / 255.0f,
-                    TintG = 0x2C / 255.0f,
-                    TintB = 0x2C / 255.0f,
-                    TintOpacity = 0.15f,
-                    SpecularIntensity = 0.09f,
+                    Blur = 22.0f,
+                    Saturation = 1.18f,
+                    TintR = 0x2A / 255.0f,
+                    TintG = 0x31 / 255.0f,
+                    TintB = 0x3C / 255.0f,
+                    TintOpacity = 0.22f,
+                    SpecularIntensity = 0.10f,
                     SpecularSharpness = 16.0f,
-                    Fresnel = 0.20f,
+                    Fresnel = 0.22f,
                     LightDirX = -0.52f,
                     LightDirY = -0.85f
                 };
@@ -235,7 +235,7 @@ public static class PresetCatalog
 
     public static GlassMaterialParams MakeDefaultMaterial(MaterialKind kind) => kind switch
     {
-        MaterialKind.LiquidGlassIos26 => MakeMaterial(MaterialId.LiquidGlass, 35u),
+        MaterialKind.LiquidGlassIos26 => MakeMaterial(MaterialId.LiquidGlass, DefaultLiquidFrostVariant),
         MaterialKind.LiquidGlassIos27 => MakeMaterial(MaterialId.LiquidGlass, 50u),
         _ => MakeMaterial(MaterialIdFromKind(kind))
     };
@@ -372,7 +372,7 @@ public static class PresetCatalog
         => MakeMaterialConfig(
             MaterialId.LiquidGlass,
             LayoutMode.Islands,
-            35u,
+            DefaultLiquidFrostVariant,
             CompactDockPref.ThemeDefault,
             adaptive: false);
 
@@ -886,6 +886,157 @@ public static class PresetCatalog
         _ => false
     };
 
+    // Unmodified v1.3 Schema v4 factory recipes prior to R14-W4 optical refresh.
+    public static GlassMaterialParams MakeLegacyV4R13Material(
+        MaterialId id,
+        uint variant = PresetCodec.VariantDefault,
+        uint preferredTier = (uint)RenderTier.Auto)
+    {
+        switch (id)
+        {
+            case MaterialId.LiquidGlass:
+            {
+                byte clampedLevel = variant <= PresetCodec.LiquidFrostMax ? (byte)variant : (byte)35;
+                float f = clampedLevel / 100.0f;
+                return NormalizeLiquidRenderOptics(new GlassMaterialParams
+                {
+                    Material = (uint)(clampedLevel >= 50 ? MaterialKind.LiquidGlassIos27 : MaterialKind.LiquidGlassIos26),
+                    PreferredTier = preferredTier,
+                    Refraction = EvalQuad(1.00f, 0.72f, 0.32f, f),
+                    EdgeWidth = Lerp(12.0f, 8.0f, f),
+                    Dispersion = EvalQuad(0.55f, 0.30f, 0.08f, f),
+                    Blur = EvalQuad(1.2f, 4.5f, 10.0f, f),
+                    Saturation = EvalQuad(1.08f, 1.03f, 1.00f, f),
+                    SmoothK = 0.0f,
+                    TintR = 0x26 / 255.0f,
+                    TintG = 0x31 / 255.0f,
+                    TintB = 0x3B / 255.0f,
+                    TintOpacity = EvalQuad(0.08f, 0.18f, 0.38f, f),
+                    RimDarkening = Lerp(0.045f, 0.14f, f),
+                    SpecularIntensity = Lerp(0.45f, 0.20f, f),
+                    SpecularSharpness = Lerp(24.0f, 14.0f, f),
+                    Fresnel = Lerp(1.00f, 0.60f, f),
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f,
+                    AeroReflections = 0u
+                });
+            }
+            case MaterialId.Clear:
+                return MakeMaterial(MaterialId.Clear, PresetCodec.VariantDefault, preferredTier);
+            case MaterialId.Mica:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.MicaEmulated,
+                    PreferredTier = preferredTier,
+                    Blur = 0.0f,
+                    Saturation = 1.00f,
+                    TintR = 0x20 / 255.0f,
+                    TintG = 0x20 / 255.0f,
+                    TintB = 0x20 / 255.0f,
+                    TintOpacity = 0.80f,
+                    SpecularIntensity = 0.08f,
+                    SpecularSharpness = 16.0f,
+                    Fresnel = 0.16f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.MicaAlt:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.MicaAltEmulated,
+                    PreferredTier = preferredTier,
+                    Blur = 0.0f,
+                    Saturation = 1.00f,
+                    TintR = 0x12 / 255.0f,
+                    TintG = 0x12 / 255.0f,
+                    TintB = 0x12 / 255.0f,
+                    TintOpacity = 0.55f,
+                    SpecularIntensity = 0.09f,
+                    SpecularSharpness = 16.0f,
+                    Fresnel = 0.18f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Blur:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.WindowsBlur,
+                    PreferredTier = preferredTier,
+                    Blur = 14.0f,
+                    Saturation = 1.04f,
+                    TintR = 0x20 / 255.0f,
+                    TintG = 0x24 / 255.0f,
+                    TintB = 0x2A / 255.0f,
+                    TintOpacity = 0.18f,
+                    SpecularIntensity = 0.08f,
+                    SpecularSharpness = 14.0f,
+                    Fresnel = 0.16f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Solid:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Solid,
+                    PreferredTier = preferredTier,
+                    Blur = 0.0f,
+                    Saturation = 1.00f,
+                    TintR = 0x20 / 255.0f,
+                    TintG = 0x20 / 255.0f,
+                    TintB = 0x20 / 255.0f,
+                    TintOpacity = 0.92f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+            case MaterialId.Acrylic:
+            default:
+                return new GlassMaterialParams
+                {
+                    Material = (uint)MaterialKind.Acrylic,
+                    PreferredTier = preferredTier,
+                    Blur = 16.0f,
+                    Saturation = 1.06f,
+                    TintR = 0x2C / 255.0f,
+                    TintG = 0x2C / 255.0f,
+                    TintB = 0x2C / 255.0f,
+                    TintOpacity = 0.15f,
+                    SpecularIntensity = 0.09f,
+                    SpecularSharpness = 16.0f,
+                    Fresnel = 0.20f,
+                    LightDirX = -0.52f,
+                    LightDirY = -0.85f
+                };
+        }
+    }
+
+    private static bool TryUpgradeLegacyV4R13Material(ref GlassMaterialParams mat, MaterialId id, uint variant)
+    {
+        if (id == MaterialId.Clear)
+        {
+            return false;
+        }
+        if (id == MaterialId.LiquidGlass)
+        {
+            if (variant > PresetCodec.LiquidFrostMax)
+            {
+                return false;
+            }
+        }
+        else if (variant != PresetCodec.VariantDefault)
+        {
+            return false;
+        }
+
+        GlassMaterialParams legacy = MakeLegacyV4R13Material(id, variant, mat.PreferredTier);
+        if (!MaterialOpticalApproxEq(in mat, in legacy, compareMaterial: true, compareTier: false, compareAeroFlags: false))
+        {
+            return false;
+        }
+
+        mat = MakeMaterial(id, variant, mat.PreferredTier);
+        return true;
+    }
+
     // Idempotent direct migration from Legacy/v1/v2/v3 to Schema 4.
     // Unknown future schemas (> 4) are left completely untouched.
     public static bool MigrateConfigSnapshot(ref RoundlyConfigSnapshot cfg)
@@ -904,6 +1055,31 @@ public static class PresetCatalog
             DecodedMaterialCode d = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
             cfg.ActivePresetIndex = PresetCodec.EncodeSchema4(
                 d.MaterialId, d.Variant, CompactDockPref.ThemeDefault, d.AdaptiveWallpaperColor, d.MotionProfile);
+
+            bool upgradedBase = TryUpgradeLegacyV4R13Material(ref cfg.BaseMaterial, d.MaterialId, d.Variant);
+            if (!upgradedBase &&
+                d.MaterialId == MaterialId.LiquidGlass &&
+                (d.Variant == PresetCodec.VariantDefault || d.Variant == 35u))
+            {
+                uint estFrost = (uint)LiquidFrostCurve.EstimatePercent(cfg.BaseMaterial.Blur, cfg.BaseMaterial.TintOpacity);
+                if (estFrost <= PresetCodec.LiquidFrostMax)
+                {
+                    _ = TryUpgradeLegacyV4R13Material(ref cfg.BaseMaterial, d.MaterialId, estFrost);
+                }
+            }
+            for (int i = 0; i < RoundlyProtocol.DynamicStateCount; i++)
+            {
+                var stId = (DynamicStateId)i;
+                StateRuleOverride st = cfg.GetState(stId);
+                MaterialId stMatId = MaterialIdFromKind((MaterialKind)st.Material.Material);
+                uint stVariant = stMatId == MaterialId.LiquidGlass
+                    ? (uint)LiquidFrostCurve.EstimatePercent(st.Material.Blur, st.Material.TintOpacity)
+                    : PresetCodec.VariantDefault;
+                if (TryUpgradeLegacyV4R13Material(ref st.Material, stMatId, stVariant))
+                {
+                    cfg.SetState(stId, in st);
+                }
+            }
         }
         else
         {
@@ -1293,7 +1469,7 @@ public static class PresetCatalog
         RenderTier.T0_Static => StringsService.Get("Enum_Tier_T0"),
         RenderTier.T1_CompositionLive => StringsService.Get("Enum_Tier_T1"),
         RenderTier.T2_BakedExact => StringsService.Get("Enum_Tier_T2"),
-        RenderTier.T3_LiveExact => StringsService.Get("Enum_Tier_Auto"),
+        RenderTier.T3_LiveExact => StringsService.Get("Enum_Tier_T3"),
         _ => tier.ToString()
     };
 
@@ -1328,5 +1504,23 @@ public static class PresetCatalog
         TaskbarEdge.Right => StringsService.Get("Enum_Edge_Right"),
         TaskbarEdge.Bottom => StringsService.Get("Enum_Edge_Bottom"),
         _ => edge.ToString()
+    };
+
+    public static string GetFallbackReasonDisplayName(AppearanceFallbackReason reason) => reason switch
+    {
+        AppearanceFallbackReason.LiveWallpaper => StringsService.Get("FallbackReason_LiveWallpaper"),
+        AppearanceFallbackReason.BatterySaver => StringsService.Get("FallbackReason_BatterySaver"),
+        AppearanceFallbackReason.SoftwareAdapter => StringsService.Get("FallbackReason_SoftwareAdapter"),
+        AppearanceFallbackReason.GpuBudget => StringsService.Get("FallbackReason_GpuBudget"),
+        AppearanceFallbackReason.NoStaticImage => StringsService.Get("FallbackReason_NoStaticImage"),
+        AppearanceFallbackReason.WallpaperBrushUnavailable => StringsService.Get("FallbackReason_WallpaperBrushUnavailable"),
+        AppearanceFallbackReason.HostBackdropUnavailable => StringsService.Get("FallbackReason_HostBackdropUnavailable"),
+        AppearanceFallbackReason.TransparencyDisabled => StringsService.Get("FallbackReason_TransparencyDisabled"),
+        AppearanceFallbackReason.HighContrast => StringsService.Get("FallbackReason_HighContrast"),
+        AppearanceFallbackReason.SurfaceUnavailable => StringsService.Get("FallbackReason_SurfaceUnavailable"),
+        AppearanceFallbackReason.LegacyComponent => StringsService.Get("FallbackReason_LegacyComponent"),
+        AppearanceFallbackReason.DeviceLost => StringsService.Get("FallbackReason_DeviceLost"),
+        AppearanceFallbackReason.AnalysisUnavailable => StringsService.Get("FallbackReason_AnalysisUnavailable"),
+        _ => StringsService.Format("FallbackReason_UnknownFormat", (uint)reason)
     };
 }

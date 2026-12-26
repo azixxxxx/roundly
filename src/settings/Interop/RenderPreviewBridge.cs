@@ -71,6 +71,15 @@ public enum PreviewPointerPhase : uint
     CaptureLost = 6
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public struct RoundlyMaterialSwatchRequest
+{
+    public uint MaterialId;    // 0=LiquidGlass, 6=Acrylic, 7=Blur, 8=Mica, 9=MicaAlt, 10=Solid
+    public uint Variant;       // Frost 0..100 for LiquidGlass (default 28), 0 otherwise
+    public uint AdaptiveColor; // 0 or 1
+    public uint SystemLight;   // 0 = dark, 1 = light
+}
+
 public sealed class RenderPreviewBridge : IDisposable
 {
     private static readonly object ResolverLock = new();
@@ -84,6 +93,7 @@ public sealed class RenderPreviewBridge : IDisposable
     private static nint _fnSetBackdropParams;
     private static nint _fnUpdatePointer;
     private static nint _fnTickMotion;
+    private static nint _fnRenderMaterialSwatches;
 
     private nint _previewHandle;
     private bool _isBound;
@@ -144,7 +154,10 @@ public sealed class RenderPreviewBridge : IDisposable
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_SetBackdropParams", out _fnSetBackdropParams);
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_UpdatePointer", out _fnUpdatePointer);
         NativeLibrary.TryGetExport(handle, "RoundlyPreview_TickMotion", out _fnTickMotion);
+        NativeLibrary.TryGetExport(handle, "RoundlyPreview_RenderMaterialSwatches", out _fnRenderMaterialSwatches);
     }
+
+    public static bool SupportsMaterialSwatchesApi => _fnRenderMaterialSwatches != nint.Zero;
 
     public bool SupportsMonitorAppearanceApi =>
         _fnSetMonitor != nint.Zero &&
@@ -511,6 +524,80 @@ public sealed class RenderPreviewBridge : IDisposable
         }
         catch
         {
+            return false;
+        }
+    }
+
+    public static unsafe bool TryRenderMaterialSwatches(
+        uint monitorKey,
+        uint edge,
+        uint dpi,
+        int widthPx,
+        int heightPx,
+        ReadOnlySpan<RoundlyMaterialSwatchRequest> requests,
+        out byte[][] swatches)
+    {
+        swatches = [];
+        if (requests.IsEmpty || widthPx <= 0 || heightPx <= 0)
+        {
+            return false;
+        }
+
+        if (!EnsureNativeLibraryLoaded(out _))
+        {
+            return false;
+        }
+
+        nint fn = _fnRenderMaterialSwatches;
+        if (fn == nint.Zero)
+        {
+            return false;
+        }
+
+        long perSwatchBytes = (long)widthPx * heightPx * 4L;
+        long totalBytes = perSwatchBytes * requests.Length;
+        if (perSwatchBytes <= 0 || totalBytes <= 0 || totalBytes > uint.MaxValue)
+        {
+            return false;
+        }
+
+        try
+        {
+            byte[] flatBuffer = new byte[totalBytes];
+            fixed (RoundlyMaterialSwatchRequest* pReq = requests)
+            fixed (byte* pOut = flatBuffer)
+            {
+                var cb = (delegate* unmanaged[Stdcall]<uint, uint, uint, uint, uint, RoundlyMaterialSwatchRequest*, uint, byte*, uint, int>)fn;
+                int hr = cb(
+                    monitorKey,
+                    edge,
+                    dpi,
+                    (uint)widthPx,
+                    (uint)heightPx,
+                    pReq,
+                    (uint)requests.Length,
+                    pOut,
+                    (uint)totalBytes);
+                if (hr < 0)
+                {
+                    return false;
+                }
+            }
+
+            int strideBytes = (int)perSwatchBytes;
+            byte[][] result = new byte[requests.Length][];
+            for (int i = 0; i < requests.Length; i++)
+            {
+                byte[] slice = new byte[strideBytes];
+                Buffer.BlockCopy(flatBuffer, i * strideBytes, slice, 0, strideBytes);
+                result[i] = slice;
+            }
+            swatches = result;
+            return true;
+        }
+        catch
+        {
+            swatches = [];
             return false;
         }
     }

@@ -8,57 +8,16 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
 using Roundly.Settings.Interop;
 using Roundly.Settings.Models;
 using Roundly.Settings.Services;
 using Windows.Foundation;
-using Windows.Graphics.Imaging;
-using Windows.Storage.Streams;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 
 namespace Roundly.Settings.Pages;
-
-internal sealed class SingleFlightKeyGate<TKey> where TKey : notnull
-{
-    private readonly object _gate = new();
-    private TKey? _inFlight;
-
-    public bool TryBegin(TKey key)
-    {
-        lock (_gate)
-        {
-            if (_inFlight is not null && EqualityComparer<TKey>.Default.Equals(_inFlight, key))
-            {
-                return false;
-            }
-            _inFlight = key;
-            return true;
-        }
-    }
-
-    public void Complete(TKey key)
-    {
-        lock (_gate)
-        {
-            if (_inFlight is not null && EqualityComparer<TKey>.Default.Equals(_inFlight, key))
-            {
-                _inFlight = default;
-            }
-        }
-    }
-
-    public void Clear()
-    {
-        lock (_gate)
-        {
-            _inFlight = default;
-        }
-    }
-}
 
 public sealed partial class AppearancePage : Page, IDisposable
 {
@@ -66,8 +25,8 @@ public sealed partial class AppearancePage : Page, IDisposable
     private static readonly Color s_activeOutlineFallback = Color.FromArgb(255, 76, 194, 255);
     private static readonly Color s_idleOutlineFallback = Color.FromArgb(64, 148, 163, 184);
     private static readonly Color s_edgeActiveBgFallback = Color.FromArgb(220, 2, 132, 199);
-    private static readonly Color s_compactPillBgFallback = Color.FromArgb(255, 2, 132, 199);
-    private static readonly Color s_compactPillFgFallback = Color.FromArgb(255, 255, 255, 255);
+    private static readonly Color s_pillActiveBgFallback = Color.FromArgb(255, 2, 132, 199);
+    private static readonly Color s_pillActiveFgFallback = Color.FromArgb(255, 255, 255, 255);
 
     private static readonly FontFamily s_fluentIconFont = new("Segoe Fluent Icons");
 
@@ -97,174 +56,80 @@ public sealed partial class AppearancePage : Page, IDisposable
     private static readonly UISettings s_uiSettings = new();
     private static readonly AccessibilitySettings s_accessibilitySettings = new();
 
-    private readonly record struct ThumbnailCacheKey(
-        string WallpaperPath,
-        long WallpaperTimestampTicks,
-        uint SolidColorRgb,
-        bool SystemLight,
-        bool AppsLight,
-        bool AdaptiveWallpaperColor,
+    private readonly record struct SwatchCacheKey(
         uint MonitorKey,
+        uint Edge,
+        uint Dpi,
+        bool AdaptiveColor,
+        bool SystemLight,
         ulong AnalysisGeneration,
-        uint Dpi);
+        uint LiquidFrostVariant,
+        int WidthPx,
+        int HeightPx);
 
     private RenderPreviewBridge? _previewBridge;
     private DispatcherQueueTimer? _gpuWarmupTimer;
     private int _gpuWarmupRemaining;
     private DispatcherQueueTimer? _backdropReloadTimer;
     private int _backdropReloadRemaining;
+    private DispatcherQueueTimer? _previewInitRetryTimer;
+    private int _previewInitAttempts;
+    private DispatcherQueueTimer? _swatchDebounceTimer;
     private uint _lastPreviewMonitorKey;
     private ulong _lastAppearanceGen;
     private TaskbarEdge _previewEdge = TaskbarEdge.Bottom;
     private bool _previewEdgeUserSelected;
     private bool _previewInitAttempted;
-    private int _previewInitAttempts;
-    private DispatcherQueueTimer? _previewInitRetryTimer;
-    private bool _cursorHintDismissed;
-    private bool _responsiveStateInitialized;
-    private bool _isNarrowLayout;
     private int _cardColumnsApplied;
-    private bool _isDraggingLightPad;
-    private bool _previewSplitComparisonOn;
-    private int _previewAppCount = PreviewAppCountMath.DefaultCount;
-    private Storyboard? _previewPulseStoryboard;
     private bool _eventsAttached;
     private bool _suppressUiEvents = true;
     private bool _disposed;
     private TextBlock? _labelMeasurer;
-    private TextBlock? _saveStateText;
-    private ThumbnailCacheKey? _thumbnailCacheKey;
-    private string _decodedCropPath = string.Empty;
-    private long _decodedCropTimestampTicks;
-    private bool _decodedCropSystemLight;
-    private byte[]? _cachedWallpaperCrop;
-    private long _thumbnailRequestSerial;
-    private readonly SingleFlightKeyGate<ThumbnailCacheKey> _thumbnailGate = new();
-    private CancellationTokenSource? _thumbnailDecodeCts;
+    private SwatchCacheKey? _appliedSwatchKey;
+    private SwatchCacheKey? _desiredSwatchKey;
+    private bool _swatchRenderInFlight;
+    private bool _debounceNextSwatchRender;
+    private long _swatchRequestSerial;
     private bool _pointerFrameQueued;
     private bool _previewRenderingSubscribed;
     private uint _activePreviewPointerId;
     private Point _pendingPointerPoint;
     private bool _pendingPointerExited;
     private bool _hasPendingPointerPoint;
-    private PreviewRectDip _fallbackBarBounds = new(18, 148, 744, 53, 12);
+    private PreviewRectDip _fallbackBarBounds = new(18, 120, 744, 48, 10);
 
     public AppearancePage()
     {
         InitializeComponent();
-        InitializeStaticTooltips();
         InitializeAccessibility();
-        InitializeSaveStateIndicator();
 
         Loaded += AppearancePage_Loaded;
         Unloaded += AppearancePage_Unloaded;
     }
 
-    private void InitializeSaveStateIndicator()
-    {
-        try
-        {
-            _saveStateText = new TextBlock
-            {
-                FontSize = 12,
-                TextWrapping = TextWrapping.Wrap,
-                Visibility = Visibility.Collapsed
-            };
-            if (Application.Current.Resources.TryGetValue("CaptionMutedStyle", out object? styleObj) &&
-                styleObj is Style captionStyle)
-            {
-                _saveStateText.Style = captionStyle;
-            }
-            if (ControlsScrollViewer.Content is StackPanel stack)
-            {
-                int insertIndex = stack.Children.Count > 0 ? 1 : 0;
-                stack.Children.Insert(insertIndex, _saveStateText);
-            }
-        }
-        catch
-        {
-            _saveStateText = null;
-        }
-    }
-
-    private void UpdateSaveStateIndicator()
-    {
-        if (_saveStateText == null)
-        {
-            return;
-        }
-        AppStateService svc = AppStateService.Current;
-        string text = svc.LastActionFeedback;
-        if (svc.HasConfigSyncConflict && string.IsNullOrEmpty(text))
-        {
-            text = StringsService.Get("AppState_Offline");
-        }
-        else if (svc.HasUnconfirmedChanges && string.IsNullOrEmpty(text))
-        {
-            text = StringsService.Get("AppState_Offline");
-        }
-        _saveStateText.Text = text;
-        _saveStateText.Visibility = string.IsNullOrWhiteSpace(text) ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    private void InitializeStaticTooltips()
+    private void InitializeAccessibility()
     {
         ToolTipService.SetToolTip(EdgeLeftBtn, StringsService.Get("PreviewEdgeLeft.Content"));
         ToolTipService.SetToolTip(EdgeTopBtn, StringsService.Get("PreviewEdgeTop.Content"));
         ToolTipService.SetToolTip(EdgeRightBtn, StringsService.Get("PreviewEdgeRight.Content"));
         ToolTipService.SetToolTip(EdgeBottomBtn, StringsService.Get("PreviewEdgeBottom.Content"));
-        ToolTipService.SetToolTip(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
-        ToolTipService.SetToolTip(PreviewInfoBtn, StringsService.Get("AppearancePreviewInfoTooltip"));
-        ToolTipService.SetToolTip(PreviewSplitBtn, StringsService.Get("PreviewSplitToggle"));
-        ToolTipService.SetToolTip(PreviewAppsMinusBtn, StringsService.Get("PreviewAppsFewer"));
-        ToolTipService.SetToolTip(PreviewAppsPlusBtn, StringsService.Get("PreviewAppsMore"));
-        ToolTipService.SetToolTip(LightDirResetBtn, StringsService.Get("AppearanceLightReset.Content"));
-    }
 
-    private void InitializeAccessibility()
-    {
         AutomationProperties.SetName(EdgeLeftBtn, StringsService.Get("PreviewEdgeLeft.Content"));
         AutomationProperties.SetName(EdgeTopBtn, StringsService.Get("PreviewEdgeTop.Content"));
         AutomationProperties.SetName(EdgeRightBtn, StringsService.Get("PreviewEdgeRight.Content"));
         AutomationProperties.SetName(EdgeBottomBtn, StringsService.Get("PreviewEdgeBottom.Content"));
-        AutomationProperties.SetName(PreviewInfoBtn, StringsService.Get("AppearancePreviewInfoTooltip"));
-        AutomationProperties.SetName(PreviewSplitBtn, StringsService.Get("PreviewSplitToggle"));
-        AutomationProperties.SetName(PreviewAppsMinusBtn, StringsService.Get("PreviewAppsFewer"));
-        AutomationProperties.SetName(PreviewAppsPlusBtn, StringsService.Get("PreviewAppsMore"));
-        AutomationProperties.SetName(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
-        AutomationProperties.SetName(LightDirResetBtn, StringsService.Get("AppearanceLightReset.Content"));
         AutomationProperties.SetName(AdaptiveColorSwitch, StringsService.Get("AppearanceAdaptiveTitle.Text"));
+        AutomationProperties.SetName(ClickThroughIslandsSwitch, StringsService.Get("LayoutClickIslandsSwitch.Text"));
+        AutomationProperties.SetName(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
 
-        LinkAccessibleLabel(CustomThicknessSlider, CustomThicknessLabel, "LayoutCustomThicknessLabel.Text");
-        LinkAccessibleLabel(QuickRoundnessSlider, QuickRoundnessLabel, "AppearanceSliderRoundness.Text");
-        LinkAccessibleLabel(IslandGapSlider, IslandGapLabel, "AppearanceCompactGapLabel.Text");
-        LinkAccessibleLabel(OuterMarginEdgeSlider, OuterMarginEdgeLabel, "LayoutOuterMarginEdgeLabel.Text");
-        LinkAccessibleLabel(OuterMarginEndsSlider, OuterMarginEndsLabel, "LayoutOuterMarginEndsLabel.Text");
-        LinkAccessibleLabel(SquircleExpSlider, SquircleExpLabel, "LayoutSquircleExpLabel.Text");
-        LinkAccessibleLabel(StartRadiusSlider, StartRadiusLabel, "LayoutElemStartTitle.Text");
-        LinkAccessibleLabel(AppRadiusSlider, AppRadiusLabel, "LayoutElemAppsTitle.Text");
-        LinkAccessibleLabel(TrayRadiusSlider, TrayRadiusLabel, "LayoutElemTrayTitle.Text");
-        LinkAccessibleLabel(NotifRadiusSlider, NotifRadiusLabel, "LayoutElemClockTitle.Text");
-        LinkAccessibleLabel(QuickOpacitySlider, QuickOpacityLabel, "AppearanceSliderOpacity.Text");
-        LinkAccessibleLabel(QuickBlurSlider, QuickBlurLabel, "AppearanceSliderBlur.Text");
-        LinkAccessibleLabel(RefractionSlider, RefractionLabel, "MaterialRefractionLabel.Text");
-        LinkAccessibleLabel(EdgeWidthSlider, EdgeWidthLabel, "MaterialEdgeWidthLabel.Text");
-        LinkAccessibleLabel(DispersionSlider, DispersionLabel, "MaterialDispersionLabel.Text");
-        LinkAccessibleLabel(SmoothKSlider, SmoothKLabel, "MaterialSmoothKLabel.Text");
-        LinkAccessibleLabel(QuickSpecularSlider, QuickSpecularLabel, "AppearanceSliderHighlight.Text");
-        LinkAccessibleLabel(SaturationSlider, SaturationLabel, "MaterialSaturationLabel.Text");
-        LinkAccessibleLabel(RimDarkeningSlider, RimDarkeningLabel, "MaterialRimDarkeningLabel.Text");
-        LinkAccessibleLabel(SpecularSharpnessSlider, SpecularSharpnessLabel, "MaterialSpecularSharpnessLabel.Text");
-        LinkAccessibleLabel(FresnelSlider, FresnelLabel, "MaterialFresnelLabel.Text");
         LinkAccessibleLabel(LiquidFrostSlider, LiquidFrostLabel, "AppearanceLiquidFrostTitle.Text");
         LinkAccessibleLabel(MaterialDensitySlider, MaterialDensityLabel, "AppearanceMaterialDensityTitle.Text");
-
-        Button[] swatches = [Swatch0Btn, Swatch1Btn, Swatch2Btn, Swatch3Btn, Swatch4Btn, Swatch5Btn];
-        for (int i = 0; i < swatches.Length; i++)
-        {
-            AutomationProperties.SetName(swatches[i], $"{StringsService.Get("AppearanceTintLabel.Text")} {i + 1}");
-            AutomationProperties.SetLabeledBy(swatches[i], TintLabel);
-        }
+        LinkAccessibleLabel(QuickRoundnessSlider, QuickRoundnessLabel, "AppearanceSliderRoundness.Text");
+        LinkAccessibleLabel(OuterMarginEdgeSlider, OuterMarginEdgeLabel, "LayoutOuterMarginEdgeLabel.Text");
+        LinkAccessibleLabel(IslandGapSlider, IslandGapLabel, "AppearanceCompactGapLabel.Text");
+        LinkAccessibleLabel(RefractionSlider, RefractionLabel, "MaterialRefractionLabel.Text");
+        LinkAccessibleLabel(QuickSpecularSlider, QuickSpecularLabel, "AppearanceSliderHighlight.Text");
+        LinkAccessibleLabel(TintOpacitySlider, TintOpacityLabel, "AppearanceSliderOpacity.Text");
     }
 
     private static void LinkAccessibleLabel(FrameworkElement control, FrameworkElement label, string nameKey)
@@ -309,11 +174,7 @@ public sealed partial class AppearancePage : Page, IDisposable
     {
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_disposed || !IsLoaded)
-            {
-                return;
-            }
-            // U16: invalidate cached column layout without waiting for a resize.
+            if (_disposed || !IsLoaded) return;
             _cardColumnsApplied = 0;
             UpdateMaterialCardsGridColumns();
         });
@@ -326,7 +187,6 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.ConfigChanged += OnConfigChanged;
             AppStateService.Current.StatusChanged += OnStatusChanged;
             AppStateService.Current.AppearanceChanged += OnAppearanceChanged;
-            AppStateService.Current.SaveStateChanged += OnSaveStateChanged;
             ActualThemeChanged += AppearancePage_ActualThemeChanged;
             s_uiSettings.TextScaleFactorChanged += OnTextScaleFactorChanged;
             _eventsAttached = true;
@@ -337,10 +197,12 @@ public sealed partial class AppearancePage : Page, IDisposable
             _previewEdge = SanitizeEdge(AppStateService.Current.GetStatus().TaskbarEdge);
         }
 
-        ApplyResponsiveLayout(WorkbenchRootGrid.ActualWidth);
         UpdateMaterialCardsGridColumns();
+        _debounceNextSwatchRender = false;
         LoadFromState();
-        UpdateSaveStateIndicator();
+        RoundlyConfigSnapshot loadedCfg = AppStateService.Current.GetConfig();
+        RoundlyMonitorAppearancePayload loadedAp = ResolveEffectiveAppearanceForUi(in loadedCfg);
+        EnsureMaterialSwatchesUpdated(in loadedCfg, in loadedAp, forceIfNotApplied: true);
         TryInitializeNativePreview();
     }
 
@@ -351,12 +213,12 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.ConfigChanged -= OnConfigChanged;
             AppStateService.Current.StatusChanged -= OnStatusChanged;
             AppStateService.Current.AppearanceChanged -= OnAppearanceChanged;
-            AppStateService.Current.SaveStateChanged -= OnSaveStateChanged;
             ActualThemeChanged -= AppearancePage_ActualThemeChanged;
             s_uiSettings.TextScaleFactorChanged -= OnTextScaleFactorChanged;
             _eventsAttached = false;
         }
 
+        _swatchDebounceTimer?.Stop();
         TeardownPreview();
     }
 
@@ -368,12 +230,16 @@ public sealed partial class AppearancePage : Page, IDisposable
         RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
         UpdateMaterialCardsUi(decoded.MaterialId);
         UpdateShapeButtons((LayoutMode)cfg.BaseLayout.Mode);
-        SetSegmentButtonState(MotionFluidBtn, decoded.MotionProfile == MotionProfile.Fluid);
-        SetSegmentButtonState(MotionCalmBtn, decoded.MotionProfile == MotionProfile.Calm);
-        SetSegmentButtonState(MotionInstantBtn, decoded.MotionProfile == MotionProfile.Instant);
+        UpdateDensityPresetButtons(in cfg.BaseLayout);
         UpdatePreviewEdgeButtons();
         UpdateSwatchSelection(cfg.BaseMaterial.TintR, cfg.BaseMaterial.TintG, cfg.BaseMaterial.TintB);
-        EnsureMaterialThumbnailsUpdated(in cfg, in ap);
+        UpdatePreviewOverlaysAndFallback(in cfg, in ap);
+        EnsureMaterialSwatchesUpdated(in cfg, in ap);
+        if (_previewBridge is { IsBound: true })
+        {
+            _previewBridge.SetAppearance(in ap);
+            _previewBridge.RenderFrame(out _);
+        }
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -381,17 +247,10 @@ public sealed partial class AppearancePage : Page, IDisposable
         base.OnNavigatedTo(e);
         if (!_disposed && IsLoaded)
         {
-            ApplyResponsiveLayout(WorkbenchRootGrid.ActualWidth);
             UpdateMaterialCardsGridColumns();
             LoadFromState();
             TryInitializeNativePreview();
         }
-    }
-
-    private void WorkbenchRootGrid_SizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        ApplyResponsiveLayout(e.NewSize.Width);
-        UpdateMaterialCardsGridColumns();
     }
 
     private void MaterialCardsGrid_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -429,10 +288,9 @@ public sealed partial class AppearancePage : Page, IDisposable
         string[] labels =
         [
             MatCardLiquidText.Text,
-            MatCardMicaText.Text,
-            MatCardMicaAltText.Text,
             MatCardAcrylicText.Text,
-            MatCardBlurText.Text
+            MatCardMicaText.Text,
+            MatCardSolidText.Text
         ];
 
         int cols = MaterialCardLayoutHelper.ChooseColumnCount(
@@ -454,104 +312,25 @@ public sealed partial class AppearancePage : Page, IDisposable
         {
             MatGridCol2.Width = new GridLength(0, GridUnitType.Pixel);
             MatGridCol3.Width = new GridLength(0, GridUnitType.Pixel);
-            MatGridCol4.Width = new GridLength(0, GridUnitType.Pixel);
             MatGridRow0.Height = new GridLength(1, GridUnitType.Star);
             MatGridRow1.Height = new GridLength(1, GridUnitType.Star);
-            MatGridRow2.Height = new GridLength(1, GridUnitType.Star);
-            MaterialCardsGrid.RowSpacing = 8;
-            Grid.SetRow(MatCardMicaAltBtn, 1);
-            Grid.SetColumn(MatCardMicaAltBtn, 0);
-            Grid.SetRow(MatCardAcrylicBtn, 1);
-            Grid.SetColumn(MatCardAcrylicBtn, 1);
-            Grid.SetRow(MatCardBlurBtn, 2);
-            Grid.SetColumn(MatCardBlurBtn, 0);
-        }
-        else if (cols < 5)
-        {
-            MatGridCol2.Width = new GridLength(1, GridUnitType.Star);
-            MatGridCol3.Width = new GridLength(0, GridUnitType.Pixel);
-            MatGridCol4.Width = new GridLength(0, GridUnitType.Pixel);
-            MatGridRow0.Height = new GridLength(1, GridUnitType.Star);
-            MatGridRow1.Height = new GridLength(1, GridUnitType.Star);
-            MatGridRow2.Height = new GridLength(0, GridUnitType.Pixel);
-            MaterialCardsGrid.RowSpacing = 8;
-            Grid.SetRow(MatCardMicaAltBtn, 0);
-            Grid.SetColumn(MatCardMicaAltBtn, 2);
-            Grid.SetRow(MatCardAcrylicBtn, 1);
-            Grid.SetColumn(MatCardAcrylicBtn, 0);
-            Grid.SetRow(MatCardBlurBtn, 1);
-            Grid.SetColumn(MatCardBlurBtn, 1);
+            MaterialCardsGrid.RowSpacing = 10;
+            Grid.SetRow(MatCardMicaBtn, 1);
+            Grid.SetColumn(MatCardMicaBtn, 0);
+            Grid.SetRow(MatCardSolidBtn, 1);
+            Grid.SetColumn(MatCardSolidBtn, 1);
         }
         else
         {
             MatGridCol2.Width = new GridLength(1, GridUnitType.Star);
             MatGridCol3.Width = new GridLength(1, GridUnitType.Star);
-            MatGridCol4.Width = new GridLength(1, GridUnitType.Star);
             MatGridRow0.Height = new GridLength(1, GridUnitType.Star);
             MatGridRow1.Height = new GridLength(0, GridUnitType.Pixel);
-            MatGridRow2.Height = new GridLength(0, GridUnitType.Pixel);
             MaterialCardsGrid.RowSpacing = 0;
-            Grid.SetRow(MatCardMicaAltBtn, 0);
-            Grid.SetColumn(MatCardMicaAltBtn, 2);
-            Grid.SetRow(MatCardAcrylicBtn, 0);
-            Grid.SetColumn(MatCardAcrylicBtn, 3);
-            Grid.SetRow(MatCardBlurBtn, 0);
-            Grid.SetColumn(MatCardBlurBtn, 4);
-        }
-    }
-
-    private void ApplyResponsiveLayout(double width)
-    {
-        if (width < 32)
-        {
-            return;
-        }
-
-        bool narrow = width < 940.0;
-        if (_responsiveStateInitialized && narrow == _isNarrowLayout && RightCanvasHost.ActualWidth > 0)
-        {
-            return;
-        }
-        _responsiveStateInitialized = true;
-        _isNarrowLayout = narrow;
-
-        if (narrow)
-        {
-            LeftControlsColumn.Width = new GridLength(1, GridUnitType.Star);
-            RightCanvasColumn.Width = new GridLength(0, GridUnitType.Pixel);
-            PrimaryRow.Height = GridLength.Auto;
-            SecondaryRow.Height = new GridLength(1, GridUnitType.Star);
-
-            Grid.SetRow(RightCanvasHost, 0);
-            Grid.SetColumn(RightCanvasHost, 0);
-            Grid.SetRow(ControlsScrollViewer, 1);
-            Grid.SetColumn(ControlsScrollViewer, 0);
-
-            RightCanvasHost.MaxHeight = double.PositiveInfinity;
-            PreviewViewportRow.Height = GridLength.Auto;
-            PreviewViewportRow.MinHeight = 148;
-            PreviewHostGrid.MinHeight = 148;
-            PreviewHostGrid.Height = 156;
-            PreviewBottomStack.Margin = new Thickness(0, 10, 0, 0);
-        }
-        else
-        {
-            LeftControlsColumn.Width = new GridLength(1.05, GridUnitType.Star);
-            RightCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
-            PrimaryRow.Height = new GridLength(1, GridUnitType.Star);
-            SecondaryRow.Height = new GridLength(0, GridUnitType.Pixel);
-
-            Grid.SetRow(ControlsScrollViewer, 0);
-            Grid.SetColumn(ControlsScrollViewer, 0);
-            Grid.SetRow(RightCanvasHost, 0);
-            Grid.SetColumn(RightCanvasHost, 1);
-
-            RightCanvasHost.MaxHeight = double.PositiveInfinity;
-            PreviewViewportRow.Height = new GridLength(1, GridUnitType.Star);
-            PreviewViewportRow.MinHeight = 220;
-            PreviewHostGrid.MinHeight = 220;
-            PreviewHostGrid.Height = double.NaN;
-            PreviewBottomStack.Margin = new Thickness(0, 14, 0, 0);
+            Grid.SetRow(MatCardMicaBtn, 0);
+            Grid.SetColumn(MatCardMicaBtn, 2);
+            Grid.SetRow(MatCardSolidBtn, 0);
+            Grid.SetColumn(MatCardSolidBtn, 3);
         }
     }
 
@@ -577,27 +356,10 @@ public sealed partial class AppearancePage : Page, IDisposable
                     RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
                     RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
                     UpdatePreviewOverlaysAndFallback(in cfg, in ap);
-                    if (_previewBridge is { IsBound: true })
-                    {
-                        _previewBridge.RenderFrame(out float gpuMs);
-                        UpdatePreviewModeBadge(gpuMs);
-                    }
+                    EnsureMaterialSwatchesUpdated(in cfg, in ap);
+                    _previewBridge?.RenderFrame(out _);
                 }
             }
-
-            RoundlyConfigSnapshot curCfg = AppStateService.Current.GetConfig();
-            DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(curCfg.ActivePresetIndex);
-            RoundlyMonitorAppearancePayload curAp = ResolveEffectiveAppearanceForUi(in curCfg);
-            UpdateLiveStatusIndicators(in curCfg, in dec, in curAp);
-        });
-    }
-
-    private void OnSaveStateChanged()
-    {
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_disposed || !IsLoaded) return;
-            UpdateSaveStateIndicator();
         });
     }
 
@@ -611,10 +373,9 @@ public sealed partial class AppearancePage : Page, IDisposable
             DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
             RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
 
-            UpdateAdaptiveUi(in cfg, in decoded, in ap);
-            UpdateLiveStatusIndicators(in cfg, in decoded, in ap);
+            UpdateAdaptiveUi(in decoded, in ap);
             UpdatePreviewOverlaysAndFallback(in cfg, in ap);
-            EnsureMaterialThumbnailsUpdated(in cfg, in ap);
+            EnsureMaterialSwatchesUpdated(in cfg, in ap);
 
             if (_previewBridge is { IsBound: true })
             {
@@ -632,8 +393,7 @@ public sealed partial class AppearancePage : Page, IDisposable
                     _lastAppearanceGen = ap.Analysis.Generation;
                     StartBackdropReloadProbe();
                 }
-                _previewBridge.RenderFrame(out float gpuMs);
-                UpdatePreviewModeBadge(gpuMs);
+                _previewBridge.RenderFrame(out _);
             }
         });
     }
@@ -657,9 +417,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         bool highContrast = IsHighContrast();
         bool batterySaver = online && st.ActiveState == (uint)DynamicStateId.BatterySaver;
         uint fallbackTier = cfg.BaseMaterial.PreferredTier == (uint)RenderTier.Auto
-            ? (uint)(online
-                ? st.ActiveRenderTier
-                : (uint)RenderTier.T2_BakedExact)
+            ? (uint)(online ? st.ActiveRenderTier : (uint)RenderTier.T2_BakedExact)
             : cfg.BaseMaterial.PreferredTier;
         if (fallbackTier == (uint)RenderTier.Auto || fallbackTier >= (uint)RenderTier.T3_LiveExact)
         {
@@ -708,11 +466,9 @@ public sealed partial class AppearancePage : Page, IDisposable
             _previewInitAttempts++;
             FallbackPreviewLayer.Visibility = Visibility.Visible;
             NativePreviewIconCanvas.Visibility = Visibility.Collapsed;
-            PreviewModeBadgeText.Text = StringsService.Get("Preview_BadgeFallback");
             UpdatePreviewOverlaysAndFallback(in cfg, in ap);
             if (_previewInitAttempts < 3 && !_disposed)
             {
-                // U08: bounded retry once layout/swapchain readiness settles.
                 _previewInitRetryTimer ??= DispatcherQueue.CreateTimer();
                 _previewInitRetryTimer.Stop();
                 _previewInitRetryTimer.Interval = TimeSpan.FromMilliseconds(150);
@@ -735,7 +491,6 @@ public sealed partial class AppearancePage : Page, IDisposable
 
         _previewBridge.SetScale(invScale, invScale);
         _previewBridge.SetDpi(dpi);
-        // U08: combine initial monitor+edge so only one backdrop decode is scheduled.
         if (!_previewBridge.SupportsCombinedBackdropParamsApi ||
             !_previewBridge.SetBackdropParams(_lastPreviewMonitorKey, (uint)_previewEdge))
         {
@@ -752,8 +507,7 @@ public sealed partial class AppearancePage : Page, IDisposable
 
         UpdatePreviewOverlaysAndFallback(in cfg, in ap);
         _previewBridge.RenderFrame(out _);
-        _previewBridge.RenderFrame(out float gpuMs);
-        UpdatePreviewModeBadge(gpuMs);
+        _previewBridge.RenderFrame(out _);
         StartGpuWarmupProbe();
     }
 
@@ -826,8 +580,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
 
         --_gpuWarmupRemaining;
-        _previewBridge.RenderFrame(out float gpuMs);
-        UpdatePreviewModeBadge(gpuMs);
+        _previewBridge.RenderFrame(out _);
         if (_previewBridge.LastGpuMs > 0.0001f || _gpuWarmupRemaining <= 0)
         {
             sender.Stop();
@@ -844,8 +597,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         if (_previewBridge.ReloadBackdrop(out bool readyNow) && readyNow)
         {
             _backdropReloadTimer?.Stop();
-            _previewBridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            _previewBridge.RenderFrame(out _);
             return;
         }
 
@@ -875,32 +627,12 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
         if (newlyReady)
         {
-            _previewBridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            _previewBridge.RenderFrame(out _);
             sender.Stop();
         }
         else if (_backdropReloadRemaining <= 0)
         {
             sender.Stop();
-        }
-    }
-
-    private void UpdatePreviewModeBadge(float gpuMs)
-    {
-        bool paused = AppStateService.Current.GetConfig().Enabled == 0u;
-        if (paused)
-        {
-            PreviewModeBadgeText.Text = StringsService.Get("Shell_StatusPaused");
-        }
-        else if (_previewBridge is { IsBound: true })
-        {
-            PreviewModeBadgeText.Text = gpuMs > 0.0001f
-                ? StringsService.Format("Material_PreviewGpuFormat", gpuMs)
-                : StringsService.Get("Preview_BadgeHardware");
-        }
-        else
-        {
-            PreviewModeBadgeText.Text = StringsService.Get("Preview_BadgeFallback");
         }
     }
 
@@ -919,30 +651,15 @@ public sealed partial class AppearancePage : Page, IDisposable
         try
         {
             UpdateMaterialCardsUi(matId);
-            UpdateAdaptiveUi(in cfg, in decoded, in ap);
+            UpdateAdaptiveUi(in decoded, in ap);
             UpdatePreviewEdgeButtons();
+            UpdateShapeButtons((LayoutMode)l.Mode);
+            UpdateDensityPresetButtons(in l);
 
-            // Shape silhouettes
-            var layoutMode = (LayoutMode)l.Mode;
-            UpdateShapeButtons(layoutMode);
-
-            // Motion & Feel segmented selector (Schema v4 bits 19..20)
-            SetSegmentButtonState(MotionFluidBtn, decoded.MotionProfile == MotionProfile.Fluid);
-            SetSegmentButtonState(MotionCalmBtn, decoded.MotionProfile == MotionProfile.Calm);
-            SetSegmentButtonState(MotionInstantBtn, decoded.MotionProfile == MotionProfile.Instant);
-            MotionProfileStatusText.Text = StringsService.Get(decoded.MotionProfile switch
-            {
-                MotionProfile.Calm => "AppearanceMotionStatusCalm",
-                MotionProfile.Instant => "AppearanceMotionStatusInstant",
-                _ => "AppearanceMotionStatusFluid"
-            });
-
-            // Right-pane Contextual Control (Frost / Density / Description)
             bool isLiquid = matId == MaterialId.LiquidGlass;
-            bool isDensityMat = matId is MaterialId.Acrylic or MaterialId.Blur;
+            bool isFrosted = matId is MaterialId.Acrylic or MaterialId.Blur;
             LiquidFrostCard.Visibility = isLiquid ? Visibility.Visible : Visibility.Collapsed;
-            MaterialDensityCard.Visibility = isDensityMat ? Visibility.Visible : Visibility.Collapsed;
-            MaterialInfoCard.Visibility = (!isLiquid && !isDensityMat) ? Visibility.Visible : Visibility.Collapsed;
+            MaterialDensityCard.Visibility = isFrosted ? Visibility.Visible : Visibility.Collapsed;
 
             if (isLiquid)
             {
@@ -954,117 +671,44 @@ public sealed partial class AppearancePage : Page, IDisposable
                 LiquidFrostValueText.Text = $"{level}%";
                 LiquidFrostCustomBadge.Visibility = isCustomVariant ? Visibility.Visible : Visibility.Collapsed;
             }
-            else if (isDensityMat)
+            else if (isFrosted)
             {
                 int density = Math.Clamp((int)MathF.Round(m.TintOpacity * 100f), 0, 100);
                 MaterialDensitySlider.Value = density;
                 MaterialDensityValueText.Text = $"{density}%";
             }
-            else
-            {
-                ActiveMaterialInfoTitle.Text = PresetCatalog.GetMaterialDisplayName(matId);
-                ActiveMaterialInfoDesc.Text = matId switch
-                {
-                    MaterialId.Mica => StringsService.Get("Material_Desc_Mica"),
-                    MaterialId.MicaAlt => StringsService.Get("Material_Desc_MicaAlt"),
-                    MaterialId.Clear => StringsService.Get("Material_Desc_Clear"),
-                    MaterialId.Solid => StringsService.Get("Material_Desc_Solid"),
-                    _ => StringsService.Get("Material_Desc_LiquidGlass")
-                };
-            }
 
-            // Size & Spacing Expander
-            SelectComboByTag(SizeModeCombo, l.SizeMode);
-            bool isCustomSize = l.SizeMode == (uint)TaskbarSizeMode.Custom;
-            CustomThicknessPanel.Visibility = isCustomSize ? Visibility.Visible : Visibility.Collapsed;
-            float clampedThickness = Math.Clamp(l.CustomThicknessPx, 32f, 76f);
-            CustomThicknessSlider.Value = clampedThickness;
-            CustomThicknessValueText.Text = $"{clampedThickness:F0} px";
-
+            // Fine-tune expander controls (7 high-level controls)
             QuickRoundnessSlider.Value = CornerRadiusSentinel.ToSliderValue(l.CapsuleCornerRadius, 24f);
             QuickRoundnessValueText.Text = FormatCornerRadiusLabel(l.CapsuleCornerRadius);
+
+            OuterMarginEdgeSlider.Value = Math.Clamp(l.OuterMarginEdge, 0f, 24f);
+            OuterMarginEdgeValueText.Text = $"{l.OuterMarginEdge:F0} px";
 
             float clampedGap = Math.Clamp(l.IslandGap, 0f, 32f);
             IslandGapSlider.Value = clampedGap;
             IslandGapValueText.Text = $"{clampedGap:F0} px";
 
-            OuterMarginEdgeSlider.Value = Math.Clamp(l.OuterMarginEdge, 0f, 24f);
-            OuterMarginEndsSlider.Value = Math.Clamp(l.OuterMarginEnds, 0f, 64f);
-            SquircleExpSlider.Value = Math.Clamp(l.SquircleExp, 2.0f, 8.0f);
-
-            OuterMarginEdgeValueText.Text = $"{l.OuterMarginEdge:F0} px";
-            OuterMarginEndsValueText.Text = $"{l.OuterMarginEnds:F0} px";
-            SquircleExpValueText.Text = $"{l.SquircleExp:F1}";
-
             ClickThroughIslandsSwitch.IsOn = l.ClickThroughBetweenIslands != 0;
-            ClickThroughIconsSwitch.IsOn = l.ClickThroughBetweenIcons != 0;
-            FittsEdgeExtendSwitch.IsOn = l.FittsEdgeExtend != 0;
 
-            SelectComboByTag(StartShapeCombo, l.StartButton.Shape);
-            StartRadiusSlider.Value = CornerRadiusSentinel.ToSliderValue(l.StartButton.CornerRadius, 28f);
-            StartRadiusValueText.Text = FormatCornerRadiusLabel(l.StartButton.CornerRadius);
+            RefractionControlPanel.Visibility = isLiquid ? Visibility.Visible : Visibility.Collapsed;
+            RefractionSlider.Value = Math.Clamp(m.Refraction, 0f, 1f);
+            RefractionValueText.Text = $"{m.Refraction:F2}";
 
-            SelectComboByTag(AppShapeCombo, l.AppButtons.Shape);
-            AppRadiusSlider.Value = CornerRadiusSentinel.ToSliderValue(l.AppButtons.CornerRadius, 28f);
-            AppRadiusValueText.Text = FormatCornerRadiusLabel(l.AppButtons.CornerRadius);
+            QuickSpecularSlider.Value = Math.Clamp(m.SpecularIntensity, 0f, 1f);
+            QuickSpecularValueText.Text = $"{m.SpecularIntensity:F2}";
 
-            SelectComboByTag(TrayShapeCombo, l.TrayArea.Shape);
-            TrayRadiusSlider.Value = CornerRadiusSentinel.ToSliderValue(l.TrayArea.CornerRadius, 28f);
-            TrayRadiusValueText.Text = FormatCornerRadiusLabel(l.TrayArea.CornerRadius);
-
-            SelectComboByTag(NotifShapeCombo, l.NotificationArea.Shape);
-            NotifRadiusSlider.Value = CornerRadiusSentinel.ToSliderValue(l.NotificationArea.CornerRadius, 28f);
-            NotifRadiusValueText.Text = FormatCornerRadiusLabel(l.NotificationArea.CornerRadius);
-
-            // Advanced Optics Expander (Material-conditional + manual ColorPicker restored when Adaptive off)
             bool showAdaptiveTintNotice = decoded.AdaptiveWallpaperColor && matId != MaterialId.Solid && matId != MaterialId.Clear;
             ManualTintAdaptiveNotice.Visibility = showAdaptiveTintNotice ? Visibility.Visible : Visibility.Collapsed;
             ManualTintPickerRow.Visibility = showAdaptiveTintNotice ? Visibility.Collapsed : Visibility.Visible;
 
-            bool supportsBlur = matId is MaterialId.LiquidGlass or MaterialId.Acrylic or MaterialId.Blur;
-            AdvBlurRow.Visibility = supportsBlur ? Visibility.Visible : Visibility.Collapsed;
-            AdvRefractionPanel.Visibility = isLiquid ? Visibility.Visible : Visibility.Collapsed;
-
             UpdateSwatchSelection(m.TintR, m.TintG, m.TintB);
             UpdateCustomColorDot(m.TintR, m.TintG, m.TintB);
 
-            QuickOpacitySlider.Value = Math.Clamp(m.TintOpacity, 0f, 1f);
-            QuickBlurSlider.Value = Math.Clamp(m.Blur, 0f, 32f);
-            QuickSpecularSlider.Value = Math.Clamp(m.SpecularIntensity, 0f, 1f);
+            TintOpacityRow.Visibility = isFrosted ? Visibility.Collapsed : Visibility.Visible;
+            TintOpacitySlider.Value = Math.Clamp(m.TintOpacity, 0f, 1f);
+            TintOpacityValueText.Text = $"{m.TintOpacity:P0}";
 
-            QuickOpacityValueText.Text = $"{m.TintOpacity:P0}";
-            QuickBlurValueText.Text = $"{m.Blur:F1}";
-            QuickSpecularValueText.Text = $"{m.SpecularIntensity:F2}";
-
-            // Clamp only the interactive thumb. Legacy stored values stay untouched and remain visible in the labels.
-            RefractionSlider.Value = Math.Clamp(m.Refraction, 0f, 1f);
-            EdgeWidthSlider.Value = Math.Clamp(m.EdgeWidth, 8f, 12f);
-            DispersionSlider.Value = Math.Clamp(m.Dispersion, 0f, 0.55f);
-            SmoothKSlider.Value = Math.Clamp(m.SmoothK, 0f, 20f);
-            SaturationSlider.Value = Math.Clamp(m.Saturation, 0.5f, 2.0f);
-            RimDarkeningSlider.Value = Math.Clamp(m.RimDarkening, 0f, 1f);
-            SpecularSharpnessSlider.Value = Math.Clamp(m.SpecularSharpness, 14f, 24f);
-            FresnelSlider.Value = Math.Clamp(m.Fresnel, 0f, 1f);
-
-            RefractionValueText.Text = $"{m.Refraction:F2}";
-            EdgeWidthValueText.Text = $"{m.EdgeWidth:F1} px";
-            DispersionValueText.Text = $"{m.Dispersion:F2}";
-            SmoothKValueText.Text = $"{m.SmoothK:F1}";
-            SaturationValueText.Text = $"{m.Saturation:F2}";
-            RimDarkeningValueText.Text = $"{m.RimDarkening:P0}";
-            SpecularSharpnessValueText.Text = $"{m.SpecularSharpness:F0}";
-            FresnelValueText.Text = $"{m.Fresnel:F2}";
-
-            float lx = LightDirectionPadMath.ClampCoord(m.LightDirX);
-            float ly = LightDirectionPadMath.ClampCoord(m.LightDirY);
-            PositionLightPadHandle(lx, ly);
-            UpdateLightDirReadout(lx, ly);
-
-            // Render Engine
-            uint uiTier = m.PreferredTier >= (uint)RenderTier.T3_LiveExact ? (uint)RenderTier.Auto : m.PreferredTier;
-            SelectComboByTag(RenderTierCombo, uiTier);
-
-            UpdateLiveStatusIndicators(in cfg, in decoded, in ap);
             UpdatePreviewOverlaysAndFallback(in cfg, in ap);
         }
         finally
@@ -1072,7 +716,9 @@ public sealed partial class AppearancePage : Page, IDisposable
             _suppressUiEvents = false;
         }
 
-        EnsureMaterialThumbnailsUpdated(in cfg, in ap);
+        bool debounceSwatches = _debounceNextSwatchRender;
+        _debounceNextSwatchRender = false;
+        EnsureMaterialSwatchesUpdated(in cfg, in ap, debounce: debounceSwatches);
 
         if (_previewBridge is { IsBound: true })
         {
@@ -1082,47 +728,44 @@ public sealed partial class AppearancePage : Page, IDisposable
             _previewBridge.SetEdge((uint)_previewEdge);
             _previewBridge.UpdateConfig(in cfg);
             _previewBridge.SetAppearance(in ap);
-            _previewBridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            _previewBridge.RenderFrame(out _);
         }
     }
 
     private void UpdateMaterialCardsUi(MaterialId activeId)
     {
-        (Button Btn, Border Check, MaterialId Id)[] cards =
+        bool isLiquid = activeId == MaterialId.LiquidGlass;
+        bool isFrosted = activeId is MaterialId.Acrylic or MaterialId.Blur;
+        bool isMica = activeId is MaterialId.Mica or MaterialId.MicaAlt;
+        bool isSolid = activeId == MaterialId.Solid;
+
+        (Button Btn, Border Check, bool Active)[] cards =
         [
-            (MatCardLiquidBtn, MatCheckLiquid, MaterialId.LiquidGlass),
-            (MatCardMicaBtn, MatCheckMica, MaterialId.Mica),
-            (MatCardMicaAltBtn, MatCheckMicaAlt, MaterialId.MicaAlt),
-            (MatCardAcrylicBtn, MatCheckAcrylic, MaterialId.Acrylic),
-            (MatCardBlurBtn, MatCheckBlur, MaterialId.Blur)
+            (MatCardLiquidBtn, MatCheckLiquid, isLiquid),
+            (MatCardAcrylicBtn, MatCheckAcrylic, isFrosted),
+            (MatCardMicaBtn, MatCheckMica, isMica),
+            (MatCardSolidBtn, MatCheckSolid, isSolid)
         ];
 
-        foreach (var (btn, check, id) in cards)
+        foreach (var (btn, check, active) in cards)
         {
-            bool active = id == activeId;
             SetButtonOutline(btn, active);
             check.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
         }
-
-        SetButtonOutline(TechMaterialClearBtn, activeId == MaterialId.Clear);
-        SetButtonOutline(TechMaterialSolidBtn, activeId == MaterialId.Solid);
     }
 
-    private void UpdateAdaptiveUi(
-        in RoundlyConfigSnapshot cfg,
-        in DecodedMaterialCode decoded,
-        in RoundlyMonitorAppearancePayload ap)
+    private void UpdateAdaptiveUi(in DecodedMaterialCode decoded, in RoundlyMonitorAppearancePayload ap)
     {
+        bool supportsAdaptive = decoded.MaterialId != MaterialId.Solid && decoded.MaterialId != MaterialId.Clear;
+        AdaptiveColorRow.Visibility = supportsAdaptive ? Visibility.Visible : Visibility.Collapsed;
         AdaptiveColorSwitch.IsOn = decoded.AdaptiveWallpaperColor;
-        AdaptiveColorSwitch.IsEnabled = decoded.MaterialId != MaterialId.Solid && decoded.MaterialId != MaterialId.Clear;
+        AdaptiveColorSwitch.IsEnabled = supportsAdaptive;
 
         RoundlyWallpaperAnalysisPayload analysis = ap.Analysis;
         bool hasValidAnalysis = (analysis.Flags & WallpaperAnalysisFlags.Valid) != 0u;
         bool hasHue = (analysis.Flags & WallpaperAnalysisFlags.HasHue) != 0u;
         bool isLiveWp = (analysis.Flags & WallpaperAnalysisFlags.Live) != 0u;
 
-        // Swatch dot shows extracted wallpaper color (or resolved material tint when neutral/offline)
         SrgbColorF swatchColor;
         if (hasValidAnalysis)
         {
@@ -1142,19 +785,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         byte sb = (byte)Math.Clamp((int)MathF.Round(swatchColor.B * 255f), 0, 255);
         AdaptiveSwatchDot.Fill = new SolidColorBrush(Color.FromArgb(255, sr, sg, sb));
 
-        string sourceCaption = ResolveWallpaperSourceCaption(in analysis, hasValidAnalysis, hasHue, isLiveWp);
-        AdaptiveSourceText.Text = sourceCaption;
-
-        byte rr = (byte)Math.Clamp((int)MathF.Round(ap.TintR * 255f), 0, 255);
-        byte rg = (byte)Math.Clamp((int)MathF.Round(ap.TintG * 255f), 0, 255);
-        byte rb = (byte)Math.Clamp((int)MathF.Round(ap.TintB * 255f), 0, 255);
-        string resolvedHex = $"#{rr:X2}{rg:X2}{rb:X2}";
-        string tipText = StringsService.Format(
-            "Appearance_AdaptiveTooltipFormat",
-            sourceCaption,
-            resolvedHex,
-            ap.TintOpacity * 100f);
-        ToolTipService.SetToolTip(AdaptiveColorCard, tipText);
+        AdaptiveSourceText.Text = ResolveWallpaperSourceCaption(in analysis, hasValidAnalysis, hasHue, isLiveWp);
     }
 
     private static string ResolveWallpaperSourceCaption(
@@ -1169,27 +800,19 @@ public sealed partial class AppearancePage : Page, IDisposable
                 ? StringsService.Get("Appearance_AdaptiveSourcePending")
                 : StringsService.Get("Appearance_AdaptiveSourceOffline");
         }
-
         if (isLiveWp && !hasHue)
         {
             return StringsService.Get("Appearance_AdaptiveSourceLive");
         }
-
         if (!hasHue)
         {
             return StringsService.Get("Appearance_AdaptiveSourceNeutral");
         }
-
         return (WallpaperColorSource)analysis.ColorSource switch
         {
-            WallpaperColorSource.StaticWallpaper or WallpaperColorSource.StaticWallpaperFallback
-                => StringsService.Format("Appearance_AdaptiveSourceMonitorFormat", 1),
-            WallpaperColorSource.SolidDesktop
-                => StringsService.Get("Appearance_AdaptiveSourceSolid"),
-            WallpaperColorSource.SystemAccent
-                => StringsService.Get("Appearance_AdaptiveSourceAccent"),
-            WallpaperColorSource.NeutralFallback
-                => StringsService.Get("Appearance_AdaptiveSourceNeutral"),
+            WallpaperColorSource.SolidDesktop => StringsService.Get("Appearance_AdaptiveSourceSolid"),
+            WallpaperColorSource.SystemAccent => StringsService.Get("Appearance_AdaptiveSourceAccent"),
+            WallpaperColorSource.NeutralFallback => StringsService.Get("Appearance_AdaptiveSourceNeutral"),
             _ => StringsService.Format("Appearance_AdaptiveSourceMonitorFormat", 1)
         };
     }
@@ -1199,110 +822,12 @@ public sealed partial class AppearancePage : Page, IDisposable
             ? StringsService.Get("Appearance_RadiusAuto")
             : $"{radius:F0} px";
 
-    private void PositionLightPadHandle(float dirX, float dirY)
-    {
-        var (u, v) = LightDirectionPadMath.ToNormalized(dirX, dirY);
-        double padW = LightDirectionPadCanvas.Width;
-        double padH = LightDirectionPadCanvas.Height;
-        double handleW = LightDirectionHandle.Width;
-        double handleH = LightDirectionHandle.Height;
-        double usableW = Math.Max(0.0, padW - handleW);
-        double usableH = Math.Max(0.0, padH - handleH);
-        Canvas.SetLeft(LightDirectionHandle, u * usableW);
-        Canvas.SetTop(LightDirectionHandle, v * usableH);
-    }
-
-    private void UpdateLightDirReadout(float dirX, float dirY)
-    {
-        var (azimuthDeg, elevationDeg) = LightDirectionPadMath.ToAzimuthElevation(dirX, dirY);
-        int az = ((int)Math.Round(azimuthDeg)) % 360;
-        LightDirAzimuthText.Text = $"{az}°";
-        LightDirElevationText.Text = $"{Math.Round(elevationDeg):F0}°";
-    }
-
-    private void UpdateLiveStatusIndicators(
-        in RoundlyConfigSnapshot cfg,
-        in DecodedMaterialCode decoded,
-        in RoundlyMonitorAppearancePayload ap)
-    {
-        bool online = AppStateService.Current.IsDaemonOnline;
-        RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
-
-        uint activeTier = online
-            ? (ap.EffectiveTier != 0u ? ap.EffectiveTier : st.ActiveRenderTier)
-            : (cfg.BaseMaterial.PreferredTier != (uint)RenderTier.Auto ? cfg.BaseMaterial.PreferredTier : (uint)RenderTier.T2_BakedExact);
-        if (activeTier >= (uint)RenderTier.T3_LiveExact)
-        {
-            activeTier = (uint)RenderTier.T2_BakedExact;
-        }
-
-        bool isNonT2 = !online || activeTier != (uint)RenderTier.T2_BakedExact;
-        Visibility t2BadgeVis = isNonT2 ? Visibility.Visible : Visibility.Collapsed;
-        RefractionT2Badge.Visibility = t2BadgeVis;
-        EdgeWidthT2Badge.Visibility = t2BadgeVis;
-        DispersionT2Badge.Visibility = t2BadgeVis;
-        SmoothKT2Badge.Visibility = t2BadgeVis;
-        T2OnlyOpticsNotice.Visibility = (online && activeTier != (uint)RenderTier.T2_BakedExact)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        string tierShort = cfg.Enabled == 0u
-            ? StringsService.Get("Shell_StatusPaused")
-            : ((RenderTier)activeTier) switch
-        {
-            RenderTier.T0_Static => StringsService.Get("Appearance_MetaTierT0"),
-            RenderTier.T1_CompositionLive => StringsService.Get("Appearance_MetaTierT1"),
-            RenderTier.T2_BakedExact => StringsService.Get("Appearance_MetaTierT2"),
-            _ => StringsService.Get("Enum_Tier_Auto")
-        };
-
-        string sourceShort;
-        if (!online)
-        {
-            ActiveTierReadoutText.Text = StringsService.Get("System_DaemonOffline");
-            ActiveTierReasonText.Text = StringsService.Get("Appearance_EngineOfflineHint");
-            sourceShort = StringsService.Get("Appearance_MetaSourceOffline");
-        }
-        else
-        {
-            string tierName = PresetCatalog.GetRenderTierDisplayName((RenderTier)activeTier);
-            ActiveTierReadoutText.Text = tierName;
-            bool liveWp = st.LiveWallpaperDetected != 0 || (ap.Analysis.Flags & WallpaperAnalysisFlags.Live) != 0u;
-            ActiveTierReasonText.Text = liveWp
-                ? StringsService.Get("Appearance_EngineLiveWallpaperHint")
-                : StringsService.Format("Appearance_EngineGpuTimingFormat", st.LastRenderGpuMs);
-
-            if (liveWp)
-            {
-                sourceShort = StringsService.Get("Appearance_MetaSourceLive");
-            }
-            else
-            {
-                sourceShort = (WallpaperColorSource)ap.Analysis.ColorSource switch
-                {
-                    WallpaperColorSource.SolidDesktop => StringsService.Get("Appearance_MetaSourceSolid"),
-                    WallpaperColorSource.SystemAccent => StringsService.Get("Appearance_MetaSourceAccent"),
-                    WallpaperColorSource.StaticWallpaper or WallpaperColorSource.StaticWallpaperFallback
-                        => StringsService.Get("Appearance_MetaSourceDesktopWallpaper"),
-                    _ => StringsService.Get("Appearance_MetaSourceDesktopWallpaper")
-                };
-            }
-        }
-
-        PreviewMetaText.Text = StringsService.Format(
-            "Appearance_MonitorMetaFormat",
-            1,
-            online ? tierShort : StringsService.Get("Appearance_MetaTierLocal"),
-            sourceShort);
-    }
-
     private void UpdatePreviewEdgeButtons()
     {
         SetEdgeOverlayButton(EdgeLeftBtn, _previewEdge == TaskbarEdge.Left);
         SetEdgeOverlayButton(EdgeTopBtn, _previewEdge == TaskbarEdge.Top);
         SetEdgeOverlayButton(EdgeRightBtn, _previewEdge == TaskbarEdge.Right);
         SetEdgeOverlayButton(EdgeBottomBtn, _previewEdge == TaskbarEdge.Bottom);
-        SetEdgeOverlayButton(PreviewSplitBtn, _previewSplitComparisonOn);
     }
 
     private void SetEdgeOverlayButton(Button btn, bool active)
@@ -1315,12 +840,20 @@ public sealed partial class AppearancePage : Page, IDisposable
             : s_transparentBrush;
     }
 
+    private void SetButtonOutline(Button btn, bool active)
+    {
+        btn.BorderBrush = active
+            ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
+            : ResolveThemeBrush("RoundlyIdleOutlineBrush", s_idleOutlineFallback);
+        btn.BorderThickness = active ? new Thickness(2) : new Thickness(1);
+    }
+
     private void SetSegmentButtonState(Button btn, bool active)
     {
         if (active)
         {
-            btn.Background = ResolveThemeBrush("RoundlyCompactPillBackgroundBrush", s_compactPillBgFallback);
-            btn.Foreground = ResolveThemeBrush("RoundlyCompactPillForegroundBrush", s_compactPillFgFallback);
+            btn.Background = ResolveThemeBrush("RoundlyCompactPillBackgroundBrush", s_pillActiveBgFallback);
+            btn.Foreground = ResolveThemeBrush("RoundlyCompactPillForegroundBrush", s_pillActiveFgFallback);
         }
         else
         {
@@ -1329,15 +862,234 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
     }
 
+    private void UpdateShapeButtons(LayoutMode mode)
+    {
+        SetButtonOutline(ShapeIslandsBtn, mode == LayoutMode.Islands);
+        SetButtonOutline(ShapeCirclesBtn, mode == LayoutMode.IndividualElements);
+        SetButtonOutline(ShapePillBtn, mode == LayoutMode.ChromebookPill);
+        SetButtonOutline(ShapeDockedBtn, mode == LayoutMode.Docked);
+    }
+
+    private void UpdateDensityPresetButtons(in LayoutGeometryParams l)
+    {
+        bool tight = MathF.Abs(l.OuterMarginEdge - 3f) < 0.5f &&
+                     MathF.Abs(l.OuterMarginEnds - 8f) < 0.5f &&
+                     MathF.Abs(l.IslandGap - 6f) < 0.5f;
+        bool balanced = MathF.Abs(l.OuterMarginEdge - 5f) < 0.5f &&
+                        MathF.Abs(l.OuterMarginEnds - 12f) < 0.5f &&
+                        MathF.Abs(l.IslandGap - 8f) < 0.5f;
+        bool airy = MathF.Abs(l.OuterMarginEdge - 8f) < 0.5f &&
+                    MathF.Abs(l.OuterMarginEnds - 18f) < 0.5f &&
+                    MathF.Abs(l.IslandGap - 12f) < 0.5f;
+
+        SetSegmentButtonState(DensityTightBtn, tight);
+        SetSegmentButtonState(DensityBalancedBtn, balanced);
+        SetSegmentButtonState(DensityAiryBtn, airy);
+    }
+
+    private void UpdateSwatchSelection(float r, float g, float b)
+    {
+        (Border ring, float sr, float sg, float sb)[] swatches =
+        [
+            (Swatch0Ring, 0.94f, 0.96f, 1.00f),
+            (Swatch1Ring, 0.72f, 0.88f, 1.00f),
+            (Swatch2Ring, 0.29f, 0.62f, 0.95f),
+            (Swatch3Ring, 0.95f, 0.72f, 0.42f),
+            (Swatch4Ring, 0.12f, 0.14f, 0.18f),
+            (Swatch5Ring, 0.32f, 0.80f, 0.66f)
+        ];
+        foreach (var (ring, sr, sg, sb) in swatches)
+        {
+            bool match = Math.Abs(r - sr) < 0.04f && Math.Abs(g - sg) < 0.04f && Math.Abs(b - sb) < 0.04f;
+            ring.BorderBrush = match
+                ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
+                : s_transparentBrush;
+        }
+    }
+
+    private void UpdateCustomColorDot(float rF, float gF, float bF)
+    {
+        byte r = (byte)Math.Clamp((int)MathF.Round(rF * 255f), 0, 255);
+        byte g = (byte)Math.Clamp((int)MathF.Round(gF * 255f), 0, 255);
+        byte b = (byte)Math.Clamp((int)MathF.Round(bF * 255f), 0, 255);
+        CustomColorDot.Fill = new SolidColorBrush(Color.FromArgb(255, r, g, b));
+    }
+
+    private void EnsureMaterialSwatchesUpdated(
+        in RoundlyConfigSnapshot cfg,
+        in RoundlyMonitorAppearancePayload ap,
+        bool debounce = false,
+        bool forceIfNotApplied = false)
+    {
+        if (_disposed || !IsLoaded)
+        {
+            return;
+        }
+
+        bool systemLight = ThemeSettingsHelper.DetectSystemUsesLightTheme();
+        DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
+        uint frostVariant = decoded.MaterialId == MaterialId.LiquidGlass && decoded.Variant <= PresetCodec.LiquidFrostMax
+            ? decoded.Variant
+            : PresetCatalog.DefaultLiquidFrostVariant;
+        double scale = XamlRoot?.RasterizationScale ?? 1.0;
+        if (scale <= 0.01)
+        {
+            scale = 1.0;
+        }
+        uint dpi = (uint)Math.Max(96, Math.Round(scale * 96.0));
+        int physW = Math.Clamp(
+            (int)Math.Round(MaterialCardThumbnailRenderer.ThumbWidth * scale),
+            MaterialCardThumbnailRenderer.ThumbWidth,
+            384);
+        int physH = Math.Clamp(
+            (int)Math.Round(MaterialCardThumbnailRenderer.ThumbHeight * scale),
+            MaterialCardThumbnailRenderer.ThumbHeight,
+            200);
+
+        var key = new SwatchCacheKey(
+            ap.Analysis.MonitorKey,
+            (uint)_previewEdge,
+            dpi,
+            decoded.AdaptiveWallpaperColor,
+            systemLight,
+            ap.Analysis.Generation,
+            frostVariant,
+            physW,
+            physH);
+
+        _desiredSwatchKey = key;
+
+        if (_appliedSwatchKey.HasValue && _appliedSwatchKey.Value == key && !_swatchRenderInFlight)
+        {
+            return;
+        }
+
+        if (debounce && !forceIfNotApplied)
+        {
+            _swatchDebounceTimer ??= DispatcherQueue.CreateTimer();
+            _swatchDebounceTimer.Stop();
+            _swatchDebounceTimer.IsRepeating = false;
+            _swatchDebounceTimer.Interval = TimeSpan.FromMilliseconds(65);
+            _swatchDebounceTimer.Tick -= SwatchDebounceTimer_Tick;
+            _swatchDebounceTimer.Tick += SwatchDebounceTimer_Tick;
+            _swatchDebounceTimer.Start();
+            return;
+        }
+
+        _swatchDebounceTimer?.Stop();
+        PumpSwatchRenderLoop();
+    }
+
+    private void SwatchDebounceTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        sender.Stop();
+        PumpSwatchRenderLoop();
+    }
+
+    private void PumpSwatchRenderLoop()
+    {
+        if (_disposed || !IsLoaded || _swatchRenderInFlight || !_desiredSwatchKey.HasValue)
+        {
+            return;
+        }
+
+        SwatchCacheKey target = _desiredSwatchKey.Value;
+        if (_appliedSwatchKey.HasValue && _appliedSwatchKey.Value == target)
+        {
+            return;
+        }
+
+        _swatchRenderInFlight = true;
+        long reqSerial = Interlocked.Increment(ref _swatchRequestSerial);
+        _ = LoadMaterialSwatchesAsync(reqSerial, target);
+    }
+
+    private async Task LoadMaterialSwatchesAsync(long reqSerial, SwatchCacheKey key)
+    {
+        byte[][]? swatches = null;
+        try
+        {
+            swatches = await Task.Run(() =>
+                MaterialCardThumbnailRenderer.RenderFlagshipSwatchesOrPlaceholders(
+                    key.MonitorKey,
+                    key.Edge,
+                    key.Dpi,
+                    key.AdaptiveColor,
+                    key.SystemLight,
+                    out _,
+                    key.LiquidFrostVariant,
+                    key.WidthPx,
+                    key.HeightPx)).ConfigureAwait(false);
+        }
+        catch
+        {
+            swatches = null;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _swatchRenderInFlight = false;
+            if (_disposed || !IsLoaded)
+            {
+                return;
+            }
+
+            if (swatches is not null &&
+                _desiredSwatchKey.HasValue &&
+                _desiredSwatchKey.Value == key &&
+                Volatile.Read(ref _swatchRequestSerial) == reqSerial)
+            {
+                ImageBrush[] brushes =
+                [
+                    MatThumbLiquidBrush,
+                    MatThumbAcrylicBrush,
+                    MatThumbMicaBrush,
+                    MatThumbSolidBrush
+                ];
+
+                int expectedBytes = key.WidthPx * key.HeightPx * 4;
+                bool allApplied = swatches.Length >= brushes.Length;
+                if (allApplied)
+                {
+                    for (int i = 0; i < brushes.Length; i++)
+                    {
+                        byte[] pixels = swatches[i];
+                        if (pixels.Length < expectedBytes)
+                        {
+                            allApplied = false;
+                            break;
+                        }
+                        var wb = new WriteableBitmap(key.WidthPx, key.HeightPx);
+                        using (Stream pxStream = wb.PixelBuffer.AsStream())
+                        {
+                            pxStream.Write(pixels, 0, expectedBytes);
+                        }
+                        wb.Invalidate();
+                        brushes[i].ImageSource = wb;
+                    }
+                }
+
+                if (allApplied)
+                {
+                    _appliedSwatchKey = key;
+                }
+                return;
+            }
+
+            if (_desiredSwatchKey.HasValue &&
+                (!_appliedSwatchKey.HasValue || _appliedSwatchKey.Value != _desiredSwatchKey.Value))
+            {
+                PumpSwatchRenderLoop();
+            }
+        });
+    }
+
     private void UpdatePreviewOverlaysAndFallback(
         in RoundlyConfigSnapshot cfg,
         in RoundlyMonitorAppearancePayload ap)
     {
         GlassMaterialParams m = cfg.BaseMaterial;
-        LayoutGeometryParams l = cfg.BaseLayout;
-        var mode = (LayoutMode)l.Mode;
-        bool isVertical = _previewEdge is TaskbarEdge.Left or TaskbarEdge.Right;
-        bool isDocked = mode == LayoutMode.Docked;
+        var mode = (LayoutMode)cfg.BaseLayout.Mode;
 
         double wDip = PreviewHostGrid.ActualWidth;
         double hDip = PreviewHostGrid.ActualHeight;
@@ -1351,39 +1103,12 @@ public sealed partial class AppearancePage : Page, IDisposable
         double wPx = Math.Max(64.0, Math.Round(wDip * scale));
         double hPx = Math.Max(48.0, Math.Round(hDip * scale));
 
-        PreviewLabelPill.Margin = _previewEdge == TaskbarEdge.Left
-            ? new Thickness(62, 10, 0, 0)
-            : new Thickness(10, 10, 0, 0);
-
-        PreviewToolsPill.Margin = _previewEdge == TaskbarEdge.Right
-            ? new Thickness(10, 46, 62, 0)
-            : new Thickness(10, 46, 10, 0);
-
-        if (!_cursorHintDismissed)
-        {
-            (PreviewCursorHintPill.HorizontalAlignment, PreviewCursorHintPill.VerticalAlignment, PreviewCursorHintPill.Margin) = _previewEdge switch
-            {
-                TaskbarEdge.Left => (HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 12, 12)),
-                TaskbarEdge.Right => (HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(12, 0, 0, 12)),
-                TaskbarEdge.Top => (HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 12)),
-                _ => (HorizontalAlignment.Center, VerticalAlignment.Top, new Thickness(0, 86, 0, 0))
-            };
-        }
-
         bool useFallback = FallbackPreviewLayer.Visibility == Visibility.Visible;
-        bool nativeCirclesFixedCount = !useFallback && mode == LayoutMode.IndividualElements;
-        int? requestedApps = nativeCirclesFixedCount ? null : PreviewAppCountMath.Clamp(_previewAppCount);
+        int? requestedApps = (!useFallback && mode == LayoutMode.IndividualElements) ? null : PreviewAppCountMath.DefaultCount;
 
         PreviewShapeLayoutResult layout = PreviewShapeLayoutHelper.Compute(
             in cfg, _previewEdge, wPx, hPx, dpi, requestedApps);
         _fallbackBarBounds = layout.BarBounds;
-
-        PreviewAppsMinusBtn.IsEnabled = !nativeCirclesFixedCount;
-        PreviewAppsPlusBtn.IsEnabled = !nativeCirclesFixedCount;
-        int displayedCount = nativeCirclesFixedCount && layout.AppOrbRects.Count > 0
-            ? layout.AppOrbRects.Count
-            : PreviewAppCountMath.Clamp(_previewAppCount);
-        PreviewAppCountText.Text = displayedCount.ToString(CultureInfo.InvariantCulture);
 
         bool lightSurfaceInk = (ap.Flags & AppearanceFlags.Light) != 0u && m.Material != (uint)MaterialKind.Clear;
         if (useFallback)
@@ -1570,7 +1295,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
         else
         {
-            int count = PreviewAppCountMath.Clamp(_previewAppCount);
+            int count = PreviewAppCountMath.DefaultCount;
             double appsMain = isVertical ? appsArea.H : appsArea.W;
             double iconSz = PreviewShapeLayoutHelper.ComputeBarAppIconDimDip(isVertical, thick);
             const double minIconSz = 10.0;
@@ -1655,15 +1380,9 @@ public sealed partial class AppearancePage : Page, IDisposable
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            var statusRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 4,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            statusRow.Children.Add(MakeTrayGlyph("\uE701", glyphPx, dimInk));
-            statusRow.Children.Add(MakeTrayGlyph("\uE767", glyphPx, dimInk));
-            statusRow.Children.Add(MakeTrayGlyph("\uE83F", glyphPx, dimInk));
+            trayRow.Children.Add(MakeTrayGlyph("\uE701", glyphPx, dimInk));
+            trayRow.Children.Add(MakeTrayGlyph("\uE767", glyphPx, dimInk));
+            trayRow.Children.Add(MakeTrayGlyph("\uE83F", glyphPx, dimInk));
 
             var clockText = new TextBlock
             {
@@ -1673,10 +1392,8 @@ public sealed partial class AppearancePage : Page, IDisposable
                 Foreground = primaryInk,
                 VerticalAlignment = VerticalAlignment.Center
             };
-
-            FontIcon bellIcon = MakeTrayGlyph("\uEA8F", glyphPx, dimInk);
-            trayRow.Children.Add(statusRow);
             trayRow.Children.Add(clockText);
+            FontIcon bellIcon = MakeTrayGlyph("\uEA8F", glyphPx, dimInk);
             trayRow.Children.Add(bellIcon);
 
             trayRow.Measure(new Size(double.PositiveInfinity, trayArea.H));
@@ -1694,299 +1411,6 @@ public sealed partial class AppearancePage : Page, IDisposable
         Canvas.SetLeft(trayContent, trayArea.X + Math.Max(0.0, trayArea.W - tw) * 0.5);
         Canvas.SetTop(trayContent, trayArea.Y + Math.Max(0.0, trayArea.H - th) * 0.5);
         target.Children.Add(trayContent);
-    }
-
-    private void EnsureMaterialThumbnailsUpdated(in RoundlyConfigSnapshot cfg, in RoundlyMonitorAppearancePayload ap)
-    {
-        if (_disposed || !IsLoaded)
-        {
-            return;
-        }
-
-        bool hasWp = MaterialCardThumbnailRenderer.TryReadDesktopWallpaperInfo(
-            out string wpPath,
-            out long wpTicks,
-            out uint solidRgb);
-        bool systemLight = ThemeSettingsHelper.DetectSystemUsesLightTheme();
-        bool appsLight = ActualTheme == ElementTheme.Light
-            || (ActualTheme == ElementTheme.Default && ThemeSettingsHelper.DetectAppsUseLightTheme());
-        DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
-        double scale = XamlRoot?.RasterizationScale ?? 1.0;
-        uint dpi = (uint)Math.Max(96, Math.Round(scale * 96.0));
-
-        var key = new ThumbnailCacheKey(
-            wpPath,
-            wpTicks,
-            solidRgb,
-            systemLight,
-            appsLight,
-            decoded.AdaptiveWallpaperColor,
-            ap.Analysis.MonitorKey,
-            ap.Analysis.Generation,
-            dpi);
-
-        if (_thumbnailCacheKey.HasValue && _thumbnailCacheKey.Value == key)
-        {
-            return;
-        }
-
-        bool cropMatches = !hasWp
-            || (_cachedWallpaperCrop is not null
-                && string.Equals(_decodedCropPath, wpPath, StringComparison.OrdinalIgnoreCase)
-                && _decodedCropTimestampTicks == wpTicks
-                && _decodedCropSystemLight == systemLight);
-
-        if (cropMatches)
-        {
-            byte[] crop = hasWp && _cachedWallpaperCrop is not null
-                ? _cachedWallpaperCrop
-                : MaterialCardThumbnailRenderer.BuildSyntheticDepthCrop(
-                    MaterialCardThumbnailRenderer.ThumbWidth,
-                    MaterialCardThumbnailRenderer.ThumbHeight,
-                    systemLight,
-                    solidRgb);
-
-            ApplyThumbnailsFromCrop(crop, in ap, key);
-            _thumbnailCacheKey = key;
-            return;
-        }
-
-        // First paint before async decode finishes uses a crisp depth ramp so cards never start empty.
-        if (_thumbnailCacheKey is null)
-        {
-            byte[] placeholderCrop = MaterialCardThumbnailRenderer.BuildSyntheticDepthCrop(
-                MaterialCardThumbnailRenderer.ThumbWidth,
-                MaterialCardThumbnailRenderer.ThumbHeight,
-                systemLight,
-                solidRgb);
-            ApplyThumbnailsFromCrop(placeholderCrop, in ap, key);
-        }
-
-        // U06: one decode task per cache key; duplicate requests coalesce and stale ones cancel.
-        if (!_thumbnailGate.TryBegin(key))
-        {
-            return;
-        }
-        _thumbnailDecodeCts?.Cancel();
-        _thumbnailDecodeCts?.Dispose();
-        var decodeCts = new CancellationTokenSource();
-        _thumbnailDecodeCts = decodeCts;
-        long reqSerial = Interlocked.Increment(ref _thumbnailRequestSerial);
-        _ = DecodeWallpaperAndRefreshThumbnailsAsync(reqSerial, key, decodeCts.Token);
-    }
-
-    private async Task DecodeWallpaperAndRefreshThumbnailsAsync(
-        long reqSerial,
-        ThumbnailCacheKey key,
-        CancellationToken cancellationToken)
-    {
-        byte[]? crop = null;
-        try
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            using var fs = new FileStream(key.WallpaperPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using IRandomAccessStream ras = fs.AsRandomAccessStream();
-            BitmapDecoder decoder = await BitmapDecoder.CreateAsync(ras);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            uint origW = decoder.PixelWidth;
-            uint origH = decoder.PixelHeight;
-            if (origW > 0 && origH > 0)
-            {
-                const uint MaxDim = 320u;
-                uint scaledW = origW;
-                uint scaledH = origH;
-                if (origW >= origH && origW > MaxDim)
-                {
-                    scaledW = MaxDim;
-                    scaledH = Math.Max(24u, (uint)Math.Round(origH * (MaxDim / (double)origW)));
-                }
-                else if (origH > origW && origH > MaxDim)
-                {
-                    scaledH = MaxDim;
-                    scaledW = Math.Max(24u, (uint)Math.Round(origW * (MaxDim / (double)origH)));
-                }
-
-                var transform = new BitmapTransform
-                {
-                    ScaledWidth = scaledW,
-                    ScaledHeight = scaledH,
-                    InterpolationMode = BitmapInterpolationMode.Fant
-                };
-
-                PixelDataProvider provider = await decoder.GetPixelDataAsync(
-                    BitmapPixelFormat.Bgra8,
-                    BitmapAlphaMode.Premultiplied,
-                    transform,
-                    ExifOrientationMode.IgnoreExifOrientation,
-                    ColorManagementMode.DoNotColorManage);
-                cancellationToken.ThrowIfCancellationRequested();
-
-                byte[] decodedBgra = provider.DetachPixelData();
-                crop = MaterialCardThumbnailRenderer.PickContrastingCrop(
-                    decodedBgra,
-                    (int)scaledW,
-                    (int)scaledH,
-                    (int)scaledW * 4,
-                    key.SystemLight,
-                    key.SolidColorRgb);
-            }
-        }
-        catch
-        {
-            crop = null;
-        }
-
-        if (cancellationToken.IsCancellationRequested)
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (Volatile.Read(ref _thumbnailRequestSerial) == reqSerial)
-                {
-                    _thumbnailGate.Complete(key);
-                }
-            });
-            return;
-        }
-
-        crop ??= MaterialCardThumbnailRenderer.BuildSyntheticDepthCrop(
-            MaterialCardThumbnailRenderer.ThumbWidth,
-            MaterialCardThumbnailRenderer.ThumbHeight,
-            key.SystemLight,
-            key.SolidColorRgb);
-
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (Volatile.Read(ref _thumbnailRequestSerial) == reqSerial)
-            {
-                _thumbnailGate.Complete(key);
-            }
-            if (_disposed || !IsLoaded || Volatile.Read(ref _thumbnailRequestSerial) != reqSerial)
-            {
-                return;
-            }
-
-            _decodedCropPath = key.WallpaperPath;
-            _decodedCropTimestampTicks = key.WallpaperTimestampTicks;
-            _decodedCropSystemLight = key.SystemLight;
-            _cachedWallpaperCrop = crop;
-
-            RoundlyConfigSnapshot curCfg = AppStateService.Current.GetConfig();
-            RoundlyMonitorAppearancePayload curAp = ResolveEffectiveAppearanceForUi(in curCfg);
-            DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(curCfg.ActivePresetIndex);
-            var latestKey = key with { AdaptiveWallpaperColor = dec.AdaptiveWallpaperColor };
-
-            ApplyThumbnailsFromCrop(crop, in curAp, latestKey);
-            _thumbnailCacheKey = latestKey;
-        });
-    }
-
-    private void ApplyThumbnailsFromCrop(
-        ReadOnlySpan<byte> cropBgra,
-        in RoundlyMonitorAppearancePayload ap,
-        ThumbnailCacheKey key)
-    {
-        byte[][] rawThumbnails = MaterialCardThumbnailRenderer.RenderAllThumbnails(
-            cropBgra,
-            MaterialCardThumbnailRenderer.ThumbWidth,
-            MaterialCardThumbnailRenderer.ThumbHeight,
-            in ap.Analysis,
-            key.SystemLight,
-            key.AppsLight,
-            key.AdaptiveWallpaperColor);
-
-        ImageBrush[] brushes =
-        [
-            MatThumbLiquidBrush,
-            MatThumbMicaBrush,
-            MatThumbMicaAltBrush,
-            MatThumbAcrylicBrush,
-            MatThumbBlurBrush
-        ];
-
-        for (int i = 0; i < brushes.Length && i < rawThumbnails.Length; i++)
-        {
-            byte[] pixels = rawThumbnails[i];
-            var wb = new WriteableBitmap(MaterialCardThumbnailRenderer.ThumbWidth, MaterialCardThumbnailRenderer.ThumbHeight);
-            using (Stream pxStream = wb.PixelBuffer.AsStream())
-            {
-                pxStream.Write(pixels, 0, pixels.Length);
-            }
-            wb.Invalidate();
-            brushes[i].ImageSource = wb;
-        }
-    }
-
-    private static void SelectComboByTag(ComboBox combo, uint targetTag)
-    {
-        string targetStr = targetTag.ToString(CultureInfo.InvariantCulture);
-        for (int i = 0; i < combo.Items.Count; i++)
-        {
-            if (combo.Items[i] is ComboBoxItem item &&
-                string.Equals(item.Tag?.ToString(), targetStr, StringComparison.Ordinal))
-            {
-                combo.SelectedIndex = i;
-                return;
-            }
-        }
-        if (combo.Items.Count > 0)
-        {
-            combo.SelectedIndex = 0;
-        }
-    }
-
-    private static uint GetSelectedComboTag(ComboBox combo, uint fallback = 0u)
-    {
-        if (combo.SelectedItem is ComboBoxItem item &&
-            uint.TryParse(item.Tag?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint tag))
-        {
-            return tag;
-        }
-        return fallback;
-    }
-
-    private void SetButtonOutline(Button btn, bool active)
-    {
-        btn.BorderBrush = active
-            ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
-            : ResolveThemeBrush("RoundlyIdleOutlineBrush", s_idleOutlineFallback);
-        btn.BorderThickness = active ? new Thickness(2) : new Thickness(1);
-    }
-
-    private void UpdateShapeButtons(LayoutMode mode)
-    {
-        SetButtonOutline(ShapeDockedBtn, mode == LayoutMode.Docked);
-        SetButtonOutline(ShapePillBtn, mode == LayoutMode.ChromebookPill);
-        SetButtonOutline(ShapeIslandsBtn, mode == LayoutMode.Islands);
-        SetButtonOutline(ShapeCirclesBtn, mode == LayoutMode.IndividualElements);
-    }
-
-    private void UpdateSwatchSelection(float r, float g, float b)
-    {
-        (Border ring, float sr, float sg, float sb)[] swatches =
-        {
-            (Swatch0Ring, 0.94f, 0.96f, 1.00f),
-            (Swatch1Ring, 0.72f, 0.88f, 1.00f),
-            (Swatch2Ring, 0.29f, 0.62f, 0.95f),
-            (Swatch3Ring, 0.95f, 0.72f, 0.42f),
-            (Swatch4Ring, 0.12f, 0.14f, 0.18f),
-            (Swatch5Ring, 0.32f, 0.80f, 0.66f)
-        };
-        foreach (var (ring, sr, sg, sb) in swatches)
-        {
-            bool match = Math.Abs(r - sr) < 0.04f && Math.Abs(g - sg) < 0.04f && Math.Abs(b - sb) < 0.04f;
-            ring.BorderBrush = match
-                ? ResolveThemeBrush("RoundlyActiveOutlineBrush", s_activeOutlineFallback)
-                : s_transparentBrush;
-        }
-    }
-
-    private void UpdateCustomColorDot(float rF, float gF, float bF)
-    {
-        byte r = (byte)Math.Clamp((int)MathF.Round(rF * 255f), 0, 255);
-        byte g = (byte)Math.Clamp((int)MathF.Round(gF * 255f), 0, 255);
-        byte b = (byte)Math.Clamp((int)MathF.Round(bF * 255f), 0, 255);
-        CustomColorDot.Fill = new SolidColorBrush(Color.FromArgb(255, r, g, b));
     }
 
     private static void MarkCustomVariant(ref RoundlyConfigSnapshot cfg)
@@ -2049,13 +1473,8 @@ public sealed partial class AppearancePage : Page, IDisposable
         if (!PresetCodec.IsValidMaterialId(rawId)) return;
 
         var id = (MaterialId)rawId;
-        uint variant = id == MaterialId.LiquidGlass ? 35u : PresetCodec.VariantDefault;
-        IpcResult result = await AppStateService.Current.ApplyMaterialSelectionAsync(id, variant);
-        UpdateSaveStateIndicator();
-        if (!result.Success)
-        {
-            UpdateSaveStateIndicator();
-        }
+        uint variant = id == MaterialId.LiquidGlass ? PresetCatalog.DefaultLiquidFrostVariant : PresetCodec.VariantDefault;
+        _ = await AppStateService.Current.ApplyMaterialSelectionAsync(id, variant);
     }
 
     private void AdaptiveColorSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -2073,12 +1492,25 @@ public sealed partial class AppearancePage : Page, IDisposable
     {
         if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is null) return;
         if (!uint.TryParse(fe.Tag.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint rawMode)) return;
-        IpcResult result = await AppStateService.Current.ApplyLayoutSelectionAsync((LayoutMode)rawMode);
-        UpdateSaveStateIndicator();
-        if (!result.Success)
+        _ = await AppStateService.Current.ApplyLayoutSelectionAsync((LayoutMode)rawMode);
+    }
+
+    private void DensityPresetBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is not string preset) return;
+        (float edge, float ends, float gap) = preset switch
         {
-            UpdateSaveStateIndicator();
-        }
+            "tight" => (3f, 8f, 6f),
+            "airy" => (8f, 18f, 12f),
+            _ => (5f, 12f, 8f)
+        };
+
+        UpdateBaseLayoutField((ref LayoutGeometryParams l) =>
+        {
+            l.OuterMarginEdge = edge;
+            l.OuterMarginEnds = ends;
+            l.IslandGap = gap;
+        }, debouncePush: false);
     }
 
     private void PreviewEdgeBtn_Click(object sender, RoutedEventArgs e)
@@ -2093,105 +1525,15 @@ public sealed partial class AppearancePage : Page, IDisposable
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
         UpdatePreviewOverlaysAndFallback(in cfg, in ap);
-        EnsureMaterialThumbnailsUpdated(in cfg, in ap);
+        EnsureMaterialSwatchesUpdated(in cfg, in ap);
         if (_previewBridge is { IsBound: true })
         {
             _previewBridge.SetEdge((uint)_previewEdge);
             _previewBridge.UpdateConfig(in cfg);
             _previewBridge.SetAppearance(in ap);
             StartBackdropReloadProbe();
-            _previewBridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            _previewBridge.RenderFrame(out _);
         }
-    }
-
-    private void PreviewSplitBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        _previewSplitComparisonOn = !_previewSplitComparisonOn;
-        PreviewSplitOverlay.Visibility = _previewSplitComparisonOn ? Visibility.Visible : Visibility.Collapsed;
-        SetEdgeOverlayButton(PreviewSplitBtn, _previewSplitComparisonOn);
-        TriggerPreviewMotionDemo();
-    }
-
-    private void PreviewAppsMinusBtn_Click(object sender, RoutedEventArgs e) => AdjustPreviewAppCount(-1);
-
-    private void PreviewAppsPlusBtn_Click(object sender, RoutedEventArgs e) => AdjustPreviewAppCount(1);
-
-    private void AdjustPreviewAppCount(int delta)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
-        bool useFallback = FallbackPreviewLayer.Visibility == Visibility.Visible;
-        if (!useFallback && (LayoutMode)cfg.BaseLayout.Mode == LayoutMode.IndividualElements)
-        {
-            return;
-        }
-        int next = PreviewAppCountMath.Step(_previewAppCount, delta);
-        if (next == _previewAppCount) return;
-        _previewAppCount = next;
-        PreviewAppCountText.Text = next.ToString(CultureInfo.InvariantCulture);
-        RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
-        UpdatePreviewOverlaysAndFallback(in cfg, in ap);
-        TriggerPreviewMotionDemo();
-    }
-
-    private void StopPreviewPulseStoryboard()
-    {
-        if (_previewPulseStoryboard != null)
-        {
-            _previewPulseStoryboard.Stop();
-            _previewPulseStoryboard = null;
-        }
-        NativePreviewIconCanvas.Opacity = 1.0;
-        FallbackPreviewLayer.Opacity = 1.0;
-    }
-
-    private void TriggerPreviewMotionDemo()
-    {
-        StopPreviewPulseStoryboard();
-
-        bool animationsEnabled = true;
-        try
-        {
-            animationsEnabled = s_uiSettings.AnimationsEnabled;
-        }
-        catch
-        {
-        }
-        if (!animationsEnabled) return;
-
-        if (_previewBridge is { IsBound: true } bridge)
-        {
-            if (bridge.TickMotion(out bool needsNextFrame) && needsNextFrame)
-            {
-                bridge.RenderFrame(out float gpuMs);
-                UpdatePreviewModeBadge(gpuMs);
-            }
-        }
-
-        MotionProfile profile = PresetCodec.GetMotionProfile(AppStateService.Current.GetConfig().ActivePresetIndex);
-        if (profile == MotionProfile.Instant)
-        {
-            return;
-        }
-
-        double fromOpacity = profile == MotionProfile.Calm ? 0.82 : 0.62;
-        int durationMs = profile == MotionProfile.Calm ? 110 : 180;
-        FrameworkElement pulseTarget = _previewBridge is { IsBound: true } ? NativePreviewIconCanvas : FallbackPreviewLayer;
-        var fade = new DoubleAnimation
-        {
-            From = fromOpacity,
-            To = 1.0,
-            Duration = new Duration(TimeSpan.FromMilliseconds(durationMs)),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        Storyboard.SetTarget(fade, pulseTarget);
-        Storyboard.SetTargetProperty(fade, "Opacity");
-        var storyboard = new Storyboard();
-        storyboard.Children.Add(fade);
-        _previewPulseStoryboard = storyboard;
-        storyboard.Begin();
     }
 
     private void LiquidFrostSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -2199,6 +1541,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         if (_suppressUiEvents || !IsLoaded) return;
         byte level = (byte)Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
         LiquidFrostValueText.Text = $"{level}%";
+        _debounceNextSwatchRender = true;
         AppStateService.Current.UpdateConfig(cfg =>
         {
             GlassMaterialParams oldMat = cfg.BaseMaterial;
@@ -2230,57 +1573,24 @@ public sealed partial class AppearancePage : Page, IDisposable
                 bool sysLight = ThemeSettingsHelper.DetectSystemUsesLightTheme();
                 if (d.MaterialId == MaterialId.Acrylic)
                 {
-                    nextMat.TintR = sysLight ? 0xFC / 255.0f : 0x2C / 255.0f;
-                    nextMat.TintG = sysLight ? 0xFC / 255.0f : 0x2C / 255.0f;
-                    nextMat.TintB = sysLight ? 0xFC / 255.0f : 0x2C / 255.0f;
+                    nextMat.TintR = sysLight ? 0xF4 / 255.0f : 0x2A / 255.0f;
+                    nextMat.TintG = sysLight ? 0xF7 / 255.0f : 0x31 / 255.0f;
+                    nextMat.TintB = sysLight ? 0xFB / 255.0f : 0x3C / 255.0f;
                 }
                 else
                 {
-                    nextMat.TintR = sysLight ? 0xF5 / 255.0f : 0x20 / 255.0f;
-                    nextMat.TintG = sysLight ? 0xF7 / 255.0f : 0x24 / 255.0f;
-                    nextMat.TintB = sysLight ? 0xFA / 255.0f : 0x2A / 255.0f;
+                    nextMat.TintR = sysLight ? 0xF5 / 255.0f : 0x1E / 255.0f;
+                    nextMat.TintG = sysLight ? 0xF8 / 255.0f : 0x26 / 255.0f;
+                    nextMat.TintB = sysLight ? 0xFC / 255.0f : 0x32 / 255.0f;
                 }
             }
 
             nextMat.AeroReflections &= ~1u;
             cfg.BaseMaterial = nextMat;
-            // Density is manual opacity even when adaptive wallpaper hue is enabled.
             MarkCustomVariant(ref cfg);
             AppStateService.SyncUntouchedStateRules(ref cfg, in oldMat, in oldLay);
             return cfg;
         }, debouncePush: true);
-    }
-
-    private void MotionProfileBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is null) return;
-        if (!uint.TryParse(fe.Tag.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint rawProfile)) return;
-        MotionProfile profile = PresetCodec.SanitizeMotionProfile(rawProfile);
-
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            cfg.ActivePresetIndex = PresetCodec.WithMotionProfile(cfg.ActivePresetIndex, profile);
-            return cfg;
-        }, debouncePush: false);
-
-        RoundlyConfigSnapshot updated = AppStateService.Current.GetConfig();
-        _previewBridge?.UpdateConfig(in updated);
-        TriggerPreviewMotionDemo();
-    }
-
-    private void SizeModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || SizeModeCombo.SelectedIndex < 0) return;
-        uint sizeMode = GetSelectedComboTag(SizeModeCombo, (uint)TaskbarSizeMode.Standard);
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.SizeMode = sizeMode, debouncePush: false);
-    }
-
-    private void CustomThicknessSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float thickness = (float)e.NewValue;
-        CustomThicknessValueText.Text = $"{thickness:F0} px";
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.CustomThicknessPx = thickness, debouncePush: true);
     }
 
     private void QuickRoundnessSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -2291,6 +1601,14 @@ public sealed partial class AppearancePage : Page, IDisposable
         UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.CapsuleCornerRadius = r, debouncePush: true);
     }
 
+    private void OuterMarginEdgeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        float v = (float)e.NewValue;
+        OuterMarginEdgeValueText.Text = $"{v:F0} px";
+        UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.OuterMarginEdge = v, debouncePush: true);
+    }
+
     private void IslandGapSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_suppressUiEvents || !IsLoaded) return;
@@ -2299,22 +1617,35 @@ public sealed partial class AppearancePage : Page, IDisposable
         UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.IslandGap = gap, debouncePush: true);
     }
 
-    private void ResetMaterialDefaults_Click(object sender, RoutedEventArgs e)
+    private void ClickThroughIslandsSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        RoundlyConfigSnapshot cur = AppStateService.Current.GetConfig();
-        MaterialId curMatId = PresetCodec.GetMaterialId(cur.ActivePresetIndex);
-        uint defaultVar = curMatId == MaterialId.LiquidGlass ? 35u : PresetCodec.VariantDefault;
-        GlassMaterialParams defaults = PresetCatalog.MakeMaterial(curMatId, defaultVar);
+        if (_suppressUiEvents || !IsLoaded) return;
+        bool on = ClickThroughIslandsSwitch.IsOn;
+        UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.ClickThroughBetweenIslands = on ? 1u : 0u, debouncePush: false);
+    }
 
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            GlassMaterialParams oldMat = cfg.BaseMaterial;
-            LayoutGeometryParams oldLay = cfg.BaseLayout;
-            cfg.BaseMaterial = defaults;
-            cfg.ActivePresetIndex = PresetCodec.WithMaterial(cfg.ActivePresetIndex, curMatId, defaultVar);
-            AppStateService.SyncUntouchedStateRules(ref cfg, in oldMat, in oldLay);
-            return cfg;
-        }, debouncePush: false);
+    private void RefractionSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        float v = (float)e.NewValue;
+        RefractionValueText.Text = $"{v:F2}";
+        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Refraction = v, markCustomVariant: true, debouncePush: true);
+    }
+
+    private void QuickSpecularSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        float spec = (float)e.NewValue;
+        QuickSpecularValueText.Text = $"{spec:F2}";
+        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.SpecularIntensity = spec, markCustomVariant: true, debouncePush: true);
+    }
+
+    private void TintOpacitySlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        float opacity = (float)e.NewValue;
+        TintOpacityValueText.Text = $"{opacity:P0}";
+        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.TintOpacity = opacity, markCustomVariant: true, debouncePush: true);
     }
 
     private void SwatchButton_Click(object sender, RoutedEventArgs e)
@@ -2374,257 +1705,23 @@ public sealed partial class AppearancePage : Page, IDisposable
         }, markCustomVariant: true, debouncePush: true);
     }
 
-    private void QuickOpacitySlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    private void ResetMaterialDefaults_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || !IsLoaded) return;
-        float opacity = (float)e.NewValue;
-        QuickOpacityValueText.Text = $"{opacity:P0}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.TintOpacity = opacity, markCustomVariant: true, debouncePush: true);
-    }
+        RoundlyConfigSnapshot cur = AppStateService.Current.GetConfig();
+        MaterialId curMatId = PresetCodec.GetMaterialId(cur.ActivePresetIndex);
+        uint defaultVar = curMatId == MaterialId.LiquidGlass ? PresetCatalog.DefaultLiquidFrostVariant : PresetCodec.VariantDefault;
+        GlassMaterialParams defaults = PresetCatalog.MakeMaterial(curMatId, defaultVar);
 
-    private void QuickBlurSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float blur = (float)e.NewValue;
-        QuickBlurValueText.Text = $"{blur:F1}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Blur = blur, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void QuickSpecularSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float spec = (float)e.NewValue;
-        QuickSpecularValueText.Text = $"{spec:F2}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.SpecularIntensity = spec, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void RefractionSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        RefractionValueText.Text = $"{v:F2}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Refraction = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void EdgeWidthSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        EdgeWidthValueText.Text = $"{v:F1} px";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.EdgeWidth = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void DispersionSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        DispersionValueText.Text = $"{v:F2}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Dispersion = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void SmoothKSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        SmoothKValueText.Text = $"{v:F1}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.SmoothK = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void SaturationSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        SaturationValueText.Text = $"{v:F2}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Saturation = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void RimDarkeningSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        RimDarkeningValueText.Text = $"{v:P0}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.RimDarkening = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void SpecularSharpnessSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        SpecularSharpnessValueText.Text = $"{v:F0}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.SpecularSharpness = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void FresnelSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        FresnelValueText.Text = $"{v:F2}";
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.Fresnel = v, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void ApplyLightPadPointerPosition(Point pt)
-    {
-        double halfDotW = LightDirectionHandle.Width * 0.5;
-        double halfDotH = LightDirectionHandle.Height * 0.5;
-        double usableW = Math.Max(1.0, LightDirectionPadCanvas.Width - LightDirectionHandle.Width);
-        double usableH = Math.Max(1.0, LightDirectionPadCanvas.Height - LightDirectionHandle.Height);
-
-        double u = Math.Clamp((pt.X - halfDotW) / usableW, 0.0, 1.0);
-        double v = Math.Clamp((pt.Y - halfDotH) / usableH, 0.0, 1.0);
-        var (dx, dy) = LightDirectionPadMath.FromNormalized(u, v, snapToStep: false);
-
-        bool prev = _suppressUiEvents;
-        _suppressUiEvents = true;
-        try
+        AppStateService.Current.UpdateConfig(cfg =>
         {
-            PositionLightPadHandle(dx, dy);
-            UpdateLightDirReadout(dx, dy);
-        }
-        finally
-        {
-            _suppressUiEvents = prev;
-        }
-
-        UpdateBaseMaterialField((ref GlassMaterialParams m) =>
-        {
-            m.LightDirX = dx;
-            m.LightDirY = dy;
-        }, markCustomVariant: true, debouncePush: true);
-    }
-
-    private void LightDirectionPad_PointerPressed(object sender, PointerRoutedEventArgs e)
-    {
-        _isDraggingLightPad = true;
-        LightDirectionPadCanvas.CapturePointer(e.Pointer);
-        ApplyLightPadPointerPosition(e.GetCurrentPoint(LightDirectionPadCanvas).Position);
-    }
-
-    private void LightDirectionPad_PointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (!_isDraggingLightPad) return;
-        ApplyLightPadPointerPosition(e.GetCurrentPoint(LightDirectionPadCanvas).Position);
-    }
-
-    private void LightDirectionPad_PointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        if (!_isDraggingLightPad) return;
-        _isDraggingLightPad = false;
-        LightDirectionPadCanvas.ReleasePointerCapture(e.Pointer);
-    }
-
-    private void LightDirectionPad_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
-    {
-        _isDraggingLightPad = false;
-    }
-
-    private void LightDirResetBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float dx = LightDirectionPadMath.DefaultDirX;
-        float dy = LightDirectionPadMath.DefaultDirY;
-        PositionLightPadHandle(dx, dy);
-        UpdateLightDirReadout(dx, dy);
-        UpdateBaseMaterialField((ref GlassMaterialParams m) =>
-        {
-            m.LightDirX = dx;
-            m.LightDirY = dy;
-        }, markCustomVariant: true, debouncePush: false);
-    }
-
-    private void OuterMarginEdgeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        OuterMarginEdgeValueText.Text = $"{v:F0} px";
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.OuterMarginEdge = v, debouncePush: true);
-    }
-
-    private void OuterMarginEndsSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float v = (float)e.NewValue;
-        OuterMarginEndsValueText.Text = $"{v:F0} px";
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) => l.OuterMarginEnds = v, debouncePush: true);
-    }
-
-    private void SquircleExpSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        float sq = (float)e.NewValue;
-        SquircleExpValueText.Text = $"{sq:F1}";
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) =>
-        {
-            l.SquircleExp = sq;
-            l.StartButton.SquircleExp = sq;
-            l.AppButtons.SquircleExp = sq;
-            l.TrayArea.SquircleExp = sq;
-            l.NotificationArea.SquircleExp = sq;
-        }, debouncePush: true);
-    }
-
-    private void AdvLayoutToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded) return;
-        bool islands = ClickThroughIslandsSwitch.IsOn;
-        bool icons = ClickThroughIconsSwitch.IsOn;
-        bool fitts = FittsEdgeExtendSwitch.IsOn;
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) =>
-        {
-            l.ClickThroughBetweenIslands = islands ? 1u : 0u;
-            l.ClickThroughBetweenIcons = icons ? 1u : 0u;
-            l.FittsEdgeExtend = fitts ? 1u : 0u;
+            GlassMaterialParams oldMat = cfg.BaseMaterial;
+            LayoutGeometryParams oldLay = cfg.BaseLayout;
+            cfg.BaseMaterial = defaults;
+            cfg.ActivePresetIndex = PresetCodec.WithMaterial(cfg.ActivePresetIndex, curMatId, defaultVar);
+            AppStateService.SyncUntouchedStateRules(ref cfg, in oldMat, in oldLay);
+            return cfg;
         }, debouncePush: false);
-    }
-
-    private void ElementShapeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || sender is not ComboBox combo || combo.Tag is not string slot) return;
-        uint shape = GetSelectedComboTag(combo);
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) =>
-        {
-            switch (slot)
-            {
-                case "start": l.StartButton.Shape = shape; break;
-                case "apps":  l.AppButtons.Shape = shape; break;
-                case "tray":  l.TrayArea.Shape = shape; break;
-                case "notif": l.NotificationArea.Shape = shape; break;
-            }
-        }, debouncePush: false);
-    }
-
-    private void ElementRadiusSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || sender is not Slider slider || slider.Tag is not string slot) return;
-        float r = (float)e.NewValue;
-        switch (slot)
-        {
-            case "start": StartRadiusValueText.Text = $"{r:F0} px"; break;
-            case "apps":  AppRadiusValueText.Text = $"{r:F0} px"; break;
-            case "tray":  TrayRadiusValueText.Text = $"{r:F0} px"; break;
-            case "notif": NotifRadiusValueText.Text = $"{r:F0} px"; break;
-        }
-        UpdateBaseLayoutField((ref LayoutGeometryParams l) =>
-        {
-            switch (slot)
-            {
-                case "start": l.StartButton.CornerRadius = r; break;
-                case "apps":  l.AppButtons.CornerRadius = r; break;
-                case "tray":  l.TrayArea.CornerRadius = r; break;
-                case "notif": l.NotificationArea.CornerRadius = r; break;
-            }
-        }, debouncePush: true);
-    }
-
-    private void RenderTierCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressUiEvents || !IsLoaded || RenderTierCombo.SelectedIndex < 0) return;
-        uint tierTag = GetSelectedComboTag(RenderTierCombo, (uint)RenderTier.Auto);
-        if (tierTag >= (uint)RenderTier.T3_LiveExact)
-        {
-            tierTag = (uint)RenderTier.Auto;
-        }
-
-        UpdateBaseMaterialField((ref GlassMaterialParams m) => m.PreferredTier = tierTag, markCustomVariant: false, debouncePush: false);
     }
 
     private void PreviewHostGrid_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -2645,7 +1742,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
         RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
         UpdatePreviewOverlaysAndFallback(in cfg, in ap);
-        EnsureMaterialThumbnailsUpdated(in cfg, in ap);
+        EnsureMaterialSwatchesUpdated(in cfg, in ap);
 
         if (_previewBridge is { IsBound: true })
         {
@@ -2656,8 +1753,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             _previewBridge.SetEdge((uint)_previewEdge);
             _previewBridge.SetAppearance(in ap);
             StartBackdropReloadProbe();
-            _previewBridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            _previewBridge.RenderFrame(out _);
         }
     }
 
@@ -2672,11 +1768,6 @@ public sealed partial class AppearancePage : Page, IDisposable
 
     private void PreviewHostGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (!_cursorHintDismissed)
-        {
-            _cursorHintDismissed = true;
-            PreviewCursorHintPill.Visibility = Visibility.Collapsed;
-        }
         if (_activePreviewPointerId != 0u && _activePreviewPointerId != e.Pointer.PointerId)
         {
             return;
@@ -2835,8 +1926,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         }
         if (bridge.TickMotion(out bool needsNextFrame) && needsNextFrame)
         {
-            bridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            bridge.RenderFrame(out _);
         }
         if (!needsNextFrame)
         {
@@ -2905,8 +1995,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             {
                 return;
             }
-            bridge.RenderFrame(out float gpuMs);
-            UpdatePreviewModeBadge(gpuMs);
+            bridge.RenderFrame(out _);
         }
         else if (hasPoint && !exited && motionAllowed)
         {
@@ -2956,16 +2045,19 @@ public sealed partial class AppearancePage : Page, IDisposable
             AppStateService.Current.ConfigChanged -= OnConfigChanged;
             AppStateService.Current.StatusChanged -= OnStatusChanged;
             AppStateService.Current.AppearanceChanged -= OnAppearanceChanged;
-            AppStateService.Current.SaveStateChanged -= OnSaveStateChanged;
             ActualThemeChanged -= AppearancePage_ActualThemeChanged;
+            s_uiSettings.TextScaleFactorChanged -= OnTextScaleFactorChanged;
             _eventsAttached = false;
         }
-        _thumbnailDecodeCts?.Cancel();
-        _thumbnailDecodeCts?.Dispose();
-        _thumbnailDecodeCts = null;
-        _thumbnailGate.Clear();
-        _cachedWallpaperCrop = null;
-        _thumbnailCacheKey = null;
+        if (_swatchDebounceTimer is not null)
+        {
+            _swatchDebounceTimer.Stop();
+            _swatchDebounceTimer.Tick -= SwatchDebounceTimer_Tick;
+            _swatchDebounceTimer = null;
+        }
+        _appliedSwatchKey = null;
+        _desiredSwatchKey = null;
+        _swatchRenderInFlight = false;
         TeardownPreview();
     }
 }

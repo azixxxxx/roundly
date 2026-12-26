@@ -196,6 +196,10 @@ public:
     void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
     // Applies material/config semantics for worker pipelines without enabling Settings preview background/shapes.
     void SetConfigForInitial(const RoundlyConfigSnapshot& cfg);
+    // Renders the offscreen swatch card: composites the glass pill over the real wallpaper strip (alpha=1)
+    // without enabling the full Settings preview config/shape builder.
+    void SetPreviewBackdropMode(bool enabled) noexcept;
+    void SetSwatchShape(const RoundlyShapeRect& shape);
     void SetPreviewSystemLight(bool light) noexcept;
     void SetAppearance(const RoundlyMonitorAppearancePayload& appearance) noexcept;
     void ClearAppearance() noexcept;
@@ -429,6 +433,7 @@ private:
     float m_shapeMaxPress = 0.0f;
     bool m_shapesDirty = true;
     bool m_hasPreviewConfig = false;
+    bool m_previewBackdropMode = false;
     TaskbarEdge m_previewEdge = TaskbarEdge::Bottom;
     RoundlyConfigSnapshot m_previewConfig = make_default_config();
 

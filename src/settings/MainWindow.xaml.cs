@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -104,37 +105,43 @@ public sealed partial class MainWindow : Window
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
-    private static readonly SolidColorBrush s_offlineBrush = new(Color.FromArgb(255, 224, 152, 32));
-    private static readonly SolidColorBrush s_safeModeBrush = new(Color.FromArgb(255, 232, 84, 84));
-    private static readonly SolidColorBrush s_pausedBrush = new(Color.FromArgb(255, 138, 153, 173));
-    private static readonly SolidColorBrush s_activeBrush = new(Color.FromArgb(255, 56, 193, 114));
+    private static readonly SolidColorBrush s_transparentBrush = new(Color.FromArgb(0, 0, 0, 0));
+    private static readonly Color s_activeTabBgFallback = Color.FromArgb(255, 2, 132, 199);
+    private static readonly Color s_activeTabFgFallback = Color.FromArgb(255, 255, 255, 255);
 
     private nint _hwnd;
     private nint _msgHwnd;
     private AppWindow? _appWindow;
+    private XamlRoot? _subscribedXamlRoot;
     private UISettings? _uiSettings;
     private TypedEventHandler<UISettings, object>? _colorValuesChangedHandler;
     private DispatcherQueueTimer? _uncloakSafetyTimer;
+    private string _activePageTag = "appearance";
+    private string _dismissedFaultKey = string.Empty;
+    private string _currentFaultKey = string.Empty;
     private bool _uncloaked;
     private bool _backendInitStarted;
+    private volatile bool _backendInitCompleted;
     private bool _isClosing;
     private bool _closeFlushDone;
-    private bool _conflictBannerDismissed;
     private bool _suppressHeaderEvents = true;
 
     public MainWindow()
     {
         InitializeComponent();
         ConfigureWindowAndTitleBar();
-        LoadBrandAndRailMetadata();
+        LoadBrandAndTabMetadata();
         RegisterSingleInstanceMessageWindow();
 
-        AppStateService.Current.ConfigChanged += OnAppConfigChanged;
-        AppStateService.Current.ConnectionChanged += OnConnectionChanged;
-        AppStateService.Current.StatusChanged += OnAppStatusChanged;
+        AppStateService.Current.ConfigChanged += OnAppStateChanged;
+        AppStateService.Current.ConnectionChanged += OnAppStateChanged;
+        AppStateService.Current.StatusChanged += OnAppStateChanged;
+        AppStateService.Current.AppearanceChanged += OnAppStateChanged;
         Closed += MainWindow_Closed;
         RootGrid.Loaded += RootGrid_Loaded;
-        AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarRightInset();
+        AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarLayout();
+        CenterTabsBorder.SizeChanged += (_, _) => UpdateTitleBarPassthroughRects();
+        TitleBarActionsPanel.SizeChanged += (_, _) => UpdateTitleBarPassthroughRects();
 
         _uncloakSafetyTimer = DispatcherQueue.CreateTimer();
         _uncloakSafetyTimer.Interval = TimeSpan.FromMilliseconds(250);
@@ -146,7 +153,7 @@ public sealed partial class MainWindow : Window
         SelectInitialPage(Program.InitialPageTag);
     }
 
-    private void LoadBrandAndRailMetadata()
+    private void LoadBrandAndTabMetadata()
     {
         ImageSource? logo = RoundlyBrandAssets.TryLoadLogoBitmap();
         if (logo is not null)
@@ -160,14 +167,14 @@ public sealed partial class MainWindow : Window
         string behLabel = StringsService.Get("NavBehavior.Content");
         string sysLabel = StringsService.Get("NavApp.Content");
 
-        ToolTipService.SetToolTip(AppearanceNavItem, appLabel);
-        AutomationProperties.SetName(AppearanceNavItem, appLabel);
+        ToolTipService.SetToolTip(TabAppearanceBtn, appLabel);
+        AutomationProperties.SetName(TabAppearanceBtn, appLabel);
 
-        ToolTipService.SetToolTip(BehaviorNavItem, behLabel);
-        AutomationProperties.SetName(BehaviorNavItem, behLabel);
+        ToolTipService.SetToolTip(TabBehaviorBtn, behLabel);
+        AutomationProperties.SetName(TabBehaviorBtn, behLabel);
 
-        ToolTipService.SetToolTip(AppNavItem, sysLabel);
-        AutomationProperties.SetName(AppNavItem, sysLabel);
+        ToolTipService.SetToolTip(TabAppBtn, sysLabel);
+        AutomationProperties.SetName(TabAppBtn, sysLabel);
 
         string toggleName = StringsService.Get("AppearanceEnableLabel.Text");
         AutomationProperties.SetName(GlobalEffectsSwitch, toggleName);
@@ -191,6 +198,7 @@ public sealed partial class MainWindow : Window
         AppWindow appWindow = AppWindow.GetFromWindowId(windowId);
         _appWindow = appWindow;
         _appWindow.Closing += AppWindow_Closing;
+        _appWindow.Changed += AppWindow_Changed;
 
         Title = StringsService.Get("MainWindow_Title");
         appWindow.Title = StringsService.Get("MainWindow_Title");
@@ -215,7 +223,6 @@ public sealed partial class MainWindow : Window
         appWindow.MoveAndResize(ComputeInitialWindowRect(workArea, scale));
 
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(TitleDragRegion);
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
@@ -225,6 +232,8 @@ public sealed partial class MainWindow : Window
             titleBar.ButtonBackgroundColor = Colors.Transparent;
             titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
         }
+
+        SetTitleBar(AppTitleBar);
     }
 
     private void OnSystemColorValuesChanged(UISettings sender, object args)
@@ -246,13 +255,13 @@ public sealed partial class MainWindow : Window
         {
             RootGrid.RequestedTheme = theme;
         }
+        UpdateActiveTabVisuals();
     }
 
-    // U17: DIP-consistent startup bounds clamped to the actual work area (including 200% DPI).
     internal static RectInt32 ComputeInitialWindowRect(
         RectInt32 workArea,
         double scale,
-        double desiredWidthDip = 1160.0,
+        double desiredWidthDip = 960.0,
         double desiredHeightDip = 780.0,
         double minWidthDip = 640.0,
         double minHeightDip = 480.0)
@@ -275,8 +284,54 @@ public sealed partial class MainWindow : Window
 
     private void RootGrid_Loaded(object sender, RoutedEventArgs e)
     {
-        UpdateTitleBarRightInset();
+        AttachXamlRootChanged();
+        UpdateTitleBarLayout();
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UncloakAndShowOnce);
+    }
+
+    private void AttachXamlRootChanged()
+    {
+        XamlRoot? currentRoot = RootGrid.XamlRoot;
+        if (ReferenceEquals(_subscribedXamlRoot, currentRoot))
+        {
+            return;
+        }
+        if (_subscribedXamlRoot is not null)
+        {
+            _subscribedXamlRoot.Changed -= XamlRoot_Changed;
+        }
+        _subscribedXamlRoot = currentRoot;
+        if (_subscribedXamlRoot is not null)
+        {
+            _subscribedXamlRoot.Changed += XamlRoot_Changed;
+        }
+    }
+
+    private void XamlRoot_Changed(XamlRoot sender, XamlRootChangedEventArgs args)
+    {
+        if (_isClosing)
+        {
+            return;
+        }
+        UpdateTitleBarLayout();
+    }
+
+    private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (_isClosing)
+        {
+            return;
+        }
+        if (args.DidSizeChange || args.DidPositionChange || args.DidPresenterChange || args.DidVisibilityChange)
+        {
+            UpdateTitleBarLayout();
+        }
+    }
+
+    private void UpdateTitleBarLayout()
+    {
+        UpdateTitleBarRightInset();
+        UpdateTitleBarPassthroughRects();
     }
 
     private void UpdateTitleBarRightInset()
@@ -286,9 +341,71 @@ public sealed partial class MainWindow : Window
             return;
         }
         double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
-        double insetDip = scale > 0.01 ? _appWindow.TitleBar.RightInset / scale : 140.0;
-        double rightPad = Math.Max(144.0, Math.Ceiling(insetDip) + 12.0);
+        int rawInset = _appWindow.TitleBar.RightInset;
+        double insetDip = scale > 0.01 && rawInset > 0 ? Math.Ceiling(rawInset / scale) : 0.0;
+        double rightPad = insetDip + 12.0;
         TitleBarActionsPanel.Padding = new Thickness(12, 0, rightPad, 0);
+    }
+
+    private void UpdateTitleBarPassthroughRects()
+    {
+        if (_appWindow is null || !AppWindowTitleBar.IsCustomizationSupported() || !RootGrid.IsLoaded)
+        {
+            return;
+        }
+
+        double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+        if (scale <= 0.01)
+        {
+            scale = 1.0;
+        }
+
+        int rawRightInset = Math.Max(0, _appWindow.TitleBar.RightInset);
+        int maxRightPx = Math.Max(0, (int)Math.Floor(RootGrid.ActualWidth * scale) - rawRightInset);
+        var passthroughRects = new List<RectInt32>(2);
+
+        try
+        {
+            if (TryComputePassthroughRect(CenterTabsBorder, scale, maxRightPx, out RectInt32 tabsRect))
+            {
+                passthroughRects.Add(tabsRect);
+            }
+            if (TryComputePassthroughRect(TitleBarActionsPanel, scale, maxRightPx, out RectInt32 actionsRect))
+            {
+                passthroughRects.Add(actionsRect);
+            }
+
+            InputNonClientPointerSource nonClientInput = InputNonClientPointerSource.GetForWindowId(_appWindow.Id);
+            nonClientInput.SetRegionRects(NonClientRegionKind.Passthrough, passthroughRects.ToArray());
+        }
+        catch
+        {
+            // Ignore transient layout transform errors during teardown or early load
+        }
+    }
+
+    private bool TryComputePassthroughRect(FrameworkElement element, double scale, int maxRightPx, out RectInt32 rect)
+    {
+        rect = default;
+        if (element.ActualWidth < 1.0 || element.ActualHeight < 1.0 || element.Visibility != Visibility.Visible)
+        {
+            return false;
+        }
+
+        Point topLeft = element.TransformToVisual(RootGrid).TransformPoint(new Point(0, 0));
+        int left = Math.Max(0, (int)Math.Floor(topLeft.X * scale));
+        int top = Math.Max(0, (int)Math.Floor(topLeft.Y * scale));
+        int right = Math.Min(maxRightPx, (int)Math.Ceiling((topLeft.X + element.ActualWidth) * scale));
+        int bottom = Math.Max(top, (int)Math.Ceiling((topLeft.Y + element.ActualHeight) * scale));
+        int width = right - left;
+        int height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            return false;
+        }
+
+        rect = new RectInt32(left, top, width, height);
+        return true;
     }
 
     private void UncloakAndShowOnce()
@@ -312,6 +429,8 @@ public sealed partial class MainWindow : Window
             _backendInitStarted = true;
             _ = InitializeBackendAsync();
         }
+
+        UpdateTitleBarLayout();
     }
 
     private unsafe void RegisterSingleInstanceMessageWindow()
@@ -369,31 +488,83 @@ public sealed partial class MainWindow : Window
         _ = SetForegroundWindow(_hwnd);
     }
 
-    private static NavigationViewItem? FindNavItemByTag(IList<object> items, string canonicalTag)
-    {
-        foreach (object itemObj in items)
-        {
-            if (itemObj is NavigationViewItem navItem &&
-                string.Equals(navItem.Tag as string, canonicalTag, StringComparison.OrdinalIgnoreCase))
-            {
-                return navItem;
-            }
-        }
-        return null;
-    }
-
     private void SelectInitialPage(string initialTag)
     {
-        string canonical = Program.ResolvePageRoute(initialTag);
-        NavigationViewItem? selectedItem =
-            FindNavItemByTag(NavView.MenuItems, canonical) ??
-            FindNavItemByTag(NavView.FooterMenuItems, canonical);
+        NavigateToTag(Program.ResolvePageRoute(initialTag));
+    }
 
-        NavigationViewItem targetItem = selectedItem ?? (NavigationViewItem)NavView.MenuItems[0];
-        NavView.SelectedItem = targetItem;
-        string activeTag = targetItem.Tag as string ?? "appearance";
-        ContentFrame.Navigate(ResolvePageType(activeTag), null, new SuppressNavigationTransitionInfo());
-        SyncConflictBanner();
+    private void NavigateToTag(string rawTag)
+    {
+        string canonical = Program.ResolvePageRoute(rawTag);
+        _activePageTag = canonical;
+        UpdateActiveTabVisuals();
+
+        Type targetType = ResolvePageType(canonical);
+        if (ContentFrame.CurrentSourcePageType != targetType)
+        {
+            ContentFrame.Navigate(targetType, null, new SuppressNavigationTransitionInfo());
+        }
+        SyncStatusBanner();
+    }
+
+    private static bool IsHighContrastEnabled()
+    {
+        try
+        {
+            return new AccessibilitySettings().HighContrast;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private Brush ResolveThemeBrush(string key, Color fallback)
+    {
+        string dictKey = IsHighContrastEnabled()
+            ? "HighContrast"
+            : (RootGrid.RequestedTheme == ElementTheme.Light ? "Light" : "Dark");
+        if (Application.Current.Resources.ThemeDictionaries.TryGetValue(dictKey, out object? dictObj) &&
+            dictObj is ResourceDictionary dict &&
+            dict.TryGetValue(key, out object? value) &&
+            value is Brush brush)
+        {
+            return brush;
+        }
+        if (Application.Current.Resources.TryGetValue(key, out object? fallbackValue) &&
+            fallbackValue is Brush fallbackBrush)
+        {
+            return fallbackBrush;
+        }
+        return new SolidColorBrush(fallback);
+    }
+
+    private void UpdateActiveTabVisuals()
+    {
+        Brush activeBg = ResolveThemeBrush("RoundlyActivePillBackgroundBrush", s_activeTabBgFallback);
+        Brush activeFg = ResolveThemeBrush("RoundlyActivePillTextBrush", s_activeTabFgFallback);
+
+        (Button Btn, string Tag)[] tabs =
+        [
+            (TabAppearanceBtn, "appearance"),
+            (TabBehaviorBtn, "behavior"),
+            (TabAppBtn, "app")
+        ];
+
+        foreach (var (btn, tag) in tabs)
+        {
+            bool active = string.Equals(_activePageTag, tag, StringComparison.OrdinalIgnoreCase);
+            if (active)
+            {
+                btn.Background = activeBg;
+                btn.Foreground = activeFg;
+            }
+            else
+            {
+                btn.Background = s_transparentBrush;
+                btn.ClearValue(Control.ForegroundProperty);
+            }
+        }
     }
 
     private static Type ResolvePageType(string tag) => Program.ResolvePageRoute(tag) switch
@@ -406,21 +577,18 @@ public sealed partial class MainWindow : Window
 
     private async Task InitializeBackendAsync()
     {
-        await AppStateService.Current.InitializeAsync();
-        DispatcherQueue.TryEnqueue(SyncHeaderState);
+        try
+        {
+            await AppStateService.Current.InitializeAsync();
+        }
+        finally
+        {
+            _backendInitCompleted = true;
+            DispatcherQueue.TryEnqueue(SyncHeaderState);
+        }
     }
 
-    private void OnAppConfigChanged()
-    {
-        DispatcherQueue.TryEnqueue(SyncHeaderState);
-    }
-
-    private void OnConnectionChanged()
-    {
-        DispatcherQueue.TryEnqueue(SyncHeaderState);
-    }
-
-    private void OnAppStatusChanged()
+    private void OnAppStateChanged()
     {
         DispatcherQueue.TryEnqueue(SyncHeaderState);
     }
@@ -428,8 +596,6 @@ public sealed partial class MainWindow : Window
     private void SyncHeaderState()
     {
         RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
-        RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
-        bool online = AppStateService.Current.IsDaemonOnline;
 
         _suppressHeaderEvents = true;
         try
@@ -441,58 +607,88 @@ public sealed partial class MainWindow : Window
             _suppressHeaderEvents = false;
         }
 
-        if (!online)
-        {
-            ConnectionStatusLabel.Text = StringsService.Get("Shell_StatusOffline");
-            ConnectionDot.Fill = s_offlineBrush;
-        }
-        else if (st.SafeModeActive != 0)
-        {
-            ConnectionStatusLabel.Text = StringsService.Get("Shell_StatusSafeMode");
-            ConnectionDot.Fill = s_safeModeBrush;
-        }
-        else if (cfg.Enabled == 0)
-        {
-            ConnectionStatusLabel.Text = StringsService.Get("Shell_StatusPaused");
-            ConnectionDot.Fill = s_pausedBrush;
-        }
-        else
-        {
-            ConnectionStatusLabel.Text = StringsService.Get("Shell_StatusActive");
-            ConnectionDot.Fill = s_activeBrush;
-        }
-
-        SyncConflictBanner();
+        SyncStatusBanner();
     }
 
-    private void SyncConflictBanner()
+    private void SyncStatusBanner()
     {
         bool online = AppStateService.Current.IsDaemonOnline;
         RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
-        bool hasConflict = online && st.ConflictDetected != 0;
-
-        if (!hasConflict)
-        {
-            _conflictBannerDismissed = false;
-            GlobalConflictInfoBar.IsOpen = false;
-            GlobalConflictInfoBar.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        if (_conflictBannerDismissed)
-        {
-            return;
-        }
-
-        string conflictName = st.GetConflictNameString();
-        string displayConflict = string.IsNullOrWhiteSpace(conflictName)
-            ? StringsService.Get("MainWindow_ConflictUnknown")
-            : conflictName;
-        GlobalConflictInfoBar.Message = StringsService.Format("MainWindow_ConflictMessageFormat", displayConflict);
+        RoundlyMonitorAppearancePayload? ap = AppStateService.Current.GetMonitorAppearance();
         bool onAppPage = ContentFrame.CurrentSourcePageType == typeof(AppPage);
-        GlobalConflictOpenAppBtn.Visibility = onAppPage ? Visibility.Collapsed : Visibility.Visible;
-        GlobalConflictInfoBar.Visibility = Visibility.Visible;
-        GlobalConflictInfoBar.IsOpen = true;
+
+        string faultKey = string.Empty;
+        InfoBarSeverity severity = InfoBarSeverity.Warning;
+        string title = string.Empty;
+        string message = string.Empty;
+        bool showAction = false;
+
+        if (!online)
+        {
+            if (!_backendInitCompleted)
+            {
+                _currentFaultKey = string.Empty;
+                GlobalStatusInfoBar.IsOpen = false;
+                GlobalStatusInfoBar.Visibility = Visibility.Collapsed;
+                return;
+            }
+            faultKey = "offline";
+            severity = InfoBarSeverity.Warning;
+            title = StringsService.Get("Shell_StatusOffline");
+            message = StringsService.Get("Appearance_EngineOfflineHint");
+            showAction = !onAppPage;
+        }
+        else if (st.SafeModeActive != 0)
+        {
+            faultKey = "safemode";
+            severity = InfoBarSeverity.Error;
+            title = StringsService.Get("SystemSafeModeBanner.Title");
+            message = StringsService.Get("SystemSafeModeBanner.Message");
+            showAction = !onAppPage;
+        }
+        else if (st.ConflictDetected != 0)
+        {
+            string conflictName = st.GetConflictNameString();
+            string displayConflict = string.IsNullOrWhiteSpace(conflictName)
+                ? StringsService.Get("MainWindow_ConflictUnknown")
+                : conflictName;
+            faultKey = $"conflict:{displayConflict}";
+            severity = InfoBarSeverity.Warning;
+            title = StringsService.Get("SystemConflictBanner.Title");
+            message = StringsService.Format("MainWindow_ConflictMessageFormat", displayConflict);
+            showAction = !onAppPage;
+        }
+        else if (ap.HasValue && ap.Value.FallbackReason != 0u)
+        {
+            uint reasonCode = ap.Value.FallbackReason;
+            faultKey = $"fallback:{reasonCode}";
+            severity = InfoBarSeverity.Informational;
+            title = StringsService.Get("Fallback_BannerTitle");
+            message = PresetCatalog.GetFallbackReasonDisplayName((AppearanceFallbackReason)reasonCode);
+            showAction = !onAppPage;
+        }
+
+        if (string.IsNullOrEmpty(faultKey))
+        {
+            _currentFaultKey = string.Empty;
+            _dismissedFaultKey = string.Empty;
+            GlobalStatusInfoBar.IsOpen = false;
+            GlobalStatusInfoBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _currentFaultKey = faultKey;
+        if (string.Equals(_dismissedFaultKey, faultKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        GlobalStatusInfoBar.Severity = severity;
+        GlobalStatusInfoBar.Title = title;
+        GlobalStatusInfoBar.Message = message;
+        GlobalStatusActionBtn.Visibility = showAction ? Visibility.Visible : Visibility.Collapsed;
+        GlobalStatusInfoBar.Visibility = Visibility.Visible;
+        GlobalStatusInfoBar.IsOpen = true;
     }
 
     private void GlobalEffectsSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -509,35 +705,23 @@ public sealed partial class MainWindow : Window
         }, debouncePush: false);
     }
 
-    private void GlobalConflictInfoBar_CloseButtonClick(InfoBar sender, object args)
+    private void GlobalStatusInfoBar_CloseButtonClick(InfoBar sender, object args)
     {
-        _conflictBannerDismissed = true;
-        GlobalConflictInfoBar.Visibility = Visibility.Collapsed;
+        _dismissedFaultKey = _currentFaultKey;
+        GlobalStatusInfoBar.Visibility = Visibility.Collapsed;
     }
 
-    private void GlobalConflictOpenApp_Click(object sender, RoutedEventArgs e)
+    private void GlobalStatusAction_Click(object sender, RoutedEventArgs e)
     {
-        NavView.SelectedItem = AppNavItem;
-        if (ContentFrame.CurrentSourcePageType != typeof(AppPage))
-        {
-            ContentFrame.Navigate(typeof(AppPage), null, new SuppressNavigationTransitionInfo());
-        }
-        SyncConflictBanner();
+        NavigateToTag("app");
     }
 
-    private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    private void NavTabBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (args.SelectedItemContainer?.Tag is not string tag)
+        if (sender is FrameworkElement fe && fe.Tag is string tag)
         {
-            return;
+            NavigateToTag(tag);
         }
-
-        Type targetType = ResolvePageType(tag);
-        if (ContentFrame.CurrentSourcePageType != targetType)
-        {
-            ContentFrame.Navigate(targetType, null, new SuppressNavigationTransitionInfo());
-        }
-        SyncConflictBanner();
     }
 
     private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
@@ -562,13 +746,20 @@ public sealed partial class MainWindow : Window
             _uiSettings = null;
             _colorValuesChangedHandler = null;
         }
+        if (_subscribedXamlRoot is not null)
+        {
+            _subscribedXamlRoot.Changed -= XamlRoot_Changed;
+            _subscribedXamlRoot = null;
+        }
         if (_appWindow != null)
         {
+            _appWindow.Changed -= AppWindow_Changed;
             _appWindow.Closing -= AppWindow_Closing;
         }
-        AppStateService.Current.ConfigChanged -= OnAppConfigChanged;
-        AppStateService.Current.ConnectionChanged -= OnConnectionChanged;
-        AppStateService.Current.StatusChanged -= OnAppStatusChanged;
+        AppStateService.Current.ConfigChanged -= OnAppStateChanged;
+        AppStateService.Current.ConnectionChanged -= OnAppStateChanged;
+        AppStateService.Current.StatusChanged -= OnAppStateChanged;
+        AppStateService.Current.AppearanceChanged -= OnAppStateChanged;
 
         if (_msgHwnd != 0)
         {
