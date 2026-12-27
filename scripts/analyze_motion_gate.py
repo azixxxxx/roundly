@@ -288,9 +288,10 @@ def detect_guillotine_cuts(fg_comps, glass_islands, fg_mask, glass_mask, w, h, d
         for side in ("left", "right", "top", "bottom"):
             if cov[side] >= 0.20:
                 continue
-            # Require perpendicular sides (or opposite + perpendicular) to be intact glass strokes
+            # Require perpendicular edge(s) + sharp 90-degree corner fill to distinguish true HRGN
+            # guillotine cuts from normal rounded pills whose directional shadow rim is dark.
             if side in ("left", "right"):
-                if cov["top"] < 0.45 or cov["bottom"] < 0.45:
+                if max(cov["top"], cov["bottom"]) < 0.45:
                     continue
                 pad = max(3, int(round(ch * 0.20)))
                 ys = list(range(y0 + pad, max(y0 + pad + 1, y1 - pad + 1)))
@@ -315,8 +316,11 @@ def detect_guillotine_cuts(fg_comps, glass_islands, fg_mask, glass_mask, w, h, d
                         c_out = (data[oo], data[oo + 1], data[oo + 2])
                         if _color_dist(c_in, c_out) >= max(16, bg_tol):
                             sharp_drop_hits += 1
+                    corner_top_sharp = fg_mask[y0 * w + edge_x] or fg_mask[min(h - 1, y0 + 1) * w + edge_x]
+                    corner_bot_sharp = fg_mask[y1 * w + edge_x] or fg_mask[max(0, y1 - 1) * w + edge_x]
                     n_s = float(len(ys))
-                    if (fg_edge_hits / n_s >= 0.75 and
+                    if (corner_top_sharp and corner_bot_sharp and
+                            fg_edge_hits / n_s >= 0.75 and
                             bg_out_hits / n_s >= 0.75 and
                             sharp_drop_hits / n_s >= 0.65):
                         cuts.append({
@@ -365,8 +369,11 @@ def detect_guillotine_cuts(fg_comps, glass_islands, fg_mask, glass_mask, w, h, d
                         c_out = (data[oo], data[oo + 1], data[oo + 2])
                         if _color_dist(c_in, c_out) >= max(16, bg_tol):
                             sharp_drop_hits += 1
+                    corner_left_sharp = fg_mask[edge_y * w + x0] or fg_mask[edge_y * w + min(w - 1, x0 + 1)]
+                    corner_right_sharp = fg_mask[edge_y * w + x1] or fg_mask[edge_y * w + max(0, x1 - 1)]
                     n_s = float(len(xs))
-                    if (fg_edge_hits / n_s >= 0.75 and
+                    if (corner_left_sharp and corner_right_sharp and
+                            fg_edge_hits / n_s >= 0.75 and
                             bg_out_hits / n_s >= 0.75 and
                             sharp_drop_hits / n_s >= 0.65):
                         cuts.append({
@@ -528,14 +535,22 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
     )
 
     # --- Detect naked icons: dock-band icons whose centroid is outside all glass bounds
+    # When glass_islands is empty (dark materials like Mica/Solid or Docked 1px top line),
+    # fall back to dock-band fg_comps containers so dark/Docked panels do not false-positive.
     naked_icons = []
     naked_margin = 2.0
+    backdrop_boxes = glass_islands
+    if not backdrop_boxes:
+        backdrop_boxes = [
+            c for c in fg_comps
+            if (c["bbox"][2] - c["bbox"][0] + 1) >= 16 and (c["bbox"][3] - c["bbox"][1] + 1) >= 16
+        ]
     for icon in icons:
         icx, icy = icon["centroid"]
         if dock_band and (icy < dock_band["yMin"] or icy > dock_band["yMax"]):
             continue
         inside_glass = False
-        for gi in glass_islands:
+        for gi in backdrop_boxes:
             gx0, gy0, gx1, gy1 = gi["bbox"]
             if (gx0 - naked_margin) <= icx <= (gx1 + naked_margin) and (gy0 - naked_margin) <= icy <= (gy1 + naked_margin):
                 inside_glass = True
@@ -928,9 +943,26 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     min_icons = min(icon_counts) if icon_counts else 0
 
     min_required_islands = int(hints.get("minRequiredIslands", thresholds["minRequiredIslands"]))
+    def _has_nonmonotonic_zero_dip(counts):
+        seen_pos = False
+        seen_zero_after_pos = False
+        for c in counts:
+            if c > 0:
+                if seen_zero_after_pos:
+                    return True
+                seen_pos = True
+            elif seen_pos:
+                seen_zero_after_pos = True
+        return False
+
+    islands_vanished_with_icons = any(
+        ic == 0 and icn > 0 for ic, icn in zip(island_counts, icon_counts)
+    )
     slot_drop_to_zero = (
-        (max_islands > 0 and min_islands == 0)
-        or (max_icons > 0 and min_icons == 0)
+        _has_nonmonotonic_zero_dip(island_counts)
+        or _has_nonmonotonic_zero_dip(icon_counts)
+        or (max_islands > 0 and islands_vanished_with_icons)
+        or (scenario == "CloseApp" and min_required_islands > 0 and max_islands > 0 and min_islands == 0)
     )
 
     # --- Metric 7: timing

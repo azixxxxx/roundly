@@ -15,7 +15,7 @@ Roundly shapes, rounds, and renders hardware-accelerated glass materials on the 
 ## What is new in 1.3.0.0
 
 - **4 Clean Materials & 4 Native Shapes:** Focused Material-First catalog (`Liquid Glass`, `Frosted`, `Mica`, `Solid`) paired with four native taskbar geometries (`Islands`, `Floating Bar`, `Circles`, `Docked`), removing legacy Compact Dock complexity.
-- **Borderless Live Wallpaper Support:** Automatic live wallpaper detection (Rastra, Wallpaper Engine, Lively Wallpaper) with strictly local in-GPU-memory taskbar strip sampling via `Windows.Graphics.Capture` (`uap11:Capability Name="graphicsCaptureWithoutBorder"`), zero disk recording, user-controllable toggle, and automatic pause in fullscreen apps/games.
+- **Borderless Live Wallpaper Support:** Automatic live wallpaper detection (Rastra, Wallpaper Engine, Lively Wallpaper) with strictly local in-GPU-memory taskbar strip sampling via `Windows.Graphics.Capture` (`uap11:Capability Name="graphicsCaptureWithoutBorder"`), zero disk recording, disableable via Pause or Balanced/Battery Saver render engine on the App page, and automatic pause in fullscreen apps/games.
 - **Zero-Install Safe Preview (`roundlyd.exe --try`):** Evaluate Roundly strictly in memory without writing `config.json` or modifying autostart registry keys, with instant taskbar restoration on exit.
 - **Upgraded Droplet Optics & Motion Gate:** Continuous Liquid Glass optics with linear blur pyramid, coupled droplet transitions, Calm/Fluid/Instant motion profiles, and automated 60/120 Hz CV motion regression gating (`scripts/capture_motion_gate.ps1` + `scripts/analyze_motion_gate.py`).
 - **Hardened Durability & Release Gates:** Dedicated durability suite (`roundly_durability_tests.exe`) covering corrupt config quarantine and atomic recovery, verified across all 6 test suites before packaging.
@@ -37,7 +37,7 @@ Roundly `1.3.0.0` separates taskbar styling cleanly into **Materials** and **Sha
   - **Floating Bar** (unified floating pill capsule)
   - **Circles** (individual circular app tiles + rounded tray pill)
   - **Docked** (classic edge-to-edge native bar)
-- **Live Wallpaper Support:** Automatically detects live wallpaper engines (Rastra, Wallpaper Engine, Lively Wallpaper) and samples only the taskbar strip in local GPU memory via borderless `Windows.Graphics.Capture` (`graphicsCaptureWithoutBorder`), with zero disk recording, zero network traffic, a user-controllable toggle, and automatic pause during fullscreen apps/games.
+- **Live Wallpaper Support:** Automatically detects live wallpaper engines (Rastra, Wallpaper Engine, Lively Wallpaper) and samples only the taskbar strip in local GPU memory via borderless `Windows.Graphics.Capture` (`graphicsCaptureWithoutBorder`), with zero disk recording, zero network traffic, disableable via Pause or Balanced/Battery Saver render engine on the App page, and automatic pause during fullscreen apps/games.
 - **Wallpaper-Adaptive Color:** Extracts `OklabColor` and strip luminance percentiles from the active wallpaper (`GetWallpaperAnalysis` / `WallpaperAnalysisChanged`) and shifts surface tints harmoniously.
 - **Native Usability & Hit-Testing:** `SetWindowRgn` click-through gaps between floating elements, Fitts's Law edge reach down to screen borders, and preserved native Win11 flyout acrylic transparency (`styleTrayOverflow = 0`).
 

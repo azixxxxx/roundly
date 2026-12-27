@@ -607,6 +607,7 @@ public:
         trayCb.onExit = [this]() {
             if (hwnd_) PostMessageW(hwnd_, kMsgQuitDaemon, 0, 0);
         };
+        trayCb.onQueryMenuState = [this]() { return build_tray_state(); };
         if (!tray_.create(hwnd_, std::move(trayCb), build_tray_state())) {
             serviceDegraded_ = true;
             roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
@@ -969,7 +970,7 @@ private:
                 wParam == DBT_DEVNODES_CHANGED) {
                 schedule_topology_sync_debounced();
             }
-            return 0;
+            return TRUE;
         }
         if (stateMonitor_.handle_window_message(msg, wParam, lParam)) {
             return 0;
@@ -3573,8 +3574,25 @@ private:
         s.systemUsesLightTheme = lastSignals_.systemUsesLightTheme;
         s.highContrast = lastSignals_.highContrast;
         s.motionActive = motionRouter_.can_forward_plan();
-        s.liveWallpaperActive = (status_.liveWallpaperDetected != 0u &&
-                                 status_.activeRenderTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+        bool anyMonitorT3 = false;
+        if (s.enabled && !s.safeMode && status_.conflictDetected == 0u) {
+            if (status_.activeRenderTier == static_cast<uint32_t>(RenderTier::T3_LiveExact) &&
+                status_.liveWallpaperDetected != 0u) {
+                anyMonitorT3 = true;
+            }
+            if (!anyMonitorT3) {
+                for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+                    RoundlyMonitorAppearancePayload ap{};
+                    std::string err;
+                    if (coordinator_.query_monitor_appearance(key, 0u, ap, err) &&
+                        ap.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact)) {
+                        anyMonitorT3 = true;
+                        break;
+                    }
+                }
+            }
+        }
+        s.liveWallpaperActive = anyMonitorT3;
         s.tryMode = tryMode_;
         if (tryMode_) {
             s.statusTooltip = load_daemon_string(IDS_TIP_TRY_MODE, L"Roundly - Try Mode (Preview)");

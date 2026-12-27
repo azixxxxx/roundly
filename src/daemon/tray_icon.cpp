@@ -625,6 +625,9 @@ HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
 void TrayIcon::show_context_menu() {
     if (!hostHwnd_) return;
 
+    if (callbacks_.onQueryMenuState) {
+        state_ = callbacks_.onQueryMenuState();
+    }
     HMENU hMenu = build_context_menu();
     if (!hMenu) return;
 

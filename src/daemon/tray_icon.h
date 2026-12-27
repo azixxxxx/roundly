@@ -9,6 +9,8 @@ namespace roundly::daemon {
 
 inline constexpr UINT kTrayCallbackMessage = WM_APP + 100;
 
+struct TrayMenuState;
+
 struct TrayCallbacks {
     std::function<void()> onOpenSettings;
     std::function<void(uint32_t materialId)> onSelectMaterial;
@@ -19,6 +21,7 @@ struct TrayCallbacks {
     std::function<void()> onExitSafeMode;
     std::function<void()> onExit;
     std::function<void(uint32_t motionProfile)> onSelectMotionProfile{};
+    std::function<TrayMenuState()> onQueryMenuState{};
 };
 
 struct TrayMenuState {

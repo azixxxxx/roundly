@@ -34,7 +34,7 @@ Use of runFullTrust & XAML Diagnostics API:
 Use of Windows Graphics Capture (uap11:Capability Name="graphicsCaptureWithoutBorder"):
 1. Purpose: Exclusively local, in-GPU-memory taskbar strip sampling when a third-party live wallpaper engine (such as Rastra, Wallpaper Engine, or Lively Wallpaper) is active, so Liquid Glass refraction matches animated desktop backgrounds without Windows displaying a yellow capture border around the wallpaper.
 2. Privacy guarantee: Zero disk recording, zero frame saving, zero network transmission, and zero telemetry. Roundly opens no outbound network connections.
-3. User control & automatic pause: Controlled by an explicit user-facing toggle in Roundly Settings and automatically paused during fullscreen applications, games, Battery Saver, and idle states.
+3. User control & automatic pause: Can be disabled at any time via the Pause switch in Roundly Settings / system tray or by selecting Balanced (Windows Composition) / Battery Saver under Render engine on the App page; automatically paused during fullscreen applications, games, Battery Saver, and idle states.
 
 Safety & User Recovery:
 - Zero-install Safe Preview: Reviewers can also run "roundlyd.exe --try" to evaluate Roundly strictly in memory without writing config.json or autostart registry entries.

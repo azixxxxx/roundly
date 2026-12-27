@@ -522,6 +522,9 @@ RoundlyTapSite::RoundlyTapSite()
 
 RoundlyTapSite::~RoundlyTapSite() noexcept {
     try {
+        if (m_xamlRootCallbackOwner) {
+            m_xamlRootCallbackOwner->store(nullptr, std::memory_order_release);
+        }
         shutdown_internal();
         // Guarantee no std::thread remains joinable so std::terminate can never fire in explorer.exe.
         auto ensure_thread_stopped = [](std::thread& t) noexcept {
@@ -1252,10 +1255,13 @@ void RoundlyTapSite::ensure_xaml_root_subscription_ui(
             sub.revoke();
         }
         sub.xamlRoot = winrt::make_weak(xr);
-        sub.token = xr.Changed([this](wux::XamlRoot const&, wux::XamlRootChangedEventArgs const&) {
-            if (!m_stopping.load(std::memory_order_acquire)) {
-                schedule_layout_refresh(kTapDpiRescaleRetryMs);
-                schedule_settle_refresh(kTapDpiDisplaySettleDelayMs);
+        auto owner = m_xamlRootCallbackOwner;
+        sub.token = xr.Changed([owner](wux::XamlRoot const&, wux::XamlRootChangedEventArgs const&) {
+            if (!owner) return;
+            RoundlyTapSite* self = owner->load(std::memory_order_acquire);
+            if (self && !self->m_stopping.load(std::memory_order_acquire)) {
+                self->schedule_layout_refresh(kTapDpiRescaleRetryMs);
+                self->schedule_settle_refresh(kTapDpiDisplaySettleDelayMs);
             }
         });
         sub.subscribed = true;

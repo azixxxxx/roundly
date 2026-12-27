@@ -265,13 +265,20 @@ Get-ChildItem -Path $effectiveSettingsDir -Recurse -File | ForEach-Object {
 }
 
 # WinUI 3 dotnet publish (-o) omits *.xbf when EnableMsixTooling=false; supplement only
-# from the build output whose managed assembly is byte-identical to this publish set.
+# from the build output matching this publish set (supporting both IL and PublishReadyToRun R2R outputs).
 $winUiBinDir = Join-Path $repoRoot "src\settings\bin\$dotnetPlatform\Release\net10.0-windows10.0.26100.0\win-$Arch"
 $settingsAssembly = Join-Path $effectiveSettingsDir 'Roundly.Settings.dll'
 $buildAssembly = Join-Path $winUiBinDir 'Roundly.Settings.dll'
-$uiBuildMatches = (Test-Path $settingsAssembly) -and (Test-Path $buildAssembly) -and
-    ((Get-FileHash -LiteralPath $settingsAssembly -Algorithm SHA256).Hash -eq
-     (Get-FileHash -LiteralPath $buildAssembly -Algorithm SHA256).Hash)
+$r2rAssembly = Join-Path $repoRoot "src\settings\obj\$dotnetPlatform\Release\net10.0-windows10.0.26100.0\win-$Arch\R2R\Roundly.Settings.dll"
+$uiBuildMatches = $false
+if ((Test-Path $settingsAssembly) -and (Test-Path $winUiBinDir)) {
+    $pubHash = (Get-FileHash -LiteralPath $settingsAssembly -Algorithm SHA256).Hash
+    if ((Test-Path $buildAssembly) -and ((Get-FileHash -LiteralPath $buildAssembly -Algorithm SHA256).Hash -eq $pubHash)) {
+        $uiBuildMatches = $true
+    } elseif ((Test-Path $r2rAssembly) -and ((Get-FileHash -LiteralPath $r2rAssembly -Algorithm SHA256).Hash -eq $pubHash)) {
+        $uiBuildMatches = $true
+    }
+}
 if (-not $uiBuildMatches) {
     Write-Warning 'WinUI build output does not match SettingsDir; no XAML/PRI files will be mixed into this package.'
 }

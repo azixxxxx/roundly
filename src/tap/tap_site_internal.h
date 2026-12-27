@@ -340,7 +340,8 @@ private:
         winrt::event_token token{};
         bool subscribed = false;
 
-        void revoke() noexcept {
+        bool revoke() noexcept {
+            bool revoked = true;
             try {
                 if (subscribed) {
                     if (auto xr = xamlRoot.get()) {
@@ -348,10 +349,14 @@ private:
                     }
                 }
             } catch (...) {
+                revoked = false;
             }
-            xamlRoot = nullptr;
-            token = {};
-            subscribed = false;
+            if (revoked) {
+                xamlRoot = nullptr;
+                token = {};
+                subscribed = false;
+            }
+            return revoked;
         }
     };
     struct SentAppliedKey {
@@ -637,6 +642,8 @@ private:
 
     std::unordered_map<uint64_t, PersistentTreeSlot> m_persistentTrees;
     std::unordered_map<uint64_t, XamlRootChangedSub> m_xamlRootSubsByRoot;
+    std::shared_ptr<std::atomic<RoundlyTapSite*>> m_xamlRootCallbackOwner =
+        std::make_shared<std::atomic<RoundlyTapSite*>>(this);
     std::unordered_map<uint64_t, uint32_t> m_rootToMonitorKey;
 
     std::unordered_map<HWND, LastAppliedHrgnKey> m_lastHrgnKeyByHwnd;

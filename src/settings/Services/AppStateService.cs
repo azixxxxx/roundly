@@ -408,15 +408,26 @@ public sealed class AppStateService : IDisposable
                     }
                     else if (remoteConfig.Revision > localRevision)
                     {
-                        // Strictly fresher daemon state (e.g., tray change): adopt it, never overwrite with stale local.
-                        _config = remoteConfig;
-                        _lastPushedRevision = remoteConfig.Revision;
-                        _unconfirmedRevision = 0;
-                        _unconfirmedBaseRevision = remoteConfig.Revision;
-                        _configSyncConflict = false;
-                        _lastPushError = false;
-                        _lastPushErrorMessage = string.Empty;
-                        accepted = true;
+                        if (hasPending && remoteConfig.Revision > baseRev &&
+                            !AreConfigSnapshotsEqual(in remoteConfig, in _config))
+                        {
+                            // Daemon advanced beyond our base (e.g., >=2 tray changes) while local edits
+                            // remain unconfirmed: flag conflict instead of silently discarding user edits.
+                            _configSyncConflict = true;
+                            conflictNotified = true;
+                        }
+                        else
+                        {
+                            // Strictly fresher daemon state with no conflicting local edit: adopt it.
+                            _config = remoteConfig;
+                            _lastPushedRevision = remoteConfig.Revision;
+                            _unconfirmedRevision = 0;
+                            _unconfirmedBaseRevision = remoteConfig.Revision;
+                            _configSyncConflict = false;
+                            _lastPushError = false;
+                            _lastPushErrorMessage = string.Empty;
+                            accepted = true;
+                        }
                     }
                     else if (remoteConfig.Revision < localRevision)
                     {
@@ -1165,6 +1176,12 @@ public sealed class AppStateService : IDisposable
                     ? StringsService.Get("Ipc_DaemonError")
                     : res.Message;
             }
+            LastActionFeedback = res.Message;
+            SaveStateChanged?.Invoke();
+            // Refresh from daemon immediately so a stale-revision NACK transitions cleanly into
+            // a reloadable conflict state rather than looping Retry with the stale revision.
+            await RefreshFromDaemonAsync().ConfigureAwait(false);
+            return res;
         }
         LastActionFeedback = res.Message;
         SaveStateChanged?.Invoke();
