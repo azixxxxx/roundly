@@ -289,6 +289,7 @@ public:
     D3D11_RECT LastScissorRect() const noexcept { return m_lastScissorRect; }
     void SetScissorOptimizationEnabledForTests(bool enabled) noexcept { m_scissorEnabledForTests = enabled; }
     bool ScissorOptimizationEnabledForTests() const noexcept { return m_scissorEnabledForTests; }
+    void SetSuppressGpuTiming(bool suppress) noexcept { m_suppressGpuTiming = suppress; }
 
     // Test-only hooks for fault injection and bytecode override (reset after test).
     static void SetTestShaderBytecodeOverrideForTests(const std::vector<uint8_t>& vsBytes, const std::vector<uint8_t>& psBytes);

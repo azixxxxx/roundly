@@ -2166,24 +2166,23 @@ void test_wave2_orthogonal_tray_menu() {
     HMENU hMenu = tray.build_context_menu(hDaemonRes);
     CHECK(hMenu != nullptr);
     if (hMenu) {
-        // Items: Open Settings (0), Material (1), Taskbar Shape (2), Adaptive Color (3),
-        // Motion indicator (4), Separator (5), Pause (6), Reset (7), Separator (8), Exit (9)
+        // GA-4A Items: Open Settings (0), Pause/Enable (1), Separator (2), Material (3),
+        // Taskbar Shape (4), Adaptive Color (5), Separator (6), Reset (7), Separator (8), Exit (9)
         CHECK(GetMenuItemCount(hMenu) == 10);
 
-        HMENU hMaterial = GetSubMenu(hMenu, 1);
-        CHECK(hMaterial != nullptr && GetMenuItemCount(hMaterial) == 5);
-        CHECK((GetMenuState(hMaterial, 2, MF_BYPOSITION) & MF_CHECKED) != 0u); // MicaAlt at index 2
+        HMENU hMaterial = GetSubMenu(hMenu, 3);
+        CHECK(hMaterial != nullptr && GetMenuItemCount(hMaterial) == 4);
+        CHECK((GetMenuState(hMaterial, 2, MF_BYPOSITION) & MF_CHECKED) != 0u); // Mica (canonical for MicaAlt) at index 2
         CHECK((GetMenuState(hMaterial, 0, MF_BYPOSITION) & MF_CHECKED) == 0u);
 
-        HMENU hShape = GetSubMenu(hMenu, 2);
+        HMENU hShape = GetSubMenu(hMenu, 4);
         CHECK(hShape != nullptr && GetMenuItemCount(hShape) == 4);
         CHECK((GetMenuState(hShape, 1, MF_BYPOSITION) & MF_CHECKED) != 0u); // Capsule at index 1
         CHECK((GetMenuState(hShape, 0, MF_BYPOSITION) & MF_CHECKED) == 0u);
 
-        CHECK((GetMenuState(hMenu, 3, MF_BYPOSITION) & MF_CHECKED) != 0u); // Adaptive checked
-        const UINT motionState = GetMenuState(hMenu, TrayIcon::kCmdMotionIndicator, MF_BYCOMMAND);
-        CHECK((motionState & MF_DISABLED) != 0u);
-        CHECK((motionState & MF_GRAYED) != 0u);
+        CHECK((GetMenuState(hMenu, 5, MF_BYPOSITION) & MF_CHECKED) != 0u); // Adaptive checked
+        // Dead greyed-out Motion indicator is no longer emitted when onSelectMotionProfile is unset.
+        CHECK(GetMenuState(hMenu, TrayIcon::kCmdMotionIndicator, MF_BYCOMMAND) == static_cast<UINT>(-1));
         DestroyMenu(hMenu);
     }
 
@@ -6418,35 +6417,48 @@ void test_r13_modern_tray_menu() {
         st.enabled = true;
         st.layoutMode = static_cast<uint32_t>(LayoutMode::Islands);
         st.activePresetIndex = encode_preset_schema4(
-            MaterialId::LiquidGlass, 35u, CompactDockPref::ThemeDefault, false);
-        st.motionActive = true;
+            MaterialId::LiquidGlass, 28u, CompactDockPref::ThemeDefault, false);
+        st.liveWallpaperActive = true;
+
+        uint32_t selectedMotion = 999u;
+        TrayCallbacks motionCb{};
+        motionCb.onSelectMotionProfile = [&](uint32_t p) { selectedMotion = p; };
 
         TrayIcon tray;
-        tray.configure_menu(TrayCallbacks{}, st);
+        tray.configure_menu(motionCb, st);
 
-        auto check_motion_item = [&](LANGID lang, bool motionActive, const wchar_t* expectedText) {
+        auto check_live_wp_item = [&](LANGID lang, bool liveActive, const wchar_t* expectedText) {
             SetThreadUILanguage(lang);
-            st.motionActive = motionActive;
-            tray.configure_menu(TrayCallbacks{}, st);
+            st.liveWallpaperActive = liveActive;
+            tray.configure_menu(motionCb, st);
             HMENU hMenu = tray.build_context_menu(hDaemonRes);
             CHECK(hMenu != nullptr);
             if (hMenu) {
-                const UINT state = GetMenuState(hMenu, TrayIcon::kCmdMotionIndicator, MF_BYCOMMAND);
-                CHECK((state & MF_DISABLED) != 0u);
-                CHECK((state & MF_GRAYED) != 0u);
-                wchar_t buf[128]{};
-                const int len = GetMenuStringW(
-                    hMenu, TrayIcon::kCmdMotionIndicator, buf, static_cast<int>(std::size(buf)), MF_BYCOMMAND);
-                CHECK(len > 0);
-                CHECK(std::wstring(buf) == expectedText);
+                // Interactive Motion & Feel submenu is present at index 6 when callback is wired.
+                HMENU hMotion = GetSubMenu(hMenu, 6);
+                CHECK(hMotion != nullptr && GetMenuItemCount(hMotion) == 3);
+                const UINT state = GetMenuState(hMenu, TrayIcon::kCmdLiveWallpaperIndicator, MF_BYCOMMAND);
+                if (liveActive) {
+                    CHECK((state & MF_DISABLED) != 0u);
+                    CHECK((state & MF_GRAYED) != 0u);
+                    wchar_t buf[128]{};
+                    const int len = GetMenuStringW(
+                        hMenu, TrayIcon::kCmdLiveWallpaperIndicator, buf, static_cast<int>(std::size(buf)), MF_BYCOMMAND);
+                    CHECK(len > 0);
+                    CHECK(std::wstring(buf) == expectedText);
+                } else {
+                    CHECK(state == static_cast<UINT>(-1));
+                }
                 DestroyMenu(hMenu);
             }
         };
 
-        check_motion_item(enUs, true, L"Motion: Active");
-        check_motion_item(enUs, false, L"Motion: Static");
-        check_motion_item(ruRu, true, L"\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435: \u0430\u043A\u0442\u0438\u0432\u043D\u043E");
-        check_motion_item(ruRu, false, L"\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435: \u0441\u0442\u0430\u0442\u0438\u0447\u043D\u043E");
+        check_live_wp_item(enUs, true, L"Live Wallpaper Capture: Active");
+        check_live_wp_item(enUs, false, L"");
+        check_live_wp_item(ruRu, true, L"\u0416\u0438\u0432\u044B\u0435 \u043E\u0431\u043E\u0438: \u0430\u043A\u0442\u0438\u0432\u043D\u044B");
+        check_live_wp_item(ruRu, false, L"");
+        tray.dispatch_command(TrayIcon::kCmdMotionBase + static_cast<UINT>(MotionProfile::Calm));
+        CHECK(selectedMotion == static_cast<uint32_t>(MotionProfile::Calm));
         SetThreadUILanguage(prevLang);
 
         if (hDaemonRes) {

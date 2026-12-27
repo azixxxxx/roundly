@@ -600,6 +600,7 @@ public:
         trayCb.onSelectMaterial = [this](uint32_t materialId) { apply_material_from_tray(materialId); };
         trayCb.onSelectLayoutMode = [this](uint32_t layoutMode) { apply_layout_from_tray(layoutMode); };
         trayCb.onToggleAdaptiveColor = [this](bool adaptive) { toggle_adaptive_color_from_tray(adaptive); };
+        trayCb.onSelectMotionProfile = [this](uint32_t profile) { apply_motion_profile_from_tray(profile); };
         trayCb.onToggleEnabled = [this]() { toggle_enabled(); };
         trayCb.onResetTaskbar = [this]() { reset_taskbar(); };
         trayCb.onExitSafeMode = [this]() { exit_safe_mode(); };
@@ -1095,6 +1096,14 @@ private:
                     migrate_config_snapshot(normalized);
                 }
                 if (!validate_config_snapshot(normalized)) {
+                    return false;
+                }
+                if (normalized.revision <= config_.revision) {
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Warn,
+                        "daemon",
+                        "Rejected stale SetConfig revision (" + std::to_string(normalized.revision) +
+                            " <= current " + std::to_string(config_.revision) + ")");
                     return false;
                 }
                 if (!configStore_.save(normalized)) {
@@ -3564,6 +3573,8 @@ private:
         s.systemUsesLightTheme = lastSignals_.systemUsesLightTheme;
         s.highContrast = lastSignals_.highContrast;
         s.motionActive = motionRouter_.can_forward_plan();
+        s.liveWallpaperActive = (status_.liveWallpaperDetected != 0u &&
+                                 status_.activeRenderTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
         s.tryMode = tryMode_;
         if (tryMode_) {
             s.statusTooltip = load_daemon_string(IDS_TIP_TRY_MODE, L"Roundly - Try Mode (Preview)");
@@ -3763,6 +3774,26 @@ private:
             reset_surface_truth_state_locked();
         }
         update_truth_watchdog_timer();
+        enqueue_effective_config_push();
+        if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
+    }
+
+    void apply_motion_profile_from_tray(uint32_t rawProfile) {
+        const MotionProfile profile = sanitize_motion_profile(rawProfile);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            RoundlyConfigSnapshot next = config_;
+            if (preset_schema(next.activePresetIndex) <= kPresetSchemaV4) {
+                migrate_config_snapshot(next);
+            }
+            next.activePresetIndex = with_motion_profile(next.activePresetIndex, profile);
+            next.revision += 1u;
+            if (!configStore_.save(next)) {
+                return;
+            }
+            config_ = next;
+            status_.appliedRevision = config_.revision;
+        }
         enqueue_effective_config_push();
         if (hwnd_) PostMessageW(hwnd_, kMsgSyncTray, 0, 0);
     }
