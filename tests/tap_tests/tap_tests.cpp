@@ -9772,6 +9772,337 @@ void test_ga2_motion_geometry_p0_fixes() {
     }
 }
 
+void test_ga3b_autohide_multimon_dpi_and_perf() {
+    std::printf("[TEST] GA-3B: Auto-Hide 2px strip, mixed-DPI gating, multimon isolation, O(N) XamlTreeIndex & precompiled SelectorEngine...\n");
+
+    // 1. Extended LastAppliedHrgnKey invalidation on every attribute even when mode/winW/winH are unchanged.
+    {
+        LastAppliedHrgnKey base{};
+        base.mode = static_cast<uint32_t>(LayoutMode::Islands);
+        base.winW = 1920u;
+        base.winH = 48u;
+        base.autoHideActive = false;
+        base.autoHideTucked = false;
+        base.edge = TaskbarEdge::Bottom;
+        base.dpiScale = 1.0f;
+        base.clickThroughBetweenIslands = 1u;
+        base.clickThroughBetweenIcons = 0u;
+        base.fittsEdgeExtend = 1u;
+
+        LastAppliedHrgnKey same = base;
+        CHECK(same == base);
+
+        LastAppliedHrgnKey diffAutoHide = base;
+        diffAutoHide.autoHideActive = true;
+        CHECK(diffAutoHide != base);
+
+        LastAppliedHrgnKey diffTucked = base;
+        diffTucked.autoHideTucked = true;
+        CHECK(diffTucked != base);
+
+        LastAppliedHrgnKey diffEdge = base;
+        diffEdge.edge = TaskbarEdge::Top;
+        CHECK(diffEdge != base);
+
+        LastAppliedHrgnKey diffDpi = base;
+        diffDpi.dpiScale = 1.5f;
+        CHECK(diffDpi != base);
+
+        LastAppliedHrgnKey diffIcons = base;
+        diffIcons.clickThroughBetweenIcons = 1u;
+        CHECK(diffIcons != base);
+
+        LastAppliedHrgnKey diffFitts = base;
+        diffFitts.fittsEdgeExtend = 0u;
+        CHECK(diffFitts != base);
+    }
+
+    // 2. Auto-Hide tucked detection on all 4 edges + full HRGN restore & envelope cancellation.
+    {
+        const RECT mon{ 0, 0, 1920, 1080 };
+        // Bottom edge
+        CHECK(!tap_is_autohide_taskbar_tucked(false, TaskbarEdge::Bottom, RECT{ 0, 1078, 1920, 1126 }, mon));
+        CHECK(!tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Bottom, RECT{ 0, 1032, 1920, 1080 }, mon));
+        CHECK(tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Bottom, RECT{ 0, 1078, 1920, 1126 }, mon));
+        CHECK(tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Bottom, RECT{ 0, 1076, 1920, 1080 }, mon));
+        // Top edge
+        CHECK(!tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Top, RECT{ 0, 0, 1920, 48 }, mon));
+        CHECK(tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Top, RECT{ 0, -46, 1920, 2 }, mon));
+        // Left edge
+        CHECK(!tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Left, RECT{ 0, 0, 48, 1080 }, mon));
+        CHECK(tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Left, RECT{ -46, 0, 2, 1080 }, mon));
+        // Right edge
+        CHECK(!tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Right, RECT{ 1872, 0, 1920, 1080 }, mon));
+        CHECK(tap_is_autohide_taskbar_tucked(true, TaskbarEdge::Right, RECT{ 1918, 0, 1966, 1080 }, mon));
+
+        // Real Win32 window test: apply floating custom HRGN + active shrink envelope,
+        // then tuck Auto-Hide -> restores full HRGN (nullptr -> GetWindowRgn == ERROR) & clears envelope!
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        const std::wstring cls = L"RoundlyGA3BAutoHideTest_" + std::to_wstring(GetTickCount64());
+        wc.lpszClassName = cls.c_str();
+        ATOM atom = RegisterClassExW(&wc);
+        HWND hwnd = CreateWindowExW(0, cls.c_str(), L"", WS_POPUP, 0, 0, 400, 48, nullptr, nullptr, wc.hInstance, nullptr);
+        CHECK(hwnd != nullptr);
+        if (hwnd) {
+            HwndRgnDeduplicator dedup;
+            HrgnTransitionEnvelope env;
+            TapDockedRegionGuard guard;
+
+            // Step 1: large floating region -> smaller floating region arms envelope hold.
+            RgnResult bigRgn;
+            bigRgn.useCustomRgn = true;
+            bigRgn.hrgn = CreateRectRgn(10, 4, 380, 44);
+            bigRgn.rgnRects.push_back(RECT{ 10, 4, 380, 44 });
+            env.resolve(hwnd, bigRgn, LayoutMode::Islands, 400u, 48u, false, true, 165u, 1000ull);
+            CHECK(dedup.apply_rgn(hwnd, bigRgn));
+
+            RgnResult smallRgn;
+            smallRgn.useCustomRgn = true;
+            smallRgn.hrgn = CreateRectRgn(100, 4, 240, 44);
+            smallRgn.rgnRects.push_back(RECT{ 100, 4, 240, 44 });
+            const auto dec = env.resolve(hwnd, smallRgn, LayoutMode::Islands, 400u, 48u, false, true, 165u, 1020ull);
+            CHECK(dec.holdingEnvelope && env.is_holding(hwnd));
+            CHECK(dedup.apply_rgn(hwnd, smallRgn));
+
+            HRGN checkBefore = CreateRectRgn(0, 0, 0, 0);
+            CHECK(GetWindowRgn(hwnd, checkBefore) != ERROR);
+            DeleteObject(checkBefore);
+
+            // Step 2: taskbar tucks in Auto-Hide -> restores nullptr HRGN and cancels envelope!
+            bool applied = false;
+            CHECK(tap_apply_autohide_tucked_rgn(dedup, env, guard, hwnd, true, &applied));
+            CHECK(applied);
+            CHECK(!env.is_holding(hwnd));
+            HRGN checkAfter = CreateRectRgn(0, 0, 0, 0);
+            CHECK(GetWindowRgn(hwnd, checkAfter) == ERROR); // nullptr full window region restored
+            DeleteObject(checkAfter);
+
+            // Step 3: untuck restores floating mode cleanly.
+            CHECK(guard.apply(dedup, hwnd, false));
+            RgnResult revealedRgn;
+            revealedRgn.useCustomRgn = true;
+            revealedRgn.hrgn = CreateRectRgn(50, 4, 350, 44);
+            revealedRgn.rgnRects.push_back(RECT{ 50, 4, 350, 44 });
+            CHECK(dedup.apply_rgn(hwnd, revealedRgn));
+            HRGN checkRevealed = CreateRectRgn(0, 0, 0, 0);
+            CHECK(GetWindowRgn(hwnd, checkRevealed) != ERROR);
+            DeleteObject(checkRevealed);
+
+            dedup.restore_all();
+            DestroyWindow(hwnd);
+        }
+        if (atom != 0) UnregisterClassW(cls.c_str(), wc.hInstance);
+    }
+
+    // 3. Mixed-DPI mismatch deferral + settle refresh schedule survives active 8 ms burst tick.
+    {
+        CHECK(tap_xaml_dpi_scale_mismatched(1.0, 1.5f));
+        CHECK(tap_xaml_dpi_scale_mismatched(1.25, 2.0f));
+        CHECK(tap_xaml_dpi_scale_mismatched(1.5, 2.5f));
+        CHECK(!tap_xaml_dpi_scale_mismatched(1.0, 1.0f));
+        CHECK(!tap_xaml_dpi_scale_mismatched(1.25, 1.25f));
+        CHECK(!tap_xaml_dpi_scale_mismatched(1.5, 1.5f));
+        CHECK(!tap_xaml_dpi_scale_mismatched(2.0, 2.0f));
+        CHECK(!tap_xaml_dpi_scale_mismatched(2.5, 2.5f));
+        CHECK(!tap_xaml_dpi_scale_mismatched(1.505, 1.5f));
+
+        TapRefreshScheduleState sched;
+        // 8 ms burst tick armed at t=1000 -> due at 1008.
+        CHECK(sched.request_refresh(1000ull, 8u));
+        // WM_DPICHANGED arrives at t=1002 and requests 60 ms settle (due at 1062).
+        // Must NOT postpone the 8 ms burst tick (returns false), but remembers settleDueTick=1062!
+        CHECK(!sched.request_settle(1002ull, kTapDpiDisplaySettleDelayMs));
+        // Burst tick fires at t=1008 -> reports 54 ms remaining for guaranteed settle pass!
+        const uint32_t rem = sched.on_timer_fired(1008ull);
+        CHECK(rem == 54u);
+        CHECK(sched.request_refresh(1008ull, rem));
+        // Settle tick fires at t=1062 -> settle complete (returns 0).
+        CHECK(sched.on_timer_fired(1062ull) == 0u);
+    }
+
+    // 4. Duplicate monitorKey prioritizes Shell_TrayWnd + offscreen rect rejection.
+    {
+        const RECT primaryMon{ 0, 0, 1920, 1080 };
+        const RECT validBar{ 0, 1032, 1920, 1080 };
+        const RECT dyingOffscreenBar{ -32000, -32000, -30080, -31952 };
+        const RECT unpluggedMon2Bar{ 1920, 1032, 3840, 1080 };
+        CHECK(tap_window_rect_intersects_monitor(validBar, primaryMon));
+        CHECK(!tap_window_rect_intersects_monitor(dyingOffscreenBar, primaryMon));
+        CHECK(!tap_window_rect_intersects_monitor(unpluggedMon2Bar, primaryMon));
+
+        const uint32_t monPrimary = 0x11111111u;
+        const uint32_t monSecondary = 0x22222222u;
+        const std::vector<TapRootMonitorCandidate> cands = {
+            { 10u, monPrimary, false },    // dying secondary colliding with primary's monitorKey
+            { 20u, monPrimary, true },     // real Shell_TrayWnd (primary) -> MUST win!
+            { 30u, 0u, false },            // offscreen root with monitorKey == 0 -> dropped!
+            { 40u, monSecondary, false },  // valid secondary monitor
+            { 50u, monSecondary, false }   // duplicate secondary -> lower rootHandle (40) wins
+        };
+        const auto winners = tap_select_unique_monitor_roots(cands);
+        CHECK(winners.size() == 2u);
+        CHECK(winners[0] == 20u); // Shell_TrayWnd first
+        CHECK(winners[1] == 40u); // deterministic secondary winner
+    }
+
+    // 5. bind_pending_external_surfaces filters strictly by monitorKey + Reset/removal cleanup + UI drain cap.
+    {
+        CHECK(tap_surface_drain_wait_ms(true, true) == 750u);
+        CHECK(tap_surface_drain_wait_ms_for_thread(true, true, true) == kTapUiThreadDrainCapMs);
+        CHECK(tap_surface_drain_wait_ms_for_thread(true, true, false) == 750u);
+        CHECK(tap_surface_drain_wait_ms_for_thread(false, true, true) == 0u);
+
+        winrt::Windows::System::DispatcherQueueController dqc{ nullptr };
+        if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
+            DispatcherQueueOptions dqOpt{ sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+            HRESULT hrDqc = CreateDispatcherQueueController(
+                dqOpt, reinterpret_cast<PDISPATCHERQUEUECONTROLLER*>(winrt::put_abi(dqc)));
+            CHECK(SUCCEEDED(hrDqc) && dqc != nullptr);
+        }
+        wuc::Compositor comp;
+        auto site = std::make_unique<RoundlyTapSite>();
+        site->m_daemonPid = GetCurrentProcessId();
+        const uint32_t monA = 0xAAAA0001u;
+        const uint32_t monB = 0xBBBB0002u;
+
+        HANDLE hSurfA = create_dcomp_surface_handle_for_test();
+        HANDLE hSurfB = create_dcomp_surface_handle_for_test();
+        CHECK(hSurfA != nullptr);
+        CHECK(hSurfB != nullptr);
+        if (hSurfA && hSurfB) {
+            const auto tA = make_v2_transfer_payload(801ull, monA, 1ull, 1ull,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hSurfA)), 1920u, 48u);
+            const auto tB = make_v2_transfer_payload(801ull, monB, 1ull, 2ull,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hSurfB)), 2560u, 48u);
+            RoundlyIpcHeader respH{};
+            std::vector<uint8_t> respP;
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &tA, sizeof(tA), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(send_site_ipc_message(*site, RoundlyIpcMsgType::TransferSurfaceV2,
+                &tB, sizeof(tB), respH, respP, GetCurrentProcessId()));
+            CHECK(respH.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+
+            // Bind ONLY monA -> monA binds cleanly while monB MUST stay pending and unbound!
+            site->bind_pending_external_surfaces(comp, monA, false);
+            CHECK(site->get_bound_surface_for_monitor(monA, false) != nullptr);
+            CHECK(site->get_bound_surface_for_monitor(monB, false) == nullptr);
+            {
+                std::lock_guard<std::mutex> slock(site->m_surfaceMutex);
+                CHECK(site->m_pendingSurfacesByMonitor.find(monA) == site->m_pendingSurfacesByMonitor.end());
+                CHECK(site->m_pendingSurfacesByMonitor.find(monB) != site->m_pendingSurfacesByMonitor.end());
+            }
+
+            // Now bind monB -> monB binds cleanly and pending map is drained.
+            site->bind_pending_external_surfaces(comp, monB, false);
+            CHECK(site->get_bound_surface_for_monitor(monB, false) != nullptr);
+            {
+                std::lock_guard<std::mutex> slock(site->m_surfaceMutex);
+                CHECK(site->m_pendingSurfacesByMonitor.empty());
+            }
+        }
+
+        // Test cleanup_removed_monitor_state_ui + apply_reset_on_ui_thread cleanup.
+        {
+            std::lock_guard<std::mutex> olock(site->m_outboundMutex);
+            RoundlyLayoutFrame lfA{}; lfA.monitorIndex = monA;
+            RoundlyLayoutFrame lfB{}; lfB.monitorIndex = monB;
+            site->m_lastSentLayoutsByMonitor[monA] = lfA;
+            site->m_lastSentLayoutsByMonitor[monB] = lfB;
+        }
+        {
+            std::lock_guard<std::mutex> alock(site->m_appearanceMutex);
+            RoundlyMonitorAppearancePayload apA{};
+            apA.version = kAppearancePayloadVersion;
+            apA.sizeBytes = sizeof(apA);
+            apA.daemonEpoch = 10u;
+            apA.serial = 5u;
+            apA.analysis.monitorKey = monA;
+            site->m_appearanceCache.offer(apA);
+            RoundlyMonitorAppearancePayload apB = apA;
+            apB.serial = 6u;
+            apB.analysis.monitorKey = monB;
+            site->m_appearanceCache.offer(apB);
+        }
+        site->cleanup_removed_monitor_state_ui(monB);
+        {
+            std::lock_guard<std::mutex> olock(site->m_outboundMutex);
+            std::lock_guard<std::mutex> slock(site->m_surfaceMutex);
+            CHECK(site->m_lastSentLayoutsByMonitor.count(monA) == 1u);
+            CHECK(site->m_lastSentLayoutsByMonitor.count(monB) == 0u);
+            CHECK(site->m_boundSurfacesByMonitor.count(monA) == 1u);
+            CHECK(site->m_boundSurfacesByMonitor.count(monB) == 0u);
+        }
+        site->apply_reset_on_ui_thread();
+        {
+            std::lock_guard<std::mutex> olock(site->m_outboundMutex);
+            std::lock_guard<std::mutex> slock(site->m_surfaceMutex);
+            std::lock_guard<std::mutex> alock(site->m_appearanceMutex);
+            CHECK(site->m_lastSentLayoutsByMonitor.empty());
+            CHECK(site->m_boundSurfacesByMonitor.empty());
+            CHECK(site->m_appearanceCache.payload_count() == 0u);
+        }
+    }
+
+    // 6. XamlTreeIndex O(N) reverse-index descendant_handles parity + precompiled SelectorEngine parity.
+    {
+        XamlTreeIndex tree;
+        // Build a 300-node multi-root tree with deep chain, reparenting, removal, and cycle.
+        tree.upsert(XamlNodeInfo{ 1u, 0u, L"Taskbar.TaskbarFrame", L"TaskbarFrame", L"", L"", true });
+        tree.upsert(XamlNodeInfo{ 2u, 1u, L"Grid", L"RootGrid", L"", L"", true });
+        tree.upsert(XamlNodeInfo{ 3u, 2u, L"ItemsRepeater", L"TaskbarFrameRepeater", L"", L"", true });
+        for (uint64_t i = 10u; i < 210u; ++i) {
+            tree.upsert(XamlNodeInfo{ i, 3u, L"Taskbar.TaskListButton", L"", L"Appid:TestApp" + std::to_wstring(i), L"", true });
+        }
+        // Second unrelated root
+        tree.upsert(XamlNodeInfo{ 1000u, 0u, L"SystemTray.SystemTrayFrame", L"", L"", L"", true });
+        tree.upsert(XamlNodeInfo{ 1001u, 1000u, L"Border", L"BackgroundBorder", L"", L"", true });
+
+        auto descRoot1 = tree.descendant_handles(1u);
+        CHECK(descRoot1.size() == 202u); // 2, 3, and 10..209
+        auto descRoot2 = tree.descendant_handles(1000u);
+        CHECK(descRoot2.size() == 1u && descRoot2[0] == 1001u);
+
+        // Reparent node 10 from 3 -> 1000 and verify both subtrees update cleanly.
+        tree.upsert(XamlNodeInfo{ 10u, 1000u, L"Taskbar.TaskListButton", L"", L"Appid:Moved", L"", true });
+        CHECK(tree.descendant_handles(1u).size() == 201u);
+        CHECK(tree.descendant_handles(1000u).size() == 2u);
+
+        // Remove intermediate node 3 -> its children are detached from root 1 until 3 is re-added.
+        tree.remove(3u);
+        CHECK(tree.descendant_handles(1u).size() == 1u); // only node 2
+        tree.upsert(XamlNodeInfo{ 3u, 2u, L"ItemsRepeater", L"TaskbarFrameRepeater", L"", L"", true });
+        CHECK(tree.descendant_handles(1u).size() == 201u); // all 199 children reconnected!
+
+        // Cycle safety: 500 -> 501 -> 500 must terminate cleanly without infinite loop.
+        tree.upsert(XamlNodeInfo{ 500u, 501u, L"Grid", L"", L"", L"", true });
+        tree.upsert(XamlNodeInfo{ 501u, 500u, L"Grid", L"", L"", L"", true });
+        auto cyc = tree.descendant_handles(500u);
+        CHECK(cyc.size() == 1u && cyc[0] == 501u);
+
+        // Precompiled SelectorEngine exact parity with classify_node_with_profile.
+        const RoundlySelectorProfile rawProfile = SelectorEngine::make_builtin_default_profile();
+        const CompiledSelectorProfile compiled = SelectorEngine::compile_profile(rawProfile);
+        CHECK(compiled.rules.size() == rawProfile.ruleCount);
+        for (const auto& [h, node] : tree.nodes()) {
+            (void)h;
+            const TaskbarNodeRole r1 = SelectorEngine::classify_node_with_profile(node, tree, rawProfile);
+            const TaskbarNodeRole r2 = SelectorEngine::classify_node_with_compiled_profile(node, tree, compiled);
+            const TaskbarNodeRole r3 = SelectorEngine::classify_node(node, tree);
+            CHECK(r1 == r2);
+            CHECK(r2 == r3);
+        }
+        CHECK(SelectorEngine::classify_node_with_compiled_profile(*tree.find(1u), tree, compiled) == TaskbarNodeRole::TaskbarFrame);
+        CHECK(SelectorEngine::classify_node_with_compiled_profile(*tree.find(2u), tree, compiled) == TaskbarNodeRole::RootGrid);
+        CHECK(SelectorEngine::classify_node_with_compiled_profile(*tree.find(3u), tree, compiled) == TaskbarNodeRole::ItemsRepeater);
+        CHECK(SelectorEngine::classify_node_with_compiled_profile(*tree.find(11u), tree, compiled) == TaskbarNodeRole::AppButton);
+        CHECK(SelectorEngine::classify_node_with_compiled_profile(*tree.find(1001u), tree, compiled) == TaskbarNodeRole::TrayButtonBackground);
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -9817,6 +10148,7 @@ int wmain(int argc, wchar_t** argv) {
     test_v12_motion_composition_tree();
     test_ga1_tap_safety_p0_fixes();
     test_ga2_motion_geometry_p0_fixes();
+    test_ga3b_autohide_multimon_dpi_and_perf();
 #if defined(ROUNDLY_TAP_HAS_D3_MOTION_HOOK)
     run_composition_motion_cases();
 #endif

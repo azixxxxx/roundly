@@ -165,6 +165,11 @@ struct TapRootApplyContext {
     float dpiScale = 1.0f;
     uint32_t winW = 0u;
     uint32_t winH = 0u;
+    RECT monitorRect{};
+    RECT winRect{};
+    bool hasMonitorRect = false;
+    bool autoHideTucked = false;
+    bool dpiScaleMismatch = false;
     uint64_t bgHandle = 0;
     wux::FrameworkElement bgControl{ nullptr };
     float bgOriginX = 0.0f;
@@ -329,10 +334,25 @@ private:
             isHovered = false;
         }
     };
-    struct LastAppliedHrgnKey {
-        uint32_t mode = 0u;
-        uint32_t winW = 0u;
-        uint32_t winH = 0u;
+    using LastAppliedHrgnKey = roundly::tap::LastAppliedHrgnKey;
+    struct XamlRootChangedSub {
+        winrt::weak_ref<wux::XamlRoot> xamlRoot;
+        winrt::event_token token{};
+        bool subscribed = false;
+
+        void revoke() noexcept {
+            try {
+                if (subscribed) {
+                    if (auto xr = xamlRoot.get()) {
+                        xr.Changed(token);
+                    }
+                }
+            } catch (...) {
+            }
+            xamlRoot = nullptr;
+            token = {};
+            subscribed = false;
+        }
     };
     struct SentAppliedKey {
         uint64_t daemonEpoch = 0;
@@ -359,10 +379,16 @@ private:
         DWORD_PTR dwRefData) noexcept;
     void register_xaml_properties() noexcept;
     void install_taskbar_subclasses() noexcept;
+    void ensure_taskbar_subclassed(HWND hwnd) noexcept;
     void remove_all_subclasses_and_restore_rgn() noexcept;
     void restore_all_window_rgns() noexcept;
     void cleanup_timer() noexcept;
     void schedule_layout_refresh(DWORD delayMs) noexcept;
+    void schedule_settle_refresh(DWORD settleDelayMs) noexcept;
+    void ensure_xaml_root_subscription_ui(uint64_t rootH, const wux::FrameworkElement& taskbarFrame) noexcept;
+    void revoke_xaml_root_subscription_ui(uint64_t rootH) noexcept;
+    void revoke_all_xaml_root_subscriptions_ui() noexcept;
+    void cleanup_removed_monitor_state_ui(uint32_t monitorKey) noexcept;
     static void CALLBACK debounce_timer_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_TIMER) noexcept;
     void close_external_surface_handle() noexcept;
     winrt::com_ptr<IXamlDiagnostics> local_diag() noexcept;
@@ -415,7 +441,10 @@ private:
     void shutdown_internal() noexcept;
     wux::FrameworkElement get_first_element(TaskbarNodeRole role, uint64_t* outHandle = nullptr) noexcept;
     std::vector<std::pair<uint64_t, wux::FrameworkElement>> get_all_elements(TaskbarNodeRole role) noexcept;
-    void bind_pending_external_surfaces(const wuc::Compositor& compositor) noexcept;
+    void bind_pending_external_surfaces(
+        const wuc::Compositor& compositor,
+        uint32_t monitorKey = 0u,
+        bool isPrimaryTaskbar = false) noexcept;
     wuc::ICompositionSurface get_bound_surface_for_monitor(uint32_t monitorKey, bool isPrimaryTaskbar) noexcept;
     std::optional<TapReadyBinding> get_usable_ready_surface_ui(
         uint32_t monitorKey, bool externalRequested) noexcept;
@@ -552,10 +581,11 @@ private:
 
     std::mutex m_subclassMutex;
     std::unordered_set<HWND> m_subclassedHwnds;
+    std::atomic<bool> m_needSubclassScan{ true };
 
     std::mutex m_timerMutex;
     PTP_TIMER m_timer = nullptr;
-    ULONGLONG m_timerDueTick = 0ull;
+    TapRefreshScheduleState m_refreshSchedule;
     anim_sync::TransitionPollBurst m_transitionPollBurst;
     std::atomic<DWORD> m_timerThreadId{ 0 };
 
@@ -584,6 +614,7 @@ private:
 
     std::mutex m_appearanceMutex;
     TapAppearanceEpochCache m_appearanceCache;
+    std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> m_removedAppearanceWatermarkByMonitor;
 
     XamlPropertyRollbackBackend m_xamlBackend;
     PropertyRollbackJournal m_rollback;
@@ -605,6 +636,8 @@ private:
 
 
     std::unordered_map<uint64_t, PersistentTreeSlot> m_persistentTrees;
+    std::unordered_map<uint64_t, XamlRootChangedSub> m_xamlRootSubsByRoot;
+    std::unordered_map<uint64_t, uint32_t> m_rootToMonitorKey;
 
     std::unordered_map<HWND, LastAppliedHrgnKey> m_lastHrgnKeyByHwnd;
 

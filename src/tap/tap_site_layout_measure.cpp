@@ -172,13 +172,45 @@ void RoundlyTapSite::apply_root_size_and_suppress_ui(TapRootApplyContext& ctx) {
     ctx.isPrimary = (wcscmp(tbCls, L"Shell_TrayWnd") == 0);
 
     ctx.monitorKey = 0u;
+    ctx.hasMonitorRect = false;
+    ctx.autoHideTucked = false;
+    ctx.dpiScaleMismatch = false;
     {
-        HMONITOR hMon = MonitorFromWindow(ctx.tbHwnd, MONITOR_DEFAULTTONEAREST);
+        HMONITOR hMon = MonitorFromWindow(ctx.tbHwnd, MONITOR_DEFAULTTONULL);
         MONITORINFOEXW mi{};
         mi.cbSize = sizeof(mi);
-        if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        RECT winRc{};
+        if (hMon && GetMonitorInfoW(hMon, &mi) && GetWindowRect(ctx.tbHwnd, &winRc) &&
+            tap_window_rect_intersects_monitor(winRc, mi.rcMonitor)) {
             ctx.monitorKey = compute_monitor_rect_key(mi.rcMonitor);
+            ctx.monitorRect = mi.rcMonitor;
+            ctx.winRect = winRc;
+            ctx.hasMonitorRect = true;
         }
+    }
+    if (ctx.monitorKey == 0u) {
+        return;
+    }
+
+    ctx.edge = detect_taskbar_edge(ctx.tbHwnd);
+    ctx.vertical = RgnCalculator::is_vertical_edge(ctx.edge);
+    ctx.dpi = GetDpiForWindow(ctx.tbHwnd);
+    ctx.dpiScale = static_cast<float>(ctx.dpi > 0 ? ctx.dpi : 96u) / 96.0f;
+    ctx.autoHideTucked = ctx.hasMonitorRect &&
+        tap_is_autohide_taskbar_tucked(pass.autoHideActive, ctx.edge, ctx.winRect, ctx.monitorRect);
+
+    // GA-09 MM-04: subscribe to XamlRoot.Changed and verify XAML Island RasterizationScale
+    // matches GetDpiForWindow/96 before mutating layout/HRGN/surface on mixed-DPI transitions.
+    try {
+        if (auto xr = ctx.taskbarFrame.XamlRoot()) {
+            ensure_xaml_root_subscription_ui(ctx.rootH, ctx.taskbarFrame);
+            const double rasterScale = xr.RasterizationScale();
+            if (tap_xaml_dpi_scale_mismatched(rasterScale, ctx.dpiScale)) {
+                ctx.dpiScaleMismatch = true;
+                return;
+            }
+        }
+    } catch (...) {
     }
 
     ctx.optApp.reset();
@@ -190,7 +222,18 @@ void RoundlyTapSite::apply_root_size_and_suppress_ui(TapRootApplyContext& ctx) {
         }
         if (cached != nullptr) {
             const auto& cand = *cached;
-            if (cand.configRevision == 0u || pass.cfg.revision == 0u || cand.configRevision >= pass.cfg.revision) {
+            bool suppressedRemoved = false;
+            auto remIt = m_removedAppearanceWatermarkByMonitor.find(ctx.monitorKey);
+            if (remIt != m_removedAppearanceWatermarkByMonitor.end()) {
+                if (cand.daemonEpoch < remIt->second.first ||
+                    (cand.daemonEpoch == remIt->second.first && cand.serial <= remIt->second.second)) {
+                    suppressedRemoved = true;
+                } else {
+                    m_removedAppearanceWatermarkByMonitor.erase(remIt);
+                }
+            }
+            if (!suppressedRemoved &&
+                (cand.configRevision == 0u || pass.cfg.revision == 0u || cand.configRevision >= pass.cfg.revision)) {
                 ctx.optApp = cand;
             }
         }
@@ -199,15 +242,10 @@ void RoundlyTapSite::apply_root_size_and_suppress_ui(TapRootApplyContext& ctx) {
         (ctx.optApp.has_value() && ((ctx.optApp->flags & kAppearanceDisabled) != 0u));
     ctx.suppressNativeChrome = !ctx.rootEffectsDisabled;
 
-    ctx.edge = detect_taskbar_edge(ctx.tbHwnd);
-    ctx.vertical = RgnCalculator::is_vertical_edge(ctx.edge);
-    ctx.dpi = GetDpiForWindow(ctx.tbHwnd);
-    ctx.dpiScale = static_cast<float>(ctx.dpi > 0 ? ctx.dpi : 96u) / 96.0f;
-
-    RECT winRc{};
+    RECT winRc = ctx.winRect;
     ctx.winW = static_cast<uint32_t>(std::lround(ctx.taskbarFrame.ActualWidth() * ctx.dpiScale));
     ctx.winH = static_cast<uint32_t>(std::lround(ctx.taskbarFrame.ActualHeight() * ctx.dpiScale));
-    if (GetWindowRect(ctx.tbHwnd, &winRc)) {
+    if (ctx.hasMonitorRect || GetWindowRect(ctx.tbHwnd, &winRc)) {
         ctx.winW = static_cast<uint32_t>(std::max<LONG>(0, winRc.right - winRc.left));
         ctx.winH = static_cast<uint32_t>(std::max<LONG>(0, winRc.bottom - winRc.top));
     }

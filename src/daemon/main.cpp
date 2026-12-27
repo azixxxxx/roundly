@@ -21,6 +21,7 @@
 
 #include <Windows.h>
 #include <WtsApi32.h>
+#include <dbt.h>
 #include <objbase.h>
 #include <shellapi.h>
 
@@ -64,7 +65,13 @@ constexpr UINT_PTR kRenderIdleStopTimerId = 0x5249444Cu; // "RIDL"
 constexpr UINT_PTR kTruthWatchdogTimerId = 0x54525554u; // "TRUT"
 constexpr UINT_PTR kSessionResumeDebounceTimerId = 0x52534D45u; // "RSME"
 constexpr UINT_PTR kWerAttributionTimerId = 0x57455241u; // "WERA"
+constexpr UINT_PTR kTopologyDebounceTimerId = 0x544F504Fu; // "TOPO"
 constexpr UINT kSessionResumeDebounceMs = 300u;
+constexpr UINT kTopologyDebounceMs = 200u;
+
+// GUID_DEVINTERFACE_MONITOR ({E6F07B5F-EE97-4A90-B076-33F57BF4EAA7})
+constexpr GUID kGuidDevInterfaceMonitor =
+    { 0xe6f07b5f, 0xee97, 0x4a90, { 0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7 } };
 
 std::atomic<HWND> g_consoleCtrlHwnd{ nullptr };
 
@@ -677,12 +684,26 @@ private:
             hwnd_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         suspendResumeNotify_ = RegisterSuspendResumeNotification(
             hwnd_, DEVICE_NOTIFY_WINDOW_HANDLE);
+        DEV_BROADCAST_DEVICEINTERFACE_W devFilter{};
+        devFilter.dbcc_size = sizeof(devFilter);
+        devFilter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        devFilter.dbcc_classguid = kGuidDevInterfaceMonitor;
+        monitorDeviceNotify_ = RegisterDeviceNotificationW(
+            hwnd_, &devFilter, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
 
     void unregister_session_and_power_notifications() {
         if (hwnd_ && sessionResumeTimerActive_) {
             KillTimer(hwnd_, kSessionResumeDebounceTimerId);
             sessionResumeTimerActive_ = false;
+        }
+        if (hwnd_ && topologyDebounceTimerActive_) {
+            KillTimer(hwnd_, kTopologyDebounceTimerId);
+            topologyDebounceTimerActive_ = false;
+        }
+        if (monitorDeviceNotify_) {
+            UnregisterDeviceNotification(monitorDeviceNotify_);
+            monitorDeviceNotify_ = nullptr;
         }
         if (suspendResumeNotify_) {
             UnregisterSuspendResumeNotification(suspendResumeNotify_);
@@ -758,6 +779,7 @@ private:
                 coordinator_.set_known_monitor_keys(activeKeys);
                 sceneCache_.prune_to_known_monitors(activeKeys);
                 surfaceTruthWatchdog_.prune_to_known_monitors(activeKeys);
+                motionRouter_.prune_to_known_monitors(activeKeys);
             }
             coordinator_.on_explorer_session_changed();
             coordinator_.clear_all_t1_fallbacks();
@@ -781,6 +803,62 @@ private:
             "daemon",
             "Session/power debounced resync completed (activeMonitors=" +
                 std::to_string(activeKeys.size()) + ")");
+    }
+
+    void schedule_topology_sync_debounced() {
+        if (!hwnd_ || shuttingDown_.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (SetTimer(hwnd_, kTopologyDebounceTimerId, kTopologyDebounceMs, nullptr) != 0) {
+            topologyDebounceTimerActive_ = true;
+        } else {
+            on_topology_sync_debounced();
+        }
+    }
+
+    void on_topology_sync_debounced() {
+        if (hwnd_ && topologyDebounceTimerActive_) {
+            KillTimer(hwnd_, kTopologyDebounceTimerId);
+            topologyDebounceTimerActive_ = false;
+        }
+        if (shuttingDown_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const std::vector<uint32_t> activeKeys = query_active_monitor_keys();
+        if (activeKeys.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            coordinator_.set_known_monitor_keys(activeKeys);
+            sceneCache_.prune_to_known_monitors(activeKeys);
+            surfaceTruthWatchdog_.prune_to_known_monitors(activeKeys);
+            motionRouter_.prune_to_known_monitors(activeKeys);
+        }
+        std::vector<PendingSurfaceOwnership> prunedPending;
+        {
+            std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+            for (auto it = pendingSurfaceOwnership_.begin(); it != pendingSurfaceOwnership_.end();) {
+                if (it->first != 0u &&
+                    std::find(activeKeys.begin(), activeKeys.end(), it->first) == activeKeys.end()) {
+                    prunedPending.push_back(it->second);
+                    it = pendingSurfaceOwnership_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto& item : prunedPending) {
+            cancel_surface_transfer(item);
+        }
+        apply_truth_watchdog_timer_state();
+        schedule_render_lifecycle_eval();
+        roundly::log::global_logger().log(
+            roundly::log::LogLevel::Info,
+            "daemon",
+            "Monitor topology sync completed (activeMonitors=" +
+                std::to_string(activeKeys.size()) +
+                ", prunedPendingSurfaces=" + std::to_string(prunedPending.size()) + ")");
     }
 
     LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -881,7 +959,16 @@ private:
             }
         }
         if (msg == WM_DISPLAYCHANGE) {
+            schedule_topology_sync_debounced();
             apply_session_power_transition("WM_DISPLAYCHANGE", true);
+        }
+        if (msg == WM_DEVICECHANGE) {
+            if (wParam == DBT_DEVICEARRIVAL ||
+                wParam == DBT_DEVICEREMOVECOMPLETE ||
+                wParam == DBT_DEVNODES_CHANGED) {
+                schedule_topology_sync_debounced();
+            }
+            return 0;
         }
         if (stateMonitor_.handle_window_message(msg, wParam, lParam)) {
             return 0;
@@ -930,6 +1017,10 @@ private:
                 }
                 if (wParam == kSessionResumeDebounceTimerId) {
                     on_session_resume_debounced();
+                    return 0;
+                }
+                if (wParam == kTopologyDebounceTimerId) {
+                    on_topology_sync_debounced();
                     return 0;
                 }
                 if (wParam == kWerAttributionTimerId) {
@@ -2997,6 +3088,10 @@ private:
         if (coordinator_.all_tracked_monitors_t1_latched()) {
             return false;
         }
+        const std::vector<uint32_t> trackedKeys = coordinator_.tracked_monitor_keys();
+        if (all_monitors_fullscreen(lastSignals_, trackedKeys)) {
+            return false;
+        }
         if (monitor_surface_keepalive_locked()) {
             return true;
         }
@@ -3006,7 +3101,8 @@ private:
             config_,
             lastSignals_,
             coordinator_.session_mica_brush_unavailable(),
-            analysisPending);
+            analysisPending,
+            trackedKeys);
     }
 
     // Bounded render recovery for T2 requests: starts the lazy worker and arms MotionCaps
@@ -3409,7 +3505,14 @@ private:
         bool renderNeeded = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            EffectiveConfig eff = resolve_effective_config(config_, lastSignals_);
+            const std::vector<uint32_t> trackedKeys = coordinator_.tracked_monitor_keys();
+            StateSignals globalSnapSignals = lastSignals_;
+            if (lastSignals_.fullscreenApp && !all_monitors_fullscreen(lastSignals_, trackedKeys)) {
+                // Multi-monitor mixed setup: keep non-fullscreen monitors styled globally
+                // while per-monitor PushMonitorAppearance pauses only the fullscreen monitor(s).
+                globalSnapSignals.fullscreenApp = false;
+            }
+            EffectiveConfig eff = resolve_effective_config(config_, globalSnapSignals);
             effectiveSnap = config_;
             safeOrConflict = (status_.safeModeActive != 0 || status_.conflictDetected != 0);
             effectiveSnap.enabled = (eff.enabled && !safeOrConflict) ? 1u : 0u;
@@ -4773,7 +4876,9 @@ private:
     HPOWERNOTIFY consoleDisplayNotify_ = nullptr;
     HPOWERNOTIFY sessionDisplayNotify_ = nullptr;
     HPOWERNOTIFY suspendResumeNotify_ = nullptr;
+    HDEVNOTIFY monitorDeviceNotify_ = nullptr;
     bool sessionResumeTimerActive_ = false;
+    bool topologyDebounceTimerActive_ = false;
     std::atomic<bool> attachInProgress_{ false };
     std::atomic<bool> renderWorkerActive_{ false };
     bool renderRetryTimerActive_ = false;
