@@ -5,10 +5,12 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <sstream>
 #include <string>
@@ -479,6 +481,43 @@ bool parse_layout(const JsonValue& v, LayoutGeometryParams& l) {
     return true;
 }
 
+bool is_transient_move_error(DWORD err, const std::wstring& targetPath) noexcept {
+    if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+        return true;
+    }
+    if (err == ERROR_ACCESS_DENIED) {
+        const DWORD attrs = GetFileAttributesW(targetPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            ((attrs & FILE_ATTRIBUTE_READONLY) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool move_file_with_retry(
+    const std::wstring& srcPath,
+    const std::wstring& dstPath,
+    DWORD moveFlags,
+    DWORD* outLastError = nullptr) noexcept {
+    constexpr int kMaxAttempts = 5;
+    DWORD lastErr = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), moveFlags)) {
+            if (outLastError) *outLastError = ERROR_SUCCESS;
+            return true;
+        }
+        lastErr = GetLastError();
+        if (attempt + 1 >= kMaxAttempts || !is_transient_move_error(lastErr, dstPath)) {
+            break;
+        }
+        Sleep(static_cast<DWORD>(10 + attempt * 5));
+    }
+    if (outLastError) *outLastError = lastErr;
+    return false;
+}
+
 bool write_file_atomic(
     const std::wstring& targetPath,
     const std::string& content,
@@ -524,7 +563,9 @@ bool write_file_atomic(
         totalWritten += wr;
     }
     if (ok) {
-        ok = FlushFileBuffers(h);
+        if (!FlushFileBuffers(h)) {
+            ok = FALSE;
+        }
     }
     CloseHandle(h);
 
@@ -534,10 +575,10 @@ bool write_file_atomic(
     }
 
     const DWORD moveFlags = MOVEFILE_WRITE_THROUGH | (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0u);
-    if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(), moveFlags)) {
-        const DWORD err = GetLastError();
+    DWORD moveErr = ERROR_SUCCESS;
+    if (!move_file_with_retry(tmpPath, targetPath, moveFlags, &moveErr)) {
         DeleteFileW(tmpPath.c_str());
-        if (!replaceExisting && (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)) {
+        if (!replaceExisting && (moveErr == ERROR_ALREADY_EXISTS || moveErr == ERROR_FILE_EXISTS)) {
             if (outAlreadyExists) {
                 *outAlreadyExists = true;
             }
@@ -583,32 +624,39 @@ bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfig
         return false;
     }
 
-    size_t parsedStates = 0;
+    // Seed all state slots with canonical defaults for the loaded base BEFORE parsing
+    // partial state entries so omitted material/layout fields inherit defaults (K05 / P0-H1).
+    const auto defaults = make_default_states(parsed.baseMaterial, parsed.baseLayout);
+    for (size_t i = 0; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
+        parsed.states[i] = defaults[i];
+    }
+
     if (auto itStates = obj.find("states"); itStates != obj.end()) {
         if (!itStates->second.is_array()) {
             return false;
         }
         const auto& arr = itStates->second.as_array();
-        parsedStates = (arr.size() < static_cast<size_t>(DynamicStateId::Count))
+        const size_t parsedStates = (arr.size() < static_cast<size_t>(DynamicStateId::Count))
             ? arr.size()
             : static_cast<size_t>(DynamicStateId::Count);
         for (size_t i = 0; i < parsedStates; ++i) {
             if (!arr[i].is_object()) return false;
             const auto& so = arr[i].as_object();
             if (!read_u32(so, "enabled", parsed.states[i].enabled)) return false;
+            const bool isCanonicalSpecialSlot =
+                (i == static_cast<size_t>(DynamicStateId::MaximizedWindow)) ||
+                (i == static_cast<size_t>(DynamicStateId::BatterySaver));
             if (auto mIt = so.find("material"); mIt != so.end()) {
                 if (!parse_material(mIt->second, parsed.states[i].material)) return false;
+            } else if (parsed.states[i].enabled != 0u && !isCanonicalSpecialSlot) {
+                parsed.states[i].material = parsed.baseMaterial;
             }
             if (auto lIt = so.find("layout"); lIt != so.end()) {
                 if (!parse_layout(lIt->second, parsed.states[i].layout)) return false;
+            } else if (parsed.states[i].enabled != 0u && !isCanonicalSpecialSlot) {
+                parsed.states[i].layout = parsed.baseLayout;
             }
         }
-    }
-
-    // Missing/partial states inherit canonical defaults for the loaded base (K05).
-    const auto defaults = make_default_states(parsed.baseMaterial, parsed.baseLayout);
-    for (size_t i = parsedStates; i < static_cast<size_t>(DynamicStateId::Count); ++i) {
-        parsed.states[i] = defaults[i];
     }
 
     if (!validate_config_snapshot(parsed)) {
@@ -619,7 +667,9 @@ bool deserialize_raw_config_from_json(const std::string& jsonText, RoundlyConfig
     return true;
 }
 
-enum class FileReadStatus { Ok, Missing, Error };
+enum class FileReadStatus { Ok, Missing, EmptyOrOversized, Error };
+
+constexpr LONGLONG kMaxConfigFileBytes = 4LL * 1024LL * 1024LL;
 
 FileReadStatus read_raw_file_bytes_ex(const std::wstring& path, std::string& outRaw) {
     outRaw.clear();
@@ -642,9 +692,13 @@ FileReadStatus read_raw_file_bytes_ex(const std::wstring& path, std::string& out
     }
 
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) {
+    if (!GetFileSizeEx(h, &sz)) {
         CloseHandle(h);
         return FileReadStatus::Error;
+    }
+    if (sz.QuadPart <= 0 || sz.QuadPart > kMaxConfigFileBytes) {
+        CloseHandle(h);
+        return FileReadStatus::EmptyOrOversized;
     }
 
     std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
@@ -664,8 +718,41 @@ FileReadStatus read_raw_file_bytes_ex(const std::wstring& path, std::string& out
     return FileReadStatus::Ok;
 }
 
-bool read_raw_file_bytes(const std::wstring& path, std::string& outRaw) {
-    return read_raw_file_bytes_ex(path, outRaw) == FileReadStatus::Ok;
+std::wstring make_corrupt_quarantine_path(const std::wstring& configPath) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    static std::atomic<uint64_t> qSeq{ 1 };
+    wchar_t suffix[64]{};
+    swprintf_s(
+        suffix,
+        L".corrupt.%04u%02u%02u_%02u%02u%02u_%llu",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        static_cast<unsigned long long>(qSeq.fetch_add(1, std::memory_order_relaxed)));
+    return configPath + suffix;
+}
+
+bool quarantine_existing_config_file(const std::wstring& configPath, std::wstring* outQuarantinedPath = nullptr) {
+    if (outQuarantinedPath) {
+        outQuarantinedPath->clear();
+    }
+    if (configPath.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(configPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    std::wstring dst = make_corrupt_quarantine_path(configPath);
+    if (!move_file_with_retry(configPath, dst, MOVEFILE_WRITE_THROUGH)) {
+        return false;
+    }
+    if (outQuarantinedPath) {
+        *outQuarantinedPath = std::move(dst);
+    }
+    return true;
 }
 
 bool ensure_backup_with_suffix(const std::wstring& configPath, const wchar_t* suffix, const std::string& raw) {
@@ -683,6 +770,82 @@ bool ensure_backup_with_suffix(const std::wstring& configPath, const wchar_t* su
 
 bool ensure_backup_pre_schema4(const std::wstring& configPath, const std::string& raw) {
     return ensure_backup_with_suffix(configPath, L".bak-pre-schema4", raw);
+}
+
+void write_rolling_backup_best_effort(const std::wstring& configPath, const std::string& raw) {
+    if (configPath.empty() || raw.empty()) return;
+    const std::wstring bakPath = configPath + L".bak";
+    const DWORD attrs = GetFileAttributesW(bakPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+    (void)write_file_atomic(bakPath, raw, true);
+}
+
+bool try_recover_from_latest_backup(
+    const std::wstring& configPath,
+    bool readOnly,
+    RoundlyConfigSnapshot& outCfg) {
+    if (configPath.empty()) return false;
+    const size_t sep = configPath.find_last_of(L"\\/");
+    const std::wstring dir = (sep == std::wstring::npos) ? L"." : configPath.substr(0, sep);
+    const std::wstring baseName = (sep == std::wstring::npos) ? configPath : configPath.substr(sep + 1);
+    if (baseName.empty()) return false;
+
+    struct BackupCandidate {
+        std::wstring fullPath;
+        FILETIME ft{};
+        int priority = 0; // higher preferred on identical timestamp
+    };
+
+    std::vector<BackupCandidate> candidates;
+    const std::wstring pattern = dir + L"\\" + baseName + L".bak*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            continue;
+        }
+        const std::wstring fname = fd.cFileName;
+        int prio = 1;
+        if (fname == baseName + L".bak") {
+            prio = 3;
+        } else if (fname == baseName + L".bak-pre-schema4") {
+            prio = 2;
+        }
+        candidates.push_back({ dir + L"\\" + fname, fd.ftLastWriteTime, prio });
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    std::sort(candidates.begin(), candidates.end(), [](const BackupCandidate& a, const BackupCandidate& b) {
+        const LONG cmp = CompareFileTime(&a.ft, &b.ft);
+        if (cmp != 0) return cmp > 0;
+        if (a.priority != b.priority) return a.priority > b.priority;
+        return a.fullPath > b.fullPath;
+    });
+
+    for (const auto& cand : candidates) {
+        std::string raw;
+        if (read_raw_file_bytes_ex(cand.fullPath, raw) != FileReadStatus::Ok) {
+            continue;
+        }
+        RoundlyConfigSnapshot parsed{};
+        if (!deserialize_raw_config_from_json(raw, parsed)) {
+            continue;
+        }
+        if (preset_schema(parsed.activePresetIndex) <= kPresetSchemaV4) {
+            migrate_config_snapshot(parsed);
+        }
+        if (!readOnly && preset_schema(parsed.activePresetIndex) <= kPresetSchemaV4) {
+            (void)write_file_atomic(configPath, serialize_config_to_json(parsed), true);
+        }
+        outCfg = parsed;
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -736,13 +899,53 @@ bool deserialize_config_from_json(const std::string& jsonText, RoundlyConfigSnap
 
 ConfigStore::ConfigStore(std::wstring configPath) : configPath_(std::move(configPath)) {}
 
+size_t ConfigStore::cleanup_orphaned_temp_files() const {
+    if (readOnly_ || configPath_.empty()) return 0;
+
+    const size_t sep = configPath_.find_last_of(L"\\/");
+    const std::wstring dir = (sep == std::wstring::npos) ? L"." : configPath_.substr(0, sep);
+    const std::wstring baseName = (sep == std::wstring::npos) ? configPath_ : configPath_.substr(sep + 1);
+    if (baseName.empty()) return 0;
+
+    const std::wstring pattern = dir + L"\\" + baseName + L".tmp.*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    size_t removed = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            continue;
+        }
+        const std::wstring fullPath = dir + L"\\" + fd.cFileName;
+        if (DeleteFileW(fullPath.c_str())) {
+            ++removed;
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return removed;
+}
+
 ConfigLoadStatus ConfigStore::load_status(RoundlyConfigSnapshot& outCfg) const {
     outCfg = make_default_config();
+    if (!readOnly_) {
+        (void)cleanup_orphaned_temp_files();
+    }
 
     std::string raw;
     switch (read_raw_file_bytes_ex(configPath_, raw)) {
         case FileReadStatus::Missing:
             return ConfigLoadStatus::Missing;
+        case FileReadStatus::EmptyOrOversized:
+            if (!readOnly_) {
+                (void)quarantine_existing_config_file(configPath_);
+                if (try_recover_from_latest_backup(configPath_, readOnly_, outCfg)) {
+                    return ConfigLoadStatus::Recovered;
+                }
+            }
+            return ConfigLoadStatus::Error;
         case FileReadStatus::Error:
             return ConfigLoadStatus::Error;
         case FileReadStatus::Ok:
@@ -778,11 +981,76 @@ ConfigLoadStatus ConfigStore::load_status(RoundlyConfigSnapshot& outCfg) const {
     return ConfigLoadStatus::Loaded;
 }
 
+ConfigLoadStatus ConfigStore::load_or_recover(
+    RoundlyConfigSnapshot& outCfg,
+    std::wstring* outQuarantinedPath) const {
+    if (outQuarantinedPath) {
+        outQuarantinedPath->clear();
+    }
+    outCfg = make_default_config();
+    if (!readOnly_) {
+        (void)cleanup_orphaned_temp_files();
+    }
+
+    std::string raw;
+    const FileReadStatus readSt = read_raw_file_bytes_ex(configPath_, raw);
+    if (readSt == FileReadStatus::Missing) {
+        return ConfigLoadStatus::Missing;
+    }
+    if (readSt == FileReadStatus::EmptyOrOversized) {
+        if (!readOnly_) {
+            (void)quarantine_existing_config_file(configPath_, outQuarantinedPath);
+            if (try_recover_from_latest_backup(configPath_, readOnly_, outCfg)) {
+                return ConfigLoadStatus::Recovered;
+            }
+        }
+        return ConfigLoadStatus::Error;
+    }
+    if (readSt == FileReadStatus::Error) {
+        return ConfigLoadStatus::Error;
+    }
+
+    RoundlyConfigSnapshot parsed{};
+    if (!deserialize_raw_config_from_json(raw, parsed)) {
+        if (!readOnly_) {
+            (void)quarantine_existing_config_file(configPath_, outQuarantinedPath);
+            if (try_recover_from_latest_backup(configPath_, readOnly_, outCfg)) {
+                return ConfigLoadStatus::Recovered;
+            }
+        }
+        return ConfigLoadStatus::Error;
+    }
+
+    const uint32_t preSchema = preset_schema(parsed.activePresetIndex);
+    if (preSchema > kPresetSchemaV4) {
+        outCfg = parsed;
+        return ConfigLoadStatus::FutureSchema;
+    }
+
+    RoundlyConfigSnapshot migrated = parsed;
+    if (migrate_config_snapshot(migrated)) {
+        if (preSchema < kPresetSchemaV4) {
+            if (!ensure_backup_pre_schema4(configPath_, raw)) {
+                return ConfigLoadStatus::Error;
+            }
+        }
+        if (!save(migrated)) {
+            return ConfigLoadStatus::Error;
+        }
+        outCfg = migrated;
+        return ConfigLoadStatus::Migrated;
+    }
+
+    outCfg = migrated;
+    return ConfigLoadStatus::Loaded;
+}
+
 bool ConfigStore::load(RoundlyConfigSnapshot& outCfg) const {
     const ConfigLoadStatus status = load_status(outCfg);
     return status == ConfigLoadStatus::Loaded ||
            status == ConfigLoadStatus::Migrated ||
-           status == ConfigLoadStatus::FutureSchema;
+           status == ConfigLoadStatus::FutureSchema ||
+           status == ConfigLoadStatus::Recovered;
 }
 
 bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
@@ -800,18 +1068,19 @@ bool ConfigStore::save(const RoundlyConfigSnapshot& cfg) const {
                 return false;
             }
             if (diskSchema < kPresetSchemaV4 && preset_schema(cfg.activePresetIndex) >= kPresetSchemaV4) {
-                if (!ensure_backup_pre_schema4(configPath_, existingRaw)) {
-                    return false;
-                }
+                // Best-effort pre-schema4 backup: never let a backup failure abort save().
+                (void)ensure_backup_pre_schema4(configPath_, existingRaw);
+            } else {
+                // Keep a rolling .bak of the last valid config for automatic recovery.
+                write_rolling_backup_best_effort(configPath_, existingRaw);
             }
         } else {
-            // Preserve unreadable/corrupt/foreign-protocol bytes before an explicit overwrite.
-            if (!ensure_backup_with_suffix(configPath_, L".bak-invalid", existingRaw)) {
-                return false;
-            }
+            // Best-effort preserve corrupt/unparseable bytes before replacing; never block save().
+            (void)quarantine_existing_config_file(configPath_);
         }
-    } else if (existingStatus == FileReadStatus::Error) {
-        return false;
+    } else if (existingStatus == FileReadStatus::EmptyOrOversized || existingStatus == FileReadStatus::Error) {
+        // P0-H1: never let a 0-byte, oversized, or unreadable existing file permanently block save().
+        (void)quarantine_existing_config_file(configPath_);
     }
 
     std::string content = serialize_config_to_json(cfg);

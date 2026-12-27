@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Roundly.Settings.Interop;
@@ -449,8 +450,15 @@ public static class LocalConfigCache
             string backupPath = targetPath + PreSchema4BackupSuffix;
             if (!File.Exists(backupPath))
             {
-                byte[] originalBytes = File.ReadAllBytes(targetPath);
-                WriteAtomicBytes(backupPath, originalBytes);
+                try
+                {
+                    byte[] originalBytes = File.ReadAllBytes(targetPath);
+                    WriteAtomicBytes(backupPath, originalBytes);
+                }
+                catch
+                {
+                    // Do not let a transient backup-copy failure abort saving the updated config.
+                }
             }
         }
 
@@ -504,16 +512,11 @@ public static class LocalConfigCache
         return false;
     }
 
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private static void WriteAtomic(string targetPath, string content)
     {
-        string? dir = Path.GetDirectoryName(targetPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-        string tmpPath = $"{targetPath}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
-        File.WriteAllText(tmpPath, content);
-        File.Move(tmpPath, targetPath, overwrite: true);
+        WriteAtomicBytes(targetPath, Utf8NoBom.GetBytes(content));
     }
 
     private static void WriteAtomicBytes(string targetPath, byte[] bytes)
@@ -524,7 +527,61 @@ public static class LocalConfigCache
             Directory.CreateDirectory(dir);
         }
         string tmpPath = $"{targetPath}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
-        File.WriteAllBytes(tmpPath, bytes);
-        File.Move(tmpPath, targetPath, overwrite: true);
+        try
+        {
+            using (var fs = new FileStream(
+                tmpPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            MoveFileWithTransientRetry(tmpPath, targetPath);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                {
+                    File.Delete(tmpPath);
+                }
+            }
+            catch
+            {
+                // Best-effort temp cleanup
+            }
+            throw;
+        }
+    }
+
+    private static void MoveFileWithTransientRetry(string tmpPath, string targetPath)
+    {
+        const int maxAttempts = 5;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                File.Move(tmpPath, targetPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < maxAttempts)
+            {
+                if (File.Exists(targetPath))
+                {
+                    FileAttributes attrs = File.GetAttributes(targetPath);
+                    if ((attrs & (FileAttributes.ReadOnly | FileAttributes.Directory)) != 0)
+                    {
+                        throw;
+                    }
+                }
+                Thread.Sleep(10 + attempt * 5);
+            }
+        }
     }
 }

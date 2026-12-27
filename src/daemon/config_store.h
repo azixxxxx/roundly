@@ -23,7 +23,8 @@ enum class ConfigLoadStatus {
     Migrated,
     FutureSchema,
     Missing,
-    Error
+    Error,
+    Recovered
 };
 
 class ConfigStore {
@@ -33,16 +34,31 @@ public:
     const std::wstring& path() const noexcept { return configPath_; }
 
     // Detailed load status. Missing returns default config without touching disk.
-    // Error leaves any existing file untouched (byte-for-byte).
+    // 0-byte or oversized (> 4 MiB) files are quarantined and recovered from the
+    // latest valid .bak file when writable; non-empty unparseable JSON returns Error
+    // without mutating disk (use load_or_recover() to quarantine unparseable JSON too).
     ConfigLoadStatus load_status(RoundlyConfigSnapshot& outCfg) const;
 
-    // Load config from disk. Returns true for Loaded/Migrated/FutureSchema, false for Missing/Error.
-    // On failure, initializes outCfg with default preset 0.
+    // Startup recovery load: cleans orphaned temp files, quarantines 0-byte, > 4 MiB,
+    // or unparseable JSON files to <path>.corrupt.<timestamp>, attempts automatic
+    // recovery from the latest valid .bak* file, or falls back cleanly to defaults.
+    ConfigLoadStatus load_or_recover(
+        RoundlyConfigSnapshot& outCfg,
+        std::wstring* outQuarantinedPath = nullptr) const;
+
+    // Load config from disk. Returns true for Loaded/Migrated/FutureSchema/Recovered,
+    // false for Missing/Error. On failure, initializes outCfg with default preset 0.
     bool load(RoundlyConfigSnapshot& outCfg) const;
 
-    // Atomically write config to disk (temp file -> FlushFileBuffers -> MoveFileExW REPLACE_EXISTING | WRITE_THROUGH).
+    // Atomically write config to disk (temp file -> FlushFileBuffers -> MoveFileExW
+    // REPLACE_EXISTING | WRITE_THROUGH with transient retry). Never permanently blocked
+    // by a prior 0-byte, oversized, or corrupt config.json on disk.
     // When read-only (e.g. --try safe preview mode) returns true immediately without touching disk.
     bool save(const RoundlyConfigSnapshot& cfg) const;
+
+    // Best-effort cleanup of orphaned <filename>.tmp.* files left by interrupted writes.
+    // Returns the number of orphaned temp files removed.
+    size_t cleanup_orphaned_temp_files() const;
 
     void set_read_only(bool readOnly) noexcept { readOnly_ = readOnly; }
     bool is_read_only() const noexcept { return readOnly_; }
