@@ -53,9 +53,7 @@ inline MotionProfile resolve_effective_motion_profile(
     if (!systemAnimationsEnabled || batterySaver || highContrast) {
         return MotionProfile::Instant;
     }
-    // Keep both codec values, but run a single native-follow policy.
-    return decode_motion_profile(activePresetIndex) == MotionProfile::Instant
-        ? MotionProfile::Instant : MotionProfile::Fluid;
+    return decode_motion_profile(activePresetIndex);
 }
 
 inline uint32_t motion_profile_plan_flags(MotionProfile profile) noexcept {
@@ -1432,28 +1430,23 @@ inline RoundlyShapeRect motion_limit_start_for_speed(
 inline constexpr uint32_t kMotionElementFlag = 1u << 1;
 inline constexpr uint32_t kNativeRevealMs = 100u;
 inline constexpr uint32_t kNativeIslandMs = 95u;
+inline constexpr uint32_t kFluidIslandMs = 165u;
+inline constexpr uint32_t kCalmIslandMs = 110u;
 
 class MotionSampler {
 public:
-    // Live TAP and worker plans share this policy. Legacy timeline sampling
-    // remains available for wire compatibility and offline timeline tools.
+    // Live TAP and worker plans share this policy. Preserves Remove records,
+    // element deltas, and all 3 MotionProfiles (Fluid, Calm, Instant) while
+    // retaining active removals across retargets.
     bool submit_native(RoundlyMotionPlanHeader header, const RoundlyMotionPlanRecord* records,
                        uint64_t nowQpc, uint64_t qpcHz) noexcept {
         if (!is_valid_motion_plan_header(header) || (header.count && !records)) return false;
-        RoundlyMotionPlanRecord live[kMotionMaxPlanRecords]{};
-        uint32_t count = 0u;
         for (uint32_t i = 0; i < header.count; ++i) {
             if (!is_valid_motion_plan_record(records[i])) return false;
-            const auto& r = records[i];
-            if (r.action == static_cast<uint32_t>(MotionAction::Remove)) continue;
-            live[count] = r;
-            if (r.to.flags & kMotionElementFlag) live[count].from = r.to;
-            ++count;
         }
-        header.count = count;
-        header.flags = kMotionPlanFlagCalmSpring | (header.flags & kMotionPlanFlagProfileInstant);
-        header.durationMs = kNativeRevealMs;
-        return submit(header, live, nowQpc, qpcHz, false, false, true);
+        header.flags = kMotionPlanFlagCalmSpring |
+            (header.flags & (kMotionPlanFlagProfileCalm | kMotionPlanFlagProfileInstant));
+        return submit(header, records, nowQpc, qpcHz, false, true, true);
     }
 
     bool submit(
@@ -2059,6 +2052,21 @@ private:
                 ? (1.0f - motion_clamp01(initialPresence))
                 : motion_clamp01(initialPresence);
 
+            const auto bound_spring_velocity = [](SpringDamper& d) noexcept {
+                const float limit = (d.target - d.anchorValue) * d.omega;
+                if (limit == 0.0f) {
+                    d.anchorVelocity = d.velocity = 0.0f;
+                } else if (d.anchorVelocity * limit < 0.0f) {
+                    // Rapid direction reversal (e.g. open -> close): damp opposite-sign
+                    // velocity to zero so the critically-damped spring never overshoots
+                    // past the turnaround bound.
+                    d.anchorVelocity = d.velocity = 0.0f;
+                } else if (std::fabs(d.anchorVelocity) > std::fabs(limit)) {
+                    // Same-direction retarget: cap forward speed so it never crosses target.
+                    d.anchorVelocity = d.velocity = limit;
+                }
+            };
+
             if (profileInstant) {
                 st.spring.configure_timing(1.0f, 1.0f, 1.0f, 1.0f);
                 st.spring.to = r.to;
@@ -2077,41 +2085,52 @@ private:
                 st.sampled.progress = 1.0f;
                 st.sampled.carriedPresence = false;
             } else if (nativeFollow) {
-                const bool element = (r.to.flags & kMotionElementFlag) != 0u;
-                if (element) {
-                    startShape = r.to;
-                    vcx = vcy = vw = vh = vr = 0.0f;
-                }
-                // A critical step reaches 99.9% at omega*t = 9.24. Bound
-                // incoming velocity only when it would cross the new target.
+                const bool rapidTracking = priorCalm && (prevStart != 0u) && (nowQpc >= prevStart) &&
+                    ((nowQpc - prevStart) <= motion_ms_to_qpc(kCalmTrackingWindowMs, prevHz));
+                // A critical step reaches 99.9% at omega*t = 9.24.
+                // Fluid: lively organic ~165ms; Calm: brisk refined ~110ms / 55ms rapid tracking;
+                // Instant: 0ms snap (handled above). Zero bounce (zeta = 1.0).
                 constexpr float periodRatio = 6.2831853f / 9.24f;
-                st.spring.configure_timing(kNativeIslandMs * periodRatio, kCalmSpringDampingCritical,
-                                           kNativeRevealMs * periodRatio, kCalmSpringDampingCritical);
+                uint32_t shapeDurMs = kFluidIslandMs;
+                uint32_t presenceDurMs = (action == MotionAction::Remove)
+                    ? kCalmRemoveDurationMs : kNativeRevealMs;
+                if (profileCalm) {
+                    if (rapidTracking) {
+                        shapeDurMs = kCalmTrackingDurationMs;
+                        presenceDurMs = kCalmTrackingDurationMs;
+                    } else {
+                        shapeDurMs = (action == MotionAction::Remove)
+                            ? kCalmRemoveDurationMs : kCalmIslandMs;
+                        presenceDurMs = (action == MotionAction::Remove)
+                            ? kCalmRemoveDurationMs : kNativeRevealMs;
+                    }
+                } else {
+                    shapeDurMs = (action == MotionAction::Remove)
+                        ? kCalmRemoveDurationMs : kFluidIslandMs;
+                }
+                st.spring.configure_timing(
+                    static_cast<float>(shapeDurMs) * periodRatio, kCalmSpringDampingCritical,
+                    static_cast<float>(presenceDurMs) * periodRatio, kCalmSpringDampingCritical);
                 st.spring.set_state(startShape, initialPresence, r.to, targetPresence,
                                     vcx, vcy, vw, vh, vr, vp);
-                const auto bound = [](SpringDamper& d) {
-                    const float limit = (d.target - d.anchorValue) * d.omega;
-                    if (limit == 0.0f || (d.anchorVelocity * limit > 0.0f &&
-                        std::fabs(d.anchorVelocity) > std::fabs(limit))) {
-                        d.anchorVelocity = d.velocity = limit;
-                    }
-                };
-                bound(st.spring.cx);
-                bound(st.spring.cy);
-                bound(st.spring.width);
-                bound(st.spring.height);
-                bound(st.spring.cornerRadius);
-                bound(st.spring.presence);
+                bound_spring_velocity(st.spring.cx);
+                bound_spring_velocity(st.spring.cy);
+                bound_spring_velocity(st.spring.width);
+                bound_spring_velocity(st.spring.height);
+                bound_spring_velocity(st.spring.cornerRadius);
+                bound_spring_velocity(st.spring.presence);
                 st.sampled.from = startShape;
                 st.sampled.shape = startShape;
-                st.sampled.durationMs = element ? kNativeRevealMs : kNativeIslandMs;
+                st.sampled.durationMs = (action == MotionAction::Appear || action == MotionAction::Remove)
+                    ? presenceDurMs : shapeDurMs;
             } else if (profileCalm) {
-                // Calm: no spatial shift/scale, only a subtle 110 ms presence fade.
+                // Legacy submit() Calm: no spatial shift/scale, subtle 110 ms presence fade.
                 st.spring.configure_timing(
                     static_cast<float>(kCalmFadeOnlyDurationMs), 1.0f,
                     static_cast<float>(kCalmFadeOnlyDurationMs), 1.0f);
                 st.spring.set_state(r.to, initialPresence, r.to, targetPresence,
                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, vp);
+                bound_spring_velocity(st.spring.presence);
                 st.sampled.from = r.to;
                 st.sampled.shape = r.to;
             } else {
@@ -2123,6 +2142,12 @@ private:
                 st.spring.configure_timing(responseMs, kCalmSpringDampingCritical, responseMs, kCalmSpringDampingCritical);
                 st.spring.set_state(startShape, initialPresence, r.to, targetPresence,
                     vcx, vcy, vw, vh, vr, vp);
+                bound_spring_velocity(st.spring.cx);
+                bound_spring_velocity(st.spring.cy);
+                bound_spring_velocity(st.spring.width);
+                bound_spring_velocity(st.spring.height);
+                bound_spring_velocity(st.spring.cornerRadius);
+                bound_spring_velocity(st.spring.presence);
             }
 
             calmShapes_.push_back(st);

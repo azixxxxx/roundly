@@ -984,10 +984,26 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
 
             if (role != TaskbarNodeRole::Unknown || anyDescRoleTracked) {
                 uint64_t genAfter = 0;
+                bool triggerPollBurst =
+                    (role == TaskbarNodeRole::AppButton ||
+                     role == TaskbarNodeRole::StartButton ||
+                     role == TaskbarNodeRole::WidgetsButton);
                 {
                     std::lock_guard<std::mutex> lock(m_treeMutex);
                     ++m_treeGeneration;
                     genAfter = m_treeGeneration;
+                    if (!triggerPollBurst) {
+                        if (const XamlNodeInfo* parentInfo = m_treeIndex.find(info.parentHandle)) {
+                            if (parentInfo->name == L"TaskbarFrameRepeater" ||
+                                parentInfo->type.find(L"ItemsRepeater") != std::wstring::npos) {
+                                triggerPollBurst = true;
+                            }
+                        }
+                    }
+                }
+                if (triggerPollBurst) {
+                    std::lock_guard<std::mutex> tlock(m_timerMutex);
+                    m_transitionPollBurst.trigger(static_cast<uint64_t>(GetTickCount64()));
                 }
                 roundly::transition_trace().record(
                     roundly::TransitionStage::LocalXamlMutation,
@@ -999,17 +1015,27 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
             const uint64_t h = static_cast<uint64_t>(element.Handle);
             cleanup_persistent_tree_for_handle(h);
             m_animGeometry.note_removed(h, static_cast<uint64_t>(GetTickCount64()));
+            m_slotPresenceByHandle.erase(h);
             m_pipOriginByHandle.erase(h);
             m_loggedPipOverlapHandles.erase(h);
             m_rollback.forget_element(h);
             m_xamlBackend.unregister_element(h);
 
             bool wasTracked = false;
+            bool triggerPollBurst = false;
             bool signalHealth = false;
             HWND removedRootHwnd = nullptr;
             uint64_t genAfterRemove = 0;
             {
                 std::lock_guard<std::mutex> lock(m_treeMutex);
+                if (const XamlNodeInfo* nodeBefore = m_treeIndex.find(h)) {
+                    if (const XamlNodeInfo* parentInfo = m_treeIndex.find(nodeBefore->parentHandle)) {
+                        if (parentInfo->name == L"TaskbarFrameRepeater" ||
+                            parentInfo->type.find(L"ItemsRepeater") != std::wstring::npos) {
+                            triggerPollBurst = true;
+                        }
+                    }
+                }
                 m_treeIndex.remove(h);
                 auto rhit = m_rootToHwnd.find(h);
                 if (rhit != m_rootToHwnd.end()) {
@@ -1021,6 +1047,11 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                 auto it = m_handleRole.find(h);
                 if (it != m_handleRole.end()) {
                     wasTracked = true;
+                    if (it->second == TaskbarNodeRole::AppButton ||
+                        it->second == TaskbarNodeRole::StartButton ||
+                        it->second == TaskbarNodeRole::WidgetsButton) {
+                        triggerPollBurst = true;
+                    }
                     ++m_treeGeneration;
                     genAfterRemove = m_treeGeneration;
                     auto rit = m_roleHandles.find(it->second);
@@ -1036,6 +1067,11 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                     for (auto rit = m_roleHandles.begin(); rit != m_roleHandles.end();) {
                         if (rit->second.erase(h) > 0u) {
                             wasTracked = true;
+                            if (rit->first == TaskbarNodeRole::AppButton ||
+                                rit->first == TaskbarNodeRole::StartButton ||
+                                rit->first == TaskbarNodeRole::WidgetsButton) {
+                                triggerPollBurst = true;
+                            }
                         }
                         if (rit->second.empty()) {
                             rit = m_roleHandles.erase(rit);
@@ -1061,6 +1097,7 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                 static_cast<float>(anim_sync::kRemovalOutlineMs), roundly::kTraceFlagLocal);
             if (removedRootHwnd != nullptr) {
                 m_animGeometry.invalidate_root(h);
+                m_hrgnEnvelope.clear(removedRootHwnd);
                 m_rgnDedup.restore_hwnd(removedRootHwnd);
                 m_dockedRegionGuard.forget(removedRootHwnd);
             }
@@ -1069,6 +1106,10 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
             }
 
             if (wasTracked) {
+                if (triggerPollBurst) {
+                    std::lock_guard<std::mutex> tlock(m_timerMutex);
+                    m_transitionPollBurst.trigger(static_cast<uint64_t>(GetTickCount64()));
+                }
                 schedule_layout_refresh(4);
             }
         }
@@ -1169,6 +1210,7 @@ void RoundlyTapSite::remove_all_subclasses_and_restore_rgn() noexcept {
                 }
             }
         }
+        m_hrgnEnvelope.clear_all();
         m_rgnDedup.restore_all();
         m_dockedRegionGuard.reset();
     } catch (...) {
@@ -1177,6 +1219,7 @@ void RoundlyTapSite::remove_all_subclasses_and_restore_rgn() noexcept {
 
 void RoundlyTapSite::restore_all_window_rgns() noexcept {
     try {
+        m_hrgnEnvelope.clear_all();
         m_rgnDedup.restore_all();
         m_dockedRegionGuard.reset();
     } catch (...) {
@@ -1190,6 +1233,7 @@ void RoundlyTapSite::cleanup_timer() noexcept {
             std::lock_guard<std::mutex> lock(m_timerMutex);
             m_stopping.store(true, std::memory_order_release);
             m_timerDueTick = 0ull;
+            m_transitionPollBurst.stop();
             t = m_timer;
             m_timer = nullptr;
         }
@@ -1522,6 +1566,11 @@ std::vector<std::pair<uint64_t, wux::FrameworkElement>> RoundlyTapSite::get_all_
 void RoundlyTapSite::apply_reset_on_ui_thread() noexcept {
     try {
         flush_transition_trace_log();
+        {
+            std::lock_guard<std::mutex> tlock(m_timerMutex);
+            m_transitionPollBurst.stop();
+        }
+        m_hrgnEnvelope.clear_all();
         m_lastHrgnKeyByHwnd.clear();
         // Same ordering as Detach: reset drops the tree's surface reference first,
         // then Released becomes eligible for the normal outbound sender.
@@ -1780,6 +1829,7 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                     }
                 }
                 if (tbHwnd) {
+                    m_hrgnEnvelope.clear(tbHwnd);
                     m_rgnDedup.restore_hwnd(tbHwnd);
                 }
                 if (m_loggedUnconfirmedRoots.insert(rootH).second) {
@@ -1811,6 +1861,7 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                     }
                 }
                 if (tbHwnd) {
+                    m_hrgnEnvelope.clear(tbHwnd);
                     m_rgnDedup.restore_hwnd(tbHwnd);
                 }
                 continue;
@@ -1856,6 +1907,22 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
 
         // 7. SystemTray.NotificationAreaOverflow flyout styling
         apply_overflow_styling(pass.cfg, pass.animEnabled);
+
+        // Bounded 8 ms transition poll burst (P0-C2): keep polling during fast
+        // AppButton/ItemsRepeater enter/exit animations up to hard caps (<= 260 ms / 32 ticks),
+        // then stop cleanly to 0.000% idle CPU.
+        uint32_t burstDelayMs = 0u;
+        {
+            std::lock_guard<std::mutex> tlock(m_timerMutex);
+            if (!anyConfirmedRoot || pass.mode == LayoutMode::Docked) {
+                m_transitionPollBurst.stop();
+            } else {
+                burstDelayMs = m_transitionPollBurst.consume_tick(static_cast<uint64_t>(GetTickCount64()));
+            }
+        }
+        if (burstDelayMs > 0u) {
+            schedule_layout_refresh(burstDelayMs);
+        }
     } catch (...) {
     }
 }

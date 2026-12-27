@@ -130,12 +130,22 @@ public:
     // Maps an element kind to its semantic island group id (0..4, forming 3-4 islands in standard layouts).
     static uint32_t element_group_id(TaskbarElementKind kind) noexcept;
 
+    // Resolves element/group visual style parameters consistently (including TrayChevron & group 4 Clock).
+    static const ElementStyleParams& style_for_kind(
+        const LayoutGeometryParams& layout,
+        TaskbarElementKind kind) noexcept;
+    static const ElementStyleParams& style_for_group(
+        const LayoutGeometryParams& layout,
+        uint32_t groupId) noexcept;
+
     // Computes protected outer main-axis span [lo, hi] matching RoundlyLayoutFrame islands/caps/chords.
     static std::pair<float, float> compute_protected_main_span(
         const MeasuredElement& el,
         const LayoutGeometryParams& layout,
         const ChromeFitPlan& plan,
-        bool vertical) noexcept;
+        bool vertical,
+        float pillCrossCenter = -1.0f,
+        float pillCrossHalfBand = -1.0f) noexcept;
 
     // Computes shared ChromeFitPlan matching RoundlyLayoutFrame geometry.
     static ChromeFitPlan compute_chrome_fit_plan(const LayoutCalcInput& input);

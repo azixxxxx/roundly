@@ -439,16 +439,23 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         if (!animNewTransition && !sigChanged) return;
         uint64_t transitionId = animNewTransition ? animTid : 0ull;
         uint64_t lastTid = 0ull;
+        uint64_t lastStartQpc = 0ull;
         {
             std::lock_guard<std::mutex> lock(m_motionMutex);
             lastTid = m_motionPlanState.last_transition_for(monitorKey);
+            lastStartQpc = m_motionPlanState.last_start_qpc_for(monitorKey);
         }
         if (transitionId == 0ull || transitionId == lastTid) {
             transitionId = next_anim_transition_id();
         }
         const uint64_t startQpc = tap_qpc_now();
         const uint64_t qpcHz = tap_qpc_frequency();
-        constexpr uint32_t planDurationMs = kNativeRevealMs;
+        uint32_t planDurationMs = kFluidIslandMs;
+        if (motionProfile == MotionProfile::Instant) {
+            planDurationMs = kMotionPlanDurationMinMs;
+        } else if (motionProfile == MotionProfile::Calm) {
+            planDurationMs = motion_calm_plan_duration_ms(lastStartQpc, startQpc, qpcHz);
+        }
         RoundlyMotionPlanHeader header{};
         std::vector<RoundlyMotionPlanRecord> built;
         bool builtOk = false;
@@ -632,6 +639,7 @@ void RoundlyTapSite::flush_transition_trace_log() noexcept {
 void RoundlyTapSite::reset_anim_sync_state() noexcept {
     try {
         m_animGeometry.invalidate_all();
+        m_slotPresenceByHandle.clear();
         m_animRevealByToken.clear();
         m_animTransitionKeyByMonitor.clear();
         m_animTransitionIdByMonitor.clear();

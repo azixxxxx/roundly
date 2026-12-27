@@ -570,16 +570,29 @@ void RoundlyTapSite::cleanup_all_persistent_trees() noexcept {
 void RoundlyTapSite::apply_root_hrgn_ui(TapRootApplyContext& ctx) {
     TapApplyPassContext& pass = *ctx.pass;
     // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication
+    //    and HrgnTransitionEnvelope (P0-C1: union from U to while floating shrink animates).
     if (ctx.layoutCommit.accepted && ctx.tbHwnd && IsWindow(ctx.tbHwnd)) {
+        const uint64_t hrgnNowMs = static_cast<uint64_t>(GetTickCount64());
+        const bool envelopeHolding = m_hrgnEnvelope.is_holding(ctx.tbHwnd);
+        const bool envelopeTightenDue = envelopeHolding && m_hrgnEnvelope.is_tighten_due(ctx.tbHwnd, hrgnNowMs);
+        const bool envelopeForceClear = envelopeHolding && (pass.mode == LayoutMode::Docked || pass.autoHideActive);
         const LastAppliedHrgnKey hrgnKey{ static_cast<uint32_t>(pass.mode), ctx.winW, ctx.winH };
         const auto prevHrgnIt = m_lastHrgnKeyByHwnd.find(ctx.tbHwnd);
         const bool needHrgnRecompute =
             ctx.layoutCommit.changed ||
+            envelopeTightenDue ||
+            envelopeForceClear ||
             !m_rgnDedup.has_applied(ctx.tbHwnd) ||
             prevHrgnIt == m_lastHrgnKeyByHwnd.end() ||
             prevHrgnIt->second.mode != hrgnKey.mode ||
             prevHrgnIt->second.winW != hrgnKey.winW ||
             prevHrgnIt->second.winH != hrgnKey.winH;
+        if (!needHrgnRecompute && envelopeHolding) {
+            const uint32_t remMs = m_hrgnEnvelope.remaining_ms(ctx.tbHwnd, hrgnNowMs);
+            if (remMs > 0u) {
+                schedule_layout_refresh(remMs);
+            }
+        }
         if (needHrgnRecompute) {
             bool rgnApplied = false;
             bool rgnDidChange = false;
@@ -587,6 +600,7 @@ void RoundlyTapSite::apply_root_hrgn_ui(TapRootApplyContext& ctx) {
             std::string rgnDiag;
             uint8_t rgnTraceFlags = roundly::kTraceFlagLocal;
             if (pass.mode == LayoutMode::Docked) {
+                m_hrgnEnvelope.clear(ctx.tbHwnd);
                 rgnApplied = m_dockedRegionGuard.apply(m_rgnDedup, ctx.tbHwnd, true);
                 rgnDidChange = rgnApplied && (prevHrgnIt == m_lastHrgnKeyByHwnd.end() || prevHrgnIt->second.mode != hrgnKey.mode);
             } else {
@@ -653,6 +667,23 @@ void RoundlyTapSite::apply_root_hrgn_ui(TapRootApplyContext& ctx) {
                     }
                 }
                 RgnResult& selectedRgn = rgnAllowed ? rgn : fallbackRgn;
+                const bool envelopeAnimAllowed = pass.animEnabled && !pass.batterySaverActive &&
+                    ctx.motionProfile != MotionProfile::Instant;
+                const uint32_t envelopeMotionMs =
+                    (ctx.motionProfile == MotionProfile::Calm) ? kCalmAppearDurationMs : kFluidIslandMs;
+                const HrgnTransitionEnvelope::Decision envDec = m_hrgnEnvelope.resolve(
+                    ctx.tbHwnd,
+                    selectedRgn,
+                    pass.mode,
+                    ctx.winW,
+                    ctx.winH,
+                    pass.autoHideActive,
+                    envelopeAnimAllowed,
+                    envelopeMotionMs,
+                    hrgnNowMs);
+                if (envDec.needsTightenTimer && envDec.tightenDelayMs > 0u) {
+                    schedule_layout_refresh(envDec.tightenDelayMs);
+                }
                 selectedRgnRects = selectedRgn.rgnRects.size();
                 rgnDiag = format_rgn_rects_diag(selectedRgn.rgnRects);
                 rgnApplied = m_rgnDedup.apply_rgn(ctx.tbHwnd, selectedRgn, &rgnDidChange);
@@ -936,15 +967,10 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
                     vp.motionOpacity = tapVm.opacity;
                     vp.motionClipTransition = tapMotionActive && !calmProfile && !instantProfile;
                 }
-                // Calm profile disables spatial shift/scale: only the light/material
-                // presence fade remains. Instant forces a 0 ms immediate snap.
+                // Calm profile uses brisk refined critically-damped springs (~110 ms / 55 ms
+                // rapid tracking, zero bounce) from MotionSampler without decorative scale bounce.
+                // Instant forces a 0 ms immediate snap.
                 if (calmProfile) {
-                    for (auto& st : vp.localShapeStates) {
-                        st.scale = 1.0f;
-                    }
-                    vp.motionOffsetX = 0.0f;
-                    vp.motionOffsetY = 0.0f;
-                    vp.motionScale = 1.0f;
                     vp.motionClipTransition = false;
                 }
                 if (instantProfile) {

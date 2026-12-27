@@ -639,6 +639,22 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
             const int minBandInsetPx = static_cast<int>(std::ceil(1.5f * ctx.dpiScale));
             const int lower = static_cast<int>(std::floor(dVisualBand)) + minBandInsetPx;
             const int iconClearPx = static_cast<int>(std::ceil(roundly::kPipIconClearanceDips * ctx.dpiScale));
+
+            // P0-C3: Validate live iconBox from TransformToVisual before computing upper bound.
+            // If the icon is mid-slide (edge_dist < 0 or outside the owning button's outerBox),
+            // freeze the current RunningIndicator corridor instead of rolling back and wiping
+            // m_pipOriginByHandle (which causes the pip to jump onto the exiting icon).
+            if (iconBox.valid()) {
+                const float iconEdgeDist = edge_dist(iconBox);
+                const anim_sync::RectF iconRect{ iconBox.x, iconBox.y, iconBox.w, iconBox.h };
+                const anim_sync::RectF outerRect = ownerMe
+                    ? anim_sync::RectF{ ownerMe->x, ownerMe->y, ownerMe->w, ownerMe->h }
+                    : anim_sync::RectF{ parentBox.x, parentBox.y, parentBox.w, parentBox.h };
+                if (!anim_sync::is_icon_box_in_button_corridor(iconRect, outerRect, iconEdgeDist, ctx.dpiScale)) {
+                    continue;
+                }
+            }
+
             const int upper = iconBox.valid()
                 ? (static_cast<int>(std::floor(edge_dist(iconBox))) - iconClearPx - pipThickPx)
                 : 0x3fffffff;
@@ -746,15 +762,32 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
             }
 
             if (isCircleApps) {
-                // Capture native VSM scale and the safe chord once per diameter.
+                // Capture native VSM scale and the safe chord once per full geometry key
+                // (circlePx, target, deltaCenter, scaleFactor, dpi, edge).
                 // Re-reading fitted bounds after writing MaxWidth feeds back into layout.
                 auto& limit = m_animGeometry.indicator_limit(ctx.rootH, h);
                 const bool owned = m_rollback.has_property(h, pipMaxMainProp);
                 const int circlePx = ctx.fitPlan.circlePx;
+                const Box chromeBox = (ownerMe && ownerMe->chrome.valid()) ? ownerMe->chrome : Box{};
+                float deltaCenter = 0.0f;
+                float scaleFactor = 1.0f;
+                if (curPip.valid()) {
+                    const Box& refCenterBox = chromeBox.valid() ? chromeBox : parentBox;
+                    const float pipCenterMain = ctx.vertical ? (curPip.y + curPip.h * 0.5f) : (curPip.x + curPip.w * 0.5f);
+                    const float refCenterMain = ctx.vertical ? (refCenterBox.y + refCenterBox.h * 0.5f) : (refCenterBox.x + refCenterBox.w * 0.5f);
+                    deltaCenter = std::fabs(pipCenterMain - refCenterMain);
+                    const float rawMainPx = static_cast<float>(ctx.vertical ? fe.ActualHeight() : fe.ActualWidth()) * ctx.dpiScale;
+                    const float renderedMainPx = ctx.vertical ? curPip.h : curPip.w;
+                    if (rawMainPx > 0.5f && renderedMainPx > rawMainPx * 1.05f) {
+                        scaleFactor = renderedMainPx / rawMainPx;
+                    }
+                }
+                const anim_sync::RunningIndicatorLimitKey limitKey =
+                    anim_sync::make_running_indicator_limit_key(
+                        circlePx, target, deltaCenter, scaleFactor, safeDpi, static_cast<uint32_t>(ctx.edge));
                 double maxMainDips = owned
-                    ? anim_sync::resolve_running_indicator_max_main(limit, circlePx, -1.0) : -1.0;
+                    ? anim_sync::resolve_running_indicator_max_main(limit, limitKey, -1.0) : -1.0;
                 if (maxMainDips <= 0.0) {
-                    const Box chromeBox = (ownerMe && ownerMe->chrome.valid()) ? ownerMe->chrome : Box{};
                     const int plannedFromCircle = (std::max)(0, target - static_cast<int>(std::lround(dFittedChrome)));
                     int actualFromCircle = plannedFromCircle;
                     if (curPip.valid() && chromeBox.valid()) {
@@ -770,19 +803,6 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                     }
                     const int chordMaxPx = roundly::compute_circle_pip_max_len_px(
                         ctx.fitPlan.circlePx, actualFromCircle, finalThickPx, ctx.fitPlan.pipLenPx, ctx.dpiScale);
-                    float deltaCenter = 0.0f;
-                    float scaleFactor = 1.0f;
-                    if (curPip.valid()) {
-                        const Box& refCenterBox = chromeBox.valid() ? chromeBox : parentBox;
-                        const float pipCenterMain = ctx.vertical ? (curPip.y + curPip.h * 0.5f) : (curPip.x + curPip.w * 0.5f);
-                        const float refCenterMain = ctx.vertical ? (refCenterBox.y + refCenterBox.h * 0.5f) : (refCenterBox.x + refCenterBox.w * 0.5f);
-                        deltaCenter = std::fabs(pipCenterMain - refCenterMain);
-                        const float rawMainPx = static_cast<float>(ctx.vertical ? fe.ActualHeight() : fe.ActualWidth()) * ctx.dpiScale;
-                        const float renderedMainPx = ctx.vertical ? curPip.h : curPip.w;
-                        if (rawMainPx > 0.5f && renderedMainPx > rawMainPx * 1.05f) {
-                            scaleFactor = renderedMainPx / rawMainPx;
-                        }
-                    }
                     int targetLenPx = chordMaxPx;
                     if (deltaCenter > 0.5f) {
                         const float rOuter = static_cast<float>(ctx.fitPlan.circlePx) * 0.5f;
@@ -802,6 +822,8 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                     }
                     if (write) ctx.anyLayoutPropWritten = true;
                     limit.appliedCirclePx = circlePx;
+                    limit.appliedKey = limitKey;
+                    limit.hasAppliedKey = true;
                     limit.appliedMaxMainDips = maxMainDips;
                 }
                 double curExplicitMain = -1.0;
@@ -817,13 +839,14 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                     const double targetExplicitDips = anim_sync::resolve_running_indicator_main_limit(
                         anim_sync::RunningIndicatorLimitState{
                             0, itOrigin->second.nativeMainDips, itOrigin->second.appliedMainDips },
-                        curExplicitMain, maxMainDips);
+                        curExplicitMain, maxMainDips, curActualMain);
                     if (!anim_sync::dip_values_equal(curExplicitMain, targetExplicitDips)) {
                         ctx.anyLayoutPropWritten = true;
                         if (m_rollback.set_property(
                                 h, pipMainProp,
                                 PropertyValue::from(winrt::box_value(targetExplicitDips)))) {
-                            itOrigin->second.appliedMainDips = targetExplicitDips;
+                            itOrigin->second.appliedMainDips = std::isnan(targetExplicitDips)
+                                ? -1.0 : targetExplicitDips;
                         }
                     }
                 }
