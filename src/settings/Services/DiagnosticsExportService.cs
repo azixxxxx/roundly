@@ -34,8 +34,22 @@ public sealed record DiagnosticsExportResult(
 
 public static partial class DiagnosticsExportService
 {
+    internal const int MaxTextFileBytes = 4 * 1024 * 1024;
+    internal const long MaxBinaryFileBytes = 64L * 1024 * 1024;
+    internal const string CrashDumpsPrivacyNoteText =
+        "Binary crash dumps (.dmp) cannot be automatically scrubbed for personal data (PII) and may contain process memory.";
+
     [GeneratedRegex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n""']+", RegexOptions.IgnoreCase)]
     private static partial Regex WindowsUserProfileRegex();
+
+    [GeneratedRegex(@"\\\\\\\\[A-Za-z0-9._-]+\\{2,4}[^\\/\r\n""'\s]+(?:\\{2,4}[^\\/\r\n""'\s]*)*", RegexOptions.IgnoreCase)]
+    private static partial Regex JsonEscapedUncPathRegex();
+
+    [GeneratedRegex(@"(?<!\\)\\\\[A-Za-z0-9._-]+\\[^\\/\r\n""'\s]+(?:\\[^\\/\r\n""'\s]*)*", RegexOptions.IgnoreCase)]
+    private static partial Regex UncPathRegex();
+
+    [GeneratedRegex(@"(?i)\b(user(?:name)?|account(?:name)?|host(?:name)?|computer(?:name)?|machine(?:name)?)\s*[=:]\s*[^\s,;""']+")]
+    private static partial Regex KeyValueIdentityRegex();
 
     public static string GetDefaultDownloadsDirectory()
     {
@@ -62,11 +76,24 @@ public static partial class DiagnosticsExportService
     {
         string targetDir = string.IsNullOrWhiteSpace(directory) ? GetDefaultDownloadsDirectory() : directory;
         DateTimeOffset ts = utcNow ?? DateTimeOffset.UtcNow;
-        string fileName = $"Roundly_Diagnostics_{ts:yyyyMMdd_HHmmss}.zip";
+        string fileName = $"Roundly_Diagnostics_{ts:yyyyMMdd_HHmmss_fff}.zip";
         return Path.Combine(targetDir, fileName);
     }
 
     public static string SanitizeForTelemetry(string? value)
+        => SanitizeForTelemetry(
+            value,
+            Environment.UserName,
+            Environment.MachineName,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+
+    internal static string SanitizeForTelemetry(
+        string? value,
+        string? userName,
+        string? machineName,
+        string? userProfile = null,
+        string? localAppData = null)
     {
         if (string.IsNullOrEmpty(value))
         {
@@ -74,38 +101,66 @@ public static partial class DiagnosticsExportService
         }
 
         string sanitized = value;
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (!string.IsNullOrEmpty(localAppData))
         {
             sanitized = sanitized.Replace(localAppData, "%LOCALAPPDATA%", StringComparison.OrdinalIgnoreCase);
+            string escapedLocal = localAppData.Replace("\\", "\\\\", StringComparison.Ordinal);
+            if (!string.Equals(escapedLocal, localAppData, StringComparison.Ordinal))
+            {
+                sanitized = sanitized.Replace(escapedLocal, "%LOCALAPPDATA%", StringComparison.OrdinalIgnoreCase);
+            }
+            string slashLocal = localAppData.Replace('\\', '/');
+            if (!string.Equals(slashLocal, localAppData, StringComparison.Ordinal))
+            {
+                sanitized = sanitized.Replace(slashLocal, "%LOCALAPPDATA%", StringComparison.OrdinalIgnoreCase);
+            }
         }
 
-        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrEmpty(userProfile))
         {
             sanitized = sanitized.Replace(userProfile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+            string escapedProfile = userProfile.Replace("\\", "\\\\", StringComparison.Ordinal);
+            if (!string.Equals(escapedProfile, userProfile, StringComparison.Ordinal))
+            {
+                sanitized = sanitized.Replace(escapedProfile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+            }
+            string slashProfile = userProfile.Replace('\\', '/');
+            if (!string.Equals(slashProfile, userProfile, StringComparison.Ordinal))
+            {
+                sanitized = sanitized.Replace(slashProfile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         sanitized = WindowsUserProfileRegex().Replace(sanitized, "%USERPROFILE%");
-        sanitized = Regex.Replace(
-            sanitized,
-            @"(?i)\b(user(?:name)?|account(?:name)?)\s*[=:]\s*[^\s,;]+",
-            "$1=<redacted>");
-        if (Environment.UserName.Length >= 3)
-        {
-            sanitized = Regex.Replace(
-                sanitized,
-                $@"(?i)(?<![A-Za-z0-9_.-]){Regex.Escape(Environment.UserName)}(?![A-Za-z0-9_.-])",
-                "<user>");
-        }
-        if (Environment.MachineName.Length >= 3)
-        {
-            sanitized = Regex.Replace(
-                sanitized,
-                $@"(?i)(?<![A-Za-z0-9_.-]){Regex.Escape(Environment.MachineName)}(?![A-Za-z0-9_.-])",
-                "<machine>");
-        }
+        sanitized = JsonEscapedUncPathRegex().Replace(sanitized, @"\\\\<host>\\<share>");
+        sanitized = UncPathRegex().Replace(sanitized, @"\\<host>\<share>");
+        sanitized = KeyValueIdentityRegex().Replace(sanitized, "$1=<redacted>");
+        sanitized = RedactIdentifierToken(sanitized, userName, "<user>");
+        sanitized = RedactIdentifierToken(sanitized, machineName, "<machine>");
         return sanitized;
+    }
+
+    private static string RedactIdentifierToken(string input, string? token, string replacement)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return input;
+        }
+
+        string escaped = Regex.Escape(token);
+        if (token.Length == 1 && char.IsDigit(token[0]))
+        {
+            // Avoid corrupting standalone JSON numbers when a 1-char identifier is a digit.
+            return Regex.Replace(
+                input,
+                $@"(?i)([\\/=@:])({escaped})(?=[\\/\s,;""']|$)",
+                $"$1{replacement}");
+        }
+
+        return Regex.Replace(
+            input,
+            $@"(?i)(?<![A-Za-z0-9_.\p{{L}}-]){escaped}(?![A-Za-z0-9_.\p{{L}}-])",
+            replacement);
     }
 
     internal static string SanitizeArchiveEntryName(string fileName)
@@ -190,11 +245,18 @@ public static partial class DiagnosticsExportService
                 string logsDir = Path.Combine(paths.RoundlyDataDir, "logs");
                 if (Directory.Exists(logsDir))
                 {
-                    foreach (string logFile in Directory.EnumerateFiles(logsDir, "*.log*", SearchOption.TopDirectoryOnly))
+                    try
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        string entryName = "logs/" + SanitizeArchiveEntryName(Path.GetFileName(logFile));
-                        TryAddFile(archive, logFile, entryName, includedEntries, warnings, cancellationToken);
+                        foreach (string logFile in Directory.EnumerateFiles(logsDir, "*.log*", SearchOption.TopDirectoryOnly))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            string entryName = "logs/" + SanitizeArchiveEntryName(Path.GetFileName(logFile));
+                            TryAddFile(archive, logFile, entryName, includedEntries, warnings, cancellationToken);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        warnings.Add("logs/: " + SanitizeForTelemetry(ex.Message));
                     }
                 }
 
@@ -209,11 +271,18 @@ public static partial class DiagnosticsExportService
                     string dumpsDir = Path.Combine(paths.RoundlyDataDir, "dumps");
                     if (Directory.Exists(dumpsDir))
                     {
-                        foreach (string dumpFile in Directory.EnumerateFiles(dumpsDir, "*.dmp", SearchOption.TopDirectoryOnly))
+                        try
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            string entryName = "dumps/" + SanitizeArchiveEntryName(Path.GetFileName(dumpFile));
-                            TryAddFile(archive, dumpFile, entryName, includedEntries, warnings, cancellationToken, sanitizeText: false);
+                            foreach (string dumpFile in Directory.EnumerateFiles(dumpsDir, "*.dmp", SearchOption.TopDirectoryOnly))
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                string entryName = "dumps/" + SanitizeArchiveEntryName(Path.GetFileName(dumpFile));
+                                TryAddFile(archive, dumpFile, entryName, includedEntries, warnings, cancellationToken, sanitizeText: false);
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            warnings.Add("dumps/: " + SanitizeForTelemetry(ex.Message));
                         }
                     }
                 }
@@ -270,21 +339,23 @@ public static partial class DiagnosticsExportService
         try
         {
             using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            byte[]? textBytes = null;
-            if (sanitizeText)
-            {
-                using var reader = new StreamReader(src, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                textBytes = Encoding.UTF8.GetBytes(SanitizeArchiveText(reader.ReadToEnd()));
-            }
             var entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
             using Stream dst = entry.Open();
-            if (textBytes is not null)
+            if (sanitizeText)
             {
-                dst.Write(textBytes, 0, textBytes.Length);
+                bool truncated = CopySanitizedTextBounded(src, dst, MaxTextFileBytes, cancellationToken);
+                if (truncated)
+                {
+                    warnings.Add($"{entryName}: truncated after {MaxTextFileBytes} bytes");
+                }
             }
             else
             {
-                src.CopyTo(dst);
+                bool truncated = CopyBinaryBounded(src, dst, MaxBinaryFileBytes, cancellationToken);
+                if (truncated)
+                {
+                    warnings.Add($"{entryName}: truncated after {MaxBinaryFileBytes} bytes");
+                }
             }
             includedEntries.Add(entryName);
         }
@@ -296,6 +367,117 @@ public static partial class DiagnosticsExportService
             }
             warnings.Add(entryName + ": " + SanitizeForTelemetry(ex.Message));
         }
+    }
+
+    private static bool CopySanitizedTextBounded(
+        Stream src,
+        Stream dst,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        using var reader = new StreamReader(src, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16384, leaveOpen: true);
+        using var writer = new StreamWriter(dst, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 16384, leaveOpen: true);
+
+        int writtenBytes = 0;
+        bool truncated = false;
+        var lineBuf = new StringBuilder(256);
+        char[] chunk = new char[4096];
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int read = reader.Read(chunk, 0, chunk.Length);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            for (int i = 0; i < read; i++)
+            {
+                char ch = chunk[i];
+                lineBuf.Append(ch);
+                if (ch == '\n' || lineBuf.Length >= 8192)
+                {
+                    if (!WriteSanitizedSegment(writer, lineBuf.ToString(), maxBytes, ref writtenBytes))
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    lineBuf.Clear();
+                }
+            }
+
+            if (truncated)
+            {
+                break;
+            }
+        }
+
+        if (!truncated && lineBuf.Length > 0)
+        {
+            if (!WriteSanitizedSegment(writer, lineBuf.ToString(), maxBytes, ref writtenBytes))
+            {
+                truncated = true;
+            }
+        }
+
+        if (truncated)
+        {
+            writer.Write("\n... [truncated for size cap] ...\n");
+        }
+        writer.Flush();
+        return truncated;
+    }
+
+    private static bool WriteSanitizedSegment(StreamWriter writer, string segment, int maxBytes, ref int writtenBytes)
+    {
+        string clean = SanitizeArchiveText(segment);
+        int segBytes = Encoding.UTF8.GetByteCount(clean);
+        if (writtenBytes + segBytes > maxBytes)
+        {
+            int remaining = maxBytes - writtenBytes;
+            if (remaining > 0)
+            {
+                byte[] utf8 = Encoding.UTF8.GetBytes(clean);
+                int cut = Math.Min(remaining, utf8.Length);
+                while (cut > 0 && (utf8[cut - 1] & 0xC0) == 0x80)
+                {
+                    cut--;
+                }
+                if (cut > 0)
+                {
+                    writer.Write(Encoding.UTF8.GetString(utf8, 0, cut));
+                    writtenBytes += cut;
+                }
+            }
+            return false;
+        }
+        writer.Write(clean);
+        writtenBytes += segBytes;
+        return true;
+    }
+
+    private static bool CopyBinaryBounded(
+        Stream src,
+        Stream dst,
+        long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[65536];
+        long remaining = maxBytes;
+        while (remaining > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int toRead = (int)Math.Min(buffer.Length, remaining);
+            int read = src.Read(buffer, 0, toRead);
+            if (read <= 0)
+            {
+                return false;
+            }
+            dst.Write(buffer, 0, read);
+            remaining -= read;
+        }
+        return src.Read(buffer, 0, 1) > 0;
     }
 
     private static void WriteSummaryEntry(
@@ -321,6 +503,11 @@ public static partial class DiagnosticsExportService
         writer.WriteBoolean("isPackaged", StartupRegistrationService.IsPackagedApp());
         writer.WriteBoolean("daemonOnline", daemonOnline);
         writer.WriteBoolean("includeCrashDumps", includeCrashDumps);
+        if (includeCrashDumps)
+        {
+            writer.WriteBoolean("crashDumpsScrubbed", false);
+            writer.WriteString("crashDumpsPrivacyNote", CrashDumpsPrivacyNoteText);
+        }
 
         writer.WriteStartObject("status");
         if (status.HasValue)

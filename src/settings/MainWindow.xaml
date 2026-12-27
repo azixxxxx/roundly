@@ -139,24 +139,40 @@
             </Grid>
         </Grid>
 
-        <!-- Fault-Only Status Banner (hidden when healthy) -->
-        <InfoBar
-            x:Name="GlobalStatusInfoBar"
-            Grid.Row="1"
-            Margin="24,8,24,0"
-            IsOpen="False"
-            IsClosable="True"
-            Severity="Warning"
-            Visibility="Collapsed"
-            CloseButtonClick="GlobalStatusInfoBar_CloseButtonClick">
-            <InfoBar.ActionButton>
-                <Button
-                    x:Name="GlobalStatusActionBtn"
-                    x:Uid="MainConflictOpenAppBtn"
-                    Content="Open System settings"
-                    Click="GlobalStatusAction_Click" />
-            </InfoBar.ActionButton>
-        </InfoBar>
+        <!-- Fault-Only & Sync Status Banners (hidden when healthy) -->
+        <StackPanel Grid.Row="1" Spacing="6" Margin="24,8,24,0">
+            <InfoBar
+                x:Name="GlobalStatusInfoBar"
+                IsOpen="False"
+                IsClosable="True"
+                Severity="Warning"
+                Visibility="Collapsed"
+                CloseButtonClick="GlobalStatusInfoBar_CloseButtonClick">
+                <InfoBar.ActionButton>
+                    <Button
+                        x:Name="GlobalStatusActionBtn"
+                        x:Uid="MainConflictOpenAppBtn"
+                        Content="Open System settings"
+                        Click="GlobalStatusAction_Click" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+
+            <InfoBar
+                x:Name="SyncStatusBanner"
+                IsOpen="False"
+                IsClosable="True"
+                Severity="Warning"
+                Visibility="Collapsed"
+                CloseButtonClick="SyncStatusBanner_CloseButtonClick">
+                <InfoBar.ActionButton>
+                    <Button
+                        x:Name="SyncStatusActionBtn"
+                        x:Uid="MainSyncRetryBtn"
+                        Content="Retry"
+                        Click="SyncStatusAction_Click" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+        </StackPanel>
 
         <Frame x:Name="ContentFrame" CacheSize="3" Grid.Row="2" Padding="0" />
     </Grid>

@@ -26,19 +26,37 @@ struct TrayMaterialEntry {
     const wchar_t* fallback;
 };
 
-constexpr std::array<TrayMaterialEntry, 5> kTrayMaterials{{
+// Unified 4 flagship materials matching Settings AppearancePage 1:1.
+// MicaAlt maps under Mica and Blur maps under Frosted (Acrylic) for active checkmark parity.
+constexpr std::array<TrayMaterialEntry, 4> kTrayMaterials{{
     { roundly::MaterialId::LiquidGlass, IDS_MATERIAL_LIQUID_GLASS, L"Liquid Glass" },
+    { roundly::MaterialId::Acrylic,     IDS_MATERIAL_ACRYLIC,      L"Frosted" },
     { roundly::MaterialId::Mica,        IDS_MATERIAL_MICA,         L"Mica" },
-    { roundly::MaterialId::MicaAlt,     IDS_MATERIAL_MICA_ALT,     L"Mica Alt" },
-    { roundly::MaterialId::Acrylic,     IDS_MATERIAL_ACRYLIC,      L"WinUI 3 Acrylic" },
-    { roundly::MaterialId::Blur,        IDS_MATERIAL_BLUR,         L"WinUI 3 Blur" }
+    { roundly::MaterialId::Solid,       IDS_MATERIAL_SOLID,        L"Solid" }
 }};
 
-static_assert(kTrayMaterials[0].materialId == roundly::kPrimaryMaterials[0], "Tray material 0 mismatch");
-static_assert(kTrayMaterials[1].materialId == roundly::kPrimaryMaterials[1], "Tray material 1 mismatch");
-static_assert(kTrayMaterials[2].materialId == roundly::kPrimaryMaterials[2], "Tray material 2 mismatch");
-static_assert(kTrayMaterials[3].materialId == roundly::kPrimaryMaterials[3], "Tray material 3 mismatch");
-static_assert(kTrayMaterials[4].materialId == roundly::kPrimaryMaterials[4], "Tray material 4 mismatch");
+struct TrayMotionEntry {
+    roundly::MotionProfile profile;
+    UINT resourceId;
+    const wchar_t* fallback;
+};
+
+constexpr std::array<TrayMotionEntry, 3> kTrayMotionProfiles{{
+    { roundly::MotionProfile::Fluid,   IDS_MOTION_FLUID,   L"Fluid" },
+    { roundly::MotionProfile::Calm,    IDS_MOTION_CALM,    L"Calm" },
+    { roundly::MotionProfile::Instant, IDS_MOTION_INSTANT, L"Instant" }
+}};
+
+constexpr roundly::MaterialId canonical_tray_material(roundly::MaterialId id) noexcept {
+    switch (id) {
+        case roundly::MaterialId::Blur:
+            return roundly::MaterialId::Acrylic;
+        case roundly::MaterialId::MicaAlt:
+            return roundly::MaterialId::Mica;
+        default:
+            return id;
+    }
+}
 
 struct TrayShapeEntry {
     roundly::LayoutMode mode;
@@ -514,13 +532,22 @@ HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
     AppendMenuW(hMenu, MF_STRING, kCmdOpenSettings, openText.c_str());
     SetMenuDefaultItem(hMenu, kCmdOpenSettings, FALSE);
 
+    // Promote Enable / Pause cleanly near the top of the tray menu.
+    const std::wstring toggleText = state_.enabled
+        ? load_string_auto(resourceModule, IDS_MENU_PAUSE, L"Pause")
+        : load_string_auto(resourceModule, IDS_MENU_ENABLE, L"Enable");
+    AppendMenuW(hMenu, MF_STRING, kCmdToggleEnable, toggleText.c_str());
+
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
     const roundly::DecodedMaterialCode decoded = roundly::decode_material_code(state_.activePresetIndex);
+    const roundly::MaterialId activeTrayMaterial = canonical_tray_material(decoded.materialId);
 
     HMENU hMaterial = CreatePopupMenu();
     if (hMaterial) {
         for (const auto& entry : kTrayMaterials) {
             UINT flags = MF_STRING;
-            if (decoded.materialId == entry.materialId) {
+            if (activeTrayMaterial == entry.materialId) {
                 flags |= MF_CHECKED;
             }
             const std::wstring label = load_string_auto(resourceModule, entry.resourceId, entry.fallback);
@@ -551,20 +578,35 @@ HMENU TrayIcon::build_context_menu(HMODULE resourceModule) const {
         kCmdToggleAdaptiveColor,
         adaptiveText.c_str());
 
-    const std::wstring motionText = state_.motionActive
-        ? load_string_auto(resourceModule, IDS_MENU_MOTION_ACTIVE, L"Motion: Active")
-        : load_string_auto(resourceModule, IDS_MENU_MOTION_STATIC, L"Motion: Static");
-    AppendMenuW(
-        hMenu,
-        MF_STRING | MF_DISABLED | MF_GRAYED,
-        kCmdMotionIndicator,
-        motionText.c_str());
+    // Show interactive Motion submenu only when wired; never show a dead greyed-out Motion item.
+    if (callbacks_.onSelectMotionProfile) {
+        HMENU hMotion = CreatePopupMenu();
+        if (hMotion) {
+            for (const auto& entry : kTrayMotionProfiles) {
+                UINT flags = MF_STRING;
+                if (decoded.motionProfile == entry.profile) {
+                    flags |= MF_CHECKED;
+                }
+                const std::wstring label = load_string_auto(resourceModule, entry.resourceId, entry.fallback);
+                AppendMenuW(hMotion, flags, kCmdMotionBase + static_cast<UINT>(entry.profile), label.c_str());
+            }
+            const std::wstring motionMenuText = load_string_auto(resourceModule, IDS_MENU_MOTION, L"Motion & Feel");
+            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hMotion), motionMenuText.c_str());
+        }
+    }
+
+    // Clear status indicator when Live Wallpaper WGC capture is active.
+    if (state_.liveWallpaperActive) {
+        const std::wstring liveWpText = load_string_auto(
+            resourceModule, IDS_MENU_LIVE_WALLPAPER, L"Live Wallpaper Capture: Active");
+        AppendMenuW(
+            hMenu,
+            MF_STRING | MF_DISABLED | MF_GRAYED,
+            kCmdLiveWallpaperIndicator,
+            liveWpText.c_str());
+    }
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    const std::wstring toggleText = state_.enabled
-        ? load_string_auto(resourceModule, IDS_MENU_PAUSE, L"Pause")
-        : load_string_auto(resourceModule, IDS_MENU_ENABLE, L"Enable");
-    AppendMenuW(hMenu, MF_STRING, kCmdToggleEnable, toggleText.c_str());
     const std::wstring resetText = load_string_auto(resourceModule, IDS_MENU_RESET_TASKBAR, L"Reset Appearance");
     AppendMenuW(hMenu, MF_STRING, kCmdResetTaskbar, resetText.c_str());
 
@@ -613,10 +655,11 @@ void TrayIcon::dispatch_command(UINT cmdId) {
         if (callbacks_.onOpenSettings) callbacks_.onOpenSettings();
         return;
     }
-    for (const auto& entry : kTrayMaterials) {
-        if (cmdId == kCmdMaterialBase + static_cast<UINT>(entry.materialId)) {
+    if (cmdId >= kCmdMaterialBase && cmdId < kCmdLayoutBase) {
+        const uint32_t materialId = static_cast<uint32_t>(cmdId - kCmdMaterialBase);
+        if (roundly::is_valid_material_id(materialId)) {
             if (callbacks_.onSelectMaterial) {
-                callbacks_.onSelectMaterial(static_cast<uint32_t>(entry.materialId));
+                callbacks_.onSelectMaterial(materialId);
             }
             return;
         }
@@ -625,6 +668,14 @@ void TrayIcon::dispatch_command(UINT cmdId) {
         if (cmdId == kCmdLayoutBase + static_cast<UINT>(entry.mode)) {
             if (callbacks_.onSelectLayoutMode) {
                 callbacks_.onSelectLayoutMode(static_cast<uint32_t>(entry.mode));
+            }
+            return;
+        }
+    }
+    for (const auto& entry : kTrayMotionProfiles) {
+        if (cmdId == kCmdMotionBase + static_cast<UINT>(entry.profile)) {
+            if (callbacks_.onSelectMotionProfile) {
+                callbacks_.onSelectMotionProfile(static_cast<uint32_t>(entry.profile));
             }
             return;
         }

@@ -116,9 +116,13 @@ public sealed partial class MainWindow : Window
     private UISettings? _uiSettings;
     private TypedEventHandler<UISettings, object>? _colorValuesChangedHandler;
     private DispatcherQueueTimer? _uncloakSafetyTimer;
+    private DispatcherQueueTimer? _syncPollTimer;
     private string _activePageTag = "appearance";
     private string _dismissedFaultKey = string.Empty;
     private string _currentFaultKey = string.Empty;
+    private string _dismissedSyncKey = string.Empty;
+    private string _currentSyncKey = string.Empty;
+    private bool _isMinimizedOrHidden;
     private bool _uncloaked;
     private bool _backendInitStarted;
     private volatile bool _backendInitCompleted;
@@ -130,13 +134,15 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         ConfigureWindowAndTitleBar();
-        LoadBrandAndTabMetadata();
+        InitializeTabMetadata();
         RegisterSingleInstanceMessageWindow();
 
         AppStateService.Current.ConfigChanged += OnAppStateChanged;
         AppStateService.Current.ConnectionChanged += OnAppStateChanged;
         AppStateService.Current.StatusChanged += OnAppStateChanged;
         AppStateService.Current.AppearanceChanged += OnAppStateChanged;
+        AppStateService.Current.SaveStateChanged += OnSaveStateChanged;
+        Activated += MainWindow_Activated;
         Closed += MainWindow_Closed;
         RootGrid.Loaded += RootGrid_Loaded;
         AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarLayout();
@@ -149,20 +155,17 @@ public sealed partial class MainWindow : Window
         _uncloakSafetyTimer.Tick += (_, _) => UncloakAndShowOnce();
         _uncloakSafetyTimer.Start();
 
+        _syncPollTimer = DispatcherQueue.CreateTimer();
+        _syncPollTimer.Interval = TimeSpan.FromMilliseconds(2500);
+        _syncPollTimer.IsRepeating = true;
+        _syncPollTimer.Tick += SyncPollTimer_Tick;
+
         SyncHeaderState();
         SelectInitialPage(Program.InitialPageTag);
     }
 
-    private void LoadBrandAndTabMetadata()
+    private void InitializeTabMetadata()
     {
-        ImageSource? logo = RoundlyBrandAssets.TryLoadLogoBitmap();
-        if (logo is not null)
-        {
-            TitleBarLogoImage.Source = logo;
-            TitleBarLogoImage.Visibility = Visibility.Visible;
-            TitleBarLogoFallback.Visibility = Visibility.Collapsed;
-        }
-
         string appLabel = StringsService.Get("NavAppearance.Content");
         string behLabel = StringsService.Get("NavBehavior.Content");
         string sysLabel = StringsService.Get("NavApp.Content");
@@ -179,6 +182,33 @@ public sealed partial class MainWindow : Window
         string toggleName = StringsService.Get("AppearanceEnableLabel.Text");
         AutomationProperties.SetName(GlobalEffectsSwitch, toggleName);
         ToolTipService.SetToolTip(GlobalEffectsSwitch, toggleName);
+    }
+
+    private void LoadDeferredBrandAssets()
+    {
+        ImageSource? logo = RoundlyBrandAssets.TryLoadLogoBitmap();
+        if (logo is not null)
+        {
+            TitleBarLogoImage.Source = logo;
+            TitleBarLogoImage.Visibility = Visibility.Visible;
+            TitleBarLogoFallback.Visibility = Visibility.Collapsed;
+        }
+
+        if (_appWindow is not null)
+        {
+            string? iconPath = RoundlyBrandAssets.TryResolveIconPath();
+            if (!string.IsNullOrEmpty(iconPath))
+            {
+                try
+                {
+                    _appWindow.SetIcon(iconPath);
+                }
+                catch
+                {
+                    // Fallback to PE ApplicationIcon if runtime SetIcon fails
+                }
+            }
+        }
     }
 
     private void ConfigureWindowAndTitleBar()
@@ -202,19 +232,6 @@ public sealed partial class MainWindow : Window
 
         Title = StringsService.Get("MainWindow_Title");
         appWindow.Title = StringsService.Get("MainWindow_Title");
-
-        string? iconPath = RoundlyBrandAssets.TryResolveIconPath();
-        if (!string.IsNullOrEmpty(iconPath))
-        {
-            try
-            {
-                appWindow.SetIcon(iconPath);
-            }
-            catch
-            {
-                // Fallback to PE ApplicationIcon if runtime SetIcon fails
-            }
-        }
 
         uint dpi = GetDpiForWindow(_hwnd);
         double scale = dpi > 0 ? dpi / 96.0 : 1.0;
@@ -322,10 +339,65 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
+
+        if (args.DidVisibilityChange || args.DidPresenterChange || args.DidSizeChange)
+        {
+            bool minimizedOrHidden = !sender.IsVisible ||
+                (sender.Presenter is OverlappedPresenter overlapped &&
+                 overlapped.State == OverlappedPresenterState.Minimized) ||
+                (_hwnd != 0 && IsIconic(_hwnd));
+
+            if (minimizedOrHidden != _isMinimizedOrHidden)
+            {
+                _isMinimizedOrHidden = minimizedOrHidden;
+                if (_isMinimizedOrHidden)
+                {
+                    _syncPollTimer?.Stop();
+                    if (ContentFrame.Content is AppearancePage appearancePage)
+                    {
+                        appearancePage.ReleaseIdleGpuResources();
+                    }
+                }
+                else
+                {
+                    if (_backendInitCompleted)
+                    {
+                        _syncPollTimer?.Start();
+                        _ = AppStateService.Current.SyncFromDaemonIfIdleAsync();
+                    }
+                    if (ContentFrame.Content is AppearancePage appearancePage)
+                    {
+                        appearancePage.ResumePreviewIfVisible();
+                    }
+                }
+            }
+        }
+
         if (args.DidSizeChange || args.DidPositionChange || args.DidPresenterChange || args.DidVisibilityChange)
         {
             UpdateTitleBarLayout();
         }
+    }
+
+    private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+    {
+        if (_isClosing || !_backendInitCompleted)
+        {
+            return;
+        }
+        if (args.WindowActivationState != WindowActivationState.Deactivated && !_isMinimizedOrHidden)
+        {
+            _ = AppStateService.Current.SyncFromDaemonIfIdleAsync();
+        }
+    }
+
+    private void SyncPollTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        if (_isClosing || _isMinimizedOrHidden || !_backendInitCompleted)
+        {
+            return;
+        }
+        _ = AppStateService.Current.SyncFromDaemonIfIdleAsync();
     }
 
     private void UpdateTitleBarLayout()
@@ -427,6 +499,7 @@ public sealed partial class MainWindow : Window
         if (!_backendInitStarted)
         {
             _backendInitStarted = true;
+            LoadDeferredBrandAssets();
             _ = InitializeBackendAsync();
         }
 
@@ -504,7 +577,7 @@ public sealed partial class MainWindow : Window
         {
             ContentFrame.Navigate(targetType, null, new SuppressNavigationTransitionInfo());
         }
-        SyncStatusBanner();
+        UpdateGlobalStatusBanner();
     }
 
     private static bool IsHighContrastEnabled()
@@ -584,13 +657,30 @@ public sealed partial class MainWindow : Window
         finally
         {
             _backendInitCompleted = true;
-            DispatcherQueue.TryEnqueue(SyncHeaderState);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosing)
+                {
+                    return;
+                }
+                if (!_isMinimizedOrHidden)
+                {
+                    _syncPollTimer?.Start();
+                }
+                SyncHeaderState();
+                SyncSaveStatusBanner();
+            });
         }
     }
 
     private void OnAppStateChanged()
     {
         DispatcherQueue.TryEnqueue(SyncHeaderState);
+    }
+
+    private void OnSaveStateChanged()
+    {
+        DispatcherQueue.TryEnqueue(SyncSaveStatusBanner);
     }
 
     private void SyncHeaderState()
@@ -607,10 +697,79 @@ public sealed partial class MainWindow : Window
             _suppressHeaderEvents = false;
         }
 
-        SyncStatusBanner();
+        UpdateGlobalStatusBanner();
+        SyncSaveStatusBanner();
     }
 
-    private void SyncStatusBanner()
+    private void SyncSaveStatusBanner()
+    {
+        if (!_backendInitCompleted || _isClosing)
+        {
+            SyncStatusBanner.IsOpen = false;
+            SyncStatusBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        AppStateService state = AppStateService.Current;
+        string syncKey = string.Empty;
+        InfoBarSeverity severity = InfoBarSeverity.Warning;
+        string title = string.Empty;
+        string message = string.Empty;
+        string actionLabel = string.Empty;
+
+        if (state.HasConfigSyncConflict)
+        {
+            syncKey = $"conflict:{state.UnconfirmedRevision}";
+            severity = InfoBarSeverity.Warning;
+            title = StringsService.Get("MainSyncConflictTitle");
+            message = StringsService.Get("MainSyncConflictMessage");
+            actionLabel = StringsService.Get("MainSyncReloadBtn.Content");
+        }
+        else if (state.HasLastPushError)
+        {
+            string err = string.IsNullOrWhiteSpace(state.LastPushErrorMessage)
+                ? StringsService.Get("Ipc_DaemonError")
+                : state.LastPushErrorMessage;
+            syncKey = $"nack:{state.UnconfirmedRevision}:{err}";
+            severity = InfoBarSeverity.Error;
+            title = StringsService.Get("MainSyncErrorTitle");
+            message = err;
+            actionLabel = StringsService.Get("MainSyncRetryBtn.Content");
+        }
+        else if (state.HasUnconfirmedChanges && !state.IsPushInFlight && state.IsDaemonOnline)
+        {
+            syncKey = $"unconfirmed:{state.UnconfirmedRevision}";
+            severity = InfoBarSeverity.Warning;
+            title = StringsService.Get("MainSyncPendingTitle");
+            message = StringsService.Get("MainSyncPendingMessage");
+            actionLabel = StringsService.Get("MainSyncRetryBtn.Content");
+        }
+
+        if (string.IsNullOrEmpty(syncKey))
+        {
+            _currentSyncKey = string.Empty;
+            _dismissedSyncKey = string.Empty;
+            SyncStatusBanner.IsOpen = false;
+            SyncStatusBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _currentSyncKey = syncKey;
+        if (string.Equals(_dismissedSyncKey, syncKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        SyncStatusBanner.Severity = severity;
+        SyncStatusBanner.Title = title;
+        SyncStatusBanner.Message = message;
+        SyncStatusActionBtn.Content = actionLabel;
+        SyncStatusActionBtn.Visibility = Visibility.Visible;
+        SyncStatusBanner.Visibility = Visibility.Visible;
+        SyncStatusBanner.IsOpen = true;
+    }
+
+    private void UpdateGlobalStatusBanner()
     {
         bool online = AppStateService.Current.IsDaemonOnline;
         RoundlyStatusSnapshot st = AppStateService.Current.GetStatus();
@@ -656,7 +815,7 @@ public sealed partial class MainWindow : Window
             severity = InfoBarSeverity.Warning;
             title = StringsService.Get("SystemConflictBanner.Title");
             message = StringsService.Format("MainWindow_ConflictMessageFormat", displayConflict);
-            showAction = !onAppPage;
+            showAction = true;
         }
         else if (ap.HasValue && ap.Value.FallbackReason != 0u)
         {
@@ -686,6 +845,9 @@ public sealed partial class MainWindow : Window
         GlobalStatusInfoBar.Severity = severity;
         GlobalStatusInfoBar.Title = title;
         GlobalStatusInfoBar.Message = message;
+        GlobalStatusActionBtn.Content = faultKey.StartsWith("conflict:", StringComparison.Ordinal)
+            ? StringsService.Get("AppRestoreButton.Content")
+            : StringsService.Get("MainConflictOpenAppBtn.Content");
         GlobalStatusActionBtn.Visibility = showAction ? Visibility.Visible : Visibility.Collapsed;
         GlobalStatusInfoBar.Visibility = Visibility.Visible;
         GlobalStatusInfoBar.IsOpen = true;
@@ -711,9 +873,48 @@ public sealed partial class MainWindow : Window
         GlobalStatusInfoBar.Visibility = Visibility.Collapsed;
     }
 
-    private void GlobalStatusAction_Click(object sender, RoutedEventArgs e)
+    private async void GlobalStatusAction_Click(object sender, RoutedEventArgs e)
     {
+        if (_currentFaultKey.StartsWith("conflict:", StringComparison.Ordinal))
+        {
+            GlobalStatusActionBtn.IsEnabled = false;
+            try
+            {
+                _ = await AppStateService.Current.ResetTaskbarAsync();
+            }
+            finally
+            {
+                GlobalStatusActionBtn.IsEnabled = true;
+            }
+            return;
+        }
         NavigateToTag("app");
+    }
+
+    private void SyncStatusBanner_CloseButtonClick(InfoBar sender, object args)
+    {
+        _dismissedSyncKey = _currentSyncKey;
+        SyncStatusBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private async void SyncStatusAction_Click(object sender, RoutedEventArgs e)
+    {
+        SyncStatusActionBtn.IsEnabled = false;
+        try
+        {
+            if (AppStateService.Current.HasConfigSyncConflict)
+            {
+                _ = await AppStateService.Current.ReloadFromDaemonDiscardLocalAsync();
+            }
+            else
+            {
+                _ = await AppStateService.Current.RetryPushAsync();
+            }
+        }
+        finally
+        {
+            SyncStatusActionBtn.IsEnabled = true;
+        }
     }
 
     private void NavTabBtn_Click(object sender, RoutedEventArgs e)
@@ -740,6 +941,13 @@ public sealed partial class MainWindow : Window
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _uncloakSafetyTimer?.Stop();
+        if (_syncPollTimer is not null)
+        {
+            _syncPollTimer.Stop();
+            _syncPollTimer.Tick -= SyncPollTimer_Tick;
+            _syncPollTimer = null;
+        }
+        Activated -= MainWindow_Activated;
         if (_uiSettings != null && _colorValuesChangedHandler != null)
         {
             _uiSettings.ColorValuesChanged -= _colorValuesChangedHandler;
@@ -760,6 +968,7 @@ public sealed partial class MainWindow : Window
         AppStateService.Current.ConnectionChanged -= OnAppStateChanged;
         AppStateService.Current.StatusChanged -= OnAppStateChanged;
         AppStateService.Current.AppearanceChanged -= OnAppStateChanged;
+        AppStateService.Current.SaveStateChanged -= OnSaveStateChanged;
 
         if (_msgHwnd != 0)
         {

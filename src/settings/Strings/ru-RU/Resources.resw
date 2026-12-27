@@ -13,159 +13,15 @@
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
   <!-- MainWindow XAML -->
-  <data name="MainHeaderSubtitle.Text" xml:space="preserve">
-    <value>Настройки панели задач</value>
-  </data>
-  <data name="MainConnectionStatusInitial.Text" xml:space="preserve">
-    <value>Проверка roundlyd...</value>
-  </data>
-  <data name="MainMasterActiveTitle.Text" xml:space="preserve">
-    <value>Roundly активен</value>
-  </data>
-  <data name="MainRevisionInitial.Text" xml:space="preserve">
-    <value>Ревизия 1</value>
-  </data>
-  <data name="NavPresets.Content" xml:space="preserve">
-    <value>Пресеты</value>
-  </data>
-  <data name="NavMaterial.Content" xml:space="preserve">
-    <value>Материал</value>
-  </data>
-  <data name="NavLayout.Content" xml:space="preserve">
-    <value>Макет</value>
-  </data>
-  <data name="NavRules.Content" xml:space="preserve">
-    <value>Динамические правила</value>
-  </data>
-  <data name="NavSystem.Content" xml:space="preserve">
-    <value>Система</value>
-  </data>
-  <data name="MainConflictBanner.Title" xml:space="preserve">
-    <value>Обнаружен конфликт со сторонней утилитой панели задач</value>
-  </data>
-  <data name="MainConflictOpenSystemBtn.Content" xml:space="preserve">
-    <value>Открыть раздел «Система»</value>
-  </data>
-  <data name="MainConflictRecheckBtn.Content" xml:space="preserve">
-    <value>Проверить снова</value>
-  </data>
   <!-- PresetsPage XAML -->
-  <data name="PresetsPageTitle.Text" xml:space="preserve">
-    <value>Пресеты оформления</value>
-  </data>
-  <data name="PresetsPageSubtitle.Text" xml:space="preserve">
-    <value>8 готовых профилей из roundly_presets.h. Выберите стиль для мгновенного применения материала, макета и динамических правил.</value>
-  </data>
-  <data name="PresetsActiveBadge.Text" xml:space="preserve">
-    <value>Активен</value>
-  </data>
   <!-- MaterialPage XAML -->
-  <data name="MaterialPageTitle.Text" xml:space="preserve">
-    <value>Материал и оптика стекла</value>
-  </data>
-  <data name="MaterialPageSubtitle.Text" xml:space="preserve">
-    <value>Живой курсоро-реактивный предпросмотр и точная настройка рефракции, дисперсии, размытия, тинта и бликов.</value>
-  </data>
-  <data name="MaterialPreviewInitText.Text" xml:space="preserve">
-    <value>Инициализация предпросмотра...</value>
-  </data>
-  <data name="MaterialPreviewHintText.Text" xml:space="preserve">
-    <value>Наведите курсор для проверки блика и рефракции</value>
-  </data>
-  <data name="MaterialKindLabel.Text" xml:space="preserve">
-    <value>Тип материала</value>
-  </data>
-  <data name="MaterialKindClear.Content" xml:space="preserve">
-    <value>Clear (Прозрачный)</value>
-  </data>
-  <data name="MaterialKindSolid.Content" xml:space="preserve">
-    <value>Solid (Сплошной)</value>
-  </data>
-  <data name="MaterialKindAcrylic.Content" xml:space="preserve">
-    <value>Acrylic (Акрил)</value>
-  </data>
   <data name="MaterialTierLabel.Text" xml:space="preserve">
     <value>Движок рендеринга</value>
-  </data>
-  <data name="MaterialTierAuto.Content" xml:space="preserve">
-    <value>Авто</value>
-  </data>
-  <data name="MaterialTierT0.Content" xml:space="preserve">
-    <value>Экономия батареи</value>
-  </data>
-  <data name="MaterialTierT1.Content" xml:space="preserve">
-    <value>Сбалансированный</value>
-  </data>
-  <data name="MaterialTierT2.Content" xml:space="preserve">
-    <value>Оптическая отрисовка</value>
-  </data>
-  <data name="MaterialResetDefaultsBtn.Content" xml:space="preserve">
-    <value>Параметры по умолчанию</value>
-  </data>
-  <data name="MaterialOpticsSection.Text" xml:space="preserve">
-    <value>Оптика и размытие</value>
   </data>
   <data name="MaterialRefractionLabel.Text" xml:space="preserve">
     <value>Рефракция (преломление)</value>
   </data>
-  <data name="MaterialOpticalThicknessLabel.Text" xml:space="preserve">
-    <value>Ширина оптической кромки (px)</value>
-  </data>
-  <data name="MaterialDispersionLabel.Text" xml:space="preserve">
-    <value>Хроматическая дисперсия</value>
-  </data>
-  <data name="MaterialBlurLabel.Text" xml:space="preserve">
-    <value>Размытие (Blur)</value>
-  </data>
-  <data name="MaterialSaturationLabel.Text" xml:space="preserve">
-    <value>Насыщенность цвета (Saturation)</value>
-  </data>
-  <data name="MaterialSmoothKLabel.Text" xml:space="preserve">
-    <value>Слияние жидкости</value>
-  </data>
-  <data name="MaterialTintSection.Text" xml:space="preserve">
-    <value>Тинт и кромка</value>
-  </data>
-  <data name="MaterialTintRLabel.Text" xml:space="preserve">
-    <value>Красный (R)</value>
-  </data>
-  <data name="MaterialTintGLabel.Text" xml:space="preserve">
-    <value>Зелёный (G)</value>
-  </data>
-  <data name="MaterialTintBLabel.Text" xml:space="preserve">
-    <value>Синий (B)</value>
-  </data>
-  <data name="MaterialTintOpacityLabel.Text" xml:space="preserve">
-    <value>Непрозрачность тинта</value>
-  </data>
-  <data name="MaterialRimDarkeningLabel.Text" xml:space="preserve">
-    <value>Затемнение кромки (Rim Darkening)</value>
-  </data>
-  <data name="MaterialSpecularSection.Text" xml:space="preserve">
-    <value>Блики и эффект Френеля</value>
-  </data>
-  <data name="MaterialSpecularIntensityLabel.Text" xml:space="preserve">
-    <value>Интенсивность бликов</value>
-  </data>
-  <data name="MaterialSpecularSharpnessLabel.Text" xml:space="preserve">
-    <value>Резкость бликов (Sharpness)</value>
-  </data>
-  <data name="MaterialFresnelLabel.Text" xml:space="preserve">
-    <value>Эффект Френеля (Fresnel)</value>
-  </data>
-  <data name="MaterialLightDirXLabel.Text" xml:space="preserve">
-    <value>Направление света X</value>
-  </data>
-  <data name="MaterialLightDirYLabel.Text" xml:space="preserve">
-    <value>Направление света Y</value>
-  </data>
   <!-- LayoutPage XAML -->
-  <data name="LayoutPageTitle.Text" xml:space="preserve">
-    <value>Макет и геометрия панели задач</value>
-  </data>
-  <data name="LayoutPageSubtitle.Text" xml:space="preserve">
-    <value>Режимы отображения, высота панели, отступы, индивидуальная форма элементов, прозрачность зазоров и закон Фиттса.</value>
-  </data>
   <data name="LayoutModeLabel.Text" xml:space="preserve">
     <value>Режим компоновки</value>
   </data>
@@ -181,509 +37,29 @@
   <data name="LayoutModeIndividual.Content" xml:space="preserve">
     <value>Круги</value>
   </data>
-  <data name="LayoutSizeLabel.Text" xml:space="preserve">
-    <value>Размер / высота панели задач</value>
-  </data>
-  <data name="LayoutSizeCompact.Content" xml:space="preserve">
-    <value>Компактная (Compact)</value>
-  </data>
-  <data name="LayoutSizeStandard.Content" xml:space="preserve">
-    <value>Стандартная (Standard)</value>
-  </data>
-  <data name="LayoutSizeSpacious.Content" xml:space="preserve">
-    <value>Просторная (Spacious)</value>
-  </data>
-  <data name="LayoutSizeCustom.Content" xml:space="preserve">
-    <value>Своя высота (Custom)</value>
-  </data>
-  <data name="LayoutCustomThicknessLabel.Text" xml:space="preserve">
-    <value>Своя толщина панели (Custom Thickness, px)</value>
-  </data>
-  <data name="LayoutSpacingSection.Text" xml:space="preserve">
-    <value>Отступы, зазоры и скругление</value>
-  </data>
   <data name="LayoutOuterMarginEdgeLabel.Text" xml:space="preserve">
     <value>Отступ от края</value>
   </data>
-  <data name="LayoutOuterMarginEndsLabel.Text" xml:space="preserve">
-    <value>Отступ по бокам (px)</value>
-  </data>
-  <data name="LayoutIslandGapLabel.Text" xml:space="preserve">
-    <value>Зазор между островками (px)</value>
-  </data>
-  <data name="LayoutCapsuleRadiusLabel.Text" xml:space="preserve">
-    <value>Радиус капсулы (px)</value>
-  </data>
-  <data name="LayoutSquircleExpLabel.Text" xml:space="preserve">
-    <value>Показатель суперэллипса / сквиркла (Squircle Exp)</value>
-  </data>
-  <data name="LayoutErgonomicsSection.Text" xml:space="preserve">
-    <value>Эргономика и поведение кликов</value>
-  </data>
-  <data name="LayoutClickThroughIslandsSwitch.Header" xml:space="preserve">
-    <value>Пропускать клики в зазорах между островками</value>
-  </data>
-  <data name="LayoutClickThroughIslandsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutClickThroughIslandsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutClickThroughIconsSwitch.Header" xml:space="preserve">
-    <value>Пропускать клики в зазорах между иконками</value>
-  </data>
-  <data name="LayoutClickThroughIconsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutClickThroughIconsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutFittsEdgeSwitch.Header" xml:space="preserve">
-    <value>Закон Фиттса (зона клика до самого края экрана)</value>
-  </data>
-  <data name="LayoutFittsEdgeSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutFittsEdgeSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutElementsSection.Text" xml:space="preserve">
-    <value>Форма отдельных групп элементов</value>
-  </data>
-  <data name="LayoutElementsSubtitle.Text" xml:space="preserve">
-    <value>Раздельная настройка геометрии (Default / Circle / Square / Squircle / Capsule) для кнопки «Пуск», иконок приложений, трея и области уведомлений.</value>
-  </data>
-  <data name="LayoutStartGroupTitle.Text" xml:space="preserve">
-    <value>Кнопка «Пуск»</value>
-  </data>
-  <data name="LayoutStartShapeCombo.Header" xml:space="preserve">
-    <value>Форма</value>
-  </data>
-  <data name="LayoutStartShapeDefault.Content" xml:space="preserve">
-    <value>По умолчанию (Default)</value>
-  </data>
-  <data name="LayoutStartShapeCircle.Content" xml:space="preserve">
-    <value>Круг (Circle)</value>
-  </data>
-  <data name="LayoutStartShapeSquare.Content" xml:space="preserve">
-    <value>Квадрат (Square)</value>
-  </data>
-  <data name="LayoutStartShapeSquircle.Content" xml:space="preserve">
-    <value>Сквиркл (Squircle)</value>
-  </data>
-  <data name="LayoutStartShapeCapsule.Content" xml:space="preserve">
-    <value>Капсула (Capsule)</value>
-  </data>
-  <data name="LayoutStartCornerRadiusLabel.Text" xml:space="preserve">
-    <value>Радиус углов (px)</value>
-  </data>
-  <data name="LayoutStartOwnBackdropSwitch.Header" xml:space="preserve">
-    <value>Собственная стеклянная подложка</value>
-  </data>
-  <data name="LayoutStartOwnBackdropSwitch.OnContent" xml:space="preserve">
-    <value>Да</value>
-  </data>
-  <data name="LayoutStartOwnBackdropSwitch.OffContent" xml:space="preserve">
-    <value>Нет</value>
-  </data>
-  <data name="LayoutAppGroupTitle.Text" xml:space="preserve">
-    <value>Иконки приложений</value>
-  </data>
-  <data name="LayoutAppShapeCombo.Header" xml:space="preserve">
-    <value>Форма</value>
-  </data>
-  <data name="LayoutAppShapeDefault.Content" xml:space="preserve">
-    <value>По умолчанию (Default)</value>
-  </data>
-  <data name="LayoutAppShapeCircle.Content" xml:space="preserve">
-    <value>Круг (Circle)</value>
-  </data>
-  <data name="LayoutAppShapeSquare.Content" xml:space="preserve">
-    <value>Квадрат (Square)</value>
-  </data>
-  <data name="LayoutAppShapeSquircle.Content" xml:space="preserve">
-    <value>Сквиркл (Squircle)</value>
-  </data>
-  <data name="LayoutAppShapeCapsule.Content" xml:space="preserve">
-    <value>Капсула (Capsule)</value>
-  </data>
-  <data name="LayoutAppCornerRadiusLabel.Text" xml:space="preserve">
-    <value>Радиус углов (px)</value>
-  </data>
-  <data name="LayoutAppOwnBackdropSwitch.Header" xml:space="preserve">
-    <value>Собственная стеклянная подложка</value>
-  </data>
-  <data name="LayoutAppOwnBackdropSwitch.OnContent" xml:space="preserve">
-    <value>Да</value>
-  </data>
-  <data name="LayoutAppOwnBackdropSwitch.OffContent" xml:space="preserve">
-    <value>Нет</value>
-  </data>
-  <data name="LayoutTrayGroupTitle.Text" xml:space="preserve">
-    <value>Системный трей</value>
-  </data>
-  <data name="LayoutTrayShapeCombo.Header" xml:space="preserve">
-    <value>Форма</value>
-  </data>
-  <data name="LayoutTrayShapeDefault.Content" xml:space="preserve">
-    <value>По умолчанию (Default)</value>
-  </data>
-  <data name="LayoutTrayShapeCircle.Content" xml:space="preserve">
-    <value>Круг (Circle)</value>
-  </data>
-  <data name="LayoutTrayShapeSquare.Content" xml:space="preserve">
-    <value>Квадрат (Square)</value>
-  </data>
-  <data name="LayoutTrayShapeSquircle.Content" xml:space="preserve">
-    <value>Сквиркл (Squircle)</value>
-  </data>
-  <data name="LayoutTrayShapeCapsule.Content" xml:space="preserve">
-    <value>Капсула (Capsule)</value>
-  </data>
-  <data name="LayoutTrayCornerRadiusLabel.Text" xml:space="preserve">
-    <value>Радиус углов (px)</value>
-  </data>
-  <data name="LayoutTrayOwnBackdropSwitch.Header" xml:space="preserve">
-    <value>Собственная стеклянная подложка</value>
-  </data>
-  <data name="LayoutTrayOwnBackdropSwitch.OnContent" xml:space="preserve">
-    <value>Да</value>
-  </data>
-  <data name="LayoutTrayOwnBackdropSwitch.OffContent" xml:space="preserve">
-    <value>Нет</value>
-  </data>
-  <data name="LayoutNotifGroupTitle.Text" xml:space="preserve">
-    <value>Область уведомлений и часов</value>
-  </data>
-  <data name="LayoutNotifShapeCombo.Header" xml:space="preserve">
-    <value>Форма</value>
-  </data>
-  <data name="LayoutNotifShapeDefault.Content" xml:space="preserve">
-    <value>По умолчанию (Default)</value>
-  </data>
-  <data name="LayoutNotifShapeCircle.Content" xml:space="preserve">
-    <value>Круг (Circle)</value>
-  </data>
-  <data name="LayoutNotifShapeSquare.Content" xml:space="preserve">
-    <value>Квадрат (Square)</value>
-  </data>
-  <data name="LayoutNotifShapeSquircle.Content" xml:space="preserve">
-    <value>Сквиркл (Squircle)</value>
-  </data>
-  <data name="LayoutNotifShapeCapsule.Content" xml:space="preserve">
-    <value>Капсула (Capsule)</value>
-  </data>
-  <data name="LayoutNotifCornerRadiusLabel.Text" xml:space="preserve">
-    <value>Радиус углов (px)</value>
-  </data>
-  <data name="LayoutNotifOwnBackdropSwitch.Header" xml:space="preserve">
-    <value>Собственная стеклянная подложка</value>
-  </data>
-  <data name="LayoutNotifOwnBackdropSwitch.OnContent" xml:space="preserve">
-    <value>Да</value>
-  </data>
-  <data name="LayoutNotifOwnBackdropSwitch.OffContent" xml:space="preserve">
-    <value>Нет</value>
-  </data>
   <!-- DynamicRulesPage XAML -->
-  <data name="RulesPageTitle.Text" xml:space="preserve">
-    <value>Динамические правила состояний</value>
-  </data>
-  <data name="RulesPageSubtitle.Text" xml:space="preserve">
-    <value>Автоматическое переопределение материала и макета панели задач для всех 7 системных состояний Windows.</value>
-  </data>
-  <data name="RulesSelectedTitleInitial.Text" xml:space="preserve">
-    <value>Рабочий стол</value>
-  </data>
-  <data name="RulesEnableSwitch.OnContent" xml:space="preserve">
-    <value>Активно</value>
-  </data>
-  <data name="RulesEnableSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="RulesCopyFromBaseBtn.Content" xml:space="preserve">
-    <value>Скопировать базовые настройки</value>
-  </data>
-  <data name="RulesResetBtn.Content" xml:space="preserve">
-    <value>Сбросить правило</value>
-  </data>
-  <data name="RulesMaterialSection.Text" xml:space="preserve">
-    <value>Переопределение материала</value>
-  </data>
-  <data name="RulesMaterialCombo.Header" xml:space="preserve">
-    <value>Тип материала</value>
-  </data>
-  <data name="RulesMatClear.Content" xml:space="preserve">
-    <value>Clear (Прозрачный)</value>
-  </data>
-  <data name="RulesMatSolid.Content" xml:space="preserve">
-    <value>Solid (Сплошной)</value>
-  </data>
-  <data name="RulesMatAcrylic.Content" xml:space="preserve">
-    <value>Acrylic (Акрил)</value>
-  </data>
-  <data name="RulesTierCombo.Header" xml:space="preserve">
-    <value>Режим качества</value>
-  </data>
-  <data name="RulesTierAuto.Content" xml:space="preserve">
-    <value>Авто</value>
-  </data>
-  <data name="RulesTierT0.Content" xml:space="preserve">
-    <value>Экономия батареи</value>
-  </data>
-  <data name="RulesTierT1.Content" xml:space="preserve">
-    <value>Сбалансированный</value>
-  </data>
-  <data name="RulesTierT2.Content" xml:space="preserve">
-    <value>Оптическая отрисовка</value>
-  </data>
-  <data name="RulesRefractionLabel.Text" xml:space="preserve">
-    <value>Рефракция</value>
-  </data>
-  <data name="RulesBlurLabel.Text" xml:space="preserve">
-    <value>Размытие (Blur)</value>
-  </data>
-  <data name="RulesTintOpacityLabel.Text" xml:space="preserve">
-    <value>Непрозрачность тинта</value>
-  </data>
-  <data name="RulesSpecularLabel.Text" xml:space="preserve">
-    <value>Интенсивность бликов</value>
-  </data>
-  <data name="RulesRimDarkeningLabel.Text" xml:space="preserve">
-    <value>Затемнение кромки</value>
-  </data>
-  <data name="RulesLayoutSection.Text" xml:space="preserve">
-    <value>Переопределение макета</value>
-  </data>
-  <data name="RulesLayoutModeCombo.Header" xml:space="preserve">
-    <value>Режим компоновки</value>
-  </data>
-  <data name="RulesModeDocked.Content" xml:space="preserve">
-    <value>Во всю ширину</value>
-  </data>
-  <data name="RulesModePill.Content" xml:space="preserve">
-    <value>Капсула</value>
-  </data>
-  <data name="RulesModeIslands.Content" xml:space="preserve">
-    <value>Островки</value>
-  </data>
-  <data name="RulesModeIndividual.Content" xml:space="preserve">
-    <value>Круги</value>
-  </data>
-  <data name="RulesSizeModeCombo.Header" xml:space="preserve">
-    <value>Размер панели</value>
-  </data>
-  <data name="RulesSizeCompact.Content" xml:space="preserve">
-    <value>Компактная (Compact)</value>
-  </data>
-  <data name="RulesSizeStandard.Content" xml:space="preserve">
-    <value>Стандартная (Standard)</value>
-  </data>
-  <data name="RulesSizeSpacious.Content" xml:space="preserve">
-    <value>Просторная (Spacious)</value>
-  </data>
-  <data name="RulesSizeCustom.Content" xml:space="preserve">
-    <value>Своя высота (Custom)</value>
-  </data>
-  <data name="RulesOuterMarginEdgeLabel.Text" xml:space="preserve">
-    <value>Отступ от края экрана (px)</value>
-  </data>
-  <data name="RulesIslandGapLabel.Text" xml:space="preserve">
-    <value>Зазор между островками (px)</value>
-  </data>
-  <data name="RulesClickThroughIslandsSwitch.Header" xml:space="preserve">
-    <value>Прозрачность кликов в зазорах</value>
-  </data>
-  <data name="RulesClickThroughIslandsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="RulesClickThroughIslandsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="RulesFittsEdgeSwitch.Header" xml:space="preserve">
-    <value>Закон Фиттса (до края экрана)</value>
-  </data>
-  <data name="RulesFittsEdgeSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="RulesFittsEdgeSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
   <!-- SystemPage XAML -->
-  <data name="SystemPageTitle.Text" xml:space="preserve">
-    <value>Система и диагностика</value>
-  </data>
-  <data name="SystemPageSubtitle.Text" xml:space="preserve">
-    <value>Статус службы roundlyd, explorer.exe, TAP-перехвата, GPU-телеметрия, конфликты, безопасный режим, автозапуск и экспорт диагностики.</value>
-  </data>
   <data name="SystemRefreshBtn.Content" xml:space="preserve">
     <value>Обновить статус</value>
   </data>
-  <data name="SystemConflictBar.Title" xml:space="preserve">
-    <value>Обнаружен конфликт сторонней утилиты панели задач</value>
-  </data>
-  <data name="SystemConflictRecheckBtn.Content" xml:space="preserve">
-    <value>Проверить повторно</value>
-  </data>
-  <data name="SystemSafeModeBar.Title" xml:space="preserve">
-    <value>Активен безопасный режим (Safe Mode)</value>
-  </data>
-  <data name="SystemSafeModeBar.Message" xml:space="preserve">
-    <value>roundlyd приостановил модификацию панели задач после сбоя. После проверки нажмите «Выйти из безопасного режима».</value>
-  </data>
-  <data name="SystemSafeModeBarExitBtn.Content" xml:space="preserve">
-    <value>Выйти из безопасного режима</value>
-  </data>
-  <data name="SystemSubsystemsSection.Text" xml:space="preserve">
-    <value>Состояние подсистем</value>
-  </data>
-  <data name="SystemDaemonCardLabel.Text" xml:space="preserve">
-    <value>Служба roundlyd</value>
-  </data>
-  <data name="SystemDaemonStatusInitial.Text" xml:space="preserve">
-    <value>Оффлайн</value>
-  </data>
-  <data name="SystemTapCardLabel.Text" xml:space="preserve">
-    <value>Explorer и TAP-модуль</value>
-  </data>
-  <data name="SystemTapStatusInitial.Text" xml:space="preserve">
-    <value>Отключён</value>
-  </data>
-  <data name="SystemGpuCardLabel.Text" xml:space="preserve">
-    <value>Рендер GPU</value>
-  </data>
-  <data name="SystemGpuInitial.Text" xml:space="preserve">
-    <value>- мс</value>
-  </data>
-  <data name="SystemTierInitial.Text" xml:space="preserve">
-    <value>Режим качества: -</value>
-  </data>
-  <data name="SystemStateCardLabel.Text" xml:space="preserve">
-    <value>Активное состояние</value>
-  </data>
-  <data name="SystemEdgeInitial.Text" xml:space="preserve">
-    <value>Край панели: -</value>
-  </data>
-  <data name="SystemConflictCardLabel.Text" xml:space="preserve">
-    <value>Детектор конфликтов</value>
-  </data>
-  <data name="SystemConflictStatusInitial.Text" xml:space="preserve">
-    <value>Конфликтов нет</value>
-  </data>
-  <data name="SystemLiveWallpaperInitial.Text" xml:space="preserve">
-    <value>Живые обои: -</value>
-  </data>
-  <data name="SystemOsCardLabel.Text" xml:space="preserve">
-    <value>Окружение ОС</value>
-  </data>
-  <data name="SystemAppliedRevInitial.Text" xml:space="preserve">
-    <value>Применённая ревизия: -</value>
-  </data>
-  <data name="SystemManagementSection.Text" xml:space="preserve">
-    <value>Управление и восстановление</value>
-  </data>
-  <data name="SystemAutostartTitle.Text" xml:space="preserve">
-    <value>Автозапуск с Windows</value>
-  </data>
-  <data name="SystemAutostartDesc.Text" xml:space="preserve">
-    <value>Запускать фоновый процесс roundlyd.exe при входе в систему (HKCU Run или MSIX StartupTask). Окно настроек в фоне не висит (0 MB).</value>
-  </data>
-  <data name="SystemAutostartSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="SystemAutostartSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="SystemResetTitle.Text" xml:space="preserve">
-    <value>Аварийный сброс панели задач</value>
-  </data>
-  <data name="SystemResetDesc.Text" xml:space="preserve">
-    <value>Немедленно снимает все наложенные материалы, вырезы и геометрию Roundly, возвращая стандартную панель Windows.</value>
-  </data>
   <data name="SystemExitSafeModeBtn.Content" xml:space="preserve">
     <value>Выйти из Safe Mode</value>
-  </data>
-  <data name="SystemResetTaskbarBtn.Content" xml:space="preserve">
-    <value>Сбросить панель задач</value>
-  </data>
-  <data name="SystemDiagnosticsSection.Text" xml:space="preserve">
-    <value>Экспорт диагностики</value>
-  </data>
-  <data name="SystemDiagnosticsTitle.Text" xml:space="preserve">
-    <value>Выгрузка диагностического ZIP-архива</value>
-  </data>
-  <data name="SystemDiagnosticsDesc.Text" xml:space="preserve">
-    <value>Сохраняет ZIP в папку «Загрузки»: сводку состояния (без путей пользователя), config.json, журналы логов и win11_profiles.json.</value>
-  </data>
-  <data name="SystemIncludeCrashDumpsCheck.Content" xml:space="preserve">
-    <value>Включить дампы падений (*.dmp) [по выбору]</value>
-  </data>
-  <data name="SystemIncludeCrashDumpsHint.Text" xml:space="preserve">
-    <value>По умолчанию отключено: минидампы могут содержать память процессов. Включайте только при отправке баг-репорта.</value>
-  </data>
-  <data name="SystemExportDiagnosticsBtn.Content" xml:space="preserve">
-    <value>Выгрузить диагностику (ZIP)</value>
-  </data>
-  <data name="SystemAboutSection.Text" xml:space="preserve">
-    <value>О программе</value>
-  </data>
-  <data name="SystemAboutLicense.Text" xml:space="preserve">
-    <value>Лицензия: GNU GPL v3.0. © 2026 Roundly.</value>
-  </data>
-  <data name="SystemPackagingInitial.Text" xml:space="preserve">
-    <value>Режим установки: -</value>
-  </data>
-  <data name="SystemAbiSection.Text" xml:space="preserve">
-    <value>Проверка контракта ABI</value>
-  </data>
-  <data name="SystemAbiTitle.Text" xml:space="preserve">
-    <value>Верификация бинарных структур C# &lt;-&gt; C++</value>
-  </data>
-  <data name="SystemAbiDesc.Text" xml:space="preserve">
-    <value>Нажмите «Проверить ABI», чтобы сверить размеры всех структур с roundly_types.h и roundly_ipc.h.</value>
-  </data>
-  <data name="SystemVerifyAbiBtn.Content" xml:space="preserve">
-    <value>Проверить ABI</value>
   </data>
   <!-- C# Runtime Strings -->
   <data name="MainWindow_Title" xml:space="preserve">
     <value>Roundly - Настройки панели задач</value>
   </data>
-  <data name="MainWindow_RevisionFormat" xml:space="preserve">
-    <value>Ревизия {0}</value>
-  </data>
   <data name="MainWindow_ConflictMessageFormat" xml:space="preserve">
-    <value>Обнаружена сторонняя программа панели задач ({0}). Поставьте её на паузу или закройте, чтобы Roundly работал без конфликтов.</value>
+    <value>{0} тоже изменяет панель задач. Закройте или поставьте её на паузу, чтобы Roundly работал чисто, либо восстановите стандартную панель Windows.</value>
   </data>
   <data name="MainWindow_ConflictUnknown" xml:space="preserve">
     <value>сторонний модификатор панели задач</value>
   </data>
-  <data name="Material_PreviewGpuFormat" xml:space="preserve">
-    <value>GPU {0:F2} мс</value>
-  </data>
-  <data name="Layout_PaddingFormat" xml:space="preserve">
-    <value>Отступ внутри: {0:F1} px</value>
-  </data>
-  <data name="Layout_MarginFormat" xml:space="preserve">
-    <value>Отступ снаружи: {0:F1} px</value>
-  </data>
-  <data name="Rules_InheritsBase" xml:space="preserve">
-    <value>Наследуется базовый стиль</value>
-  </data>
-  <data name="Rules_StatusOn" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="Rules_StatusBase" xml:space="preserve">
-    <value>База</value>
-  </data>
-  <data name="Rules_UsesBaseSettings" xml:space="preserve">
-    <value>Используются базовые настройки</value>
-  </data>
   <data name="System_DaemonOffline" xml:space="preserve">
     <value>Оффлайн</value>
-  </data>
-  <data name="System_DaemonPidOffline" xml:space="preserve">
-    <value>PID: служба не запущена</value>
   </data>
   <data name="System_DaemonConnected" xml:space="preserve">
     <value>Подключён</value>
@@ -718,12 +94,6 @@
   <data name="System_ConflictNone" xml:space="preserve">
     <value>Конфликтов нет</value>
   </data>
-  <data name="System_ConflictBannerMessageFormat" xml:space="preserve">
-    <value>Обнаружена сторонняя программа панели задач ({0}). Закройте или поставьте её на паузу, затем нажмите «Обновить».</value>
-  </data>
-  <data name="System_ConflictUnknownModifier" xml:space="preserve">
-    <value>неизвестный модификатор панели задач</value>
-  </data>
   <data name="System_LiveWallpaperPrefix" xml:space="preserve">
     <value>Живые обои: {0}</value>
   </data>
@@ -732,12 +102,6 @@
   </data>
   <data name="System_LiveWallpaperNone" xml:space="preserve">
     <value>Живые обои: не обнаружены</value>
-  </data>
-  <data name="System_LocalRevFormat" xml:space="preserve">
-    <value>Локальная ревизия: {0}</value>
-  </data>
-  <data name="System_AppliedRevFormat" xml:space="preserve">
-    <value>Применённая ревизия: {0}</value>
   </data>
   <data name="System_PackagingMsix" xml:space="preserve">
     <value>Режим установки: пакет MSIX</value>
@@ -766,18 +130,6 @@
   <data name="System_AutostartTitle" xml:space="preserve">
     <value>Автозапуск</value>
   </data>
-  <data name="System_AbiAllMatchedFormat" xml:space="preserve">
-    <value>Все {0} ABI-структур совпадают байт-в-байт</value>
-  </data>
-  <data name="System_AbiMismatchTitle" xml:space="preserve">
-    <value>Обнаружено расхождение размеров ABI</value>
-  </data>
-  <data name="System_AbiReadyMsg" xml:space="preserve">
-    <value>Все модули совместимы и готовы к работе.</value>
-  </data>
-  <data name="System_AbiCheckDetailsMsg" xml:space="preserve">
-    <value>Проверьте детали в блоке диагностики.</value>
-  </data>
   <data name="System_DiagnosticsReadyTitle" xml:space="preserve">
     <value>Диагностика выгружена</value>
   </data>
@@ -797,13 +149,13 @@
     <value>Путь к ZIP-архиву не может быть пустым.</value>
   </data>
   <data name="AppState_Connecting" xml:space="preserve">
-    <value>Подключение к roundlyd...</value>
+    <value>Подключение к службе Roundly...</value>
   </data>
   <data name="AppState_Connected" xml:space="preserve">
-    <value>roundlyd подключён</value>
+    <value>Служба подключена</value>
   </data>
   <data name="AppState_Offline" xml:space="preserve">
-    <value>Оффлайн (roundlyd не запущен)</value>
+    <value>Оффлайн (служба не запущена)</value>
   </data>
   <data name="AppState_PresetAppliedFormat" xml:space="preserve">
     <value>Применено: «{0}»</value>
@@ -848,10 +200,10 @@
     <value>Ошибка изменения автозапуска: {0}</value>
   </data>
   <data name="Ipc_Connected" xml:space="preserve">
-    <value>Соединение с roundlyd активно</value>
+    <value>Соединение со службой активно</value>
   </data>
   <data name="Ipc_InvalidConfigSizeFormat" xml:space="preserve">
-    <value>Неверный размер конфигурации от roundlyd: {0} B (ожидалось {1} B)</value>
+    <value>Неожиданный размер пакета настроек: {0} Б (ожидалось {1} Б)</value>
   </data>
   <data name="Ipc_ConfigLoaded" xml:space="preserve">
     <value>Конфигурация загружена</value>
@@ -860,7 +212,7 @@
     <value>Настройки применены</value>
   </data>
   <data name="Ipc_InvalidStatusSizeFormat" xml:space="preserve">
-    <value>Неверный размер статуса от roundlyd: {0} B (ожидалось {1} B)</value>
+    <value>Неожиданный размер пакета статуса: {0} Б (ожидалось {1} Б)</value>
   </data>
   <data name="Ipc_StatusUpdated" xml:space="preserve">
     <value>Статус обновлён</value>
@@ -878,31 +230,31 @@
     <value>Слишком большой размер IPC-пакета</value>
   </data>
   <data name="Ipc_DaemonNotRunning" xml:space="preserve">
-    <value>Служба roundlyd не запущена (оффлайн-режим)</value>
+    <value>Фоновая служба Roundly не запущена (оффлайн-режим)</value>
   </data>
   <data name="Ipc_PipeUnavailable" xml:space="preserve">
-    <value>Канал roundlyd недоступен (оффлайн-режим)</value>
+    <value>Служба Roundly недоступна (оффлайн-режим)</value>
   </data>
   <data name="Ipc_AccessDenied" xml:space="preserve">
-    <value>Нет прав доступа к каналу roundlyd</value>
+    <value>Нет прав доступа к службе Roundly</value>
   </data>
   <data name="Ipc_ReadHeaderBroken" xml:space="preserve">
-    <value>Обрыв соединения при чтении заголовка ответа roundlyd</value>
+    <value>Соединение прервано при ожидании ответа службы</value>
   </data>
   <data name="Ipc_InvalidHeader" xml:space="preserve">
-    <value>Некорректный заголовок ответа IPC от roundlyd</value>
+    <value>Некорректный ответ от службы Roundly</value>
   </data>
   <data name="Ipc_ReadBodyBroken" xml:space="preserve">
-    <value>Обрыв соединения при чтении тела ответа roundlyd</value>
+    <value>Соединение прервано при чтении ответа службы</value>
   </data>
   <data name="Ipc_DaemonError" xml:space="preserve">
-    <value>roundlyd вернул ошибку</value>
+    <value>Служба Roundly не смогла выполнить запрос</value>
   </data>
   <data name="Ipc_Timeout" xml:space="preserve">
-    <value>Таймаут обмена с roundlyd</value>
+    <value>Превышено время ожидания ответа службы Roundly</value>
   </data>
   <data name="Ipc_ChannelErrorFormat" xml:space="preserve">
-    <value>Ошибка канала roundlyd: {0}</value>
+    <value>Ошибка связи со службой: {0}</value>
   </data>
   <data name="Preview_WaitingInit" xml:space="preserve">
     <value>Ожидание инициализации</value>
@@ -936,9 +288,6 @@
   </data>
   <data name="Enum_Material_Solid" xml:space="preserve">
     <value>Solid (Сплошной)</value>
-  </data>
-  <data name="Enum_Material_Acrylic" xml:space="preserve">
-    <value>Acrylic (Акрил)</value>
   </data>
   <data name="Enum_Layout_Docked" xml:space="preserve">
     <value>Во всю ширину</value>
@@ -983,16 +332,16 @@
     <value>Авто</value>
   </data>
   <data name="Enum_Tier_T0" xml:space="preserve">
-    <value>Статичный (экономия заряда)</value>
+    <value>Экономия заряда</value>
   </data>
   <data name="Enum_Tier_T1" xml:space="preserve">
-    <value>Композиция Windows (T1)</value>
+    <value>Сбалансированный</value>
   </data>
   <data name="Enum_Tier_T2" xml:space="preserve">
-    <value>Direct3D 11 HLSL (T2)</value>
+    <value>Высокое качество</value>
   </data>
   <data name="Enum_Tier_T3" xml:space="preserve">
-    <value>Живой точный (эксперимент. T3)</value>
+    <value>Живой режим</value>
   </data>
   <data name="Enum_State_0" xml:space="preserve">
     <value>Рабочий стол</value>
@@ -1054,32 +403,8 @@
   <data name="AppDiagnosticsHeader.Text" xml:space="preserve">
     <value>Диагностика и отладка</value>
   </data>
-  <data name="AppearanceActiveStyleBadge.Text" xml:space="preserve">
-    <value>Выбран</value>
-  </data>
-  <data name="AppearanceAdvGlassHeader.Text" xml:space="preserve">
-    <value>Расширенная оптика</value>
-  </data>
-  <data name="AppearanceAdvLayoutHeader.Text" xml:space="preserve">
-    <value>Расширенная геометрия и элементы</value>
-  </data>
-  <data name="AppearanceCustomColorBtn.Content" xml:space="preserve">
-    <value>Свой цвет...</value>
-  </data>
   <data name="AppearanceEnableLabel.Text" xml:space="preserve">
     <value>Эффекты панели</value>
-  </data>
-  <data name="AppearanceFinishLabel.Text" xml:space="preserve">
-    <value>Тип стекла</value>
-  </data>
-  <data name="AppearancePageSubtitle.Text" xml:space="preserve">
-    <value>Выберите материал, адаптивный оттенок и форму панели.</value>
-  </data>
-  <data name="AppearancePageTitle.Text" xml:space="preserve">
-    <value>Оформление</value>
-  </data>
-  <data name="AppearancePreviewHint.Text" xml:space="preserve">
-    <value>Поведите курсором по предпросмотру, чтобы увидеть блики стекла</value>
   </data>
   <data name="AppearanceShapeCircles.Text" xml:space="preserve">
     <value>Круги</value>
@@ -1096,12 +421,6 @@
   <data name="AppearanceShapePill.Text" xml:space="preserve">
     <value>Плавающая полоса</value>
   </data>
-  <data name="AppearanceSizeLabel.Text" xml:space="preserve">
-    <value>Размер</value>
-  </data>
-  <data name="AppearanceSliderBlur.Text" xml:space="preserve">
-    <value>Размытие фона</value>
-  </data>
   <data name="AppearanceSliderHighlight.Text" xml:space="preserve">
     <value>Блик стекла</value>
   </data>
@@ -1110,9 +429,6 @@
   </data>
   <data name="AppearanceSliderRoundness.Text" xml:space="preserve">
     <value>Скругление углов</value>
-  </data>
-  <data name="AppearanceStylesSection.Text" xml:space="preserve">
-    <value>Готовые стили</value>
   </data>
   <data name="AppearanceTintLabel.Text" xml:space="preserve">
     <value>Свой оттенок</value>
@@ -1137,9 +453,6 @@
   </data>
   <data name="AppStartupTitle.Text" xml:space="preserve">
     <value>Запускать Roundly вместе с Windows</value>
-  </data>
-  <data name="BehaviorAllStatesHeader.Text" xml:space="preserve">
-    <value>Все состояния окон и тонкие правила</value>
   </data>
   <data name="BehaviorBatteryDesc.Text" xml:space="preserve">
     <value>Переключаться на лёгкое покрытие для сохранения заряда.</value>
@@ -1171,71 +484,8 @@
   <data name="BehaviorStartTitle.Text" xml:space="preserve">
     <value>Открыто меню «Пуск» / поиск</value>
   </data>
-  <data name="FinishAcrylic.Content" xml:space="preserve">
-    <value>Акрил</value>
-  </data>
-  <data name="FinishClear.Content" xml:space="preserve">
-    <value>Прозрачное</value>
-  </data>
-  <data name="FinishSolid.Content" xml:space="preserve">
-    <value>Сплошной</value>
-  </data>
-  <data name="FinishWindowsBlur.Content" xml:space="preserve">
-    <value>Размытие Windows</value>
-  </data>
-  <data name="FinishMica.Content" xml:space="preserve">
-    <value>Mica</value>
-  </data>
-  <data name="FinishMicaAlt.Content" xml:space="preserve">
-    <value>Mica Alt</value>
-  </data>
-  <data name="FinishLiquidGlass.Content" xml:space="preserve">
-    <value>Жидкое стекло</value>
-  </data>
-  <data name="LayoutClickIconsSwitch.Header" xml:space="preserve">
-    <value>Сквозной клик между иконками</value>
-  </data>
-  <data name="LayoutClickIconsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutClickIconsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutClickIslandsSwitch.Header" xml:space="preserve">
-    <value>Сквозной клик между островками</value>
-  </data>
-  <data name="LayoutClickIslandsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutClickIslandsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="LayoutElemAppsTitle.Text" xml:space="preserve">
-    <value>Иконки приложений</value>
-  </data>
-  <data name="LayoutElemClockTitle.Text" xml:space="preserve">
-    <value>Часы и уведомления</value>
-  </data>
-  <data name="LayoutElemStartTitle.Text" xml:space="preserve">
-    <value>Кнопка «Пуск»</value>
-  </data>
-  <data name="LayoutElemTrayTitle.Text" xml:space="preserve">
-    <value>Системный трей</value>
-  </data>
-  <data name="LayoutFittsSwitch.Header" xml:space="preserve">
-    <value>Удобный клик у края экрана</value>
-  </data>
-  <data name="LayoutFittsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="LayoutFittsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
   <data name="MainConflictOpenAppBtn.Content" xml:space="preserve">
     <value>Открыть раздел «Система»</value>
-  </data>
-  <data name="MaterialEdgeWidthLabel.Text" xml:space="preserve">
-    <value>Ширина преломления по краю</value>
   </data>
   <data name="MaterialResetDefaults.Content" xml:space="preserve">
     <value>Сбросить эффект</value>
@@ -1247,7 +497,7 @@
     <value>Прозрачный</value>
   </data>
   <data name="MatItemSolid.Content" xml:space="preserve">
-    <value>Сплошной цвет</value>
+    <value>Сплошной</value>
   </data>
   <data name="NavApp.Content" xml:space="preserve">
     <value>Система</value>
@@ -1258,68 +508,14 @@
   <data name="NavBehavior.Content" xml:space="preserve">
     <value>Автоматика</value>
   </data>
-  <data name="RulesClickIslandsSwitch.Header" xml:space="preserve">
-    <value>Сквозной клик в зазорах</value>
-  </data>
-  <data name="RulesClickIslandsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="RulesClickIslandsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="RulesFittsSwitch.Header" xml:space="preserve">
-    <value>Удобный клик у края</value>
-  </data>
-  <data name="RulesFittsSwitch.OffContent" xml:space="preserve">
-    <value>Выкл</value>
-  </data>
-  <data name="RulesFittsSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
   <data name="RulesMaterialLabel.Text" xml:space="preserve">
     <value>Материал</value>
-  </data>
-  <data name="RulesOverrideSwitch.OffContent" xml:space="preserve">
-    <value>Базовый</value>
-  </data>
-  <data name="RulesOverrideSwitch.OnContent" xml:space="preserve">
-    <value>Вкл</value>
-  </data>
-  <data name="RulesTierLabel.Text" xml:space="preserve">
-    <value>Режим качества</value>
-  </data>
-  <data name="ShapeCapsule.Content" xml:space="preserve">
-    <value>Капсула</value>
-  </data>
-  <data name="ShapeCircle.Content" xml:space="preserve">
-    <value>Круг</value>
-  </data>
-  <data name="ShapeDefault.Content" xml:space="preserve">
-    <value>Как у панели</value>
-  </data>
-  <data name="ShapeSquare.Content" xml:space="preserve">
-    <value>Квадрат</value>
-  </data>
-  <data name="ShapeSquircle.Content" xml:space="preserve">
-    <value>Суперэллипс</value>
-  </data>
-  <data name="Shell_StatusActive" xml:space="preserve">
-    <value>Активно</value>
   </data>
   <data name="Shell_StatusOffline" xml:space="preserve">
     <value>Автономно</value>
   </data>
-  <data name="Shell_StatusPaused" xml:space="preserve">
-    <value>На паузе</value>
-  </data>
-  <data name="Shell_StatusSafeMode" xml:space="preserve">
-    <value>Безопасный режим</value>
-  </data>
-  <data name="ShellStatusConnecting.Text" xml:space="preserve">
-    <value>Подключение...</value>
-  </data>
   <data name="SystemConflictBanner.Title" xml:space="preserve">
-    <value>Обнаружена сторонняя утилита панели задач</value>
+    <value>Работает другая программа для панели задач</value>
   </data>
   <data name="SystemConflictCardTitle.Text" xml:space="preserve">
     <value>Совместимость</value>
@@ -1355,16 +551,13 @@
     <value>Авто (рекомендуется)</value>
   </data>
   <data name="TierItemT0.Content" xml:space="preserve">
-    <value>Статичный (экономия заряда)</value>
+    <value>Экономия заряда</value>
   </data>
   <data name="TierItemT1.Content" xml:space="preserve">
-    <value>Композиция Windows (T1)</value>
+    <value>Сбалансированный (композиция Windows)</value>
   </data>
   <data name="TierItemT2.Content" xml:space="preserve">
-    <value>Direct3D 11 HLSL (T2)</value>
-  </data>
-  <data name="AppearancePreviewDemoBadge.Text" xml:space="preserve">
-    <value>Демо шейдерного материала (на живых обоях используется стандартная композиция)</value>
+    <value>Высокое качество (GPU-стекло)</value>
   </data>
   <data name="PreviewEdgeLeft.Content" xml:space="preserve">
     <value>Слева</value>
@@ -1377,12 +570,6 @@
   </data>
   <data name="PreviewEdgeBottom.Content" xml:space="preserve">
     <value>Снизу</value>
-  </data>
-  <data name="Preview_BadgeHardware" xml:space="preserve">
-    <value>Аппаратный предпросмотр</value>
-  </data>
-  <data name="Preview_BadgeFallback" xml:space="preserve">
-    <value>Программный предпросмотр</value>
   </data>
   <data name="AppearanceLiquidFrostTitle.Text" xml:space="preserve">
     <value>Матовость стекла</value>
@@ -1399,29 +586,8 @@
   <data name="AppearanceCompactGapLabel.Text" xml:space="preserve">
     <value>Зазор между островками</value>
   </data>
-  <data name="AppearancePreviewPill.Text" xml:space="preserve">
-    <value>Предпросмотр</value>
-  </data>
-  <data name="AppearancePreviewInfoBody.Text" xml:space="preserve">
-    <value>Показывает предпросмотр с текущими обоями рабочего стола и активными параметрами оптики.</value>
-  </data>
-  <data name="AppearancePreviewInfoTooltip" xml:space="preserve">
-    <value>О предпросмотре</value>
-  </data>
   <data name="AppearanceCustomColorText.Text" xml:space="preserve">
     <value>Свой цвет</value>
-  </data>
-  <data name="AppearanceOpticsGroupRefraction.Text" xml:space="preserve">
-    <value>Преломление</value>
-  </data>
-  <data name="AppearanceOpticsGroupSurface.Text" xml:space="preserve">
-    <value>Поверхность</value>
-  </data>
-  <data name="AppearanceLightDirectionTitle.Text" xml:space="preserve">
-    <value>Направление света</value>
-  </data>
-  <data name="Appearance_CanvasDesktopTierFormat" xml:space="preserve">
-    <value>На рабочем столе используется {0}</value>
   </data>
   <data name="Appearance_RadiusAuto" xml:space="preserve">
     <value>Авто</value>
@@ -1432,12 +598,6 @@
   <data name="MatItemSolidText.Text" xml:space="preserve">
     <value>Сплошной</value>
   </data>
-  <data name="MatItemAcrylicText.Text" xml:space="preserve">
-    <value>Матовое стекло</value>
-  </data>
-  <data name="MatItemWindowsBlurText.Text" xml:space="preserve">
-    <value>Размытие</value>
-  </data>
   <data name="MatItemMicaText.Text" xml:space="preserve">
     <value>Mica</value>
   </data>
@@ -1447,47 +607,11 @@
   <data name="MatItemLiquidGlassText.Text" xml:space="preserve">
     <value>Жидкое стекло</value>
   </data>
-  <data name="BehaviorPrioritySubtitle.Text" xml:space="preserve">
-    <value>Состояния проверяются сверху вниз. Если правило выключено, используется базовое оформление.</value>
-  </data>
-  <data name="BehaviorRuleOpticsHeader.Text" xml:space="preserve">
-    <value>Параметры материала</value>
-  </data>
-  <data name="BehaviorRuleGeometryHeader.Text" xml:space="preserve">
-    <value>Геометрия и клики</value>
-  </data>
-  <data name="Behavior_NowBadge" xml:space="preserve">
-    <value>Сейчас</value>
-  </data>
-  <data name="Behavior_ExpandRuleTooltip" xml:space="preserve">
-    <value>Настроить правило</value>
-  </data>
-  <data name="AppearanceSizeNote.Text" xml:space="preserve">
-    <value>Настраивает внутреннюю высоту панели внутри штатной полосы задач Windows.</value>
-  </data>
-  <data name="MatItemWindowsBlur.Content" xml:space="preserve">
-    <value>Размытие</value>
-  </data>
   <data name="MatItemMica.Content" xml:space="preserve">
     <value>Mica</value>
   </data>
-  <data name="MatItemMicaAlt.Content" xml:space="preserve">
-    <value>Mica Alt</value>
-  </data>
   <data name="MatItemLiquidGlass.Content" xml:space="preserve">
     <value>Жидкое стекло</value>
-  </data>
-  <data name="AppearanceT2OnlyHint.Text" xml:space="preserve">
-    <value>Рефракция, ширина кромки, дисперсия и слияние жидкости действуют в режиме качества «Оптическая отрисовка».</value>
-  </data>
-  <data name="AppearanceT2Badge.Text" xml:space="preserve">
-    <value>Оптическая отрисовка</value>
-  </data>
-  <data name="AppearanceRenderEngineHeader.Text" xml:space="preserve">
-    <value>Движок рендеринга</value>
-  </data>
-  <data name="AppearanceActiveEngineLabel.Text" xml:space="preserve">
-    <value>Активный режим качества</value>
   </data>
   <data name="Appearance_EngineOfflineHint" xml:space="preserve">
     <value>Запустите фоновую службу Roundly, чтобы увидеть активный режим качества.</value>
@@ -1497,9 +621,6 @@
   </data>
   <data name="Appearance_EngineGpuTimingFormat" xml:space="preserve">
     <value>Время кадра GPU: {0:F2} мс</value>
-  </data>
-  <data name="Appearance_MetaTierT0" xml:space="preserve">
-    <value>Экономия батареи</value>
   </data>
   <data name="Material_Desc_Acrylic" xml:space="preserve">
     <value>Матовый акрил Windows 11 с лёгкой текстурой поверхности.</value>
@@ -1522,35 +643,11 @@
   <data name="MatCardMicaLabel.Text" xml:space="preserve">
     <value>Mica</value>
   </data>
-  <data name="Appearance_MetaSourceDesktopWallpaper" xml:space="preserve">
-    <value>Обои рабочего стола</value>
-  </data>
-  <data name="Appearance_MetaSourceLive" xml:space="preserve">
-    <value>Живые обои</value>
-  </data>
-  <data name="AppearanceTechModesLabel.Text" xml:space="preserve">
-    <value>Доп. режимы</value>
-  </data>
-  <data name="Material_Desc_Clear" xml:space="preserve">
-    <value>Полностью прозрачная панель без оттенка и размытия.</value>
-  </data>
   <data name="Ipc_AppearanceLoaded" xml:space="preserve">
     <value>Оформление монитора загружено</value>
   </data>
   <data name="AppearanceMaterialSectionTitle.Text" xml:space="preserve">
     <value>Материал</value>
-  </data>
-  <data name="Appearance_MetaTierLocal" xml:space="preserve">
-    <value>Локальный предпросмотр</value>
-  </data>
-  <data name="Appearance_AdaptiveTooltipFormat" xml:space="preserve">
-    <value>Источник: {0} | Итоговый оттенок: {1} ({2:F0}%)</value>
-  </data>
-  <data name="AppearanceSizeSpacingHeader.Text" xml:space="preserve">
-    <value>Размер и отступы</value>
-  </data>
-  <data name="Material_Desc_MicaAlt" xml:space="preserve">
-    <value>Более глубокое и контрастное покрытие Mica Alt.</value>
   </data>
   <data name="Ipc_InvalidAppearanceSizeFormat" xml:space="preserve">
     <value>Неверный размер пакета оформления: {0} != {1}</value>
@@ -1567,35 +664,17 @@
   <data name="AppearanceManualTintAdaptiveHint.Text" xml:space="preserve">
     <value>Включён адаптивный цвет по обоям. Выключите его выше, чтобы выбрать цвет вручную.</value>
   </data>
-  <data name="MatCardBlurLabel.Text" xml:space="preserve">
-    <value>Размытие</value>
-  </data>
-  <data name="Appearance_MetaTierT2" xml:space="preserve">
-    <value>Оптическая отрисовка</value>
-  </data>
   <data name="AppearanceMaterialDensityTitle.Text" xml:space="preserve">
     <value>Плотность материала</value>
   </data>
   <data name="Appearance_AdaptiveSourceMonitorFormat" xml:space="preserve">
     <value>Извлечён с монитора {0}</value>
   </data>
-  <data name="Appearance_MetaSourceSolid" xml:space="preserve">
-    <value>Сплошной фон</value>
-  </data>
-  <data name="Appearance_MetaTierT1" xml:space="preserve">
-    <value>Сбалансированный</value>
-  </data>
   <data name="MatCardLiquidLabel.Text" xml:space="preserve">
     <value>Жидкое стекло</value>
   </data>
-  <data name="Appearance_MetaSourceAccent" xml:space="preserve">
-    <value>Системный акцент</value>
-  </data>
   <data name="Material_Desc_Mica" xml:space="preserve">
     <value>Мягкая поверхность Windows 11 Mica, тонированная цветом обоев.</value>
-  </data>
-  <data name="Appearance_MetaSourceOffline" xml:space="preserve">
-    <value>Оффлайн</value>
   </data>
   <data name="Material_WinUiAcrylicName" xml:space="preserve">
     <value>Матовое стекло</value>
@@ -1603,29 +682,17 @@
   <data name="Appearance_AdaptiveSourcePending" xml:space="preserve">
     <value>Анализ обоев...</value>
   </data>
-  <data name="Appearance_MonitorMetaFormat" xml:space="preserve">
-    <value>Монитор {0} · {1} · {2}</value>
-  </data>
   <data name="Appearance_AdaptiveSourceNeutral" xml:space="preserve">
     <value>Нейтральный фон</value>
   </data>
   <data name="Material_WinUiBlurName" xml:space="preserve">
     <value>Размытие</value>
   </data>
-  <data name="Material_Desc_Blur" xml:space="preserve">
-    <value>Чистое размытие фона в реальном времени без зернистости.</value>
-  </data>
   <data name="MatCardAcrylicLabel.Text" xml:space="preserve">
     <value>Матовое стекло</value>
   </data>
-  <data name="MatCardMicaAltLabel.Text" xml:space="preserve">
-    <value>Mica Alt</value>
-  </data>
   <data name="Material_Desc_Solid" xml:space="preserve">
     <value>Непрозрачная сплошная панель с настраиваемым цветом.</value>
-  </data>
-  <data name="AppearanceAdaptiveDesc.Text" xml:space="preserve">
-    <value>Подстраивает оттенок под обои рабочего стола</value>
   </data>
   <data name="Appearance_AdaptiveSourceAccent" xml:space="preserve">
     <value>Акцентный цвет системы</value>
@@ -1650,24 +717,6 @@
   </data>
   <data name="AppearanceMotionStatusInstant" xml:space="preserve">
     <value>Мгновенный отклик без анимации переходов.</value>
-  </data>
-  <data name="AppearanceLightAzimuthLabel.Text" xml:space="preserve">
-    <value>Азимут</value>
-  </data>
-  <data name="AppearanceLightElevationLabel.Text" xml:space="preserve">
-    <value>Высота</value>
-  </data>
-  <data name="AppearanceLightReset.Content" xml:space="preserve">
-    <value>Сбросить</value>
-  </data>
-  <data name="PreviewSplitToggle" xml:space="preserve">
-    <value>Сравнить светлую и тёмную тему</value>
-  </data>
-  <data name="PreviewAppsFewer" xml:space="preserve">
-    <value>Меньше приложений в предпросмотре</value>
-  </data>
-  <data name="PreviewAppsMore" xml:space="preserve">
-    <value>Больше приложений в предпросмотре</value>
   </data>
   <data name="AppearanceDensityPresetTitle.Text" xml:space="preserve">
     <value>Плотность отступов</value>
@@ -1697,19 +746,19 @@
     <value>Активен резервный режим рендеринга</value>
   </data>
   <data name="FallbackReason_LiveWallpaper" xml:space="preserve">
-    <value>Обнаружены живые обои; используется композиция Windows (T1).</value>
+    <value>Обнаружены живые обои; используется сбалансированная композиция.</value>
   </data>
   <data name="FallbackReason_BatterySaver" xml:space="preserve">
     <value>Включена экономия заряда; эффекты стекла упрощены.</value>
   </data>
   <data name="FallbackReason_SoftwareAdapter" xml:space="preserve">
-    <value>Обнаружен программный видеоадаптер; используется композиция Windows (T1).</value>
+    <value>Обнаружен программный видеоадаптер; используется сбалансированная композиция.</value>
   </data>
   <data name="FallbackReason_GpuBudget" xml:space="preserve">
-    <value>Превышен бюджет времени кадра GPU; используется композиция Windows (T1).</value>
+    <value>Высокая нагрузка на графику; используется сбалансированная композиция.</value>
   </data>
   <data name="FallbackReason_NoStaticImage" xml:space="preserve">
-    <value>Статические обои недоступны; используется композиция Windows (T1).</value>
+    <value>Статические обои недоступны; используется сбалансированная композиция.</value>
   </data>
   <data name="FallbackReason_WallpaperBrushUnavailable" xml:space="preserve">
     <value>Кисть фона обоев недоступна; используется резервный рендеринг.</value>
@@ -1724,7 +773,7 @@
     <value>Включён режим высокой контрастности Windows.</value>
   </data>
   <data name="FallbackReason_SurfaceUnavailable" xml:space="preserve">
-    <value>Поверхность Direct3D недоступна; используется композиция Windows (T1).</value>
+    <value>Аппаратная поверхность стекла недоступна; используется сбалансированная композиция.</value>
   </data>
   <data name="FallbackReason_LegacyComponent" xml:space="preserve">
     <value>Обнаружен устаревший компонент панели задач; используется резервный режим.</value>
@@ -1737,5 +786,41 @@
   </data>
   <data name="FallbackReason_UnknownFormat" xml:space="preserve">
     <value>Активен резервный режим рендеринга (код причины {0}).</value>
+  </data>
+  <data name="MainSyncRetryBtn.Content" xml:space="preserve">
+    <value>Повторить</value>
+  </data>
+  <data name="MainSyncReloadBtn.Content" xml:space="preserve">
+    <value>Обновить</value>
+  </data>
+  <data name="MainSyncConflictTitle" xml:space="preserve">
+    <value>Настройки изменены из трея</value>
+  </data>
+  <data name="MainSyncConflictMessage" xml:space="preserve">
+    <value>Параметры панели задач изменились вне этого окна. Обновите, чтобы загрузить актуальный вид.</value>
+  </data>
+  <data name="MainSyncErrorTitle" xml:space="preserve">
+    <value>Не удалось применить настройки</value>
+  </data>
+  <data name="MainSyncPendingTitle" xml:space="preserve">
+    <value>Изменения ещё не применены</value>
+  </data>
+  <data name="MainSyncPendingMessage" xml:space="preserve">
+    <value>Последние изменения сохранены локально и ожидают синхронизации со службой панели задач.</value>
+  </data>
+  <data name="System_ServiceRunningHint" xml:space="preserve">
+    <value>Работает штатно</value>
+  </data>
+  <data name="System_ServiceStoppedHint" xml:space="preserve">
+    <value>Не запущена</value>
+  </data>
+  <data name="System_TapActiveHint" xml:space="preserve">
+    <value>Оформление активно на панели</value>
+  </data>
+  <data name="System_TapWaitingHint" xml:space="preserve">
+    <value>Ожидание панели задач</value>
+  </data>
+  <data name="SystemIncludeDumpsPrivacyNote.Text" xml:space="preserve">
+    <value>Бинарные дампы сбоев (.dmp) не очищаются от персональных данных и могут содержать содержимое памяти.</value>
   </data>
 </root>

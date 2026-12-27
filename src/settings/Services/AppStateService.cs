@@ -50,7 +50,7 @@ internal sealed class AppStateStorage
 
 public sealed class AppStateService : IDisposable
 {
-    public static AppStateService Current { get; } = new();
+    public static AppStateService Current { get; } = new(transport: null, storage: null, deferInitialLoad: true);
 
     private readonly object _sync = new();
     private readonly AppStateTransport _transport;
@@ -72,6 +72,10 @@ public sealed class AppStateService : IDisposable
     private uint _unconfirmedRevision;
     private uint _unconfirmedBaseRevision;
     private bool _configSyncConflict;
+    private bool _lastPushError;
+    private string _lastPushErrorMessage = string.Empty;
+    private bool _initialStorageLoaded;
+    private int _periodicSyncInFlight;
     private ulong _lastAcceptedEpoch;
     private ulong _lastAcceptedSerial;
     private bool _disposed;
@@ -97,7 +101,22 @@ public sealed class AppStateService : IDisposable
         get { lock (_sync) { return _configSyncConflict; } }
     }
 
-    public bool IsConfigConfirmed => !HasUnconfirmedChanges && !HasConfigSyncConflict;
+    public bool HasLastPushError
+    {
+        get { lock (_sync) { return _lastPushError; } }
+    }
+
+    public string LastPushErrorMessage
+    {
+        get { lock (_sync) { return _lastPushErrorMessage; } }
+    }
+
+    public bool IsPushInFlight
+    {
+        get { lock (_sync) { return _pushDebounceCts != null || _activePushTask != null; } }
+    }
+
+    public bool IsConfigConfirmed => !HasUnconfirmedChanges && !HasConfigSyncConflict && !HasLastPushError;
 
     public event Action? ConfigChanged;
     public event Action? StatusChanged;
@@ -105,22 +124,34 @@ public sealed class AppStateService : IDisposable
     public event Action? ConnectionChanged;
     public event Action? SaveStateChanged;
 
-    private AppStateService() : this(null, null)
+    private AppStateService() : this(null, null, deferInitialLoad: false)
     {
     }
 
-    internal AppStateService(AppStateTransport? transport, AppStateStorage? storage)
+    internal AppStateService(AppStateTransport? transport, AppStateStorage? storage, bool deferInitialLoad = false)
     {
         _transport = transport ?? AppStateTransport.FromIpc(Ipc);
         _storage = storage ?? AppStateStorage.Default;
-        RoundlyConfigSnapshot loaded = _storage.Load() ?? PresetCatalog.MakeDefaultConfig();
-        if (PresetCodec.GetSchema(loaded.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
+        if (deferInitialLoad)
         {
-            PresetCatalog.MigrateConfigSnapshot(ref loaded);
+            RoundlyConfigSnapshot def = PresetCatalog.MakeDefaultConfig();
+            def.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+            _config = def;
+            _lastPushedRevision = 0;
+            _initialStorageLoaded = false;
         }
-        loaded.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
-        _config = loaded;
-        _lastPushedRevision = loaded.Revision;
+        else
+        {
+            RoundlyConfigSnapshot loaded = _storage.Load() ?? PresetCatalog.MakeDefaultConfig();
+            if (PresetCodec.GetSchema(loaded.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
+            {
+                PresetCatalog.MigrateConfigSnapshot(ref loaded);
+            }
+            loaded.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+            _config = loaded;
+            _lastPushedRevision = loaded.Revision;
+            _initialStorageLoaded = true;
+        }
     }
 
     public RoundlyConfigSnapshot GetConfig()
@@ -168,11 +199,133 @@ public sealed class AppStateService : IDisposable
 
     public async Task InitializeAsync()
     {
-        await RefreshFromDaemonAsync();
+        await EnsureInitialStorageLoadedAsync().ConfigureAwait(false);
+        await RefreshFromDaemonAsync().ConfigureAwait(false);
         if (!IsDaemonOnline && !Program.NoAutoLaunchDaemon)
         {
-            await TryAutoLaunchDaemonAsync();
+            await TryAutoLaunchDaemonAsync().ConfigureAwait(false);
         }
+    }
+
+    private async Task EnsureInitialStorageLoadedAsync()
+    {
+        lock (_sync)
+        {
+            if (_initialStorageLoaded)
+            {
+                return;
+            }
+        }
+
+        long startGen = Interlocked.Read(ref _localEditGeneration);
+        RoundlyConfigSnapshot? diskCfg = await Task.Run(() => _storage.Load()).ConfigureAwait(false);
+        bool applied = false;
+        lock (_sync)
+        {
+            if (!_initialStorageLoaded)
+            {
+                _initialStorageLoaded = true;
+                if (diskCfg.HasValue && Interlocked.Read(ref _localEditGeneration) == startGen)
+                {
+                    RoundlyConfigSnapshot loaded = diskCfg.Value;
+                    if (PresetCodec.GetSchema(loaded.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
+                    {
+                        PresetCatalog.MigrateConfigSnapshot(ref loaded);
+                    }
+                    loaded.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+                    _config = loaded;
+                    _lastPushedRevision = loaded.Revision;
+                    applied = true;
+                }
+            }
+        }
+        if (applied)
+        {
+            ConfigChanged?.Invoke();
+        }
+    }
+
+    public async Task SyncFromDaemonIfIdleAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _periodicSyncInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+        try
+        {
+            bool busy;
+            lock (_sync)
+            {
+                busy = _pushDebounceCts != null || _activePushTask != null;
+            }
+            if (busy)
+            {
+                return;
+            }
+            await RefreshFromDaemonAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _periodicSyncInFlight, 0);
+        }
+    }
+
+    public async Task<bool> ReloadFromDaemonDiscardLocalAsync()
+    {
+        CancelDebounce();
+        var cfgRes = await _transport.GetConfig(CancellationToken.None).ConfigureAwait(false);
+        if (!cfgRes.Success)
+        {
+            if (cfgRes.IsOffline)
+            {
+                UpdateConnectionState(false, StringsService.Get("AppState_Offline"));
+            }
+            SaveStateChanged?.Invoke();
+            return false;
+        }
+
+        RoundlyConfigSnapshot remoteConfig = cfgRes.Value;
+        if (PresetCodec.GetSchema(remoteConfig.ActivePresetIndex) <= PresetCodec.PresetSchemaV4)
+        {
+            PresetCatalog.MigrateConfigSnapshot(ref remoteConfig);
+        }
+        remoteConfig.ProtocolVersion = RoundlyProtocol.ProtocolVersion;
+
+        lock (_sync)
+        {
+            Interlocked.Increment(ref _localEditGeneration);
+            _config = remoteConfig;
+            _lastPushedRevision = remoteConfig.Revision;
+            _unconfirmedRevision = 0;
+            _unconfirmedBaseRevision = remoteConfig.Revision;
+            _configSyncConflict = false;
+            _lastPushError = false;
+            _lastPushErrorMessage = string.Empty;
+        }
+
+        await SaveLatestNowAsync(remoteConfig, false).ConfigureAwait(false);
+        UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
+        ConfigChanged?.Invoke();
+        SaveStateChanged?.Invoke();
+        await RefreshStatusAsync().ConfigureAwait(false);
+        await RefreshMonitorAppearanceAsync().ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<IpcResult> RetryPushAsync()
+    {
+        lock (_sync)
+        {
+            _configSyncConflict = false;
+            _lastPushError = false;
+            _lastPushErrorMessage = string.Empty;
+        }
+        SaveStateChanged?.Invoke();
+        return await PushConfigImmediateAsync().ConfigureAwait(false);
     }
 
     private async Task TryAutoLaunchDaemonAsync()
@@ -224,6 +377,7 @@ public sealed class AppStateService : IDisposable
 
             bool accepted = false;
             bool schedulePush = false;
+            bool conflictNotified = false;
             lock (_sync)
             {
                 if (Interlocked.Read(ref _localEditGeneration) == startGen)
@@ -240,6 +394,8 @@ public sealed class AppStateService : IDisposable
                         _unconfirmedRevision = 0;
                         _unconfirmedBaseRevision = remoteConfig.Revision;
                         _configSyncConflict = false;
+                        _lastPushError = false;
+                        _lastPushErrorMessage = string.Empty;
                         accepted = true;
                     }
                     else if (!hasPending && localRevision > remoteConfig.Revision)
@@ -258,6 +414,8 @@ public sealed class AppStateService : IDisposable
                         _unconfirmedRevision = 0;
                         _unconfirmedBaseRevision = remoteConfig.Revision;
                         _configSyncConflict = false;
+                        _lastPushError = false;
+                        _lastPushErrorMessage = string.Empty;
                         accepted = true;
                     }
                     else if (remoteConfig.Revision < localRevision)
@@ -272,6 +430,7 @@ public sealed class AppStateService : IDisposable
                         {
                             // Daemon advanced beyond our base but is older than local: conflict, do not overwrite either side.
                             _configSyncConflict = true;
+                            conflictNotified = true;
                         }
                     }
                     else // remoteConfig.Revision == localRevision
@@ -283,12 +442,15 @@ public sealed class AppStateService : IDisposable
                             _unconfirmedRevision = 0;
                             _unconfirmedBaseRevision = remoteConfig.Revision;
                             _configSyncConflict = false;
+                            _lastPushError = false;
+                            _lastPushErrorMessage = string.Empty;
                             accepted = true;
                         }
                         else
                         {
                             // Same revision, different content (concurrent tray change): keep both untouched.
                             _configSyncConflict = true;
+                            conflictNotified = true;
                         }
                     }
                 }
@@ -302,7 +464,13 @@ public sealed class AppStateService : IDisposable
             }
             else if (schedulePush)
             {
+                SaveStateChanged?.Invoke();
                 StartPushInBackground();
+            }
+            else if (conflictNotified)
+            {
+                UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
+                SaveStateChanged?.Invoke();
             }
         }
         else if (cfgRes.IsOffline)
@@ -947,7 +1115,13 @@ public sealed class AppStateService : IDisposable
     {
         if (!RoundlyConfigValidator.IsValid(in snapshot))
         {
-            LastActionFeedback = StringsService.Get("Ipc_DaemonError");
+            string err = StringsService.Get("Ipc_DaemonError");
+            lock (_sync)
+            {
+                _lastPushError = true;
+                _lastPushErrorMessage = err;
+            }
+            LastActionFeedback = err;
             SaveStateChanged?.Invoke();
             return new IpcResult(false, false, LastActionFeedback);
         }
@@ -966,6 +1140,8 @@ public sealed class AppStateService : IDisposable
                     _unconfirmedBaseRevision = _lastPushedRevision;
                 }
                 _configSyncConflict = false;
+                _lastPushError = false;
+                _lastPushErrorMessage = string.Empty;
             }
             UpdateConnectionState(true, StringsService.Get("AppState_Connected"));
             _ = RefreshMonitorAppearanceAsync();
@@ -973,7 +1149,22 @@ public sealed class AppStateService : IDisposable
         }
         else if (res.IsOffline)
         {
+            lock (_sync)
+            {
+                _lastPushError = false;
+                _lastPushErrorMessage = string.Empty;
+            }
             UpdateConnectionState(false, StringsService.Get("AppState_Offline"));
+        }
+        else
+        {
+            lock (_sync)
+            {
+                _lastPushError = true;
+                _lastPushErrorMessage = string.IsNullOrWhiteSpace(res.Message)
+                    ? StringsService.Get("Ipc_DaemonError")
+                    : res.Message;
+            }
         }
         LastActionFeedback = res.Message;
         SaveStateChanged?.Invoke();

@@ -98,8 +98,52 @@ internal static partial class Program
 
         var en = ReadResw(enPath);
         var ru = ReadResw(ruPath);
-        Check(en.Count >= 350, $"Expected >= 350 keys in en-US, got {en.Count}");
+        Check(en.Count >= 200, $"Expected >= 200 live keys in en-US, got {en.Count}");
         Check(en.Count == ru.Count, $"Key count mismatch: en-US={en.Count}, ru-RU={ru.Count}");
+
+        // Check zero duplicate keys in raw XML
+        foreach (var (lang, path) in new[] { ("en-US", enPath), ("ru-RU", ruPath) })
+        {
+            XDocument rawDoc = XDocument.Load(path);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (XElement el in rawDoc.Root?.Elements("data") ?? Enumerable.Empty<XElement>())
+            {
+                string? key = el.Attribute("name")?.Value;
+                Check(!string.IsNullOrEmpty(key) && seen.Add(key), $"Duplicate or empty key in {lang}: {key}");
+            }
+        }
+
+        // Check zero dead/orphaned keys in both en-US and ru-RU
+        string settingsRoot = Path.Combine(repoRoot, "src", "settings");
+        var allSrcText = new StringBuilder();
+        foreach (string file in Directory.EnumerateFiles(settingsRoot, "*.*", SearchOption.AllDirectories))
+        {
+            string norm = file.Replace('\\', '/');
+            if (norm.Contains("/bin/", StringComparison.OrdinalIgnoreCase) ||
+                norm.Contains("/obj/", StringComparison.OrdinalIgnoreCase) ||
+                norm.Contains("/Strings/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string ext = Path.GetExtension(file);
+            if (ext.Equals(".cs", StringComparison.OrdinalIgnoreCase) || ext.Equals(".xaml", StringComparison.OrdinalIgnoreCase))
+            {
+                allSrcText.AppendLine(File.ReadAllText(file, Encoding.UTF8));
+            }
+        }
+        string combinedSrc = allSrcText.ToString();
+        var referencedUids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Match m in Regex.Matches(combinedSrc, @"x:Uid=""([^""]+)"""))
+        {
+            referencedUids.Add(m.Groups[1].Value);
+        }
+        foreach (string key in en.Keys)
+        {
+            int dot = key.IndexOf('.');
+            bool referencedByUid = dot > 0 && referencedUids.Contains(key[..dot]);
+            bool referencedByLiteral = combinedSrc.Contains($"\"{key}\"", StringComparison.Ordinal);
+            Check(referencedByUid || referencedByLiteral, $"Dead/orphaned .resw key not referenced in src/settings: {key}");
+        }
 
         foreach (string key in en.Keys)
         {
@@ -125,6 +169,7 @@ internal static partial class Program
         Check(rcText.Contains("LANG_RUSSIAN", StringComparison.Ordinal), "roundlyd.rc missing LANG_RUSSIAN");
         Check(!rcText.Contains('\u2014'), "Forbidden m-dash in roundlyd.rc");
         Check(!rcText.Contains("Aero", StringComparison.OrdinalIgnoreCase), "Forbidden Aero string in roundlyd.rc");
+        Check(!rcText.Contains("WinUI 3", StringComparison.OrdinalIgnoreCase), "Forbidden WinUI 3 jargon in roundlyd.rc");
     }
 
     private static void TestStringsServiceCultureSwitching()
@@ -307,6 +352,10 @@ internal static partial class Program
               appearanceXaml.Contains("x:Name=\"DensityBalancedBtn\"", StringComparison.Ordinal) &&
               appearanceXaml.Contains("x:Name=\"DensityAiryBtn\"", StringComparison.Ordinal),
             "AppearancePage missing 3 Spacing Density presets");
+        Check(appearanceXaml.Contains("x:Name=\"MotionFluidBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"MotionCalmBtn\"", StringComparison.Ordinal) &&
+              appearanceXaml.Contains("x:Name=\"MotionInstantBtn\"", StringComparison.Ordinal),
+            "AppearancePage missing 3 MotionProfile buttons (Fluid/Calm/Instant)");
         Check(appearanceXaml.Contains("x:Name=\"FineTuneExpander\"", StringComparison.Ordinal) &&
               appearanceXaml.Contains("x:Name=\"QuickRoundnessSlider\"", StringComparison.Ordinal) &&
               appearanceXaml.Contains("x:Name=\"OuterMarginEdgeSlider\"", StringComparison.Ordinal) &&
@@ -321,7 +370,6 @@ internal static partial class Program
         foreach (string removed in new[]
         {
             "PreviewLabelPill", "PreviewCursorHintPill", "PreviewSplitBtn", "PreviewToolsPill",
-            "MotionFluidBtn", "MotionCalmBtn", "MotionInstantBtn",
             "StartShapeCombo", "AppShapeCombo", "TrayShapeCombo", "NotifShapeCombo",
             "EdgeWidthSlider", "DispersionSlider", "SmoothKSlider", "SpecularSharpnessSlider",
             "FresnelSlider", "RimDarkeningSlider", "SaturationSlider", "SquircleExpSlider",
@@ -548,8 +596,7 @@ internal static partial class Program
                 bool adaptive = vec.GetProperty("adaptiveWallpaperColor").GetBoolean();
 
                 uint encoded = PresetCodec.EncodeSchema4(matId, variant, compact, adaptive);
-                uint expectedEncoded = expectedCode & ~PresetCodec.PresetCompactPrefMask;
-                Check(encoded == expectedEncoded, $"Vector {name}: EncodeSchema4 got 0x{encoded:X8}, expected 0x{expectedEncoded:X8} (compact bits must be 0)");
+                Check(encoded == expectedCode, $"Vector {name}: EncodeSchema4 got 0x{encoded:X8}, expected 0x{expectedCode:X8}");
                 Check((encoded & PresetCodec.PresetCompactPrefMask) == 0u, $"Vector {name}: Settings must never write non-zero compact bits");
 
                 DecodedMaterialCode decoded = PresetCodec.DecodeMaterialCode(expectedCode);
@@ -570,22 +617,18 @@ internal static partial class Program
                 uint expectedCode = ParseHexUInt32(mc.GetProperty("expectedCodeHex").GetString()!);
                 var expectedMat = (MaterialId)mc.GetProperty("expectedMaterialId").GetUInt32();
                 uint expectedVar = mc.GetProperty("expectedVariant").GetUInt32();
+                var expectedCompact = (CompactDockPref)mc.GetProperty("expectedCompactPref").GetUInt32();
                 bool expectedAdaptive = mc.GetProperty("expectedAdaptive").GetBoolean();
                 bool expectedChanged = mc.GetProperty("expectedChanged").GetBoolean();
-                bool isFuture = (inputCode >> PresetCodec.PresetSchemaShift) > PresetCodec.PresetSchemaV4;
-                uint expectedSettingsCode = isFuture ? expectedCode : (expectedCode & ~PresetCodec.PresetCompactPrefMask);
-                CompactDockPref expectedSettingsCompact = isFuture
-                    ? (CompactDockPref)mc.GetProperty("expectedCompactPref").GetUInt32()
-                    : CompactDockPref.ThemeDefault;
 
                 RoundlyConfigSnapshot cfg = BuildFixtureMigrationInputConfig(name, inputCode);
                 bool changed = PresetCatalog.MigrateConfigSnapshot(ref cfg);
                 Check(changed == expectedChanged, $"Migration {name}: changed={changed}, expected={expectedChanged}");
-                Check(cfg.ActivePresetIndex == expectedSettingsCode, $"Migration {name}: code=0x{cfg.ActivePresetIndex:X8}, expected=0x{expectedSettingsCode:X8}");
+                Check(cfg.ActivePresetIndex == expectedCode, $"Migration {name}: code=0x{cfg.ActivePresetIndex:X8}, expected=0x{expectedCode:X8}");
 
                 DecodedMaterialCode dec = PresetCodec.DecodeMaterialCode(cfg.ActivePresetIndex);
                 Check(dec.MaterialId == expectedMat && dec.Variant == expectedVar &&
-                      dec.CompactPref == expectedSettingsCompact && dec.AdaptiveWallpaperColor == expectedAdaptive,
+                      dec.CompactPref == expectedCompact && dec.AdaptiveWallpaperColor == expectedAdaptive,
                     $"Migration {name}: decoded fields mismatch");
 
                 Check(!PresetCatalog.MigrateConfigSnapshot(ref cfg), $"Migration {name}: 2nd pass not idempotent");
@@ -2693,11 +2736,11 @@ internal static partial class Program
                 $"{name} must use Typography.NumeralAlignment=Tabular");
         }
 
-        // --- Honest render engine labels & clean material labels ---
+        // --- Clean non-jargon render engine labels & unified material labels ---
         Check(enResw["TierItemAuto.Content"] == "Auto (Recommended)", "TierItemAuto copy mismatch");
-        Check(enResw["TierItemT0.Content"] == "Static (Battery Saver)", "TierItemT0 copy mismatch");
-        Check(enResw["TierItemT1.Content"] == "Windows Composition (T1)", "TierItemT1 copy mismatch");
-        Check(enResw["TierItemT2.Content"] == "Direct3D 11 HLSL (T2)", "TierItemT2 copy mismatch");
+        Check(enResw["TierItemT0.Content"] == "Battery Saver", "TierItemT0 copy mismatch");
+        Check(enResw["TierItemT1.Content"] == "Balanced (Windows Composition)", "TierItemT1 copy mismatch");
+        Check(enResw["TierItemT2.Content"] == "High Quality (GPU Glass)", "TierItemT2 copy mismatch");
         Check(enResw["MaterialTierLabel.Text"] == "Render engine", "MaterialTierLabel copy mismatch");
         Check(enResw["MatCardAcrylicLabel.Text"] == "Frosted", "Frosted EN card label mismatch");
         Check(ruResw["MatCardAcrylicLabel.Text"] == "\u041c\u0430\u0442\u043e\u0432\u043e\u0435 \u0441\u0442\u0435\u043a\u043b\u043e", "Frosted RU card label mismatch");
@@ -2886,15 +2929,338 @@ internal static partial class Program
               behaviorCs.Contains("DynamicStateId.SearchOpen", StringComparison.Ordinal),
             "BehaviorPage.xaml.cs must isolate Material vs Shape edits, preserve PreferredTier & layout flags, and fall back to active SearchOpen");
 
-        // 5. Honest T3 readout in AppPage & .resw
-        Check(enResw.TryGetValue("Enum_Tier_T3", out string? enT3) && enT3 == "Live Exact (Experimental T3)",
+        // 5. Clean non-jargon tier readout in AppPage & .resw
+        Check(enResw.TryGetValue("Enum_Tier_T3", out string? enT3) && enT3 == "Live Exact",
             $"en-US Enum_Tier_T3 mismatch: {enT3}");
-        Check(ruResw.TryGetValue("Enum_Tier_T3", out string? ruT3) && !string.IsNullOrWhiteSpace(ruT3) && ruT3.Contains("T3", StringComparison.Ordinal),
+        Check(ruResw.TryGetValue("Enum_Tier_T3", out string? ruT3) && !string.IsNullOrWhiteSpace(ruT3) && !ruT3.Contains("T3", StringComparison.Ordinal),
             $"ru-RU Enum_Tier_T3 mismatch: {ruT3}");
         Check(PresetCatalog.GetRenderTierDisplayName(RenderTier.T3_LiveExact) == StringsService.Get("Enum_Tier_T3"),
             "PresetCatalog.GetRenderTierDisplayName(T3_LiveExact) must return Enum_Tier_T3");
         Check(!appPageCs.Contains("activeTier = (uint)RenderTier.T2_BakedExact;", StringComparison.Ordinal),
             "AppPage.xaml.cs must not mislabel T3_LiveExact as T2_BakedExact");
+    }
+
+    private static void TestGa4SettingsTrayParityAndHardening(string repoRoot)
+    {
+        Console.WriteLine("[TEST] GA-4A SearchOpen preservation, Settings/Tray 4-material parity, Motion UI, Sync/NACK/GPU release, Diagnostics privacy...");
+
+        // 1. P0-G3: BehaviorPage StartOpen/SearchOpen toggle preservation & migration
+        {
+            RoundlyConfigSnapshot legacyEnabled = PresetCatalog.MakeDefaultConfig();
+            StateRuleOverride emptyStart = default;
+            legacyEnabled.SetState(DynamicStateId.StartOpen, in emptyStart);
+            var customSearch = new StateRuleOverride
+            {
+                Enabled = 1u,
+                Material = PresetCatalog.MakeMaterial(MaterialId.Mica),
+                Layout = PresetCatalog.MakeDefaultLayout(LayoutMode.Docked)
+            };
+            customSearch.Material.TintR = 0.77f;
+            legacyEnabled.SetState(DynamicStateId.SearchOpen, in customSearch);
+
+            // Toggling OFF must preserve custom SearchOpen material/layout instead of zeroing!
+            RoundlyConfigSnapshot toggledOff = BehaviorPage.ApplyRuleToggle(in legacyEnabled, DynamicStateId.StartOpen, enabled: false);
+            StateRuleOverride startAfterOff = toggledOff.GetState(DynamicStateId.StartOpen);
+            StateRuleOverride searchAfterOff = toggledOff.GetState(DynamicStateId.SearchOpen);
+            Check(startAfterOff.Enabled == 0u && searchAfterOff.Enabled == 0u,
+                "P0-G3 toggling StartOpen OFF must disable both StartOpen and SearchOpen");
+            Check(startAfterOff.Material.Material == (uint)MaterialKind.MicaEmulated &&
+                  MathF.Abs(startAfterOff.Material.TintR - 0.77f) < 1e-4f &&
+                  startAfterOff.Layout.Mode == (uint)LayoutMode.Docked,
+                "P0-G3 toggling OFF must preserve legacy SearchOpen material/layout on StartOpen");
+            Check(searchAfterOff.Material.Material == (uint)MaterialKind.MicaEmulated &&
+                  MathF.Abs(searchAfterOff.Material.TintR - 0.77f) < 1e-4f &&
+                  searchAfterOff.Layout.Mode == (uint)LayoutMode.Docked,
+                "P0-G3 toggling OFF must not wipe legacy SearchOpen material/layout");
+
+            // Toggling back ON must keep preserved custom material/layout
+            RoundlyConfigSnapshot toggledOn = BehaviorPage.ApplyRuleToggle(in toggledOff, DynamicStateId.StartOpen, enabled: true);
+            StateRuleOverride startAfterOn = toggledOn.GetState(DynamicStateId.StartOpen);
+            StateRuleOverride searchAfterOn = toggledOn.GetState(DynamicStateId.SearchOpen);
+            Check(startAfterOn.Enabled == 1u && searchAfterOn.Enabled == 1u &&
+                  startAfterOn.Material.Material == (uint)MaterialKind.MicaEmulated &&
+                  MathF.Abs(startAfterOn.Material.TintR - 0.77f) < 1e-4f &&
+                  searchAfterOn.Layout.Mode == (uint)LayoutMode.Docked,
+                "P0-G3 toggling back ON must retain preserved custom material/layout");
+
+            // Legacy disabled SearchOpen with custom material while StartOpen is zeros -> toggling ON migrates it cleanly
+            RoundlyConfigSnapshot legacyDisabled = PresetCatalog.MakeDefaultConfig();
+            legacyDisabled.SetState(DynamicStateId.StartOpen, in emptyStart);
+            customSearch.Enabled = 0u;
+            legacyDisabled.SetState(DynamicStateId.SearchOpen, in customSearch);
+            RoundlyConfigSnapshot migratedOn = BehaviorPage.ApplyRuleToggle(in legacyDisabled, DynamicStateId.StartOpen, enabled: true);
+            Check(migratedOn.GetState(DynamicStateId.StartOpen).Enabled == 1u &&
+                  migratedOn.GetState(DynamicStateId.StartOpen).Material.Material == (uint)MaterialKind.MicaEmulated &&
+                  MathF.Abs(migratedOn.GetState(DynamicStateId.StartOpen).Material.TintR - 0.77f) < 1e-4f,
+                "P0-G3 toggling ON with legacy disabled SearchOpen must preserve and migrate its custom rule");
+        }
+
+        // 2. Unified 4 clean materials across Settings (.resw) & Tray (roundlyd.rc + tray_icon.cpp) + zero jargon
+        {
+            string settingsDir = Path.Combine(repoRoot, "src", "settings");
+            var enResw = ReadResw(Path.Combine(settingsDir, "Strings", "en-US", "Resources.resw"));
+            var ruResw = ReadResw(Path.Combine(settingsDir, "Strings", "ru-RU", "Resources.resw"));
+            string rcText = File.ReadAllText(Path.Combine(repoRoot, "src", "daemon", "roundlyd.rc"), Encoding.UTF8);
+            string trayCpp = File.ReadAllText(Path.Combine(repoRoot, "src", "daemon", "tray_icon.cpp"), Encoding.UTF8);
+            string appXaml = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppPage.xaml"), Encoding.UTF8);
+            string appCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppPage.xaml.cs"), Encoding.UTF8);
+            string mainXaml = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml"), Encoding.UTF8);
+            string mainCs = File.ReadAllText(Path.Combine(settingsDir, "MainWindow.xaml.cs"), Encoding.UTF8);
+            string appearanceCs = File.ReadAllText(Path.Combine(settingsDir, "Pages", "AppearancePage.xaml.cs"), Encoding.UTF8);
+            string csproj = File.ReadAllText(Path.Combine(settingsDir, "Roundly.Settings.csproj"), Encoding.UTF8);
+
+            // 4 materials exact parity between Settings and Tray (EN + RU)
+            Check(enResw["MatCardLiquidLabel.Text"] == "Liquid Glass" && rcText.Contains("IDS_MATERIAL_LIQUID_GLASS  \"Liquid Glass\"", StringComparison.Ordinal),
+                "EN Liquid Glass Settings/Tray mismatch");
+            Check(enResw["MatCardAcrylicLabel.Text"] == "Frosted" && rcText.Contains("IDS_MATERIAL_ACRYLIC       \"Frosted\"", StringComparison.Ordinal),
+                "EN Frosted Settings/Tray mismatch");
+            Check(enResw["MatCardMicaLabel.Text"] == "Mica" && rcText.Contains("IDS_MATERIAL_MICA          \"Mica\"", StringComparison.Ordinal),
+                "EN Mica Settings/Tray mismatch");
+            Check(enResw["MatItemSolidText.Text"] == "Solid" && rcText.Contains("IDS_MATERIAL_SOLID         \"Solid\"", StringComparison.Ordinal),
+                "EN Solid Settings/Tray mismatch");
+
+            Check(ruResw["MatCardLiquidLabel.Text"] == "\u0416\u0438\u0434\u043a\u043e\u0435 \u0441\u0442\u0435\u043a\u043b\u043e" &&
+                  rcText.Contains("IDS_MATERIAL_LIQUID_GLASS  \"\u0416\u0438\u0434\u043a\u043e\u0435 \u0441\u0442\u0435\u043a\u043b\u043e\"", StringComparison.Ordinal),
+                "RU Liquid Glass Settings/Tray mismatch");
+            Check(ruResw["MatCardAcrylicLabel.Text"] == "\u041c\u0430\u0442\u043e\u0432\u043e\u0435 \u0441\u0442\u0435\u043a\u043b\u043e" &&
+                  rcText.Contains("IDS_MATERIAL_ACRYLIC       \"\u041c\u0430\u0442\u043e\u0432\u043e\u0435 \u0441\u0442\u0435\u043a\u043b\u043e\"", StringComparison.Ordinal),
+                "RU Frosted Settings/Tray mismatch");
+            Check(ruResw["MatCardMicaLabel.Text"] == "Mica" && rcText.Contains("IDS_MATERIAL_MICA          \"Mica\"", StringComparison.Ordinal),
+                "RU Mica Settings/Tray mismatch");
+            Check(ruResw["MatItemSolidText.Text"] == "\u0421\u043f\u043b\u043e\u0448\u043d\u043e\u0439" &&
+                  ruResw["MatItemSolid.Content"] == "\u0421\u043f\u043b\u043e\u0448\u043d\u043e\u0439" &&
+                  rcText.Contains("IDS_MATERIAL_SOLID         \"\u0421\u043f\u043b\u043e\u0448\u043d\u043e\u0439\"", StringComparison.Ordinal),
+                "RU Solid Settings/Tray mismatch");
+
+            // Tray menu order & clean controls
+            Check(trayCpp.Contains("std::array<TrayMaterialEntry, 4> kTrayMaterials", StringComparison.Ordinal),
+                "Tray must present 4 unified flagship materials");
+            int posToggle = trayCpp.IndexOf("kCmdToggleEnable", StringComparison.Ordinal);
+            int posMaterial = trayCpp.IndexOf("IDS_MENU_MATERIAL", StringComparison.Ordinal);
+            Check(posToggle > 0 && posMaterial > posToggle,
+                "Tray must promote Enable/Pause near the top before Material submenu");
+            Check(trayCpp.Contains("state_.liveWallpaperActive", StringComparison.Ordinal) &&
+                  trayCpp.Contains("kCmdLiveWallpaperIndicator", StringComparison.Ordinal),
+                "Tray must show Live Wallpaper WGC capture indicator when active");
+
+            // Zero engineering jargon in primary UI & .resw
+            Check(!appXaml.Contains("VerifyAbiButton", StringComparison.Ordinal) &&
+                  !appXaml.Contains("AbiCheckSummaryText", StringComparison.Ordinal) &&
+                  !appCs.Contains("VerifyAbiButton_Click", StringComparison.Ordinal) &&
+                  !appCs.Contains("explorer.exe PID:", StringComparison.Ordinal) &&
+                  !appCs.Contains("$\"PID:", StringComparison.Ordinal),
+                "AppPage must not expose Verify ABI button or raw PIDs");
+            foreach (var (lang, map) in new[] { ("en-US", enResw), ("ru-RU", ruResw) })
+            {
+                foreach (var kv in map)
+                {
+                    Check(!kv.Value.Contains("roundlyd", StringComparison.OrdinalIgnoreCase) &&
+                          !Regex.IsMatch(kv.Value, @"\bT[0-3]\b") &&
+                          !Regex.IsMatch(kv.Value, @"\bABI\b") &&
+                          !Regex.IsMatch(kv.Value, @"\bPID\b"),
+                        $"Engineering jargon found in {lang}[{kv.Key}]: {kv.Value}");
+                }
+            }
+
+            // GA-11 / GA-13 Sync banner, ReadyToRun, and GPU release wiring
+            Check(mainXaml.Contains("x:Name=\"SyncStatusBanner\"", StringComparison.Ordinal),
+                "MainWindow.xaml missing SyncStatusBanner");
+            Check(mainCs.Contains("SaveStateChanged += OnSaveStateChanged", StringComparison.Ordinal) &&
+                  mainCs.Contains("SaveStateChanged -= OnSaveStateChanged", StringComparison.Ordinal) &&
+                  mainCs.Contains("SyncFromDaemonIfIdleAsync()", StringComparison.Ordinal) &&
+                  mainCs.Contains("ReleaseIdleGpuResources()", StringComparison.Ordinal) &&
+                  mainCs.Contains("ResumePreviewIfVisible()", StringComparison.Ordinal),
+                "MainWindow.xaml.cs missing SaveStateChanged, periodic daemon sync, or ReleaseIdleGpuResources wiring");
+            Check(appearanceCs.Contains("public void ReleaseIdleGpuResources()", StringComparison.Ordinal) &&
+                  appearanceCs.Contains("MotionProfileBtn_Click", StringComparison.Ordinal),
+                "AppearancePage.xaml.cs missing ReleaseIdleGpuResources or MotionProfileBtn_Click");
+            Check(csproj.Contains("<PublishReadyToRun>true</PublishReadyToRun>", StringComparison.Ordinal),
+                "Roundly.Settings.csproj missing PublishReadyToRun=true");
+        }
+
+        // 3. 3-profile Motion selector persistence & JSON round-trip
+        {
+            foreach (MotionProfile prof in new[] { MotionProfile.Fluid, MotionProfile.Calm, MotionProfile.Instant })
+            {
+                RoundlyConfigSnapshot cfg = PresetCatalog.MakeDefaultConfig();
+                cfg.ActivePresetIndex = PresetCodec.WithMotionProfile(cfg.ActivePresetIndex, prof);
+                string json = JsonSerializer.Serialize(RoundlyConfigDto.FromNative(in cfg), TestJsonContext.Default.RoundlyConfigDto);
+                RoundlyConfigDto? parsed = JsonSerializer.Deserialize(json, TestJsonContext.Default.RoundlyConfigDto);
+                Check(parsed != null, $"MotionProfile {prof} JSON deserialize failed");
+                RoundlyConfigSnapshot rt = parsed!.ToNative();
+                Check(PresetCodec.GetMotionProfile(rt.ActivePresetIndex) == prof, $"MotionProfile {prof} lost after JSON round-trip");
+                Check(!PresetCatalog.MigrateConfigSnapshot(ref rt) && PresetCodec.GetMotionProfile(rt.ActivePresetIndex) == prof,
+                    $"MotionProfile {prof} changed during Schema v4 migration");
+            }
+        }
+
+        // 4. GA-11 AppStateService deferred cold startup, SetConfig NACK, periodic tray sync & reload
+        {
+            int loadCalls = 0;
+            RoundlyConfigSnapshot diskCfg = PresetCatalog.MakeMaterialConfig(MaterialId.Mica, LayoutMode.Islands);
+            diskCfg.Revision = 5u;
+            RoundlyConfigSnapshot daemonCfg = PresetCatalog.MakeMaterialConfig(MaterialId.Solid, LayoutMode.Docked);
+            daemonCfg.Revision = 6u;
+            bool failSetConfig = true;
+
+            var storage = new AppStateStorage
+            {
+                Load = () => { Interlocked.Increment(ref loadCalls); return diskCfg; },
+                Save = (_, _) => { }
+            };
+            var transport = MakeFix1Transport(
+                () => daemonCfg,
+                (cfg, _) =>
+                {
+                    if (failSetConfig)
+                    {
+                        return Task.FromResult(new IpcResult(false, false, "NACK: rejected by daemon"));
+                    }
+                    daemonCfg = cfg;
+                    return Task.FromResult(new IpcResult(true, false, "ok"));
+                });
+
+            using var svc = new AppStateService(transport, storage, deferInitialLoad: true);
+            Check(Volatile.Read(ref loadCalls) == 0, "Deferred AppStateService must not run synchronous disk I/O in constructor");
+
+            svc.InitializeAsync().GetAwaiter().GetResult();
+            Check(Volatile.Read(ref loadCalls) == 1, "InitializeAsync must load local storage off-UI once");
+            Check(svc.GetConfig().Revision == 6u && svc.GetConfig().BaseMaterial.Material == (uint)MaterialKind.Solid,
+                "InitializeAsync must adopt fresher daemon revision");
+
+            // Simulate tray changing config to revision 7 -> SyncFromDaemonIfIdleAsync must adopt it
+            daemonCfg = PresetCatalog.MakeMaterialConfig(MaterialId.Acrylic, LayoutMode.ChromebookPill);
+            daemonCfg.Revision = 7u;
+            svc.SyncFromDaemonIfIdleAsync().GetAwaiter().GetResult();
+            Check(svc.GetConfig().Revision == 7u && svc.GetConfig().BaseMaterial.Material == (uint)MaterialKind.Acrylic,
+                "SyncFromDaemonIfIdleAsync must pick up tray config changes");
+
+            // Simulate SetConfig NACK -> HasLastPushError must flip true and clear on retry
+            int saveStateEvents = 0;
+            svc.SaveStateChanged += () => Interlocked.Increment(ref saveStateEvents);
+            var nackRes = svc.ApplyMaterialSelectionAsync(MaterialId.Mica).GetAwaiter().GetResult();
+            Check(!nackRes.Success && svc.HasLastPushError && svc.LastPushErrorMessage.Contains("NACK", StringComparison.Ordinal),
+                "SetConfig NACK must set HasLastPushError and preserve error message");
+            Check(Volatile.Read(ref saveStateEvents) > 0, "SetConfig NACK must fire SaveStateChanged");
+
+            // ReloadFromDaemonDiscardLocalAsync must recover cleanly
+            bool reloaded = svc.ReloadFromDaemonDiscardLocalAsync().GetAwaiter().GetResult();
+            Check(reloaded && !svc.HasLastPushError && !svc.HasConfigSyncConflict && !svc.HasUnconfirmedChanges &&
+                  svc.GetConfig().Revision == 7u,
+                "ReloadFromDaemonDiscardLocalAsync must clear NACK/conflict and restore daemon state");
+
+            // RetryPushAsync succeeds once daemon accepts
+            failSetConfig = false;
+            var retryOk = svc.ApplyMaterialSelectionAsync(MaterialId.Mica).GetAwaiter().GetResult();
+            Check(retryOk.Success && !svc.HasLastPushError && svc.IsConfigConfirmed,
+                "ApplyMaterialSelectionAsync must confirm cleanly once daemon accepts");
+        }
+
+        // 5. GA-12 Diagnostics privacy hardening: short (<3) names, UNC paths, ms-unique filename, size cap, .dmp privacy note
+        {
+            string shortSample = @"user=Jo on PC at \\fileserver\share\docs\report.txt and \\\\nas01\\logs\\err.log for A on X";
+            string cleanShort = DiagnosticsExportService.SanitizeForTelemetry(
+                shortSample,
+                userName: "Jo",
+                machineName: "PC",
+                userProfile: @"C:\Users\Jo",
+                localAppData: @"C:\Users\Jo\AppData\Local");
+            Check(!cleanShort.Contains("Jo", StringComparison.OrdinalIgnoreCase), $"2-char username leaked: {cleanShort}");
+            Check(!cleanShort.Contains("PC", StringComparison.OrdinalIgnoreCase), $"2-char machine name leaked: {cleanShort}");
+            Check(!cleanShort.Contains("fileserver", StringComparison.OrdinalIgnoreCase) &&
+                  !cleanShort.Contains("nas01", StringComparison.OrdinalIgnoreCase),
+                $"UNC path leaked: {cleanShort}");
+
+            string oneCharClean = DiagnosticsExportService.SanitizeForTelemetry(
+                @"path C:\Users\A\test by A on M",
+                userName: "A",
+                machineName: "M",
+                userProfile: @"C:\Users\A");
+            Check(!oneCharClean.Contains(" by A ", StringComparison.Ordinal) &&
+                  !oneCharClean.Contains(" on M", StringComparison.Ordinal),
+                $"1-char username/machine name leaked: {oneCharClean}");
+
+            var ts1 = new DateTimeOffset(2026, 12, 27, 13, 14, 15, 123, TimeSpan.Zero);
+            var ts2 = new DateTimeOffset(2026, 12, 27, 13, 14, 15, 456, TimeSpan.Zero);
+            string zipName1 = Path.GetFileName(DiagnosticsExportService.BuildDefaultZipPath(@"C:\Temp", ts1));
+            string zipName2 = Path.GetFileName(DiagnosticsExportService.BuildDefaultZipPath(@"C:\Temp", ts2));
+            Check(zipName1 == "Roundly_Diagnostics_20261227_131415_123.zip" && zipName1 != zipName2,
+                $"BuildDefaultZipPath must be ms-unique (got {zipName1} vs {zipName2})");
+
+            // Oversized log streaming cap + crashDumpsPrivacyNote verification
+            string tempDir = Path.Combine(Path.GetTempPath(), $"roundly_ga4_diag_{Environment.ProcessId}_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(tempDir, "logs"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "dumps"));
+            try
+            {
+                string bigLog = Path.Combine(tempDir, "logs", "roundlyd.log");
+                using (var sw = new StreamWriter(bigLog, false, Encoding.UTF8))
+                {
+                    string line = @"2026-12-27 INFO \\corp-server\private\logs\trace.txt " + new string('z', 1000);
+                    for (int i = 0; i < 4500; i++) // > 4.5 MiB
+                    {
+                        sw.WriteLine(line);
+                    }
+                }
+                File.WriteAllBytes(Path.Combine(tempDir, "dumps", "crash.dmp"), [1, 2, 3, 4]);
+
+                string zipOut = Path.Combine(tempDir, "diag.zip");
+                DiagnosticsExportResult res = DiagnosticsExportService.ExportAsync(
+                    zipOut,
+                    PresetCatalog.MakeDefaultConfig(),
+                    status: null,
+                    daemonOnline: false,
+                    new DiagnosticsExportOptions { IncludeCrashDumps = true },
+                    new DiagnosticsExportPaths { RoundlyDataDir = tempDir }).GetAwaiter().GetResult();
+
+                Check(res.Success, $"Hardened export failed: {res.Message}");
+                Check(res.Warnings.Any(w => w.Contains("truncated", StringComparison.OrdinalIgnoreCase)),
+                    "Oversized >4 MiB log must be truncated with a warning");
+                using var zip = ZipFile.OpenRead(zipOut);
+                var logEntry = zip.GetEntry("logs/roundlyd.log");
+                Check(logEntry != null && logEntry.Length <= DiagnosticsExportService.MaxTextFileBytes + 256,
+                    $"Truncated log exceeded cap ({logEntry?.Length})");
+                using (var sr = new StreamReader(logEntry!.Open(), Encoding.UTF8))
+                {
+                    string content = sr.ReadToEnd();
+                    Check(!content.Contains("corp-server", StringComparison.OrdinalIgnoreCase), "UNC server leaked in streamed log");
+                }
+                using (var sr = new StreamReader(zip.GetEntry("diagnostics_summary.json")!.Open(), Encoding.UTF8))
+                {
+                    using JsonDocument doc = JsonDocument.Parse(sr.ReadToEnd());
+                    Check(doc.RootElement.GetProperty("crashDumpsScrubbed").GetBoolean() == false &&
+                          !string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("crashDumpsPrivacyNote").GetString()),
+                        "Summary JSON must include explicit crashDumpsPrivacyNote when dumps are included");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        // 6. C++/C# parity: pre-v4 R13->R14 migration paths and make_material_clear lightDir
+        {
+            GlassMaterialParams clr = PresetCatalog.MakeMaterialClear();
+            Check(MathF.Abs(clr.LightDirX - (-0.52f)) < 1e-5f && MathF.Abs(clr.LightDirY - (-0.85f)) < 1e-5f,
+                "MakeMaterialClear must set LightDir (-0.52, -0.85) matching C++");
+
+            RoundlyConfigSnapshot v3R13Acrylic = PresetCatalog.MakeDefaultConfig();
+            v3R13Acrylic.ActivePresetIndex = 0x03000006u;
+            v3R13Acrylic.BaseMaterial = PresetCatalog.MakeLegacyV4R13Material(MaterialId.Acrylic);
+            Check(PresetCatalog.MigrateConfigSnapshot(ref v3R13Acrylic) &&
+                  v3R13Acrylic.ActivePresetIndex == 0x04000006u &&
+                  MathF.Abs(v3R13Acrylic.BaseMaterial.Blur - 22.0f) < 1e-4f,
+                "C# pre-v4 R13 Acrylic must upgrade cleanly to R14-W4 factory recipe (1:1 with C++)");
+
+            RoundlyConfigSnapshot v3R13Mica = PresetCatalog.MakeDefaultConfig();
+            v3R13Mica.ActivePresetIndex = 0x03000006u;
+            v3R13Mica.BaseMaterial = PresetCatalog.MakeLegacyV4R13Material(MaterialId.Mica);
+            Check(PresetCatalog.MigrateConfigSnapshot(ref v3R13Mica) &&
+                  v3R13Mica.ActivePresetIndex == 0x04000008u &&
+                  MathF.Abs(v3R13Mica.BaseMaterial.Saturation - 1.42f) < 1e-4f,
+                "C# pre-v4 manual R13 Mica must upgrade cleanly to R14-W4 factory recipe (1:1 with C++)");
+        }
     }
 
     private static void TestGa1AtomicSerializationDurability(string repoRoot)
@@ -2963,6 +3329,7 @@ internal static partial class Program
         TestRound13SettingsCraft(repoRoot);
         TestR14W4CrossFamilyReviewFixes(repoRoot);
         TestGa1AtomicSerializationDurability(repoRoot);
+        TestGa4SettingsTrayParityAndHardening(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

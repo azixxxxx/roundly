@@ -121,6 +121,9 @@ public sealed partial class AppearancePage : Page, IDisposable
         AutomationProperties.SetName(AdaptiveColorSwitch, StringsService.Get("AppearanceAdaptiveTitle.Text"));
         AutomationProperties.SetName(ClickThroughIslandsSwitch, StringsService.Get("LayoutClickIslandsLabel.Text"));
         AutomationProperties.SetName(ResetMaterialDefaultsBtn, StringsService.Get("MaterialResetDefaults.Content"));
+        AutomationProperties.SetName(MotionFluidBtn, StringsService.Get("AppearanceMotionFluid.Content"));
+        AutomationProperties.SetName(MotionCalmBtn, StringsService.Get("AppearanceMotionCalm.Content"));
+        AutomationProperties.SetName(MotionInstantBtn, StringsService.Get("AppearanceMotionInstant.Content"));
 
         LinkAccessibleLabel(LiquidFrostSlider, LiquidFrostLabel, "AppearanceLiquidFrostTitle.Text");
         LinkAccessibleLabel(MaterialDensitySlider, MaterialDensityLabel, "AppearanceMaterialDensityTitle.Text");
@@ -231,6 +234,7 @@ public sealed partial class AppearancePage : Page, IDisposable
         UpdateMaterialCardsUi(decoded.MaterialId);
         UpdateShapeButtons((LayoutMode)cfg.BaseLayout.Mode);
         UpdateDensityPresetButtons(in cfg.BaseLayout);
+        UpdateMotionProfileButtons(decoded.MotionProfile);
         UpdatePreviewEdgeButtons();
         UpdateSwatchSelection(cfg.BaseMaterial.TintR, cfg.BaseMaterial.TintG, cfg.BaseMaterial.TintB);
         UpdatePreviewOverlaysAndFallback(in cfg, in ap);
@@ -521,6 +525,35 @@ public sealed partial class AppearancePage : Page, IDisposable
         TryInitializeNativePreview();
     }
 
+    public void ReleaseIdleGpuResources()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _swatchDebounceTimer?.Stop();
+        Interlocked.Increment(ref _swatchRequestSerial);
+        _swatchRenderInFlight = false;
+        _appliedSwatchKey = null;
+        MatThumbLiquidBrush.ImageSource = null;
+        MatThumbAcrylicBrush.ImageSource = null;
+        MatThumbMicaBrush.ImageSource = null;
+        MatThumbSolidBrush.ImageSource = null;
+        TeardownPreview();
+    }
+
+    public void ResumePreviewIfVisible()
+    {
+        if (_disposed || !IsLoaded)
+        {
+            return;
+        }
+        RoundlyConfigSnapshot cfg = AppStateService.Current.GetConfig();
+        RoundlyMonitorAppearancePayload ap = ResolveEffectiveAppearanceForUi(in cfg);
+        EnsureMaterialSwatchesUpdated(in cfg, in ap, forceIfNotApplied: true);
+        TryInitializeNativePreview();
+    }
+
     private void TeardownPreview()
     {
         StopPreviewRendering();
@@ -655,6 +688,7 @@ public sealed partial class AppearancePage : Page, IDisposable
             UpdatePreviewEdgeButtons();
             UpdateShapeButtons((LayoutMode)l.Mode);
             UpdateDensityPresetButtons(in l);
+            UpdateMotionProfileButtons(decoded.MotionProfile);
 
             bool isLiquid = matId == MaterialId.LiquidGlass;
             bool isFrosted = matId is MaterialId.Acrylic or MaterialId.Blur;
@@ -885,6 +919,20 @@ public sealed partial class AppearancePage : Page, IDisposable
         SetSegmentButtonState(DensityTightBtn, tight);
         SetSegmentButtonState(DensityBalancedBtn, balanced);
         SetSegmentButtonState(DensityAiryBtn, airy);
+    }
+
+    private void UpdateMotionProfileButtons(MotionProfile profile)
+    {
+        SetSegmentButtonState(MotionFluidBtn, profile == MotionProfile.Fluid);
+        SetSegmentButtonState(MotionCalmBtn, profile == MotionProfile.Calm);
+        SetSegmentButtonState(MotionInstantBtn, profile == MotionProfile.Instant);
+
+        MotionStatusText.Text = profile switch
+        {
+            MotionProfile.Calm => StringsService.Get("AppearanceMotionStatusCalm"),
+            MotionProfile.Instant => StringsService.Get("AppearanceMotionStatusInstant"),
+            _ => StringsService.Get("AppearanceMotionStatusFluid")
+        };
     }
 
     private void UpdateSwatchSelection(float r, float g, float b)
@@ -1510,6 +1558,19 @@ public sealed partial class AppearancePage : Page, IDisposable
             l.OuterMarginEdge = edge;
             l.OuterMarginEnds = ends;
             l.IslandGap = gap;
+        }, debouncePush: false);
+    }
+
+    private void MotionProfileBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded || sender is not FrameworkElement fe || fe.Tag is null) return;
+        if (!uint.TryParse(fe.Tag.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint rawProfile)) return;
+
+        MotionProfile profile = PresetCodec.SanitizeMotionProfile(rawProfile);
+        AppStateService.Current.UpdateConfig(cfg =>
+        {
+            cfg.ActivePresetIndex = PresetCodec.WithMotionProfile(cfg.ActivePresetIndex, profile);
+            return cfg;
         }, debouncePush: false);
     }
 

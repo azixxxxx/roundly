@@ -18,6 +18,7 @@ struct TrayCallbacks {
     std::function<void()> onResetTaskbar;
     std::function<void()> onExitSafeMode;
     std::function<void()> onExit;
+    std::function<void(uint32_t motionProfile)> onSelectMotionProfile{};
 };
 
 struct TrayMenuState {
@@ -30,6 +31,7 @@ struct TrayMenuState {
     bool highContrast = false;
     bool motionActive = false;
     bool tryMode = false;
+    bool liveWallpaperActive = false;
 };
 
 // Windows 11 undocumented uxtheme preferred app mode (ordinal 135).
@@ -63,15 +65,17 @@ bool launch_settings_app(const std::wstring& exeDir);
 class TrayIcon {
 public:
     enum CommandId : UINT {
-        kCmdOpenSettings        = 1001,
-        kCmdMaterialBase        = 1100, // kCmdMaterialBase + static_cast<uint32_t>(MaterialId)
-        kCmdLayoutBase          = 1120, // kCmdLayoutBase + static_cast<uint32_t>(LayoutMode)
-        kCmdToggleAdaptiveColor = 1150,
-        kCmdToggleEnable        = 1201,
-        kCmdResetTaskbar        = 1202,
-        kCmdExitSafeMode        = 1203,
-        kCmdMotionIndicator     = 1204,
-        kCmdExit                = 1299
+        kCmdOpenSettings           = 1001,
+        kCmdMaterialBase           = 1100, // kCmdMaterialBase + static_cast<uint32_t>(MaterialId)
+        kCmdLayoutBase             = 1120, // kCmdLayoutBase + static_cast<uint32_t>(LayoutMode)
+        kCmdMotionBase             = 1140, // kCmdMotionBase + static_cast<uint32_t>(MotionProfile)
+        kCmdToggleAdaptiveColor    = 1150,
+        kCmdToggleEnable           = 1201,
+        kCmdResetTaskbar           = 1202,
+        kCmdExitSafeMode           = 1203,
+        kCmdMotionIndicator        = 1204,
+        kCmdLiveWallpaperIndicator = 1205,
+        kCmdExit                   = 1299
     };
 
     TrayIcon() = default;
