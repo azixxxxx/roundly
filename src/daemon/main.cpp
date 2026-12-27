@@ -1533,6 +1533,10 @@ private:
                 if (!motionRouter_.should_query_caps(peer)) {
                     return;
                 }
+                if (peer == MotionPeer::Tap && status_.tapAttached == 0u) {
+                    motionRouter_.note_peer_not_ready(peer);
+                    return;
+                }
             }
             RoundlyIpcHeader hdr{};
             std::vector<uint8_t> payload;
@@ -1563,6 +1567,15 @@ private:
                 if (ok && is_valid_motion_caps_payload(caps)) {
                     capsBackoff_.reset_peer(peer);
                 }
+            }
+            if (!ok || !is_valid_motion_caps_payload(caps)) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    std::string("MotionCaps query failed (peer=") +
+                        (peer == MotionPeer::Render ? "render" : "tap") +
+                        ", hdrType=" + std::to_string(hdr.type) +
+                        ", bytes=" + std::to_string(payload.size()) + ")");
             }
         };
         queryPeer(kRenderPipeName, MotionPeer::Render);
@@ -4654,6 +4667,13 @@ private:
                         status_.explorerPid = explorerPid;
                         coordinator_.on_explorer_session_changed();
                         reset_surface_truth_state_locked();
+                        motionRouter_.reset_connection();
+                        motionRouter_.note_peer_ready(MotionPeer::Tap);
+                        if (renderWorkerActive_.load(std::memory_order_acquire)) {
+                            motionRouter_.note_peer_ready(MotionPeer::Render);
+                        }
+                        capsBackoff_.reset_all();
+                        pointerMailbox_.reset();
                         // Reattached TAP starts disabled; force the effective config push below.
                         effectiveConfigGate_.reset_for_attach();
                     }
@@ -4661,6 +4681,7 @@ private:
                     tray_.update_state(build_tray_state());
                     enqueue_selector_profile_push();
                     enqueue_effective_config_push();
+                    enqueue_motion_caps_if_needed();
                     return;
                 }
 

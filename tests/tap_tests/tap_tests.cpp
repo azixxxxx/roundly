@@ -3396,6 +3396,54 @@ void test_islands_start_apps_tight_gap_merge() {
             CHECK(frame.shapes[1].x - (frame.shapes[0].x + frame.shapes[0].w) >= 4.0f - 0.5f);
         }
     }
+    // Live regression: vertical left-edge 200% DPI close animation where an AppButton's icon
+    // slides off the left edge (content.x = 6 or -20) must NOT widen Apps cross-bounds,
+    // must NOT transiently merge Start+Apps, and must NOT emit phantom recovery shapes.
+    for (float slidingContentX : { 6.0f, -20.0f }) {
+        LayoutCalcInput v{};
+        v.edge = TaskbarEdge::Left;
+        v.dpi = 192u;
+        v.widthPx = 96u;
+        v.heightPx = 1800u;
+        v.shadowExpandPx = kVisualBleedDips;
+        v.layout = make_default_layout(LayoutMode::Islands);
+        v.layout.outerMarginEdge = 8.0f;
+        v.layout.islandGap = 12.0f;
+        MeasuredElement st{};
+        st.kind = TaskbarElementKind::StartButton;
+        st.visible = true;
+        st.x = 0.0f; st.y = 0.0f; st.w = 96.0f; st.h = 110.0f;
+        st.chrome = { 16.0f, 33.0f, 64.0f, 64.0f };
+        st.content = { 24.0f, 41.0f, 48.0f, 48.0f };
+        MeasuredElement app1{};
+        app1.kind = TaskbarElementKind::AppButton;
+        app1.visible = true;
+        app1.x = 0.0f; app1.y = 110.0f; app1.w = 96.0f; app1.h = 88.0f;
+        app1.chrome = { 16.0f, 122.0f, 64.0f, 64.0f };
+        app1.content = { 24.0f, 130.0f, 48.0f, 48.0f };
+        MeasuredElement app2{};
+        app2.kind = TaskbarElementKind::AppButton;
+        app2.visible = true;
+        app2.x = 0.0f; app2.y = 198.0f; app2.w = 96.0f; app2.h = 88.0f;
+        app2.chrome = { 16.0f, 210.0f, 64.0f, 64.0f };
+        app2.content = { slidingContentX, 218.0f, 48.0f, 48.0f };
+        MeasuredElement tr{};
+        tr.kind = TaskbarElementKind::Clock;
+        tr.visible = true;
+        tr.isText = true;
+        tr.x = 0.0f; tr.y = 1600.0f; tr.w = 96.0f; tr.h = 120.0f;
+        tr.content = { 8.0f, 1620.0f, 72.0f, 80.0f };
+        v.elements = { st, app1, app2, tr };
+        const RoundlyLayoutFrame vf = RgnCalculator::compute_layout_frame(v);
+        CHECK(vf.shapeCount == 3u);
+        if (vf.shapeCount == 3u) {
+            CHECK(vf.shapes[0].groupId == 1u);
+            CHECK(vf.shapes[1].groupId == 2u);
+            CHECK(vf.shapes[1].x >= 15.0f && vf.shapes[1].w <= 65.0f);
+            CHECK(vf.shapes[1].y >= 121.0f);
+            CHECK(vf.shapes[1].y - (vf.shapes[0].y + vf.shapes[0].h) >= 24.0f);
+        }
+    }
 }
 
 void test_native_background_fill_sanitized_all_modes() {

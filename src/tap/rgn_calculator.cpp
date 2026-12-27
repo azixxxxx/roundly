@@ -204,6 +204,13 @@ void expand_cross_bounds_for_element(
     float crossSize,
     float& ioCrossStart,
     float& ioCrossEnd) noexcept {
+    // Only SystemTray / Clock / text elements need cross-axis expansion (e.g. wide time/date
+    // labels on vertical taskbars). Icon buttons (Start/Apps/Widgets) already anchor the
+    // unified band and slide along the cross-axis during Win11 open/close animations; letting
+    // a sliding icon widen cross bounds inflates halfBand and can collapse the Start-Apps gap.
+    if (!is_system_tray_kind(el.kind) && !el.isText) {
+        return;
+    }
     auto include_box = [&](const Box& b) noexcept {
         if (!b.valid()) return;
         const AxisSpan sp = to_axis(b, vertical);
@@ -1131,7 +1138,7 @@ bool RgnCalculator::rgn_ensure_covers_required_elements(
 
             const Box clampedVb{ x0, y0, x1 - x0, y1 - y0 };
             Box clampedContent{};
-            if (el.content.valid()) {
+            if ((is_system_tray_kind(el.kind) || el.isText) && el.content.valid()) {
                 const float cx0 = std::clamp(el.content.x, 0.0f, winW);
                 const float cy0 = std::clamp(el.content.y, 0.0f, winH);
                 const float cx1 = std::clamp(el.content.x + el.content.w, 0.0f, winW);
