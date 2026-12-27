@@ -49,22 +49,29 @@ if ($WinAppRuntimeMinVersion -ne $sdkRuntimeVersion) {
     throw "WinAppRuntimeMinVersion must match Microsoft.WindowsAppSDK $($sdkPackage.Version): expected $sdkRuntimeVersion, got $WinAppRuntimeMinVersion"
 }
 
-# Validate AppxManifest.xml structure
+# Validate AppxManifest.xml structure and required capabilities before calling makeappx
 [xml]$xml = Get-Content -Path $manifestTemplate -Encoding UTF8
 $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
 $ns.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
 $ns.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
+$ns.AddNamespace('uap11', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/11')
 $ns.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
 $ns.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
 
+$templateId   = $xml.SelectSingleNode('/m:Package/m:Identity', $ns)
 $capNode      = $xml.SelectSingleNode('//rescap:Capability[@Name="runFullTrust"]', $ns)
+$wgcCapNode   = $xml.SelectSingleNode('//uap11:Capability[@Name="graphicsCaptureWithoutBorder"]', $ns)
 $visNode      = $xml.SelectSingleNode('//uap:VisualElements', $ns)
 $startupNode  = $xml.SelectSingleNode('//desktop:StartupTask', $ns)
 $winAppDep    = $xml.SelectSingleNode('//m:PackageDependency[@Name="Microsoft.WindowsAppRuntime.2"]', $ns)
 $tdfNode      = $xml.SelectSingleNode('//m:TargetDeviceFamily[@Name="Windows.Desktop"]', $ns)
 $primaryRes   = $xml.SelectSingleNode('/m:Package/m:Resources/m:Resource[1]', $ns)
 
+if (-not $templateId -or $templateId.GetAttribute('Version') -ne $sourceVersion) {
+    throw "AppxManifest.xml template Identity Version does not match VERSION '$sourceVersion'."
+}
 if (-not $capNode)     { throw 'AppxManifest.xml missing rescap:Capability Name="runFullTrust"' }
+if (-not $wgcCapNode)  { throw 'AppxManifest.xml missing uap11:Capability Name="graphicsCaptureWithoutBorder"' }
 if (-not $visNode)     { throw 'AppxManifest.xml missing uap:VisualElements' }
 if (-not $startupNode) { throw 'AppxManifest.xml missing desktop:StartupTask' }
 if (-not $winAppDep)   { throw 'AppxManifest.xml missing m:PackageDependency Microsoft.WindowsAppRuntime.2' }
@@ -159,7 +166,7 @@ $requiredAssets = @(
 )
 
 Write-Host '=== Roundly MSIX Packaging ==='
-Write-Host "  Manifest:    $manifestTemplate (OK: runFullTrust, uap:VisualElements, StartupTask, WindowsAppRuntime.2 [$WinAppRuntimeMinVersion], 26100, en-US primary)"
+Write-Host "  Manifest:    $manifestTemplate (OK: runFullTrust, graphicsCaptureWithoutBorder, uap:VisualElements, StartupTask, WindowsAppRuntime.2 [$WinAppRuntimeMinVersion], 26100, en-US primary)"
 Write-Host "  Arch:        $Arch"
 Write-Host "  Version:     $Version"
 Write-Host "  Identity:    $IdentityName"
@@ -428,6 +435,18 @@ try {
     [xml]$packedManifest = $packedManifestText
     $packedNs = New-Object System.Xml.XmlNamespaceManager($packedManifest.NameTable)
     $packedNs.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+    $packedNs.AddNamespace('uap11', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/11')
+    $packedNs.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
+    $packedIdentity = $packedManifest.SelectSingleNode('/m:Package/m:Identity', $packedNs)
+    if (-not $packedIdentity -or $packedIdentity.GetAttribute('Version') -ne $Version) {
+        throw "Packed MSIX Identity Version must be $Version"
+    }
+    if (-not $packedManifest.SelectSingleNode('//rescap:Capability[@Name="runFullTrust"]', $packedNs)) {
+        throw 'Packed MSIX AppxManifest.xml missing rescap:Capability Name="runFullTrust"'
+    }
+    if (-not $packedManifest.SelectSingleNode('//uap11:Capability[@Name="graphicsCaptureWithoutBorder"]', $packedNs)) {
+        throw 'Packed MSIX AppxManifest.xml missing uap11:Capability Name="graphicsCaptureWithoutBorder"'
+    }
     $packedDependency = $packedManifest.SelectSingleNode('//m:PackageDependency[@Name="Microsoft.WindowsAppRuntime.2"]', $packedNs)
     if (-not $packedDependency -or $packedDependency.GetAttribute('MinVersion') -ne $WinAppRuntimeMinVersion) {
         throw "Packed MSIX WindowsAppRuntime.2 dependency must be $WinAppRuntimeMinVersion"
@@ -435,7 +454,7 @@ try {
 } finally {
     $msixCheck.Dispose()
 }
-Write-Host 'Verified MSIX documents, manifest dependency, and payload completeness'
+Write-Host 'Verified MSIX documents, manifest capabilities, dependency, and payload completeness'
 
 # Package PDB symbols separately into .appxsym (for Partner Center upload) without touching MSIX layout
 if (Test-Path $symbolsDir) {

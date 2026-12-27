@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Focus v1.0 release pipeline on x64 first; add arm64 back once ARM64 hardware validation is scheduled
+        # Focus v1.3 release pipeline on x64 first; add arm64 back once ARM64 hardware validation is scheduled
         arch: [x64]
 
     steps:
@@ -46,6 +46,35 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/build_all.ps1 -Arch ${{ matrix.arch }} -RunTests -AllowWarp
+
+      - name: Verify All Required Test Suites (${{ matrix.arch }})
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildRoot = 'build\x64-release'
+          $requiredNativeTests = @(
+            (Join-Path $buildRoot 'tests\contracts_tests\roundly_contracts_tests.exe'),
+            (Join-Path $buildRoot 'tests\daemon_tests\roundly_daemon_tests.exe'),
+            (Join-Path $buildRoot 'tests\daemon_tests\roundly_durability_tests.exe'),
+            (Join-Path $buildRoot 'tests\tap_tests\roundly_tap_tests.exe'),
+            (Join-Path $buildRoot 'tests\render_tests\roundly_render_tests.exe')
+          )
+          foreach ($testBin in $requiredNativeTests) {
+            if (-not (Test-Path -LiteralPath $testBin)) {
+              throw "Required test binary missing before packaging: $testBin"
+            }
+          }
+          $settingsTests = Get-ChildItem -Path 'tests\settings_tests\bin\x64\Release\net10.0-windows10.0.26100.0' -Recurse -Filter 'Roundly.Settings.Tests.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $settingsTests) {
+            throw 'Required test binary missing before packaging: Roundly.Settings.Tests.exe'
+          }
+          Write-Host '--- Running roundly_durability_tests.exe ---'
+          & (Join-Path $buildRoot 'tests\daemon_tests\roundly_durability_tests.exe')
+          if ($LASTEXITCODE -ne 0) {
+            throw "roundly_durability_tests.exe failed with exit code $LASTEXITCODE"
+          }
+          Write-Host 'All 6 required test suites verified (contracts, daemon, durability, tap, render, settings).'
 
       - name: Run Standalone Verification Gates (x64)
         if: matrix.arch == 'x64'
@@ -89,8 +118,26 @@ jobs:
                 if (-not $manifestEntry) { throw "MSIX has no AppxManifest.xml: $($package.Name)" }
                 $reader = [IO.StreamReader]::new($manifestEntry.Open())
                 try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
-                $identity = $manifest.SelectSingleNode('//*[local-name()="Identity"]')
-                if ($identity.GetAttribute('Version') -ne $version) { throw "MSIX identity version does not match VERSION ${version}." }
+                $ns = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
+                $ns.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+                $ns.AddNamespace('uap11', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/11')
+                $ns.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
+                $identity = $manifest.SelectSingleNode('/m:Package/m:Identity', $ns)
+                if (-not $identity -or $identity.GetAttribute('Version') -ne $version) { throw "MSIX identity version does not match VERSION ${version}." }
+                if (-not $manifest.SelectSingleNode('//rescap:Capability[@Name="runFullTrust"]', $ns)) {
+                  throw "MSIX manifest missing runFullTrust capability: $($package.Name)"
+                }
+                if (-not $manifest.SelectSingleNode('//uap11:Capability[@Name="graphicsCaptureWithoutBorder"]', $ns)) {
+                  throw "MSIX manifest missing graphicsCaptureWithoutBorder capability: $($package.Name)"
+                }
+              }
+              if ($package.Extension -eq '.zip') {
+                $entryNames = @($archive.Entries | ForEach-Object { ($_.FullName -replace '\\', '/').ToLowerInvariant() })
+                foreach ($reqBin in 'roundlyd.exe', 'roundly_render.exe', 'roundly_render_core.dll', 'roundlytap.dll', 'roundly.settings.exe', 'profiles/win11_profiles.json', 'shaders/roundly_glass.hlsl') {
+                  if ($entryNames -notcontains $reqBin) {
+                    throw "Portable ZIP missing required runtime artifact '$reqBin' in $($package.Name)"
+                  }
+                }
               }
               foreach ($document in 'LICENSE', 'PRIVACY.md', 'README.md') {
                 $entry = $archive.GetEntry($document)
@@ -104,7 +151,17 @@ jobs:
               if ($pdbs.Count -ne 0) { throw "PDB leaked into release package $($package.Name)" }
             } finally { $archive.Dispose() }
           }
-          Write-Host "Package E2E checks passed for VERSION $version."
+          $sumsPath = Join-Path 'packaging/out' 'SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $sumsPath)) { throw "Missing checksum manifest: $sumsPath" }
+          foreach ($line in @([IO.File]::ReadAllLines($sumsPath) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed SHA256SUMS.txt line: $line" }
+            $expected = $Matches[1]
+            $target = Join-Path 'packaging/out' $Matches[2]
+            if (-not (Test-Path -LiteralPath $target)) { throw "SHA256SUMS.txt references missing artifact: $target" }
+            $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "SHA256 mismatch for $($Matches[2]): expected $expected, got $actual" }
+          }
+          Write-Host "Package E2E checks and SHA256SUMS verification passed for VERSION $version."
 
       - name: Upload Build Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -132,7 +189,10 @@ jobs:
 
       - name: Build and run isolated test suite
         shell: pwsh
-        run: ./scripts/build_all.ps1 -Arch x64 -RunTests -AllowWarp
+        run: |
+          ./scripts/build_all.ps1 -Arch x64 -RunTests -AllowWarp
+          & .\build\x64-release\tests\daemon_tests\roundly_durability_tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "roundly_durability_tests.exe failed ($LASTEXITCODE)" }
 
       - name: Run strict hardware performance gate
         shell: pwsh
