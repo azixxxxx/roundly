@@ -81,9 +81,23 @@ struct alignas(16) GlassParamsGpu {
     float micaUvRect[4];
     float prevMicaUvRect[4];
     float motionOptics[4]; // v1.2 C4: hover, press, parallaxDip, shaderGlintEnabled (default 0,0,0,0 with external WUC glint)
+    float liquidUvBounds[4];
+    float resolvedTintLinear[4];
+    float resolvedStrokeLinear[4];
+    float activeBounds[4];
+    float binAxisParams[4];
+    uint32_t binMaskLo0[4];
+    uint32_t binMaskLo1[4];
+    uint32_t binMaskLo2[4];
+    uint32_t binMaskLo3[4];
+    uint32_t binMaskHi0[4];
+    uint32_t binMaskHi1[4];
+    uint32_t binMaskHi2[4];
+    uint32_t binMaskHi3[4];
 };
-static_assert(sizeof(GlassParamsGpu) == 288, "GlassParamsGpu size mismatch");
+static_assert(sizeof(GlassParamsGpu) == 496, "GlassParamsGpu size mismatch");
 static_assert(offsetof(GlassParamsGpu, motionOptics) == 272, "GlassParamsGpu::motionOptics offset mismatch");
+static_assert(offsetof(GlassParamsGpu, binMaskHi3) == 480, "GlassParamsGpu::binMaskHi3 offset mismatch");
 
 enum class RenderTargetMode : uint32_t {
     None = 0,
@@ -188,7 +202,19 @@ public:
         uint32_t count,
         const ShapeVisualState* visualStates);
     void UpdateShapeVisualStates(const ShapeVisualState* visualStates, uint32_t count);
+    void SetShapeVisualStates(const ShapeVisualState* visualStates, uint32_t count) {
+        UpdateShapeVisualStates(visualStates, count);
+    }
     void SetLayoutFrame(const RoundlyLayoutFrame& frame);
+    void SetLayoutFrameWithStates(
+        const RoundlyLayoutFrame& frame,
+        const ShapeVisualState* visualStates,
+        uint32_t stateCount);
+    void SetLayoutFrameWithStates(
+        const RoundlyLayoutFrame& frame,
+        const ShapeVisualState* visualStates) {
+        SetLayoutFrameWithStates(frame, visualStates, frame.shapeCount);
+    }
     // Explicit pointer input is newer than the cursor carried by a later LayoutUpdate.
     void SetPointerPosition(float x, float y, bool valid = true) noexcept;
     void ClearPointerPosition() noexcept;
@@ -256,7 +282,13 @@ public:
 
     // Device-scoped immutable shader/sampler cache telemetry (for tests and diagnostics).
     static uint32_t GetDeviceShaderCacheEntries() noexcept;
+    static bool DeviceShaderCacheRetainsBytecodeVectorsForTests() noexcept;
     static GpuResourceStats QueryGpuResourceStats() noexcept;
+
+    // Scissor optimization telemetry & test toggle.
+    D3D11_RECT LastScissorRect() const noexcept { return m_lastScissorRect; }
+    void SetScissorOptimizationEnabledForTests(bool enabled) noexcept { m_scissorEnabledForTests = enabled; }
+    bool ScissorOptimizationEnabledForTests() const noexcept { return m_scissorEnabledForTests; }
 
     // Test-only hooks for fault injection and bytecode override (reset after test).
     static void SetTestShaderBytecodeOverrideForTests(const std::vector<uint8_t>& vsBytes, const std::vector<uint8_t>& psBytes);
@@ -406,12 +438,17 @@ private:
     winrt::com_ptr<ID3D11Buffer> m_shapeBuffer;
     winrt::com_ptr<ID3D11ShaderResourceView> m_shapeSrv;
     winrt::com_ptr<ID3D11SamplerState> m_sampler;
+    winrt::com_ptr<ID3D11RasterizerState> m_scissorRasterizer;
 
     bool m_ownsDevice = true;
     BakedWallpaper m_wallpaper;
     winrt::com_ptr<ID3D11ShaderResourceView> m_activeBackdropSrv;
     winrt::com_ptr<ID3D11ShaderResourceView> m_activeBlurredSrv;
     winrt::com_ptr<ID3D11ShaderResourceView> m_activeMicaSrv;
+    uint32_t m_activeBackdropW = 0u;
+    uint32_t m_activeBackdropH = 0u;
+    uint32_t m_activeBlurredW = 0u;
+    uint32_t m_activeBlurredH = 0u;
     UvRect m_backdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     UvRect m_micaUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     COLORREF m_backdropBgColor = RGB(18, 22, 30);
@@ -419,6 +456,12 @@ private:
     winrt::com_ptr<ID3D11ShaderResourceView> m_prevBackdropSrv;
     winrt::com_ptr<ID3D11ShaderResourceView> m_prevBlurredSrv;
     winrt::com_ptr<ID3D11ShaderResourceView> m_prevMicaSrv;
+    uint32_t m_prevBackdropW = 0u;
+    uint32_t m_prevBackdropH = 0u;
+    uint32_t m_prevBlurredW = 0u;
+    uint32_t m_prevBlurredH = 0u;
+    D3D11_RECT m_lastScissorRect{ 0, 0, 0, 0 };
+    bool m_scissorEnabledForTests = true;
     UvRect m_prevBackdropUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     UvRect m_prevMicaUvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     bool m_prevBackdropTiled = false;

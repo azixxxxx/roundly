@@ -99,6 +99,15 @@ inline constexpr float kLiquidDomePressFlatten      = 0.55f;
 inline constexpr float kLiquidMotionParallaxMinDip  = 0.4f;
 inline constexpr float kLiquidMotionParallaxMaxDip  = 0.8f;
 
+// GA-2B coupled droplet & Light Mode inner rim optical constants (shared with roundly_glass.hlsl).
+inline constexpr float kDropletMinScale             = 0.88f;
+inline constexpr float kLiquidLightRimInsetPx       = 1.15f;
+inline constexpr float kLiquidDarkRimInsetPx        = 0.15f;
+inline constexpr float kLiquidLightRimAmplitude     = 0.22f;
+inline constexpr float kLiquidDarkRimAmplitude      = 0.34f;
+inline constexpr float kLiquidLightRimFloorScale    = 0.72f;
+inline constexpr float kLiquidCubicSminSupportScale = 1.50f;
+
 // Split contrast ceiling (Dark Mode): text corridors stay at WCAG AA (>= 4.5:1 against white ink)
 // while non-text icon zones are allowed a deeper, richer luminance band (WCAG 1.4.11 >= 3.0:1).
 // Payload maxBackgroundY carries the text-safe ceiling (0.175); the T2 HLSL lifts non-text icon
@@ -1150,6 +1159,30 @@ inline constexpr float kBlurCenterFog = 0.38f;
 inline constexpr float kBlurRingBase = 0.21f;
 inline constexpr float kBlurRingFog = 0.53f;
 
+// Coupled smooth droplet presence ramp (replaces 10 ms smoothstep(0, 0.15, p) alpha cliff).
+inline float droplet_smooth_presence(float p) noexcept {
+    const float t = appearance_detail::finite_clamp01(p);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Coupled droplet scale-about-center (0.88 -> 1.0) during appear/disappear transitions.
+inline float droplet_shape_scale(float p) noexcept {
+    return kDropletMinScale + (1.0f - kDropletMinScale) * droplet_smooth_presence(p);
+}
+
+// C2 cubic polynomial smooth-minimum matching the k/4 midpoint bridge sag of quadratic smin
+// (support R = 1.5*k) with C1 blend weight outH = d(smin)/da so merged surface normals stay C1.
+inline float smin_cubic(float a, float b, float k, float& outH) noexcept {
+    if (!std::isfinite(k) || k <= 0.001f) {
+        outH = (a <= b) ? 1.0f : 0.0f;
+        return (std::min)(a, b);
+    }
+    const float radius = kLiquidCubicSminSupportScale * k;
+    const float u = (std::max)(radius - std::fabs(a - b), 0.0f) / radius;
+    outH = (a <= b) ? (1.0f - 0.5f * u * u) : (0.5f * u * u);
+    return (std::min)(a, b) - u * u * u * radius * (1.0f / 6.0f);
+}
+
 struct Vec2 {
     float x = 0.0f;
     float y = 0.0f;
@@ -1361,7 +1394,10 @@ inline Vec3 refract_incident(Vec3 incident, Vec3 normal, float eta) noexcept {
     };
 }
 
-inline LensSample evaluate_lens_with_path_factor(const LensInput& in, float pathFactor) noexcept {
+inline LensSample evaluate_lens_with_path_factor(
+    const LensInput& in,
+    float pathFactor,
+    bool dropletRamp = false) noexcept {
     LensSample out{};
     const float dpi = std::isfinite(in.dpiScale) ? std::max(in.dpiScale, 0.5f) : 1.0f;
     const float rectW = std::isfinite(in.rectSizePxX) ? std::max(in.rectSizePxX, 0.001f) : 38.0f;
@@ -1370,7 +1406,8 @@ inline LensSample evaluate_lens_with_path_factor(const LensInput& in, float path
     const float dPx = std::isfinite(in.dPx) ? in.dPx : 0.0f;
     const float hover = appearance_detail::finite_clamp01(in.hover);
     const float press = appearance_detail::finite_clamp01(in.press);
-    const float presence = appearance_detail::finite_clamp01(in.presence, 1.0f);
+    const float rawPresence = appearance_detail::finite_clamp01(in.presence, 1.0f);
+    const float presence = dropletRamp ? droplet_smooth_presence(rawPresence) : rawPresence;
     const float edgeWidth = finite_clamp(in.edgeWidth, 8.0f, 12.0f, 10.0f);
     const float refraction = finite_clamp(in.refraction, 0.0f, 1.0f, 0.0f);
     const float dispersion = finite_clamp(in.dispersion, 0.0f, kDispersionMax, 0.0f);
@@ -1528,10 +1565,11 @@ inline float sd_squircle_l2(const Vec2& p, const Vec2& innerHalf, float radius, 
             const float qsy = std::max(qy, 1e-5f);
             const float qn1x = std::pow(qsx, n - 1.0f);
             const float qn1y = std::pow(qsy, n - 1.0f);
-            const float f = std::pow(std::max(qn1x * qsx + qn1y * qsy, 1e-5f), 1.0f / n);
-            const float fpow = std::pow(std::max(f, 1e-4f), 1.0f - n);
-            const float grx = qn1x * fpow;
-            const float gry = qn1y * fpow;
+            const float sSafe = std::max(qn1x * qsx + qn1y * qsy, 1e-5f);
+            const float f = std::pow(sSafe, 1.0f / n);
+            const float fInv = f / sSafe;
+            const float grx = qn1x * fInv;
+            const float gry = qn1y * fInv;
             const float gl = std::max(std::hypot(grx, gry), 1e-4f);
             outNrm = Vec2{ sx * (grx / gl), sy * (gry / gl) };
             const float raw = f - radius;
@@ -1587,8 +1625,8 @@ inline float evaluate_shape_sdf(
 
 } // namespace detail
 
-inline LensSample evaluate_lens(const LensInput& in) noexcept {
-    return detail::evaluate_lens_with_path_factor(in, kPathBevelFactor);
+inline LensSample evaluate_lens(const LensInput& in, bool dropletRamp = false) noexcept {
+    return detail::evaluate_lens_with_path_factor(in, kPathBevelFactor, dropletRamp);
 }
 
 inline LensSample evaluate_straight_side(const StraightSideInput& in, float pathFactor = kPathBevelFactor) noexcept {
@@ -1714,7 +1752,9 @@ inline SceneHit evaluate_scene(
     float px,
     float py,
     float smoothK = 0.0f,
-    float cullLimitPx = 1e6f) noexcept {
+    float cullLimitPx = 1e6f,
+    bool cubicSmin = false,
+    bool dropletMorph = false) noexcept {
     SceneHit hit{};
     if (!shapes || count == 0u || !std::isfinite(px) || !std::isfinite(py)) {
         return hit;
@@ -1775,7 +1815,19 @@ inline SceneHit evaluate_scene(
 
     for (uint32_t i = 0u; i < n; ++i) {
         const Shape& sh = shapes[i];
-        const Shape s = detail::sdf_shape(sh);
+        const float hover = appearance_detail::finite_clamp01(sh.hover);
+        const float press = appearance_detail::finite_clamp01(sh.press);
+        const float presence = appearance_detail::finite_clamp01(sh.presence, 1.0f);
+        if (dropletMorph && presence <= 0.0f) {
+            continue;
+        }
+        Shape s = detail::sdf_shape(sh);
+        if (dropletMorph) {
+            const float scale = droplet_shape_scale(presence);
+            s.widthPx = std::max(s.widthPx * scale, 0.5f);
+            s.heightPx = std::max(s.heightPx * scale, 0.5f);
+            s.cornerRadiusPx *= scale;
+        }
         if (cull < 1e5f) {
             const float qx = std::fabs(px - s.centerX) - 0.5f * s.widthPx;
             const float qy = std::fabs(py - s.centerY) - 0.5f * s.heightPx;
@@ -1789,9 +1841,6 @@ inline SceneHit evaluate_scene(
         float squircleExp = 2.0f;
         Vec2 nrm{ 0.0f, -1.0f };
         const float d = detail::evaluate_shape_sdf(s, px, py, localUvX, localUvY, cornerRadiusPx, squircleExp, nrm);
-        const float hover = appearance_detail::finite_clamp01(sh.hover);
-        const float press = appearance_detail::finite_clamp01(sh.press);
-        const float presence = appearance_detail::finite_clamp01(sh.presence, 1.0f);
 
         const auto init_acc = [&](Acc& a) {
             a.has = true;
@@ -1826,6 +1875,8 @@ inline SceneHit evaluate_scene(
             if (effK <= 0.001f) {
                 h = (prevD <= d) ? 1.0f : 0.0f;
                 cur.d = std::min(prevD, d);
+            } else if (cubicSmin) {
+                cur.d = smin_cubic(prevD, d, effK, h);
             } else {
                 h = std::clamp(0.5f + 0.5f * (d - prevD) / effK, 0.0f, 1.0f);
                 cur.d = appearance_detail::lerpf(d, prevD, h) - effK * h * (1.0f - h);

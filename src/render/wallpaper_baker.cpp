@@ -3,6 +3,7 @@
 
 #include <wincodec.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -75,32 +76,189 @@ HRESULT upload_bgra_texture(
 
 uint32_t sample_bgra_bilinear(const uint8_t* src, uint32_t w, uint32_t h, float u, float v) noexcept;
 
-void downsample_2x_box(
+constexpr uint32_t kLinearLutMax = 16384u;
+
+struct LinearBgra14 {
+    uint16_t b = 0;
+    uint16_t g = 0;
+    uint16_t r = 0;
+    uint16_t a = 0;
+};
+
+const std::array<uint16_t, 256>& srgb_u8_to_lin14_lut() noexcept {
+    static const std::array<uint16_t, 256> kLut = []() {
+        std::array<uint16_t, 256> lut{};
+        for (size_t i = 0; i < 256u; ++i) {
+            const float lin = roundly::srgb_to_linear(static_cast<float>(i) * (1.0f / 255.0f));
+            const int q = static_cast<int>(std::lround(lin * static_cast<float>(kLinearLutMax)));
+            lut[i] = static_cast<uint16_t>(std::clamp(q, 0, static_cast<int>(kLinearLutMax)));
+        }
+        return lut;
+    }();
+    return kLut;
+}
+
+const std::array<uint8_t, kLinearLutMax + 1u>& lin14_to_srgb_u8_lut() noexcept {
+    static const std::array<uint8_t, kLinearLutMax + 1u> kLut = []() {
+        std::array<uint8_t, kLinearLutMax + 1u> lut{};
+        for (size_t i = 0; i <= kLinearLutMax; ++i) {
+            const float srgb = roundly::linear_to_srgb(static_cast<float>(i) * (1.0f / static_cast<float>(kLinearLutMax)));
+            const int q = static_cast<int>(std::lround(srgb * 255.0f));
+            lut[i] = static_cast<uint8_t>(std::clamp(q, 0, 255));
+        }
+        return lut;
+    }();
+    return kLut;
+}
+
+void downsample_2x_box_srgb_to_linear(
     const uint32_t* src,
     uint32_t srcW,
     uint32_t srcH,
-    std::vector<uint32_t>& dst,
+    std::vector<LinearBgra14>& dst,
+    uint32_t dstW,
+    uint32_t dstH) {
+    const auto& toLin = srgb_u8_to_lin14_lut();
+    dst.resize(static_cast<size_t>(dstW) * dstH);
+    for (uint32_t y = 0; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2u, srcH - 1u);
+        const uint32_t sy1 = std::min(y * 2u + 1u, srcH - 1u);
+        const uint32_t* row0 = src + static_cast<size_t>(sy0) * srcW;
+        const uint32_t* row1 = src + static_cast<size_t>(sy1) * srcW;
+        LinearBgra14* dstRow = dst.data() + static_cast<size_t>(y) * dstW;
+        for (uint32_t x = 0; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2u, srcW - 1u);
+            const uint32_t sx1 = std::min(x * 2u + 1u, srcW - 1u);
+            const uint32_t c00 = row0[sx0];
+            const uint32_t c10 = row0[sx1];
+            const uint32_t c01 = row1[sx0];
+            const uint32_t c11 = row1[sx1];
+
+            const uint32_t sumB = static_cast<uint32_t>(toLin[c00 & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[c10 & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[c01 & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[c11 & 0xFFu]);
+            const uint32_t sumG = static_cast<uint32_t>(toLin[(c00 >> 8) & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[(c10 >> 8) & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[(c01 >> 8) & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[(c11 >> 8) & 0xFFu]);
+            const uint32_t sumR = static_cast<uint32_t>(toLin[(c00 >> 16) & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[(c10 >> 16) & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[(c01 >> 16) & 0xFFu]) +
+                                  static_cast<uint32_t>(toLin[(c11 >> 16) & 0xFFu]);
+            const uint32_t sumA = ((c00 >> 24) & 0xFFu) + ((c10 >> 24) & 0xFFu) +
+                                  ((c01 >> 24) & 0xFFu) + ((c11 >> 24) & 0xFFu);
+
+            dstRow[x] = LinearBgra14{
+                static_cast<uint16_t>((sumB + 2u) >> 2),
+                static_cast<uint16_t>((sumG + 2u) >> 2),
+                static_cast<uint16_t>((sumR + 2u) >> 2),
+                static_cast<uint16_t>((sumA + 2u) >> 2)
+            };
+        }
+    }
+}
+
+void downsample_2x_box_linear(
+    const LinearBgra14* src,
+    uint32_t srcW,
+    uint32_t srcH,
+    std::vector<LinearBgra14>& dst,
     uint32_t dstW,
     uint32_t dstH) {
     dst.resize(static_cast<size_t>(dstW) * dstH);
     for (uint32_t y = 0; y < dstH; ++y) {
         const uint32_t sy0 = std::min(y * 2u, srcH - 1u);
         const uint32_t sy1 = std::min(y * 2u + 1u, srcH - 1u);
+        const LinearBgra14* row0 = src + static_cast<size_t>(sy0) * srcW;
+        const LinearBgra14* row1 = src + static_cast<size_t>(sy1) * srcW;
+        LinearBgra14* dstRow = dst.data() + static_cast<size_t>(y) * dstW;
         for (uint32_t x = 0; x < dstW; ++x) {
             const uint32_t sx0 = std::min(x * 2u, srcW - 1u);
             const uint32_t sx1 = std::min(x * 2u + 1u, srcW - 1u);
-            const uint32_t c00 = src[static_cast<size_t>(sy0) * srcW + sx0];
-            const uint32_t c10 = src[static_cast<size_t>(sy0) * srcW + sx1];
-            const uint32_t c01 = src[static_cast<size_t>(sy1) * srcW + sx0];
-            const uint32_t c11 = src[static_cast<size_t>(sy1) * srcW + sx1];
-            uint32_t out = 0;
-            for (int ch = 0; ch < 4; ++ch) {
-                const uint32_t shift = static_cast<uint32_t>(ch * 8);
-                const uint32_t sum = ((c00 >> shift) & 0xFFu) + ((c10 >> shift) & 0xFFu) +
-                                     ((c01 >> shift) & 0xFFu) + ((c11 >> shift) & 0xFFu);
-                out |= ((sum + 2u) >> 2) << shift;
+            const LinearBgra14& c00 = row0[sx0];
+            const LinearBgra14& c10 = row0[sx1];
+            const LinearBgra14& c01 = row1[sx0];
+            const LinearBgra14& c11 = row1[sx1];
+
+            dstRow[x] = LinearBgra14{
+                static_cast<uint16_t>((static_cast<uint32_t>(c00.b) + c10.b + c01.b + c11.b + 2u) >> 2),
+                static_cast<uint16_t>((static_cast<uint32_t>(c00.g) + c10.g + c01.g + c11.g + 2u) >> 2),
+                static_cast<uint16_t>((static_cast<uint32_t>(c00.r) + c10.r + c01.r + c11.r + 2u) >> 2),
+                static_cast<uint16_t>((static_cast<uint32_t>(c00.a) + c10.a + c01.a + c11.a + 2u) >> 2)
+            };
+        }
+    }
+}
+
+void encode_linear14_to_srgb_bgra(
+    const std::vector<LinearBgra14>& src,
+    std::vector<uint32_t>& dst) {
+    const auto& toSrgb = lin14_to_srgb_u8_lut();
+    dst.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        const LinearBgra14& p = src[i];
+        const uint32_t b = toSrgb[std::min<uint32_t>(p.b, kLinearLutMax)];
+        const uint32_t g = toSrgb[std::min<uint32_t>(p.g, kLinearLutMax)];
+        const uint32_t r = toSrgb[std::min<uint32_t>(p.r, kLinearLutMax)];
+        const uint32_t a = std::min<uint32_t>(p.a, 255u);
+        dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+
+void blur_7tap_gaussian_passes_linear(
+    std::vector<LinearBgra14>& cur,
+    std::vector<LinearBgra14>& tmp,
+    uint32_t bw,
+    uint32_t bh,
+    int passes) {
+    static constexpr uint32_t kWeights[7] = { 1u, 6u, 15u, 20u, 15u, 6u, 1u };
+    tmp.resize(static_cast<size_t>(bw) * bh);
+    for (int pass = 0; pass < passes; ++pass) {
+        for (uint32_t y = 0; y < bh; ++y) {
+            const LinearBgra14* row = cur.data() + static_cast<size_t>(y) * bw;
+            LinearBgra14* dst = tmp.data() + static_cast<size_t>(y) * bw;
+            for (uint32_t x = 0; x < bw; ++x) {
+                uint32_t accB = 0, accG = 0, accR = 0, accA = 0;
+                for (int k = -3; k <= 3; ++k) {
+                    const uint32_t sx = static_cast<uint32_t>(
+                        std::clamp<int>(static_cast<int>(x) + k, 0, static_cast<int>(bw) - 1));
+                    const uint32_t wt = kWeights[k + 3];
+                    const LinearBgra14& px = row[sx];
+                    accB += static_cast<uint32_t>(px.b) * wt;
+                    accG += static_cast<uint32_t>(px.g) * wt;
+                    accR += static_cast<uint32_t>(px.r) * wt;
+                    accA += static_cast<uint32_t>(px.a) * wt;
+                }
+                dst[x] = LinearBgra14{
+                    static_cast<uint16_t>((accB + 32u) >> 6),
+                    static_cast<uint16_t>((accG + 32u) >> 6),
+                    static_cast<uint16_t>((accR + 32u) >> 6),
+                    static_cast<uint16_t>((accA + 32u) >> 6)
+                };
             }
-            dst[static_cast<size_t>(y) * dstW + x] = out;
+        }
+        for (uint32_t y = 0; y < bh; ++y) {
+            LinearBgra14* dst = cur.data() + static_cast<size_t>(y) * bw;
+            for (uint32_t x = 0; x < bw; ++x) {
+                uint32_t accB = 0, accG = 0, accR = 0, accA = 0;
+                for (int k = -3; k <= 3; ++k) {
+                    const uint32_t sy = static_cast<uint32_t>(
+                        std::clamp<int>(static_cast<int>(y) + k, 0, static_cast<int>(bh) - 1));
+                    const uint32_t wt = kWeights[k + 3];
+                    const LinearBgra14& px = tmp[static_cast<size_t>(sy) * bw + x];
+                    accB += static_cast<uint32_t>(px.b) * wt;
+                    accG += static_cast<uint32_t>(px.g) * wt;
+                    accR += static_cast<uint32_t>(px.r) * wt;
+                    accA += static_cast<uint32_t>(px.a) * wt;
+                }
+                dst[x] = LinearBgra14{
+                    static_cast<uint16_t>((accB + 32u) >> 6),
+                    static_cast<uint16_t>((accG + 32u) >> 6),
+                    static_cast<uint16_t>((accR + 32u) >> 6),
+                    static_cast<uint16_t>((accA + 32u) >> 6)
+                };
+            }
         }
     }
 }
@@ -111,51 +269,25 @@ void blur_7tap_gaussian_passes(
     uint32_t bw,
     uint32_t bh,
     int passes) {
-    static constexpr uint32_t kWeights[7] = { 1u, 6u, 15u, 20u, 15u, 6u, 1u };
-    tmp.resize(static_cast<size_t>(bw) * bh);
-    for (int pass = 0; pass < passes; ++pass) {
-        for (uint32_t y = 0; y < bh; ++y) {
-            const uint32_t* row = cur.data() + static_cast<size_t>(y) * bw;
-            uint32_t* dst = tmp.data() + static_cast<size_t>(y) * bw;
-            for (uint32_t x = 0; x < bw; ++x) {
-                uint32_t acc[4]{};
-                for (int k = -3; k <= 3; ++k) {
-                    const uint32_t sx = static_cast<uint32_t>(
-                        std::clamp<int>(static_cast<int>(x) + k, 0, static_cast<int>(bw) - 1));
-                    const uint32_t wt = kWeights[k + 3];
-                    const uint32_t px = row[sx];
-                    acc[0] += (px & 0xFFu) * wt;
-                    acc[1] += ((px >> 8) & 0xFFu) * wt;
-                    acc[2] += ((px >> 16) & 0xFFu) * wt;
-                    acc[3] += ((px >> 24) & 0xFFu) * wt;
-                }
-                dst[x] = (((acc[3] + 32u) >> 6) << 24) |
-                         (((acc[2] + 32u) >> 6) << 16) |
-                         (((acc[1] + 32u) >> 6) << 8) |
-                         ((acc[0] + 32u) >> 6);
-            }
-        }
-        for (uint32_t y = 0; y < bh; ++y) {
-            uint32_t* dst = cur.data() + static_cast<size_t>(y) * bw;
-            for (uint32_t x = 0; x < bw; ++x) {
-                uint32_t acc[4]{};
-                for (int k = -3; k <= 3; ++k) {
-                    const uint32_t sy = static_cast<uint32_t>(
-                        std::clamp<int>(static_cast<int>(y) + k, 0, static_cast<int>(bh) - 1));
-                    const uint32_t wt = kWeights[k + 3];
-                    const uint32_t px = tmp[static_cast<size_t>(sy) * bw + x];
-                    acc[0] += (px & 0xFFu) * wt;
-                    acc[1] += ((px >> 8) & 0xFFu) * wt;
-                    acc[2] += ((px >> 16) & 0xFFu) * wt;
-                    acc[3] += ((px >> 24) & 0xFFu) * wt;
-                }
-                dst[x] = (((acc[3] + 32u) >> 6) << 24) |
-                         (((acc[2] + 32u) >> 6) << 16) |
-                         (((acc[1] + 32u) >> 6) << 8) |
-                         ((acc[0] + 32u) >> 6);
-            }
-        }
+    (void)tmp;
+    const size_t count = static_cast<size_t>(bw) * bh;
+    if (count == 0u || cur.size() < count || passes <= 0) {
+        return;
     }
+    const auto& toLin = srgb_u8_to_lin14_lut();
+    std::vector<LinearBgra14> linCur(count);
+    std::vector<LinearBgra14> linTmp;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t px = cur[i];
+        linCur[i] = LinearBgra14{
+            toLin[px & 0xFFu],
+            toLin[(px >> 8) & 0xFFu],
+            toLin[(px >> 16) & 0xFFu],
+            static_cast<uint16_t>((px >> 24) & 0xFFu)
+        };
+    }
+    blur_7tap_gaussian_passes_linear(linCur, linTmp, bw, bh, passes);
+    encode_linear14_to_srgb_bgra(linCur, cur);
 }
 
 void srgb_to_linear_rgb(uint32_t bgra, float& outR, float& outG, float& outB) noexcept {
@@ -428,28 +560,38 @@ void build_blurred_mip_pyramid_data(
     bh4 = 0u;
     mip4.clear();
 
-    std::vector<uint32_t> tmp;
-    downsample_2x_box(srcBgra, w, h, mip0, bw0, bh0);
-    blur_7tap_gaussian_passes(mip0, tmp, bw0, bh0, 2);
+    std::vector<LinearBgra14> linA;
+    std::vector<LinearBgra14> linB;
+    std::vector<LinearBgra14> linTmp;
 
-    downsample_2x_box(mip0.data(), bw0, bh0, mip1, bw1, bh1);
-    blur_7tap_gaussian_passes(mip1, tmp, bw1, bh1, 2);
+    downsample_2x_box_srgb_to_linear(srcBgra, w, h, linA, bw0, bh0);
+    blur_7tap_gaussian_passes_linear(linA, linTmp, bw0, bh0, 2);
+    encode_linear14_to_srgb_bgra(linA, mip0);
 
-    downsample_2x_box(mip1.data(), bw1, bh1, mip2, bw2, bh2);
-    blur_7tap_gaussian_passes(mip2, tmp, bw2, bh2, 2);
+    downsample_2x_box_linear(linA.data(), bw0, bh0, linB, bw1, bh1);
+    blur_7tap_gaussian_passes_linear(linB, linTmp, bw1, bh1, 2);
+    encode_linear14_to_srgb_bgra(linB, mip1);
 
-    downsample_2x_box(mip2.data(), bw2, bh2, mip3, bw3, bh3);
+    downsample_2x_box_linear(linB.data(), bw1, bh1, linA, bw2, bh2);
+    blur_7tap_gaussian_passes_linear(linA, linTmp, bw2, bh2, 2);
+    encode_linear14_to_srgb_bgra(linA, mip2);
+
+    downsample_2x_box_linear(linA.data(), bw2, bh2, linB, bw3, bh3);
     // Deeper blur passes on mip3 (44 phys px) so the pyramid keeps attenuating toward mip4 (72 phys px).
-    blur_7tap_gaussian_passes(mip3, tmp, bw3, bh3, 4);
+    blur_7tap_gaussian_passes_linear(linB, linTmp, bw3, bh3, 4);
+    encode_linear14_to_srgb_bgra(linB, mip3);
 
     if (std::max(bw0, bh0) >= 16u) {
         // D3D11 mip chain: level 4 = max(1, dim >> 4), strictly derived from bw0/bh0.
         bw4 = std::max(1u, bw0 >> 4u);
         bh4 = std::max(1u, bh0 >> 4u);
-        downsample_2x_box(mip3.data(), bw3, bh3, mip4, bw4, bh4);
-        blur_7tap_gaussian_passes(mip4, tmp, bw4, bh4, 4);
+        downsample_2x_box_linear(linB.data(), bw3, bh3, linA, bw4, bh4);
+        blur_7tap_gaussian_passes_linear(linA, linTmp, bw4, bh4, 4);
+        encode_linear14_to_srgb_bgra(linA, mip4);
     }
-    std::vector<uint32_t>().swap(tmp);
+    std::vector<LinearBgra14>().swap(linA);
+    std::vector<LinearBgra14>().swap(linB);
+    std::vector<LinearBgra14>().swap(linTmp);
 }
 
 void create_blurred_mip_pyramid(
