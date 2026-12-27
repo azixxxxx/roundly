@@ -55,6 +55,12 @@ param(
 
     [switch]$EnforceTiming,
 
+    [int]$MaxGuillotineFrames = 0,
+
+    [double]$MaxNakedIconMs = 33.0,
+
+    [int]$MinRequiredIslands = 1,
+
     [string]$AnalyzerScript = ''
 )
 
@@ -347,7 +353,7 @@ function Get-PlannedCaptureCommand {
 # metadata.json schema description
 # ---------------------------------------------------------------------------
 $metadataSchema = @{
-    schemaVersion   = '1.0'
+    schemaVersion   = '1.1'
     scenario        = $Scenario
     backend         = $resolvedBackend
     targetFps       = $TargetFps
@@ -355,6 +361,12 @@ $metadataSchema = @{
     captureRect     = @{ x = $captureRect.X; y = $captureRect.Y; w = $captureRect.Width; h = $captureRect.Height }
     taskbarRect     = @{ x = $taskbarRect.X; y = $taskbarRect.Y; w = $taskbarRect.Width; h = $taskbarRect.Height }
     buttonRect      = $null
+    analysisHints   = @{ minRequiredIslands = $MinRequiredIslands }
+    gateThresholds  = @{
+        maxGuillotineFrames = $MaxGuillotineFrames
+        maxNakedIconMs      = $MaxNakedIconMs
+        minRequiredIslands  = $MinRequiredIslands
+    }
     createdUtc      = '<ISO-8601 UTC timestamp>'
     frames          = @(@{ index = 0; file = 'frame_0001.png'; qpcTicks = 0; timestampMs = 0.0 })
 }
@@ -616,7 +628,7 @@ public static class GdiCapture {
 
         # Write metadata.json for this scenario.
         $meta = [ordered]@{
-            schemaVersion   = '1.0'
+            schemaVersion   = '1.1'
             scenario        = $scen
             backend         = $resolvedBackend
             targetFps       = $TargetFps
@@ -625,6 +637,7 @@ public static class GdiCapture {
             captureRect     = @{ x = $scenRect.X; y = $scenRect.Y; w = $scenRect.Width; h = $scenRect.Height }
             taskbarRect     = @{ x = $taskbarRect.X; y = $taskbarRect.Y; w = $taskbarRect.Width; h = $taskbarRect.Height }
             buttonRect      = $metaButtonRect
+            analysisHints   = @{ minRequiredIslands = $MinRequiredIslands }
             createdUtc      = [DateTime]::UtcNow.ToString('o')
             frames          = $frames
         }
@@ -638,7 +651,15 @@ public static class GdiCapture {
                 Write-Warning "Analyzer script not found: $AnalyzerScript"
             } else {
                 $reportPath = Join-Path $scenDir 'analysis-report.json'
-                $analyzerArgs = @($AnalyzerScript, '--input', $scenDir, '--scenario', $scen, '--out', $reportPath)
+                $analyzerArgs = @(
+                    $AnalyzerScript,
+                    '--input', $scenDir,
+                    '--scenario', $scen,
+                    '--out', $reportPath,
+                    '--max-guillotine-frames', $MaxGuillotineFrames.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                    '--max-naked-icon-ms', $MaxNakedIconMs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                    '--min-required-islands', $MinRequiredIslands.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+                )
                 if ($EnforceTiming) { $analyzerArgs += '--enforce-timing' }
                 Write-Host ("[capture] Running analyzer on {0}" -f $scenDir)
                 & python @analyzerArgs

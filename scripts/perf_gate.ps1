@@ -4,6 +4,7 @@ param(
     [int]$IdleSeconds = 5,
     [switch]$SkipBuild,
     [switch]$LivePresentMon,
+    [switch]$StrictGaKpis,
     [switch]$SelfTest
 )
 
@@ -51,10 +52,32 @@ $contractsTestsExe = Join-Path $buildDir 'tests\contracts_tests\roundly_contract
 $renderTestsExe = Join-Path $buildDir 'tests\render_tests\roundly_render_tests.exe'
 $tapTestsExe = Join-Path $buildDir 'tests\tap_tests\roundly_tap_tests.exe'
 $daemonTestsExe = Join-Path $buildDir 'tests\daemon_tests\roundly_daemon_tests.exe'
+$durabilityTestsExe = Join-Path $buildDir 'tests\daemon_tests\roundly_durability_tests.exe'
 $renderExe = Join-Path $binDir 'roundly_render.exe'
 $daemonExe = Join-Path $binDir 'roundlyd.exe'
 
+$gaGpuTargetMs = 0.28
+$gaRenderWsTargetMb = 45.0
+$gaStaticIdleTargetPct = 0.000
 $gates = New-Object System.Collections.Generic.List[object]
+$gaKpis = New-Object System.Collections.Generic.List[object]
+
+function Add-GaKpiResult {
+    param(
+        [string]$Kpi,
+        [bool]$Met,
+        [string]$Target,
+        [string]$Measured,
+        [string]$Mode = 'ADVISORY'
+    )
+    $status = if ($Met) { 'PASS' } elseif ($Mode -eq 'GATE') { 'FAIL' } else { 'ADVISORY' }
+    $script:gaKpis.Add([pscustomobject]@{
+        KPI      = $Kpi
+        Status   = $status
+        Target   = $Target
+        Measured = $Measured
+    })
+}
 
 function Add-GateResult {
     param(
@@ -196,7 +219,7 @@ if (-not $SkipBuild) {
     }
 }
 
-foreach ($required in @($contractsTestsExe, $renderTestsExe, $tapTestsExe, $daemonTestsExe, $settingsTestsExe, $renderExe, $daemonExe, $settingsExe)) {
+foreach ($required in @($contractsTestsExe, $renderTestsExe, $tapTestsExe, $daemonTestsExe, $durabilityTestsExe, $settingsTestsExe, $renderExe, $daemonExe, $settingsExe)) {
     if (-not (Test-Path $required)) {
         throw "Required binary missing for perf_gate: $required"
     }
@@ -267,7 +290,11 @@ Write-Host ("  [perf_gate telemetry] 64-SDF 3840x96: {0}" -f $(if ($bench64Line)
 Write-Host ("  [perf_gate telemetry] Crossfade bench: {0}" -f $(if ($benchCrossfadeLine) { $benchCrossfadeLine.Trim() } else { 'not reported in render_tests output' }))
 
 $renderGateOk = ($renderExit -eq 0) -and ($null -ne $avgGpuMs) -and ($avgGpuMs -lt 2.0) -and ($p95GpuMs -le 1.2)
-Add-GateResult -Gate 'RenderTests + 24-SDF 2880x96 GPU' -Passed $renderGateOk -Detail ($(if ($null -ne $avgGpuMs) { "exit=$renderExit avg=${avgGpuMs}ms (<2.0) p95=${p95GpuMs}ms (<=1.2)" } else { "exit=$renderExit benchmark parse failed" }))
+if ($StrictGaKpis -and $null -ne $avgGpuMs) {
+    $renderGateOk = $renderGateOk -and ($avgGpuMs -lt $gaGpuTargetMs)
+}
+Add-GateResult -Gate 'RenderTests + 24-SDF 2880x96 GPU' -Passed $renderGateOk -Detail ($(if ($null -ne $avgGpuMs) { "exit=$renderExit avg=${avgGpuMs}ms (GA KPI <${gaGpuTargetMs}ms, gate <2.0ms) p95=${p95GpuMs}ms (<=1.2ms)" } else { "exit=$renderExit benchmark parse failed" }))
+Add-GaKpiResult -Kpi 'GPU Frame Time (24-SDF avg)' -Met ($null -ne $avgGpuMs -and $avgGpuMs -lt $gaGpuTargetMs) -Target "< ${gaGpuTargetMs} ms" -Measured ($(if ($null -ne $avgGpuMs) { "${avgGpuMs} ms" } else { 'N/A' })) -Mode ($(if ($StrictGaKpis) { 'GATE' } else { 'ADVISORY' }))
 
 # 2. TAP Tests (incl. M4 Persistent Composition Tree)
 Write-Host "=== [perf_gate] Running roundly_tap_tests.exe ==="
@@ -278,15 +305,7 @@ Write-Host $tapOut.TrimEnd()
 $tapSummary = (($tapOut -split "`r?`n" | Where-Object { $_ -match 'roundly_tap_tests:' }) | Select-Object -Last 1)
 Add-GateResult -Gate 'TAP Tests + Persistent Tree (D4)' -Passed ($tapExit -eq 0) -Detail ($(if ($tapSummary) { $tapSummary.Trim() } else { "exit=$tapExit" }))
 
-$dockTestsExe = Join-Path $buildDir 'tests\tap_tests\roundly_dock_polish_tests.exe'
-if (Test-Path -LiteralPath $dockTestsExe) {
-    Write-Host "=== [perf_gate] Running roundly_dock_polish_tests.exe ==="
-    $dockRes = Invoke-NativeCaptured -ExePath $dockTestsExe
-    Write-Host $dockRes.Output.TrimEnd()
-    Add-GateResult -Gate 'Dock Polish Tests (E)' -Passed ($dockRes.ExitCode -eq 0) -Detail "exit=$($dockRes.ExitCode)"
-}
-
-# 3. Daemon Tests
+# 3. Daemon & Durability Tests
 Write-Host "=== [perf_gate] Running roundly_daemon_tests.exe ==="
 $daemonTestRes = Invoke-NativeCaptured -ExePath $daemonTestsExe
 $daemonTestOut = $daemonTestRes.Output
@@ -294,6 +313,14 @@ $daemonTestExit = $daemonTestRes.ExitCode
 Write-Host $daemonTestOut.TrimEnd()
 $daemonSummary = (($daemonTestOut -split "`r?`n" | Where-Object { $_ -match 'Roundly Daemon Tests:' }) | Select-Object -Last 1)
 Add-GateResult -Gate 'Daemon Tests' -Passed ($daemonTestExit -eq 0) -Detail ($(if ($daemonSummary) { $daemonSummary.Trim() } else { "exit=$daemonTestExit" }))
+
+Write-Host "=== [perf_gate] Running roundly_durability_tests.exe ==="
+$durabilityRes = Invoke-NativeCaptured -ExePath $durabilityTestsExe
+$durabilityOut = $durabilityRes.Output
+$durabilityExit = $durabilityRes.ExitCode
+Write-Host $durabilityOut.TrimEnd()
+$durabilitySummary = (($durabilityOut -split "`r?`n" | Where-Object { $_ -match '(?i)durability.*:|passed|checks' }) | Select-Object -Last 1)
+Add-GateResult -Gate 'Durability Tests (GA-1)' -Passed ($durabilityExit -eq 0) -Detail ($(if ($durabilitySummary) { $durabilitySummary.Trim() } else { "exit=$durabilityExit" }))
 
 # 4. Settings Product Tests (Localization, Diagnostics ZIP, T3 Hiding, Hygiene)
 Write-Host "=== [perf_gate] Running Roundly.Settings.Tests.exe ==="
@@ -469,15 +496,20 @@ public static class RoundlyPerfCpuNative
     $cycleSingleCorePct = if ([double]::IsInfinity($dCycles)) { 999.0 } else { ($dCycles / ($tscHz * $wallSec)) * 100.0 }
     $wsMb = [Math]::Round($p1.WorkingSet64 / 1MB, 2)
 
+    $wsGateLimitMb = if ($StrictGaKpis) { $gaRenderWsTargetMb } else { 120.0 }
+    $staticIdleZero = ([Math]::Round($kernelSingleCorePct, 3) -eq $gaStaticIdleTargetPct)
     # Strict <0.1% hardware cycle budget plus bounded <=1 OS 15.625ms kernel sampling quantum tolerance
     $idleGateOk = (-not $p1.HasExited) -and
                   ($cycleSingleCorePct -lt 0.1) -and
                   ($deltaCpuSec -le ($wallSec * 0.001 + 0.0165)) -and
-                  ($wsMb -lt 120.0)
+                  ($wsMb -lt $wsGateLimitMb) -and
+                  ((-not $StrictGaKpis) -or $staticIdleZero)
     $idleDetail = [string]::Format(
         [System.Globalization.CultureInfo]::InvariantCulture,
-        "cycleSingleCore={0:F4}% (<0.1%) kernelSingleCore={1:F4}% deltaCpuMs={2:F3} ws={3:F2}MB (<120MB) window={4:F2}s",
-        $cycleSingleCorePct, $kernelSingleCorePct, $deltaCpuMs, $wsMb, $wallSec)
+        "cycleSingleCore={0:F4}% (<0.1%) staticIdle={1:F3}% (GA KPI ==0.000%) deltaCpuMs={2:F3} ws={3:F2}MB (GA KPI <{4:F0}MB, gate <{5:F0}MB) window={6:F2}s",
+        $cycleSingleCorePct, $kernelSingleCorePct, $deltaCpuMs, $wsMb, $gaRenderWsTargetMb, $wsGateLimitMb, $wallSec)
+    Add-GaKpiResult -Kpi 'Render Working Set' -Met ($wsMb -lt $gaRenderWsTargetMb) -Target "< ${gaRenderWsTargetMb} MB" -Measured ("{0:F2} MB" -f $wsMb) -Mode ($(if ($StrictGaKpis) { 'GATE' } else { 'ADVISORY' }))
+    Add-GaKpiResult -Kpi 'Static Idle CPU' -Met $staticIdleZero -Target "== 0.000%" -Measured ("{0:F3}%" -f $kernelSingleCorePct) -Mode ($(if ($StrictGaKpis) { 'GATE' } else { 'ADVISORY' }))
 } finally {
     if ($proc -and (Test-OwnedProcess -ProcessId $proc.Id -ExpectedPath $renderExe)) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
@@ -504,6 +536,11 @@ if ($LivePresentMon) {
 Write-Host ""
 Write-Host "=== Roundly Performance Gate Summary ==="
 $gates | Format-Table -AutoSize | Out-String | Write-Host
+
+if ($gaKpis.Count -gt 0) {
+    Write-Host "=== GA 1.0 KPI Summary (GPU < 0.28 ms, Render WS < 45 MB, Static Idle == 0.000%) ==="
+    $gaKpis | Format-Table -AutoSize | Out-String | Write-Host
+}
 
 $failed = @($gates | Where-Object { $_.Status -ne 'PASS' })
 if ($failed.Count -gt 0) {

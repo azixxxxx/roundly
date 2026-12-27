@@ -221,6 +221,24 @@ try {
     if ($pdbEntries.Count -gt 0) {
         throw "Portable ZIP must contain 0 PDB entries, found $($pdbEntries.Count)"
     }
+    $normalizedEntryMap = @{}
+    foreach ($entry in $zipArchive.Entries) {
+        $normName = ($entry.FullName -replace '\\', '/').ToLowerInvariant()
+        $normalizedEntryMap[$normName] = $entry
+    }
+    foreach ($reqRuntime in @(
+        'roundlyd.exe',
+        'roundly_render.exe',
+        'roundly_render_core.dll',
+        'roundlytap.dll',
+        'roundly.settings.exe',
+        'profiles/win11_profiles.json',
+        'shaders/roundly_glass.hlsl'
+    )) {
+        if (-not $normalizedEntryMap.ContainsKey($reqRuntime) -or $normalizedEntryMap[$reqRuntime].Length -le 0) {
+            throw "Portable ZIP is missing required runtime artifact or entry is empty: $reqRuntime"
+        }
+    }
     foreach ($doc in @(
         @{ Name = 'LICENSE'; Source = $licenseFile },
         @{ Name = 'PRIVACY.md'; Source = $privacyFile },
@@ -262,6 +280,26 @@ if (-not $SkipChecksums) {
         $sumsBody = ($sumLines -join "`n") + "`n"
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($sumsPath, $sumsBody, $utf8NoBom)
-        Write-Host "SHA256SUMS updated: $sumsPath ($($artifactFiles.Count) file(s))"
+
+        # Verify written SHA256SUMS.txt matches artifacts on disk
+        $writtenLines = @([System.IO.File]::ReadAllLines($sumsPath) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($writtenLines.Count -ne $artifactFiles.Count) {
+            throw "SHA256SUMS.txt entry count mismatch: expected $($artifactFiles.Count), got $($writtenLines.Count)"
+        }
+        foreach ($line in $writtenLines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+                throw "Malformed SHA256SUMS.txt line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $targetFile = Join-Path $OutputDir $Matches[2]
+            if (-not (Test-Path -LiteralPath $targetFile)) {
+                throw "SHA256SUMS.txt references missing file: $targetFile"
+            }
+            $actualHash = (Get-FileHash -LiteralPath $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                throw "SHA256SUMS.txt verification failed for $($Matches[2]): expected $expectedHash, got $actualHash"
+            }
+        }
+        Write-Host "SHA256SUMS updated and verified: $sumsPath ($($artifactFiles.Count) file(s))"
     }
 }

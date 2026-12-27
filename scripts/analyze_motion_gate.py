@@ -30,13 +30,30 @@ Visual detection signals (shared contract with synthetic fixtures and live captu
      and is not the popup panel are counted as flying/detached cells.
      Threshold: == 0.
 
-  4. Scenario validity (INVALID_SCENARIO)
+  4. guillotineFrames (maxGuillotineFrames = 0)
+     Detects abrupt horizontal or vertical razor-flat truncation of a glass
+     island or button cell edge (sharp contrast drop directly from foreground
+     interior to background across a straight edge with missing glass stroke,
+     while perpendicular/opposite edges retain their glass border stroke).
+     Threshold: == 0.
+
+  5. maxNakedIconMs (maxNakedIconMs <= 33.0)
+     Detects any icon inside the dock band whose centroid lies outside all
+     detected glass cell/island bounding boxes for more than 2 consecutive
+     60 Hz frames (> 33 ms).  Threshold: <= 33.0 ms.
+
+  6. slotDropToZero / minGlassIslands (minRequiredIslands >= 1)
+     Fails if closing or transitioning an app causes ALL app buttons or the
+     Apps island to vanish (glass count or icon count drops to 0 or below
+     minRequiredIslands when >= 1 app remains open).
+
+  7. Scenario validity (INVALID_SCENARIO)
      For OpenApp / CloseApp scenarios, if zero icon/button slot additions or
      removals are detected AND zero significant frame-to-frame motion delta
      occurs (e.g. a pre-opened window capture), the analyzer fails with
      verdict "INVALID_SCENARIO" and exit code 3 instead of false PASS.
 
-  5. frameIntervalP95Ms / droppedFrameRatio
+  8. frameIntervalP95Ms / droppedFrameRatio
      Computed from metadata.json frames[].timestampMs.  expectedIntervalMs =
      1000.0 / targetFps.  An interval > expected * 1.5 counts as dropped.
      Enforced only when --enforce-timing is passed.
@@ -52,6 +69,7 @@ analysisHints in metadata.json (all optional, sensible defaults shown):
   popupMinArea          int         2000  (min pixel area for popup panel)
   minMotionDeltaPx      float       2.0   (min centroid motion for OpenApp/CloseApp)
   minDockPixelDeltaRatio float      0.004 (min dock-band changed-pixel ratio)
+  minRequiredIslands    int         1     (min glass islands required when >= 1 app open)
 
 Exit codes: 0 = PASS, 1 = FAIL (gate threshold violated), 2 = invalid input, 3 = INVALID_SCENARIO.
 """
@@ -69,7 +87,7 @@ except ImportError:
     sys.stderr.write("ERROR: Pillow (PIL) is required. Install with: pip install Pillow\n")
     sys.exit(2)
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 
 DEFAULTS = {
     "backgroundTolerance": 24,
@@ -137,7 +155,6 @@ def connected_components(mask, w, h):
             idx = row + x
             if not mask[idx] or visited[idx]:
                 continue
-            # BFS
             queue = deque([(x, y)])
             visited[idx] = 1
             pixels = []
@@ -171,11 +188,217 @@ def connected_components(mask, w, h):
 
 
 # ---------------------------------------------------------------------------
+# Guillotine cut detection
+# ---------------------------------------------------------------------------
+
+def _edge_glass_coverage(glass_mask, w, h, side, bbox):
+    """Measure fraction of the central span along one side of bbox that has
+    glass border pixels within a 3 px band inward from the boundary."""
+    x0, y0, x1, y1 = bbox
+    cw = x1 - x0 + 1
+    ch = y1 - y0 + 1
+    if cw < 10 or ch < 10:
+        return 0.0
+
+    # Sample the middle 60% of the edge to avoid corner curvature and 3px perpendicular stubs.
+    if side in ("left", "right"):
+        pad = max(3, int(round(ch * 0.20)))
+        ys = range(y0 + pad, max(y0 + pad + 1, y1 - pad + 1))
+        xs = range(x0, min(w, x0 + 3)) if side == "left" else range(max(0, x1 - 2), x1 + 1)
+        hits = 0
+        total = 0
+        for py in ys:
+            if py < 0 or py >= h:
+                continue
+            total += 1
+            row = py * w
+            if any(glass_mask[row + px] for px in xs):
+                hits += 1
+        return hits / float(total) if total > 0 else 0.0
+    else:
+        pad = max(3, int(round(cw * 0.20)))
+        xs = range(x0 + pad, max(x0 + pad + 1, x1 - pad + 1))
+        ys = range(y0, min(h, y0 + 3)) if side == "top" else range(max(0, y1 - 2), y1 + 1)
+        hits = 0
+        total = 0
+        for px in xs:
+            if px < 0 or px >= w:
+                continue
+            total += 1
+            if any(glass_mask[py * w + px] for py in ys):
+                hits += 1
+        return hits / float(total) if total > 0 else 0.0
+
+
+def detect_guillotine_cuts(fg_comps, glass_islands, fg_mask, glass_mask, w, h, data, bg, bg_tol, dock_band):
+    """Detect abrupt horizontal or vertical razor-flat truncation of a glass
+    island/cell edge (missing glass stroke + razor-flat foreground edge + sharp
+    contrast drop to background, while at least two other sides retain stroke)."""
+    cuts = []
+    if not glass_islands:
+        return cuts
+
+    # Inspect both foreground island envelopes overlapping glass and the glass components themselves.
+    candidates = []
+    seen_bboxes = set()
+    for comp in fg_comps:
+        bbox = comp["bbox"]
+        x0, y0, x1, y1 = bbox
+        cw = x1 - x0 + 1
+        ch = y1 - y0 + 1
+        if cw < 14 or ch < 14 or ch > 160:
+            continue
+        if dock_band:
+            cy = comp["centroid"][1]
+            if cy < dock_band["yMin"] - 6 or cy > dock_band["yMax"] + 6:
+                continue
+        overlaps_glass = False
+        for gi in glass_islands:
+            gx0, gy0, gx1, gy1 = gi["bbox"]
+            if not (x1 < gx0 or x0 > gx1 or y1 < gy0 or y0 > gy1):
+                overlaps_glass = True
+                break
+        if overlaps_glass and bbox not in seen_bboxes:
+            seen_bboxes.add(bbox)
+            candidates.append(("fg", comp))
+
+    for gi in glass_islands:
+        bbox = gi["bbox"]
+        if bbox not in seen_bboxes:
+            seen_bboxes.add(bbox)
+            candidates.append(("glass", gi))
+
+    for kind, comp in candidates:
+        x0, y0, x1, y1 = comp["bbox"]
+        cw = x1 - x0 + 1
+        ch = y1 - y0 + 1
+        if cw < 14 or ch < 14:
+            continue
+
+        cov = {
+            "left": _edge_glass_coverage(glass_mask, w, h, "left", comp["bbox"]),
+            "right": _edge_glass_coverage(glass_mask, w, h, "right", comp["bbox"]),
+            "top": _edge_glass_coverage(glass_mask, w, h, "top", comp["bbox"]),
+            "bottom": _edge_glass_coverage(glass_mask, w, h, "bottom", comp["bbox"]),
+        }
+        intact_sides = [s for s, c in cov.items() if c >= 0.45]
+        if len(intact_sides) < 2:
+            continue
+
+        for side in ("left", "right", "top", "bottom"):
+            if cov[side] >= 0.20:
+                continue
+            # Require perpendicular sides (or opposite + perpendicular) to be intact glass strokes
+            if side in ("left", "right"):
+                if cov["top"] < 0.45 or cov["bottom"] < 0.45:
+                    continue
+                pad = max(3, int(round(ch * 0.20)))
+                ys = list(range(y0 + pad, max(y0 + pad + 1, y1 - pad + 1)))
+                if len(ys) < 6:
+                    continue
+                edge_x = x0 if side == "left" else x1
+                out_x = edge_x - 1 if side == "left" else edge_x + 1
+                in_x = edge_x + 1 if side == "left" else edge_x - 1
+                if kind == "fg" and 0 <= out_x < w and 0 <= in_x < w:
+                    fg_edge_hits = 0
+                    bg_out_hits = 0
+                    sharp_drop_hits = 0
+                    for py in ys:
+                        row = py * w
+                        if fg_mask[row + edge_x]:
+                            fg_edge_hits += 1
+                        if not fg_mask[row + out_x]:
+                            bg_out_hits += 1
+                        oi = (row + in_x) * 3
+                        oo = (row + out_x) * 3
+                        c_in = (data[oi], data[oi + 1], data[oi + 2])
+                        c_out = (data[oo], data[oo + 1], data[oo + 2])
+                        if _color_dist(c_in, c_out) >= max(16, bg_tol):
+                            sharp_drop_hits += 1
+                    n_s = float(len(ys))
+                    if (fg_edge_hits / n_s >= 0.75 and
+                            bg_out_hits / n_s >= 0.75 and
+                            sharp_drop_hits / n_s >= 0.65):
+                        cuts.append({
+                            "side": side,
+                            "bbox": list(comp["bbox"]),
+                            "edgeGlassCoverage": round(cov[side], 3),
+                            "flatness": round(fg_edge_hits / n_s, 3),
+                            "contrastDropRatio": round(sharp_drop_hits / n_s, 3),
+                        })
+                        break
+                elif kind == "glass":
+                    # Open C-shaped glass ring where top & bottom bars end abruptly at the exact same x
+                    top_end = any(glass_mask[py * w + edge_x] for py in range(y0, min(h, y0 + 4)))
+                    bot_end = any(glass_mask[py * w + edge_x] for py in range(max(0, y1 - 3), y1 + 1))
+                    if top_end and bot_end:
+                        cuts.append({
+                            "side": side,
+                            "bbox": list(comp["bbox"]),
+                            "edgeGlassCoverage": round(cov[side], 3),
+                            "flatness": 1.0,
+                            "contrastDropRatio": 1.0,
+                        })
+                        break
+            else:
+                if cov["left"] < 0.45 or cov["right"] < 0.45:
+                    continue
+                pad = max(3, int(round(cw * 0.20)))
+                xs = list(range(x0 + pad, max(x0 + pad + 1, x1 - pad + 1)))
+                if len(xs) < 6:
+                    continue
+                edge_y = y0 if side == "top" else y1
+                out_y = edge_y - 1 if side == "top" else edge_y + 1
+                in_y = edge_y + 1 if side == "top" else edge_y - 1
+                if kind == "fg" and 0 <= out_y < h and 0 <= in_y < h:
+                    fg_edge_hits = 0
+                    bg_out_hits = 0
+                    sharp_drop_hits = 0
+                    for px in xs:
+                        if fg_mask[edge_y * w + px]:
+                            fg_edge_hits += 1
+                        if not fg_mask[out_y * w + px]:
+                            bg_out_hits += 1
+                        oi = (in_y * w + px) * 3
+                        oo = (out_y * w + px) * 3
+                        c_in = (data[oi], data[oi + 1], data[oi + 2])
+                        c_out = (data[oo], data[oo + 1], data[oo + 2])
+                        if _color_dist(c_in, c_out) >= max(16, bg_tol):
+                            sharp_drop_hits += 1
+                    n_s = float(len(xs))
+                    if (fg_edge_hits / n_s >= 0.75 and
+                            bg_out_hits / n_s >= 0.75 and
+                            sharp_drop_hits / n_s >= 0.65):
+                        cuts.append({
+                            "side": side,
+                            "bbox": list(comp["bbox"]),
+                            "edgeGlassCoverage": round(cov[side], 3),
+                            "flatness": round(fg_edge_hits / n_s, 3),
+                            "contrastDropRatio": round(sharp_drop_hits / n_s, 3),
+                        })
+                        break
+                elif kind == "glass":
+                    left_end = any(glass_mask[edge_y * w + px] for px in range(x0, min(w, x0 + 4)))
+                    right_end = any(glass_mask[edge_y * w + px] for px in range(max(0, x1 - 3), x1 + 1))
+                    if left_end and right_end:
+                        cuts.append({
+                            "side": side,
+                            "bbox": list(comp["bbox"]),
+                            "edgeGlassCoverage": round(cov[side], 3),
+                            "flatness": 1.0,
+                            "contrastDropRatio": 1.0,
+                        })
+                        break
+    return cuts
+
+
+# ---------------------------------------------------------------------------
 # Frame analysis
 # ---------------------------------------------------------------------------
 
 def analyze_frame(w, h, data, bg, hints, dock_band):
-    """Analyze one frame. Returns dict with glass_cells, icons, popup, strays."""
+    """Analyze one frame. Returns dict with glass_cells, glass_islands, icons,
+    popup, strays, guillotine_cuts, naked_icons."""
     bg_tol = hints.get("backgroundTolerance", DEFAULTS["backgroundTolerance"])
     glass_min_lum = hints.get("glassBorderMinLum", DEFAULTS["glassBorderMinLum"])
     glass_max_sat = hints.get("glassBorderMaxSat", DEFAULTS["glassBorderMaxSat"])
@@ -210,19 +433,16 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
     fg_comps = connected_components(fg_mask, w, h)
     bright_comps = connected_components(bright_mask, w, h)
 
-    # --- Classify glass cells: ring-like components of reasonable button size
+    # --- Classify glass cells (single-button sized) and glass islands (including wide pills)
     glass_cells = []
+    glass_islands = []
     for comp in glass_comps:
         x0, y0, x1, y1 = comp["bbox"]
         cw = x1 - x0 + 1
         ch = y1 - y0 + 1
-        # Button-cell sized: between 12 and 120 px per side, roughly square-ish
-        if cw < 12 or ch < 12 or cw > 120 or ch > 120:
-            continue
-        if cw > ch * 3 or ch > cw * 3:
+        if cw < 12 or ch < 12 or ch > 140:
             continue
         # Ring check: interior should NOT be uniformly glass-colored
-        # (a solid bright block is a popup, not a glass ring)
         interior_glass = 0
         interior_total = 0
         for py in range(y0 + 2, y1 - 1):
@@ -232,7 +452,9 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
                     interior_glass += 1
         if interior_total > 0 and interior_glass / interior_total > 0.85:
             continue  # solid block, not a ring
-        glass_cells.append(comp)
+        glass_islands.append(comp)
+        if cw <= 120 and ch <= 120 and cw <= ch * 3 and ch <= cw * 3:
+            glass_cells.append(comp)
 
     # --- Classify icons: saturated components of icon-like size
     icons = []
@@ -247,9 +469,9 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
         icons.append(comp)
 
     # --- Detect dock band if not provided
-    if dock_band is None and glass_cells:
+    if dock_band is None and glass_islands:
         ys = []
-        for gc in glass_cells:
+        for gc in glass_islands:
             ys.append(gc["bbox"][1])
             ys.append(gc["bbox"][3])
         y_min = min(ys) - 10
@@ -266,11 +488,9 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
             continue
         if cw < 40 or ch < 30:
             continue
-        # Must be a filled rectangle (high fill ratio)
         fill = comp["area"] / float(cw * ch)
         if fill < 0.7:
             continue
-        # Above the dock band
         if dock_band and y1 < dock_band["yMin"]:
             popup = comp
             break
@@ -279,16 +499,13 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
             break
 
     # --- Find flying detached cells: foreground components outside dock band
-    #     that are not the popup and not part of the normal dock row.
     strays = []
     for comp in fg_comps:
         x0, y0, x1, y1 = comp["bbox"]
         if comp["area"] < 9:
             continue
-        # Skip the popup panel itself
         if popup is not None and comp is popup:
             continue
-        # Check overlap with popup bbox
         if popup is not None:
             px0, py0, px1, py1 = popup["bbox"]
             if not (x1 < px0 or x0 > px1 or y1 < py0 or y0 > py1):
@@ -296,10 +513,8 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
         if dock_band:
             cy = comp["centroid"][1]
             if cy < dock_band["yMin"] or cy > dock_band["yMax"]:
-                # Outside dock band vertically
-                # But check: is this component overlapping any glass cell?
                 overlaps_glass = False
-                for gc in glass_cells:
+                for gc in glass_islands:
                     gx0, gy0, gx1, gy1 = gc["bbox"]
                     if not (x1 < gx0 or x0 > gx1 or y1 < gy0 or y0 > gy1):
                         overlaps_glass = True
@@ -307,11 +522,35 @@ def analyze_frame(w, h, data, bg, hints, dock_band):
                 if not overlaps_glass:
                     strays.append(comp)
 
+    # --- Detect guillotine cuts on glass islands/cells
+    guillotine_cuts = detect_guillotine_cuts(
+        fg_comps, glass_islands, fg_mask, glass_mask, w, h, data, bg, bg_tol, dock_band
+    )
+
+    # --- Detect naked icons: dock-band icons whose centroid is outside all glass bounds
+    naked_icons = []
+    naked_margin = 2.0
+    for icon in icons:
+        icx, icy = icon["centroid"]
+        if dock_band and (icy < dock_band["yMin"] or icy > dock_band["yMax"]):
+            continue
+        inside_glass = False
+        for gi in glass_islands:
+            gx0, gy0, gx1, gy1 = gi["bbox"]
+            if (gx0 - naked_margin) <= icx <= (gx1 + naked_margin) and (gy0 - naked_margin) <= icy <= (gy1 + naked_margin):
+                inside_glass = True
+                break
+        if not inside_glass:
+            naked_icons.append(icon)
+
     return {
         "glass_cells": glass_cells,
+        "glass_islands": glass_islands,
         "icons": icons,
         "popup": popup,
         "strays": strays,
+        "guillotine_cuts": guillotine_cuts,
+        "naked_icons": naked_icons,
         "dock_band": dock_band,
     }
 
@@ -374,7 +613,6 @@ def is_glass_cell_empty(glass_comp, icon_comps, w, data, bg, hints):
     x0, y0, x1, y1 = glass_comp["bbox"]
     icon_sat = hints.get("iconSaturationThreshold", DEFAULTS["iconSaturationThreshold"])
     mono_contrast = hints.get("iconMonoContrastThreshold", 55.0)
-    # Shrink bbox to interior (exclude ring border)
     ix0 = x0 + 3
     iy0 = y0 + 3
     ix1 = x1 - 3
@@ -399,8 +637,6 @@ def is_glass_cell_empty(glass_comp, icon_comps, w, data, bg, hints):
     if (sat_hits / float(total)) >= 0.005:
         return False
 
-    # Monochrome glyph check (e.g. white/dark Search, Task View, Terminal icons):
-    # compare interior pixel luminance against the median interior fill.
     med_lum = _median(lums)
     mono_hits = sum(1 for lv in lums if abs(lv - med_lum) >= mono_contrast)
     return (mono_hits / float(total)) < 0.03
@@ -425,7 +661,6 @@ def analyze_timing(frames, target_fps):
     for i in range(1, len(timestamps)):
         intervals.append(timestamps[i] - timestamps[i - 1])
     intervals_sorted = sorted(intervals)
-    # p95: index at 95th percentile
     p95_idx = int(math.ceil(0.95 * len(intervals_sorted))) - 1
     p95_idx = max(0, min(p95_idx, len(intervals_sorted) - 1))
     p95 = intervals_sorted[p95_idx]
@@ -463,6 +698,44 @@ def _dock_pixel_delta_ratio(w, h, prev_data, cur_data, dock_band, diff_tol):
     return changed / float(total) if total > 0 else 0.0
 
 
+def _compute_max_naked_icon_latency(frame_results, expected_interval_ms):
+    """Compute max consecutive naked-icon streak duration (ms) and frame count.
+
+    Uses timestamp span (ts[end] - ts[start]) for multi-frame runs so that at
+    60 Hz (16.667 ms/frame), <= 2 consecutive frames stay <= 33 ms while
+    >= 3 consecutive frames (> 2 frames) exceed 33 ms (33.333 ms).
+    """
+    max_streak_frames = 0
+    max_streak_ms = 0.0
+    run_start_idx = None
+    run_len = 0
+
+    for i, fr in enumerate(frame_results):
+        if fr["naked_icon_count"] > 0:
+            if run_start_idx is None:
+                run_start_idx = i
+                run_len = 1
+            else:
+                run_len += 1
+            if run_len > max_streak_frames:
+                max_streak_frames = run_len
+            ts_start = frame_results[run_start_idx]["timestamp_ms"]
+            ts_end = fr["timestamp_ms"]
+            if run_len == 1:
+                dur_ms = expected_interval_ms
+            elif ts_start is not None and ts_end is not None and ts_end >= ts_start:
+                dur_ms = ts_end - ts_start
+            else:
+                dur_ms = (run_len - 1) * expected_interval_ms
+            if dur_ms > max_streak_ms:
+                max_streak_ms = dur_ms
+        else:
+            run_start_idx = None
+            run_len = 0
+
+    return max_streak_frames, round(max_streak_ms, 3)
+
+
 # ---------------------------------------------------------------------------
 # Main analysis
 # ---------------------------------------------------------------------------
@@ -487,6 +760,7 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
 
     hints = meta.get("analysisHints", {})
     target_fps = meta.get("targetFps", 120)
+    expected_interval_ms = 1000.0 / target_fps if target_fps > 0 else 16.667
     dock_band = hints.get("dockBand")
     if dock_band is None and meta.get("taskbarRect") and meta.get("captureRect"):
         tb = meta["taskbarRect"]
@@ -499,6 +773,8 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
                 "yMax": min(int(cr["h"]) - 1, tb_y1 + 10),
             }
 
+    sorted_frames_meta = sorted(frames_meta, key=lambda x: x.get("index", 0))
+
     # Load and analyze each frame
     frame_results = []
     dock_band_detected = dock_band
@@ -508,7 +784,7 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     max_dock_pixel_delta_ratio = 0.0
     diff_tol = max(int(hints.get("backgroundTolerance", DEFAULTS["backgroundTolerance"])), 12)
 
-    for fm in sorted(frames_meta, key=lambda x: x.get("index", 0)):
+    for seq_idx, fm in enumerate(sorted_frames_meta):
         fname = fm.get("file", "")
         fpath = os.path.join(input_dir, fname)
         if not os.path.isfile(fpath):
@@ -540,13 +816,20 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
         max_pair = hints.get("maxPairDistance", DEFAULTS["maxPairDistance"])
         pairs = match_icons_to_glass(result["icons"], result["glass_cells"], max_pair)
 
+        ts_val = fm.get("timestampMs")
+        ts_ms = float(ts_val) if ts_val is not None else seq_idx * expected_interval_ms
+
         frame_results.append({
-            "index": fm.get("index", 0),
+            "index": fm.get("index", seq_idx),
             "file": fname,
+            "timestamp_ms": ts_ms,
             "empty_cells": empty_cells,
             "glass_count": len(result["glass_cells"]),
+            "island_count": len(result["glass_islands"]),
             "icon_count": len(result["icons"]),
             "stray_count": len(result["strays"]),
+            "guillotine_cuts": result["guillotine_cuts"],
+            "naked_icon_count": len(result["naked_icons"]),
             "has_popup": result["popup"] is not None,
             "popup_bbox": result["popup"]["bbox"] if result["popup"] else None,
             "pairs": pairs,
@@ -558,18 +841,14 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     empty_cell_frames = sum(1 for fr in frame_results if fr["empty_cells"] > 0)
 
     # --- Metric 2: maxIconGlassDriftPx + motion tracking
-    # Track glass cells across consecutive frames by nearest centroid (not scanline
-    # index), and compute median baseline offset per track so distinct static icons
-    # with natural slight color asymmetries do not produce false drift.
     max_drift = 0.0
     max_cell_motion_px = 0.0
     next_track_id = 0
-    tracks = {}       # track_id -> {"first_gc": (x,y), "last_gc": (x,y), "last_ic": (x,y), "offsets": [(ox,oy), ...]}
+    tracks = {}
     max_track_dist = hints.get("maxTrackDistance", 48.0)
 
     for pairs in all_pairs_per_frame:
         used_tracks = set()
-        new_active = []
         for p in pairs:
             gcx, gcy = p["glass_centroid"]
             icx, icy = p["icon_centroid"]
@@ -610,7 +889,6 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
                 tr["last_ic"] = (icx, icy)
             used_tracks.add(best_tid)
             tracks[best_tid]["offsets"].append((p["offset_x"], p["offset_y"]))
-            new_active.append(best_tid)
 
     for tr in tracks.values():
         offsets = tr["offsets"]
@@ -626,17 +904,36 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     # --- Metric 3: flyingDetachedCells
     flying_detached = sum(fr["stray_count"] for fr in frame_results)
 
-    # --- Metric 4: slot additions/removals for OpenApp/CloseApp scenario validity
+    # --- Metric 4: guillotineFrames
+    guillotine_frames = sum(1 for fr in frame_results if len(fr["guillotine_cuts"]) > 0)
+
+    # --- Metric 5: naked-icon latency (maxNakedIconMs / maxNakedIconFrames)
+    max_naked_frames, max_naked_ms = _compute_max_naked_icon_latency(frame_results, expected_interval_ms)
+
+    # --- Metric 6: slot additions/removals & zero-vanished-apps guard
     glass_counts = [fr["glass_count"] for fr in frame_results]
+    island_counts = [fr["island_count"] for fr in frame_results]
     icon_counts = [fr["icon_count"] for fr in frame_results]
     pair_counts = [len(fr["pairs"]) for fr in frame_results]
     slot_delta = max(
         max(glass_counts) - min(glass_counts),
+        max(island_counts) - min(island_counts),
         max(icon_counts) - min(icon_counts),
         max(pair_counts) - min(pair_counts),
     )
 
-    # --- Metric 5: timing
+    max_islands = max(island_counts) if island_counts else 0
+    min_islands = min(island_counts) if island_counts else 0
+    max_icons = max(icon_counts) if icon_counts else 0
+    min_icons = min(icon_counts) if icon_counts else 0
+
+    min_required_islands = int(hints.get("minRequiredIslands", thresholds["minRequiredIslands"]))
+    slot_drop_to_zero = (
+        (max_islands > 0 and min_islands == 0)
+        or (max_icons > 0 and min_icons == 0)
+    )
+
+    # --- Metric 7: timing
     timing = analyze_timing(frames_meta, target_fps)
 
     # --- Evaluate thresholds
@@ -650,6 +947,21 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
     if flying_detached > thresholds["maxFlyingDetachedCells"]:
         failures.append(
             "flyingDetachedCells=%d exceeds max %d" % (flying_detached, thresholds["maxFlyingDetachedCells"]))
+    if guillotine_frames > thresholds["maxGuillotineFrames"]:
+        failures.append(
+            "guillotineFrames=%d exceeds max %d" % (guillotine_frames, thresholds["maxGuillotineFrames"]))
+    if max_naked_ms > thresholds["maxNakedIconMs"]:
+        failures.append(
+            "maxNakedIconMs=%.2f exceeds max %.2f (maxNakedIconFrames=%d)" % (
+                max_naked_ms, thresholds["maxNakedIconMs"], max_naked_frames))
+    if slot_drop_to_zero:
+        failures.append(
+            "slotDropToZero=True: all app buttons or glass islands vanished mid-sequence "
+            "(minGlassIslands=%d, minIcons=%d)" % (min_islands, min_icons))
+    elif min_required_islands > 0 and max_islands > 0 and min_islands < min_required_islands:
+        failures.append(
+            "minGlassIslands=%d fell below minRequiredIslands=%d" % (min_islands, min_required_islands))
+
     if enforce_timing:
         if timing["frameIntervalP95Ms"] > thresholds["maxFrameIntervalP95Ms"]:
             failures.append(
@@ -698,9 +1010,12 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
             entry["emptyCells"] = fr["empty_cells"]
         if fr["stray_count"] > 0:
             entry["strayCells"] = fr["stray_count"]
+        if fr["guillotine_cuts"]:
+            entry["guillotineCuts"] = fr["guillotine_cuts"]
+        if fr["naked_icon_count"] > 0:
+            entry["nakedIcons"] = fr["naked_icon_count"]
         if fr["has_popup"]:
             entry["popup"] = True
-        # Include drift info for frames with notable pair offsets
         if fr["pairs"]:
             entry["pairs"] = len(fr["pairs"])
         if len(entry) > 2:
@@ -717,6 +1032,12 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
             "emptyCellFrames": empty_cell_frames,
             "maxIconGlassDriftPx": round(max_drift, 3),
             "flyingDetachedCells": flying_detached,
+            "guillotineFrames": guillotine_frames,
+            "maxNakedIconFrames": max_naked_frames,
+            "maxNakedIconMs": max_naked_ms,
+            "minGlassIslands": min_islands,
+            "minIcons": min_icons,
+            "slotDropToZero": slot_drop_to_zero,
             "slotDelta": slot_delta,
             "maxCellMotionPx": round(max_cell_motion_px, 3),
             "maxDockPixelDeltaRatio": round(max_dock_pixel_delta_ratio, 5),
@@ -724,7 +1045,7 @@ def analyze(input_dir, scenario_arg, thresholds, enforce_timing):
             "droppedFrameRatio": timing["droppedFrameRatio"],
             "expectedIntervalMs": timing["expectedIntervalMs"],
         },
-        "thresholds": thresholds,
+        "thresholds": dict(thresholds, minRequiredIslands=min_required_islands),
         "failures": failures,
         "perFrame": per_frame,
     }
@@ -744,6 +1065,9 @@ def main():
     parser.add_argument("--max-empty-cell-frames", type=int, default=0)
     parser.add_argument("--max-icon-glass-drift-px", type=float, default=1.0)
     parser.add_argument("--max-flying-detached-cells", type=int, default=0)
+    parser.add_argument("--max-guillotine-frames", type=int, default=0)
+    parser.add_argument("--max-naked-icon-ms", type=float, default=33.0)
+    parser.add_argument("--min-required-islands", type=int, default=1)
     parser.add_argument("--max-frame-interval-p95-ms", type=float, default=12.0)
     parser.add_argument("--max-dropped-frame-ratio", type=float, default=0.10)
     parser.add_argument("--enforce-timing", action="store_true",
@@ -758,6 +1082,9 @@ def main():
         "maxEmptyCellFrames": args.max_empty_cell_frames,
         "maxIconGlassDriftPx": args.max_icon_glass_drift_px,
         "maxFlyingDetachedCells": args.max_flying_detached_cells,
+        "maxGuillotineFrames": args.max_guillotine_frames,
+        "maxNakedIconMs": args.max_naked_icon_ms,
+        "minRequiredIslands": args.min_required_islands,
         "maxFrameIntervalP95Ms": args.max_frame_interval_p95_ms,
         "maxDroppedFrameRatio": args.max_dropped_frame_ratio,
     }
