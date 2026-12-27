@@ -115,10 +115,10 @@ TaskbarEdge detect_taskbar_edge(HWND hwnd) noexcept {
     RECT rc{};
     const bool haveRect = GetWindowRect(hwnd, &rc) != FALSE;
     if (haveRect) {
-        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
-        if (mon && GetMonitorInfoW(mon, &mi)) {
+        if (mon && GetMonitorInfoW(mon, &mi) && tap_window_rect_intersects_monitor(rc, mi.rcMonitor)) {
             const LONG w = rc.right - rc.left;
             const LONG h = rc.bottom - rc.top;
             if (h > w) {
@@ -794,6 +794,7 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::SetSite(IUnknown* pUnkSite) noexcept {
         }
 
         register_xaml_properties();
+        m_needSubclassScan.store(true, std::memory_order_release);
         install_taskbar_subclasses();
 
         if (m_vts) {
@@ -1013,6 +1014,7 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
             }
         } else if (mutationType == Remove) {
             const uint64_t h = static_cast<uint64_t>(element.Handle);
+            revoke_xaml_root_subscription_ui(h);
             cleanup_persistent_tree_for_handle(h);
             m_animGeometry.note_removed(h, static_cast<uint64_t>(GetTickCount64()));
             m_slotPresenceByHandle.erase(h);
@@ -1100,6 +1102,23 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                 m_hrgnEnvelope.clear(removedRootHwnd);
                 m_rgnDedup.restore_hwnd(removedRootHwnd);
                 m_dockedRegionGuard.forget(removedRootHwnd);
+                m_lastHrgnKeyByHwnd.erase(removedRootHwnd);
+                auto mkit = m_rootToMonitorKey.find(h);
+                if (mkit != m_rootToMonitorKey.end()) {
+                    const uint32_t removedMonKey = mkit->second;
+                    m_rootToMonitorKey.erase(mkit);
+                    bool stillOwned = false;
+                    for (const auto& [otherRoot, otherMon] : m_rootToMonitorKey) {
+                        (void)otherRoot;
+                        if (otherMon == removedMonKey) {
+                            stillOwned = true;
+                            break;
+                        }
+                    }
+                    if (!stillOwned && removedMonKey != 0u) {
+                        cleanup_removed_monitor_state_ui(removedMonKey);
+                    }
+                }
             }
             if (signalHealth && m_sendEvent) {
                 SetEvent(m_sendEvent);
@@ -1139,14 +1158,23 @@ LRESULT CALLBACK RoundlyTapSite::taskbar_subclass_proc(
         if (uMsg == WM_NCDESTROY) {
             RemoveWindowSubclass(hwnd, taskbar_subclass_proc, uIdSubclass);
             if (self) {
-                std::lock_guard<std::mutex> lock(self->m_subclassMutex);
-                self->m_subclassedHwnds.erase(hwnd);
+                {
+                    std::lock_guard<std::mutex> lock(self->m_subclassMutex);
+                    self->m_subclassedHwnds.erase(hwnd);
+                }
+                self->m_needSubclassScan.store(true, std::memory_order_release);
             }
             return DefSubclassProc(hwnd, uMsg, wParam, lParam);
         }
 
         if (self && !self->m_stopping.load(std::memory_order_acquire)) {
-            if (uMsg == WM_WINDOWPOSCHANGED || uMsg == WM_DPICHANGED || uMsg == WM_DISPLAYCHANGE) {
+            if (uMsg == WM_DPICHANGED || uMsg == WM_DISPLAYCHANGE) {
+                if (uMsg == WM_DISPLAYCHANGE) {
+                    self->m_needSubclassScan.store(true, std::memory_order_release);
+                }
+                self->schedule_layout_refresh(20);
+                self->schedule_settle_refresh(kTapDpiDisplaySettleDelayMs);
+            } else if (uMsg == WM_WINDOWPOSCHANGED) {
                 self->schedule_layout_refresh(20);
             } else if (uMsg == WM_THEMECHANGED ||
                        uMsg == WM_SETTINGCHANGE ||
@@ -1190,6 +1218,130 @@ void RoundlyTapSite::install_taskbar_subclasses() noexcept {
                 m_subclassedHwnds.insert(hwnd);
             }
         }
+        m_needSubclassScan.store(false, std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+void RoundlyTapSite::ensure_taskbar_subclassed(HWND hwnd) noexcept {
+    try {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        const DWORD curTid = GetCurrentThreadId();
+        if (GetWindowThreadProcessId(hwnd, nullptr) != curTid) return;
+        std::lock_guard<std::mutex> lock(m_subclassMutex);
+        if (m_subclassedHwnds.find(hwnd) != m_subclassedHwnds.end()) return;
+        if (SetWindowSubclass(hwnd, taskbar_subclass_proc, kTaskbarSubclassId, reinterpret_cast<DWORD_PTR>(this))) {
+            m_subclassedHwnds.insert(hwnd);
+        }
+    } catch (...) {
+    }
+}
+
+void RoundlyTapSite::ensure_xaml_root_subscription_ui(
+    uint64_t rootH,
+    const wux::FrameworkElement& taskbarFrame) noexcept {
+    try {
+        if (rootH == 0u || !taskbarFrame) return;
+        auto xr = taskbarFrame.XamlRoot();
+        if (!xr) return;
+        auto& sub = m_xamlRootSubsByRoot[rootH];
+        if (sub.subscribed) {
+            if (auto existing = sub.xamlRoot.get(); existing && existing == xr) {
+                return;
+            }
+            sub.revoke();
+        }
+        sub.xamlRoot = winrt::make_weak(xr);
+        sub.token = xr.Changed([this](wux::XamlRoot const&, wux::XamlRootChangedEventArgs const&) {
+            if (!m_stopping.load(std::memory_order_acquire)) {
+                schedule_layout_refresh(kTapDpiRescaleRetryMs);
+                schedule_settle_refresh(kTapDpiDisplaySettleDelayMs);
+            }
+        });
+        sub.subscribed = true;
+    } catch (...) {
+    }
+}
+
+void RoundlyTapSite::revoke_xaml_root_subscription_ui(uint64_t rootH) noexcept {
+    try {
+        auto it = m_xamlRootSubsByRoot.find(rootH);
+        if (it != m_xamlRootSubsByRoot.end()) {
+            it->second.revoke();
+            m_xamlRootSubsByRoot.erase(it);
+        }
+    } catch (...) {
+    }
+}
+
+void RoundlyTapSite::revoke_all_xaml_root_subscriptions_ui() noexcept {
+    try {
+        for (auto& [rootH, sub] : m_xamlRootSubsByRoot) {
+            (void)rootH;
+            sub.revoke();
+        }
+        m_xamlRootSubsByRoot.clear();
+    } catch (...) {
+    }
+}
+
+void RoundlyTapSite::cleanup_removed_monitor_state_ui(uint32_t monitorKey) noexcept {
+    try {
+        if (monitorKey == 0u) return;
+        {
+            std::lock_guard<std::mutex> slock(m_surfaceMutex);
+            auto pit = m_pendingSurfacesByMonitor.find(monitorKey);
+            if (pit != m_pendingSurfacesByMonitor.end()) {
+                if (pit->second) CloseHandle(pit->second);
+                m_pendingSurfacesByMonitor.erase(pit);
+            }
+            m_pendingSurfaceBindingSerialByMonitor.erase(monitorKey);
+            m_boundSurfacesByMonitor.erase(monitorKey);
+            m_lastAcceptedSurfaceHandleByMonitor.erase(monitorKey);
+        }
+        {
+            std::lock_guard<std::mutex> alock(m_appearanceMutex);
+            if (const auto* cached = m_appearanceCache.find(monitorKey)) {
+                m_removedAppearanceWatermarkByMonitor[monitorKey] = { cached->daemonEpoch, cached->serial };
+            }
+        }
+        {
+            std::lock_guard<std::mutex> olock(m_outboundMutex);
+            m_lastSentLayoutsByMonitor.erase(monitorKey);
+            m_retryLayoutsByMonitor.erase(monitorKey);
+            m_lastQueuedAppliedByMonitor.erase(monitorKey);
+            m_retryAppliedsByMonitor.erase(monitorKey);
+            m_traceMetaByMonitor.erase(monitorKey);
+            m_pendingMotionPlans.erase(monitorKey);
+            m_retryMotionPlans.erase(monitorKey);
+            m_pointerMonitors.erase(monitorKey);
+            for (auto it = m_pendingLayoutFrames.begin(); it != m_pendingLayoutFrames.end();) {
+                if (it->monitorIndex == monitorKey) it = m_pendingLayoutFrames.erase(it);
+                else ++it;
+            }
+            for (auto it = m_pendingAppliedAppearances.begin(); it != m_pendingAppliedAppearances.end();) {
+                if (it->analysis.monitorKey == monitorKey) it = m_pendingAppliedAppearances.erase(it);
+                else ++it;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> mlock(m_motionMutex);
+            m_motionSamplers.erase(monitorKey);
+            m_sourceSwitchByMonitor.erase(monitorKey);
+            m_surfaceBindingByMonitor.erase(monitorKey);
+            m_readySurfaceByMonitor.erase(monitorKey);
+            m_activeSurfaceStateByMonitor.erase(monitorKey);
+            m_lastMotionLayoutByMonitor.erase(monitorKey);
+        }
+        m_staticSurfacePlanGate.reset(monitorKey);
+        m_lastMotionSigByMonitor.erase(monitorKey);
+        m_layoutCommitGates.erase(monitorKey);
+        m_lastValidLayoutByMonitor.erase(monitorKey);
+        m_fitSettleByMonitor.erase(monitorKey);
+        m_lastFitcheckByMonitor.erase(monitorKey);
+        m_lastStateLogByMonitor.erase(monitorKey);
+        m_animTransitionKeyByMonitor.erase(monitorKey);
+        m_animTransitionIdByMonitor.erase(monitorKey);
     } catch (...) {
     }
 }
@@ -1203,6 +1355,7 @@ void RoundlyTapSite::remove_all_subclasses_and_restore_rgn() noexcept {
             hwnds.assign(m_subclassedHwnds.begin(), m_subclassedHwnds.end());
             m_subclassedHwnds.clear();
         }
+        m_needSubclassScan.store(true, std::memory_order_release);
         for (HWND hwnd : hwnds) {
             if (IsWindow(hwnd)) {
                 if (GetWindowThreadProcessId(hwnd, nullptr) == curTid) {
@@ -1232,7 +1385,7 @@ void RoundlyTapSite::cleanup_timer() noexcept {
         {
             std::lock_guard<std::mutex> lock(m_timerMutex);
             m_stopping.store(true, std::memory_order_release);
-            m_timerDueTick = 0ull;
+            m_refreshSchedule.clear();
             m_transitionPollBurst.stop();
             t = m_timer;
             m_timer = nullptr;
@@ -1253,19 +1406,37 @@ void RoundlyTapSite::schedule_layout_refresh(DWORD delayMs) noexcept {
         std::lock_guard<std::mutex> lock(m_timerMutex);
         if (m_stopping.load(std::memory_order_acquire)) return;
         const ULONGLONG nowTick = GetTickCount64();
-        const ULONGLONG requestedDue = nowTick + static_cast<ULONGLONG>(delayMs);
-        if (m_timer && m_timerDueTick != 0ull && m_timerDueTick > nowTick && m_timerDueTick <= requestedDue) {
+        if (m_timer && !m_refreshSchedule.request_refresh(nowTick, delayMs)) {
             // Preserve an earlier armed refresh so slow motion-plan deadlines
             // cannot postpone an urgent 8 ms NeutralCommon or 4 ms structural tick.
             return;
         }
         if (!m_timer) {
+            m_refreshSchedule.request_refresh(nowTick, delayMs);
             m_timer = CreateThreadpoolTimer(debounce_timer_cb, this, nullptr);
         }
         if (m_timer) {
-            m_timerDueTick = requestedDue;
             ULARGE_INTEGER ul{};
             ul.QuadPart = static_cast<ULONGLONG>(-static_cast<LONGLONG>(delayMs) * 10000LL);
+            FILETIME ft{ ul.LowPart, ul.HighPart };
+            SetThreadpoolTimer(m_timer, &ft, 0, 0);
+        }
+    } catch (...) {
+    }
+}
+
+void RoundlyTapSite::schedule_settle_refresh(DWORD settleDelayMs) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(m_timerMutex);
+        if (m_stopping.load(std::memory_order_acquire)) return;
+        const ULONGLONG nowTick = GetTickCount64();
+        const bool armNow = m_refreshSchedule.request_settle(nowTick, settleDelayMs);
+        if (!m_timer) {
+            m_timer = CreateThreadpoolTimer(debounce_timer_cb, this, nullptr);
+        }
+        if (m_timer && armNow) {
+            ULARGE_INTEGER ul{};
+            ul.QuadPart = static_cast<ULONGLONG>(-static_cast<LONGLONG>(settleDelayMs) * 10000LL);
             FILETIME ft{ ul.LowPart, ul.HighPart };
             SetThreadpoolTimer(m_timer, &ft, 0, 0);
         }
@@ -1277,11 +1448,15 @@ void CALLBACK RoundlyTapSite::debounce_timer_cb(PTP_CALLBACK_INSTANCE, PVOID ctx
     auto* self = static_cast<RoundlyTapSite*>(ctx);
     if (!self) return;
     self->m_timerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    uint32_t pendingSettleMs = 0u;
     {
         std::lock_guard<std::mutex> lock(self->m_timerMutex);
-        self->m_timerDueTick = 0ull;
+        pendingSettleMs = self->m_refreshSchedule.on_timer_fired(GetTickCount64());
     }
     if (!self->m_stopping.load(std::memory_order_acquire)) {
+        if (pendingSettleMs > 0u) {
+            self->schedule_layout_refresh(pendingSettleMs);
+        }
         self->dispatch_to_ui([self]() {
             self->apply_current_config_on_ui_thread();
         });
@@ -1317,13 +1492,17 @@ void RoundlyTapSite::perform_ui_teardown_on_current_thread(
     bool drainSurfaceStates,
     bool releaseSingleton) noexcept {
     flush_transition_trace_log();
+    revoke_all_xaml_root_subscriptions_ui();
+    m_rootToMonitorKey.clear();
     m_lastHrgnKeyByHwnd.clear();
     // Detach/reset must drop every tree's surface reference before Released is
     // queued. Otherwise the sender can free a surface while a tree still uses it.
     cleanup_all_persistent_trees();
     release_all_motion_and_clear(true);
-    const DWORD drainWaitMs = tap_surface_drain_wait_ms(
-        drainSurfaceStates, daemon_process_available());
+    const DWORD uiTid = m_uiThreadId.load(std::memory_order_acquire);
+    const bool onExplorerUiThread = (uiTid != 0u && uiTid == GetCurrentThreadId());
+    const DWORD drainWaitMs = tap_surface_drain_wait_ms_for_thread(
+        drainSurfaceStates, daemon_process_available(), onExplorerUiThread);
     if (drainWaitMs != 0u) {
         begin_surface_state_drain();
         wait_surface_state_drain(drainWaitMs);
@@ -1346,6 +1525,7 @@ void RoundlyTapSite::perform_ui_teardown_on_current_thread(
     {
         std::lock_guard<std::mutex> alock(m_appearanceMutex);
         m_appearanceCache.clear_all();
+        m_removedAppearanceWatermarkByMonitor.clear();
     }
     {
         std::lock_guard<std::mutex> olock(m_outboundMutex);
@@ -1566,6 +1746,8 @@ std::vector<std::pair<uint64_t, wux::FrameworkElement>> RoundlyTapSite::get_all_
 void RoundlyTapSite::apply_reset_on_ui_thread() noexcept {
     try {
         flush_transition_trace_log();
+        revoke_all_xaml_root_subscriptions_ui();
+        m_rootToMonitorKey.clear();
         {
             std::lock_guard<std::mutex> tlock(m_timerMutex);
             m_transitionPollBurst.stop();
@@ -1576,6 +1758,7 @@ void RoundlyTapSite::apply_reset_on_ui_thread() noexcept {
         // then Released becomes eligible for the normal outbound sender.
         cleanup_all_persistent_trees();
         release_all_motion_and_clear(true);
+        close_external_surface_handle();
         reset_anim_sync_state();
         m_rollback.rollback_all();
         for (const auto& [sh, obj] : m_syntheticObjects) {
@@ -1594,6 +1777,7 @@ void RoundlyTapSite::apply_reset_on_ui_thread() noexcept {
             // until a newer daemon epoch (or full TAP teardown) begins.
             std::lock_guard<std::mutex> alock(m_appearanceMutex);
             m_appearanceCache.clear_payloads_keep_watermarks();
+            m_removedAppearanceWatermarkByMonitor.clear();
         }
         m_loggedVisualDump.store(false, std::memory_order_release);
         m_loggedT1Caps.store(false, std::memory_order_release);
@@ -1603,6 +1787,8 @@ void RoundlyTapSite::apply_reset_on_ui_thread() noexcept {
             m_pendingAppliedAppearances.clear();
             m_lastQueuedAppliedByMonitor.clear();
             m_retryAppliedsByMonitor.clear();
+            m_pendingLayoutFrames.clear();
+            m_lastSentLayoutsByMonitor.clear();
             m_retryLayoutsByMonitor.clear();
         }
         restore_all_window_rgns();
@@ -1670,7 +1856,18 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
             return;
         }
         m_loggedObserveHold.store(false, std::memory_order_release);
-        install_taskbar_subclasses();
+        // GA-13 P1-3: skip redundant EnumWindows subclass scans when taskbar windows are
+        // already subclassed; newly discovered root HWNDs are subclassed directly below.
+        {
+            bool needScan = m_needSubclassScan.load(std::memory_order_acquire);
+            if (!needScan) {
+                std::lock_guard<std::mutex> slock(m_subclassMutex);
+                needScan = m_subclassedHwnds.empty();
+            }
+            if (needScan) {
+                install_taskbar_subclasses();
+            }
+        }
 
         auto diag = local_diag();
         if (m_needResyncLiveObjects.exchange(false, std::memory_order_acq_rel) && diag) {
@@ -1799,6 +1996,8 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
         }
 
         bool anyConfirmedRoot = false;
+        std::unordered_set<uint32_t> claimedMonitorKeys;
+        std::unordered_set<uint64_t> activeRootsThisPass;
 
         for (uint64_t rootH : taskbarRoots) {
             const auto& rolesMap = pass.rootRoles[rootH];
@@ -1814,6 +2013,7 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                 is_valid_taskbar_hwnd_for_current_process(tbHwnd) &&
                 (confirmedHwndRefCount[tbHwnd] == 1u);
             if (!hasConfirmedHwndBinding) {
+                revoke_xaml_root_subscription_ui(rootH);
                 m_animGeometry.invalidate_root(rootH);
                 for (const auto& [h, fe] : pass.get_role_elements(rolesMap, TaskbarNodeRole::BackgroundControl)) {
                     (void)fe;
@@ -1838,6 +2038,7 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                 continue;
             }
             m_loggedUnconfirmedRoots.erase(rootH);
+            ensure_taskbar_subclassed(tbHwnd);
             const bool isSecondaryRoot = !isPrimaryWindow(tbHwnd);
             RoundlyRoleHealthPayload rootHealth{};
             {
@@ -1846,6 +2047,7 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                     rolesMap, pass.treeSnap.size(), m_selectorProfile, isSecondaryRoot);
             }
             if (rootHealth.stylingAllowed == 0u) {
+                revoke_xaml_root_subscription_ui(rootH);
                 m_animGeometry.invalidate_root(rootH);
                 for (const auto& [h, fe] : pass.get_role_elements(rolesMap, TaskbarNodeRole::BackgroundControl)) {
                     (void)fe;
@@ -1866,7 +2068,44 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                 }
                 continue;
             }
+
+            // GA-09 MM-03: verify monitorKey using MONITOR_DEFAULTTONULL + rect intersection,
+            // reject offscreen/dying roots (monitorKey == 0), and prevent duplicate monitorKey
+            // collision (taskbarRoots is sorted with Shell_TrayWnd first so primary always wins).
+            uint32_t preMonKey = 0u;
+            {
+                HMONITOR hMon = MonitorFromWindow(tbHwnd, MONITOR_DEFAULTTONULL);
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                RECT wr{};
+                if (hMon && GetMonitorInfoW(hMon, &mi) && GetWindowRect(tbHwnd, &wr) &&
+                    tap_window_rect_intersects_monitor(wr, mi.rcMonitor)) {
+                    preMonKey = compute_monitor_rect_key(mi.rcMonitor);
+                }
+            }
+            if (preMonKey == 0u || !claimedMonitorKeys.insert(preMonKey).second) {
+                revoke_xaml_root_subscription_ui(rootH);
+                m_animGeometry.invalidate_root(rootH);
+                for (const auto& [h, fe] : pass.get_role_elements(rolesMap, TaskbarNodeRole::BackgroundControl)) {
+                    (void)fe;
+                    cleanup_persistent_tree_for_handle(h);
+                    m_rollback.rollback_element(h);
+                }
+                if (tbHwnd) {
+                    m_hrgnEnvelope.clear(tbHwnd);
+                    m_rgnDedup.restore_hwnd(tbHwnd);
+                    m_lastHrgnKeyByHwnd.erase(tbHwnd);
+                }
+                if (m_loggedUnconfirmedRoots.insert(rootH).second) {
+                    queue_tap_log("Skipping offscreen or duplicate monitorKey=" +
+                        std::to_string(preMonKey) + " for root=" + std::to_string(rootH));
+                }
+                continue;
+            }
+
             anyConfirmedRoot = true;
+            activeRootsThisPass.insert(rootH);
+            m_rootToMonitorKey[rootH] = preMonKey;
 
             TapRootApplyContext ctx{};
             ctx.pass = &pass;
@@ -1878,6 +2117,13 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
             ctx.hasConfirmedHwndBinding = hasConfirmedHwndBinding;
 
             apply_root_size_and_suppress_ui(ctx);
+            if (ctx.monitorKey == 0u) {
+                continue;
+            }
+            if (ctx.dpiScaleMismatch) {
+                schedule_layout_refresh(kTapDpiRescaleRetryMs);
+                continue;
+            }
             measure_root_elements_ui(ctx);
             solve_root_layout_and_anim_sync_ui(ctx);
             apply_root_hrgn_ui(ctx);
@@ -1885,6 +2131,21 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
             apply_root_chrome_fit_ui(ctx);
             run_root_fitcheck_ui(ctx);
             queue_root_layout_frame_ui(ctx);
+        }
+
+        // Clean up any departed root / removed monitor state left from previous passes.
+        for (auto it = m_rootToMonitorKey.begin(); it != m_rootToMonitorKey.end();) {
+            if (activeRootsThisPass.find(it->first) == activeRootsThisPass.end()) {
+                const uint64_t departedRoot = it->first;
+                const uint32_t departedMon = it->second;
+                revoke_xaml_root_subscription_ui(departedRoot);
+                it = m_rootToMonitorKey.erase(it);
+                if (departedMon != 0u && claimedMonitorKeys.find(departedMon) == claimedMonitorKeys.end()) {
+                    cleanup_removed_monitor_state_ui(departedMon);
+                }
+            } else {
+                ++it;
+            }
         }
 
         if (!m_syntheticObjects.empty()) {

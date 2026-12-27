@@ -4,6 +4,7 @@
 #include "roundly_types.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -31,8 +32,28 @@ struct StateSignals {
     bool systemUsesLightTheme = false;
     bool transparencyEnabled = true;
     bool highContrast = false;
+    // Per-monitor fullscreen & live wallpaper canonical monitor keys (sorted, deduplicated).
+    // Empty means single-monitor/global fallback using fullscreenApp / liveWallpaperDetected.
+    std::vector<uint32_t> fullscreenMonitors;
+    std::vector<uint32_t> liveWallpaperMonitors;
 
-    bool operator==(const StateSignals& other) const noexcept = default;
+    bool is_monitor_fullscreen(uint32_t monitorKey) const noexcept {
+        if (!fullscreenMonitors.empty()) {
+            if (monitorKey == 0u) return fullscreenApp;
+            return std::binary_search(fullscreenMonitors.begin(), fullscreenMonitors.end(), monitorKey);
+        }
+        return fullscreenApp;
+    }
+
+    bool is_monitor_live_wallpaper(uint32_t monitorKey) const noexcept {
+        if (!liveWallpaperMonitors.empty()) {
+            if (monitorKey == 0u) return liveWallpaperDetected;
+            return std::binary_search(liveWallpaperMonitors.begin(), liveWallpaperMonitors.end(), monitorKey);
+        }
+        return liveWallpaperDetected;
+    }
+
+    bool operator==(const StateSignals& other) const = default;
 };
 
 struct ShellThemeSignals {
@@ -305,6 +326,7 @@ public:
     bool can_release_surface(uint32_t monitorKey, uint64_t transitionId) const noexcept;
     bool has_monitor(uint32_t monitorKey) const noexcept;
     MotionMonitorState monitor_state(uint32_t monitorKey) const noexcept;
+    void prune_to_known_monitors(const std::vector<uint32_t>& activeKeys) noexcept;
 
 private:
     MotionPeerCapsState& peer_slot(MotionPeer peer) noexcept;
@@ -384,8 +406,8 @@ private:
         DWORD eventTime);
 
     void on_win_event(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
-    void schedule_debounced_eval(bool refreshEnvironment);
-    void evaluate_and_notify(bool forceNotify, bool refreshEnvironment);
+    void schedule_debounced_eval(bool refreshEnvironment, bool refreshTheme = false);
+    void evaluate_and_notify(bool forceNotify, bool refreshEnvironment, bool refreshTheme = false);
 
     HWND hostHwnd_ = nullptr;
     UINT taskbarCreatedMsg_ = 0;
@@ -397,11 +419,13 @@ private:
     mutable std::mutex mutex_;
     bool batterySaver_ = false;
     bool cachedLiveWallpaper_ = false;
+    std::vector<uint32_t> cachedLiveWallpaperMonitors_;
     ShellThemeSignals cachedTheme_{};
     TaskbarEdge cachedTaskbarEdge_ = TaskbarEdge::Bottom;
     bool hasCachedTaskbarEdge_ = false;
     uint64_t lastEnvRefreshTick_ = 0ull;
     bool pendingRefreshEnv_ = false;
+    bool pendingRefreshTheme_ = false;
     bool debounceTimerActive_ = false;
     StateSignals lastSignals_{};
     DynamicStateId lastState_ = DynamicStateId::Desktop;
@@ -519,14 +543,26 @@ private:
     std::deque<uint64_t> timestamps_;
 };
 
-// R13: pure lazy-render decision helper. True when a render worker is required
+// P0-G2: true when fullscreen gaming/app covers every tracked monitor (or legacy global fullscreen).
+bool all_monitors_fullscreen(
+    const StateSignals& signals,
+    const std::vector<uint32_t>& trackedMonitorKeys) noexcept;
+
+// R13/GA-10: pure lazy-render decision helper. True when a render worker is required
 // either because wallpaper analysis is pending or because the effective material
-// routes to T2_BakedExact / T3_LiveExact (needsRenderPrep).
+// routes to T2_BakedExact / T3_LiveExact (needsRenderPrep), respecting fullscreen pause.
 bool config_needs_render_worker(
     const RoundlyConfigSnapshot& cfg,
     const StateSignals& signals,
     bool sessionMicaBrushUnavailable,
     bool analysisPending) noexcept;
+
+bool config_needs_render_worker(
+    const RoundlyConfigSnapshot& cfg,
+    const StateSignals& signals,
+    bool sessionMicaBrushUnavailable,
+    bool analysisPending,
+    const std::vector<uint32_t>& trackedMonitorKeys) noexcept;
 
 // Query monotonic unbiased time in milliseconds (excludes S0ix/standby sleep time).
 uint64_t query_unbiased_time_ms() noexcept;

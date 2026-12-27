@@ -648,9 +648,19 @@ inline constexpr uint32_t kTapMotionRejectMaxAttempts = 8u;
 inline constexpr uint32_t kTapStaticSurfacePlanRetryMaxAttempts = 8u;
 inline constexpr uint32_t kTapStaticSurfacePlanRetryDelayMs = 500u;
 inline constexpr uint32_t kTapSurfaceDrainTimeoutMs = 750u;
+inline constexpr uint32_t kTapUiThreadDrainCapMs = 50u;
 
 inline uint32_t tap_surface_drain_wait_ms(bool requested, bool daemonAvailable) noexcept {
     return requested && daemonAvailable ? kTapSurfaceDrainTimeoutMs : 0u;
+}
+
+inline uint32_t tap_surface_drain_wait_ms_for_thread(
+    bool requested,
+    bool daemonAvailable,
+    bool onUiThread) noexcept {
+    const uint32_t base = tap_surface_drain_wait_ms(requested, daemonAvailable);
+    if (base == 0u) return 0u;
+    return onUiThread ? (std::min)(base, kTapUiThreadDrainCapMs) : base;
 }
 
 inline bool tap_motion_retry_allowed(uint32_t rejectedAttempts) noexcept {
@@ -3011,5 +3021,214 @@ inline bool apply_motion_sample_to_t1_local_states(
     vp.motionClipTransition = false;
     return true;
 }
+
+// ============================================================================
+// GA-3B: Auto-Hide HRGN key/tucking, Multi-Monitor isolation, Mixed-DPI gating,
+// and guaranteed settle refresh scheduling helpers.
+// ============================================================================
+
+struct LastAppliedHrgnKey {
+    uint32_t mode = 0u;
+    uint32_t winW = 0u;
+    uint32_t winH = 0u;
+    bool autoHideActive = false;
+    bool autoHideTucked = false;
+    TaskbarEdge edge = TaskbarEdge::Bottom;
+    float dpiScale = 1.0f;
+    uint32_t clickThroughBetweenIslands = 0u;
+    uint32_t clickThroughBetweenIcons = 0u;
+    uint32_t fittsEdgeExtend = 0u;
+
+    bool operator==(const LastAppliedHrgnKey& other) const noexcept {
+        return mode == other.mode &&
+               winW == other.winW &&
+               winH == other.winH &&
+               autoHideActive == other.autoHideActive &&
+               autoHideTucked == other.autoHideTucked &&
+               edge == other.edge &&
+               std::fabs(dpiScale - other.dpiScale) <= 1e-4f &&
+               clickThroughBetweenIslands == other.clickThroughBetweenIslands &&
+               clickThroughBetweenIcons == other.clickThroughBetweenIcons &&
+               fittsEdgeExtend == other.fittsEdgeExtend;
+    }
+
+    bool operator!=(const LastAppliedHrgnKey& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+// Detects when Windows Auto-Hide (ABS_AUTOHIDE) is active and the taskbar window is
+// tucked/collapsed to <= tuckedThresholdPx inside its monitor edge (or off-screen).
+inline bool tap_is_autohide_taskbar_tucked(
+    bool autoHideActive,
+    TaskbarEdge edge,
+    const RECT& winRc,
+    const RECT& monRc,
+    int tuckedThresholdPx = 4) noexcept {
+    if (!autoHideActive) return false;
+    const LONG w = winRc.right - winRc.left;
+    const LONG h = winRc.bottom - winRc.top;
+    if (w <= 0 || h <= 0) return true;
+    const LONG thresh = static_cast<LONG>((std::max)(1, tuckedThresholdPx));
+    RECT inter{};
+    if (!IntersectRect(&inter, &winRc, &monRc)) {
+        return true;
+    }
+    switch (edge) {
+        case TaskbarEdge::Bottom: {
+            const LONG visibleInMon = monRc.bottom - winRc.top;
+            return visibleInMon <= thresh || h <= thresh;
+        }
+        case TaskbarEdge::Top: {
+            const LONG visibleInMon = winRc.bottom - monRc.top;
+            return visibleInMon <= thresh || h <= thresh;
+        }
+        case TaskbarEdge::Left: {
+            const LONG visibleInMon = winRc.right - monRc.left;
+            return visibleInMon <= thresh || w <= thresh;
+        }
+        case TaskbarEdge::Right: {
+            const LONG visibleInMon = monRc.right - winRc.left;
+            return visibleInMon <= thresh || w <= thresh;
+        }
+    }
+    return false;
+}
+
+// When Auto-Hide is active and tucked, restores the full window region (SetWindowRgn(hwnd, nullptr, TRUE))
+// and cancels any pending HrgnTransitionEnvelope so Windows' 2px edge reveal strip works on all 4 edges.
+inline bool tap_apply_autohide_tucked_rgn(
+    HwndRgnDeduplicator& dedup,
+    HrgnTransitionEnvelope& envelope,
+    TapDockedRegionGuard& fullWindowGuard,
+    HWND hwnd,
+    bool autoHideTucked,
+    bool* outApplied = nullptr) noexcept {
+    if (!autoHideTucked) return false;
+    envelope.clear(hwnd);
+    const bool ok = fullWindowGuard.apply(dedup, hwnd, true);
+    if (outApplied) *outApplied = ok;
+    return true;
+}
+
+// Verifies that a taskbar window rect intersects its monitor rect (rejects
+// dying/offscreen Shell_SecondaryTrayWnd colliding with primary's monitorKey).
+inline bool tap_window_rect_intersects_monitor(
+    const RECT& winRc,
+    const RECT& monRc) noexcept {
+    if (winRc.right <= winRc.left || winRc.bottom <= winRc.top ||
+        monRc.right <= monRc.left || monRc.bottom <= monRc.top) {
+        return false;
+    }
+    RECT inter{};
+    return IntersectRect(&inter, &winRc, &monRc) != FALSE;
+}
+
+struct TapRootMonitorCandidate {
+    uint64_t rootHandle = 0u;
+    uint32_t monitorKey = 0u;
+    bool isPrimary = false;
+};
+
+// Selects at most one root per non-zero monitorKey in a single pass:
+// - Rejects monitorKey == 0.
+// - On duplicate monitorKey, prioritizes Shell_TrayWnd (isPrimary == true), then lower rootHandle.
+inline std::vector<uint64_t> tap_select_unique_monitor_roots(
+    const std::vector<TapRootMonitorCandidate>& candidates) {
+    std::unordered_map<uint32_t, TapRootMonitorCandidate> winnerByMonitor;
+    for (const auto& c : candidates) {
+        if (c.rootHandle == 0u || c.monitorKey == 0u) continue;
+        auto it = winnerByMonitor.find(c.monitorKey);
+        if (it == winnerByMonitor.end()) {
+            winnerByMonitor.emplace(c.monitorKey, c);
+        } else {
+            const bool incomingWins =
+                (c.isPrimary && !it->second.isPrimary) ||
+                (c.isPrimary == it->second.isPrimary && c.rootHandle < it->second.rootHandle);
+            if (incomingWins) {
+                it->second = c;
+            }
+        }
+    }
+    std::vector<TapRootMonitorCandidate> ordered;
+    ordered.reserve(winnerByMonitor.size());
+    for (const auto& [monKey, cand] : winnerByMonitor) {
+        (void)monKey;
+        ordered.push_back(cand);
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const TapRootMonitorCandidate& a, const TapRootMonitorCandidate& b) {
+        if (a.isPrimary != b.isPrimary) return a.isPrimary > b.isPrimary;
+        return a.rootHandle < b.rootHandle;
+    });
+    std::vector<uint64_t> winners;
+    winners.reserve(ordered.size());
+    for (const auto& c : ordered) {
+        winners.push_back(c.rootHandle);
+    }
+    return winners;
+}
+
+inline constexpr float kTapDpiScaleMismatchEpsilon = 0.01f;
+inline constexpr uint32_t kTapDpiRescaleRetryMs = 30u;
+inline constexpr uint32_t kTapDpiDisplaySettleDelayMs = 60u;
+
+// True when XAML Island's RasterizationScale has not yet caught up with GetDpiForWindow/96.
+inline bool tap_xaml_dpi_scale_mismatched(
+    double rasterizationScale,
+    float windowDpiScale) noexcept {
+    if (!std::isfinite(rasterizationScale) || rasterizationScale <= 0.1 ||
+        !std::isfinite(windowDpiScale) || windowDpiScale <= 0.1f) {
+        return false;
+    }
+    return std::fabs(static_cast<float>(rasterizationScale) - windowDpiScale) >
+           kTapDpiScaleMismatchEpsilon;
+}
+
+// Pure timer deadline coordinator guaranteeing that a delayed settle pass (e.g. 60 ms
+// after WM_DPICHANGED / WM_DISPLAYCHANGE) is never dropped when an earlier 8 ms burst
+// tick is already armed.
+struct TapRefreshScheduleState {
+    uint64_t timerDueTick = 0ull;
+    uint64_t settleDueTick = 0ull;
+
+    // Requests an immediate/debounced refresh. Preserves an earlier armed timer.
+    // Returns true if the OS timer must be (re)armed to timerDueTick.
+    bool request_refresh(uint64_t nowTick, uint32_t delayMs) noexcept {
+        const uint64_t requestedDue = nowTick + static_cast<uint64_t>(delayMs);
+        if (timerDueTick != 0ull && timerDueTick > nowTick && timerDueTick <= requestedDue) {
+            return false;
+        }
+        timerDueTick = requestedDue;
+        return true;
+    }
+
+    // Requests a guaranteed settle pass at nowTick + settleDelayMs even if an earlier
+    // 8 ms tick is currently armed. Returns true if the OS timer must be armed now.
+    bool request_settle(uint64_t nowTick, uint32_t settleDelayMs) noexcept {
+        const uint64_t settleDue = nowTick + static_cast<uint64_t>(settleDelayMs);
+        if (settleDue > settleDueTick) {
+            settleDueTick = settleDue;
+        }
+        return request_refresh(nowTick, settleDelayMs);
+    }
+
+    // Called when the timer fires at nowTick. Returns remaining settle delay (> 0) if a
+    // guaranteed settle pass is still pending in the future, or 0 if settle has arrived.
+    uint32_t on_timer_fired(uint64_t nowTick) noexcept {
+        timerDueTick = 0ull;
+        if (settleDueTick == 0ull) return 0u;
+        if (nowTick >= settleDueTick) {
+            settleDueTick = 0ull;
+            return 0u;
+        }
+        const uint64_t remaining = settleDueTick - nowTick;
+        return static_cast<uint32_t>((std::min)(remaining, 60000ull));
+    }
+
+    void clear() noexcept {
+        timerDueTick = 0ull;
+        settleDueTick = 0ull;
+    }
+};
 
 } // namespace roundly::tap

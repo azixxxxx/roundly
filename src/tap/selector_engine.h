@@ -64,6 +64,24 @@ struct ParsedSelector {
     bool valid = false;
 };
 
+struct CompiledSelectorRule {
+    TaskbarNodeRole role = TaskbarNodeRole::Unknown;
+    uint32_t flags = 0u;
+    std::wstring typePattern;
+    std::wstring namePattern;
+    std::wstring automationId;
+    std::wstring ancestorType;
+    std::wstring ancestorName;
+    bool hasType = false;
+    bool hasName = false;
+    bool hasAuto = false;
+    bool hasAnc = false;
+};
+
+struct CompiledSelectorProfile {
+    std::vector<CompiledSelectorRule> rules;
+};
+
 class XamlTreeIndex {
 public:
     void upsert(XamlNodeInfo node);
@@ -89,6 +107,7 @@ public:
 
 private:
     std::unordered_map<uint64_t, XamlNodeInfo> m_nodes;
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> m_childrenByParent;
 };
 
 class SelectorEngine {
@@ -131,6 +150,16 @@ public:
     static TapBuildProfileDecision select_profile_for_build(
         const std::vector<RoundlySelectorProfile>& profiles,
         uint32_t buildNumber) noexcept;
+
+    // Precompiles UTF-8 selector profile rules into std::wstring once when loading a profile
+    // so hot-path node classification performs zero MultiByteToWideChar conversions.
+    static CompiledSelectorProfile compile_profile(const RoundlySelectorProfile& profile);
+
+    // Classifies a XAML node using a precompiled selector profile.
+    static TaskbarNodeRole classify_node_with_compiled_profile(
+        const XamlNodeInfo& node,
+        const XamlTreeIndex& tree,
+        const CompiledSelectorProfile& compiled);
 
     // Classifies a XAML node using an explicit selector profile received from the daemon.
     static TaskbarNodeRole classify_node_with_profile(

@@ -98,7 +98,8 @@ bool is_user_app_window(HWND hwnd) {
     return true;
 }
 
-bool is_window_fullscreen(HWND hwnd) {
+bool is_window_fullscreen(HWND hwnd, uint32_t* outMonitorKey = nullptr) {
+    if (outMonitorKey) *outMonitorKey = 0u;
     if (!hwnd || !IsWindow(hwnd)) return false;
 
     FullscreenWindowTraits traits{};
@@ -123,7 +124,7 @@ bool is_window_fullscreen(HWND hwnd) {
         traits.ownerSameProcess = (pid != 0 && pid == ownerPid);
     }
 
-    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
     if (!hMon) return false;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -144,12 +145,19 @@ bool is_window_fullscreen(HWND hwnd) {
     traits.hasCaption = (style & WS_CAPTION) == WS_CAPTION;
     traits.hasBorder = (style & WS_THICKFRAME) != 0;
 
-    return is_fullscreen_window_candidate(traits);
+    if (!is_fullscreen_window_candidate(traits)) {
+        return false;
+    }
+    if (outMonitorKey) {
+        *outMonitorKey = roundly::compute_monitor_rect_key(mi.rcMonitor);
+    }
+    return true;
 }
 
 struct WindowScanContext {
     bool hasVisible = false;
     bool hasMaximized = false;
+    std::vector<uint32_t> fullscreenMonitors;
 };
 
 BOOL CALLBACK enum_windows_for_state(HWND hwnd, LPARAM lParam) {
@@ -159,9 +167,49 @@ BOOL CALLBACK enum_windows_for_state(HWND hwnd, LPARAM lParam) {
     ctx->hasVisible = true;
     if (IsZoomed(hwnd)) {
         ctx->hasMaximized = true;
-        return FALSE; // Found highest of visible/maximized; can stop early
+    }
+    uint32_t fsMonKey = 0u;
+    if (is_window_fullscreen(hwnd, &fsMonKey) && fsMonKey != 0u) {
+        ctx->fullscreenMonitors.push_back(fsMonKey);
     }
     return TRUE;
+}
+
+bool detect_live_wallpaper_per_monitor(std::vector<uint32_t>& outLiveMonitors) noexcept {
+    outLiveMonitors.clear();
+    try {
+        struct MonEnumCtx {
+            std::vector<uint32_t>* liveKeys;
+        } ctx{ &outLiveMonitors };
+
+        EnumDisplayMonitors(
+            nullptr,
+            nullptr,
+            [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<MonEnumCtx*>(lp);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (c && c->liveKeys && hMon && GetMonitorInfoW(hMon, &mi)) {
+                    if (roundly::find_live_wallpaper_hwnd_for_rect(mi.rcMonitor) != nullptr) {
+                        const uint32_t key = roundly::compute_monitor_rect_key(mi.rcMonitor);
+                        if (key != 0u) {
+                            c->liveKeys->push_back(key);
+                        }
+                    }
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx));
+
+        if (!outLiveMonitors.empty()) {
+            std::sort(outLiveMonitors.begin(), outLiveMonitors.end());
+            outLiveMonitors.erase(std::unique(outLiveMonitors.begin(), outLiveMonitors.end()), outLiveMonitors.end());
+            return true;
+        }
+    } catch (...) {
+    }
+    // Fallback to global process/empty-registry detection when no per-monitor HWND matched.
+    return detect_live_wallpaper();
 }
 
 bool query_initial_battery_saver() noexcept {
@@ -983,6 +1031,19 @@ MotionMonitorState MotionRouter::monitor_state(uint32_t monitorKey) const noexce
     return (it == monitors_.end()) ? MotionMonitorState{} : it->second;
 }
 
+void MotionRouter::prune_to_known_monitors(const std::vector<uint32_t>& activeKeys) noexcept {
+    if (activeKeys.empty()) {
+        return;
+    }
+    for (auto it = monitors_.begin(); it != monitors_.end();) {
+        if (std::find(activeKeys.begin(), activeKeys.end(), it->first) == activeKeys.end()) {
+            it = monitors_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 TaskbarEdge query_taskbar_edge() noexcept {
     APPBARDATA abd{};
     abd.cbSize = sizeof(abd);
@@ -1043,18 +1104,26 @@ namespace {
 
 StateSignals collect_signals_impl(
     bool batterySaverActive,
-    bool refreshEnvironment,
+    bool refreshLiveEnvironment,
+    bool refreshThemeAndEdge,
     bool cachedLiveWallpaper,
+    const std::vector<uint32_t>& cachedLiveWallpaperMonitors,
     const ShellThemeSignals& cachedTheme,
     TaskbarEdge cachedTaskbarEdge,
     bool hasCachedTaskbarEdge) noexcept {
     StateSignals s{};
     s.batterySaver = batterySaverActive;
-    s.taskbarEdge = (refreshEnvironment || !hasCachedTaskbarEdge)
+    const bool queryFastEnv = refreshLiveEnvironment || refreshThemeAndEdge;
+    s.taskbarEdge = (queryFastEnv || !hasCachedTaskbarEdge)
         ? query_taskbar_edge()
         : cachedTaskbarEdge;
-    s.liveWallpaperDetected = refreshEnvironment ? detect_live_wallpaper() : cachedLiveWallpaper;
-    const ShellThemeSignals theme = refreshEnvironment ? query_shell_theme_signals() : cachedTheme;
+    if (refreshLiveEnvironment) {
+        s.liveWallpaperDetected = detect_live_wallpaper_per_monitor(s.liveWallpaperMonitors);
+    } else {
+        s.liveWallpaperDetected = cachedLiveWallpaper;
+        s.liveWallpaperMonitors = cachedLiveWallpaperMonitors;
+    }
+    const ShellThemeSignals theme = queryFastEnv ? query_shell_theme_signals() : cachedTheme;
     s.systemUsesLightTheme = theme.systemUsesLightTheme;
     s.transparencyEnabled = theme.transparencyEnabled;
     s.highContrast = theme.highContrast;
@@ -1069,9 +1138,34 @@ StateSignals collect_signals_impl(
             s.startOpen = true;
         } else if (proc == L"searchhost.exe" || proc == L"searchapp.exe") {
             s.searchOpen = true;
-        } else if (is_window_fullscreen(fg)) {
-            s.fullscreenApp = true;
+        } else {
+            uint32_t fgMonKey = 0u;
+            if (is_window_fullscreen(fg, &fgMonKey)) {
+                s.fullscreenApp = true;
+                if (fgMonKey != 0u) {
+                    s.fullscreenMonitors.push_back(fgMonKey);
+                }
+            }
         }
+    }
+
+    // Scan user windows for maximized / visible / per-monitor fullscreen state
+    WindowScanContext wctx{};
+    EnumWindows(enum_windows_for_state, reinterpret_cast<LPARAM>(&wctx));
+    s.visibleWindow = wctx.hasVisible;
+    s.maximizedWindow = wctx.hasMaximized;
+    if (!wctx.fullscreenMonitors.empty()) {
+        s.fullscreenApp = true;
+        s.fullscreenMonitors.insert(
+            s.fullscreenMonitors.end(),
+            wctx.fullscreenMonitors.begin(),
+            wctx.fullscreenMonitors.end());
+    }
+    if (!s.fullscreenMonitors.empty()) {
+        std::sort(s.fullscreenMonitors.begin(), s.fullscreenMonitors.end());
+        s.fullscreenMonitors.erase(
+            std::unique(s.fullscreenMonitors.begin(), s.fullscreenMonitors.end()),
+            s.fullscreenMonitors.end());
     }
 
     // Check Shell notification state for exclusive D3D / presentation fullscreen
@@ -1080,15 +1174,20 @@ StateSignals collect_signals_impl(
         if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
             if (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE) {
                 s.fullscreenApp = true;
+                if (fg && IsWindow(fg) && is_user_app_window(fg)) {
+                    HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                        const uint32_t fgMonKey = roundly::compute_monitor_rect_key(mi.rcMonitor);
+                        if (fgMonKey != 0u) {
+                            s.fullscreenMonitors.push_back(fgMonKey);
+                        }
+                    }
+                }
             }
         }
     }
-
-    // Scan user windows for maximized / visible state
-    WindowScanContext wctx{};
-    EnumWindows(enum_windows_for_state, reinterpret_cast<LPARAM>(&wctx));
-    s.visibleWindow = wctx.hasVisible;
-    s.maximizedWindow = wctx.hasMaximized;
 
     return s;
 }
@@ -1096,7 +1195,8 @@ StateSignals collect_signals_impl(
 } // namespace
 
 StateSignals collect_current_state_signals(bool batterySaverActive) noexcept {
-    return collect_signals_impl(batterySaverActive, true, false, ShellThemeSignals{}, TaskbarEdge::Bottom, false);
+    return collect_signals_impl(
+        batterySaverActive, true, true, false, {}, ShellThemeSignals{}, TaskbarEdge::Bottom, false);
 }
 
 EventDrivenStateMonitor* EventDrivenStateMonitor::activeInstance_ = nullptr;
@@ -1202,7 +1302,9 @@ void EventDrivenStateMonitor::stop() {
         initialized_ = false;
         debounceTimerActive_ = false;
         pendingRefreshEnv_ = false;
+        pendingRefreshTheme_ = false;
         hasCachedTaskbarEdge_ = false;
+        cachedLiveWallpaperMonitors_.clear();
     }
 }
 
@@ -1212,13 +1314,16 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
             KillTimer(hostHwnd_, kStateEvalDebounceTimerId);
         }
         bool refreshEnv = false;
+        bool refreshTheme = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             debounceTimerActive_ = false;
             refreshEnv = pendingRefreshEnv_;
+            refreshTheme = pendingRefreshTheme_;
             pendingRefreshEnv_ = false;
+            pendingRefreshTheme_ = false;
         }
-        evaluate_and_notify(false, refreshEnv);
+        evaluate_and_notify(false, refreshEnv, refreshTheme);
         return true;
     }
 
@@ -1237,14 +1342,14 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
         if (isWindowLifecycle) {
 #ifdef HSHELL_MONITORCHANGED
             if (shellEvent == HSHELL_MONITORCHANGED) {
-                evaluate_and_notify(false, true);
+                evaluate_and_notify(false, true, true);
                 return true;
             }
 #endif
             const bool wantEnvRefresh =
                 (shellEvent == HSHELL_WINDOWCREATED || shellEvent == HSHELL_WINDOWDESTROYED) &&
                 should_refresh_env_on_window_event(GetTickCount64());
-            schedule_debounced_eval(wantEnvRefresh);
+            schedule_debounced_eval(wantEnvRefresh, false);
         }
         return true;
     }
@@ -1253,7 +1358,7 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
         if (onTaskbarCreated_) {
             onTaskbarCreated_();
         }
-        evaluate_and_notify(true, true);
+        evaluate_and_notify(true, true, true);
         return true;
     }
 
@@ -1267,7 +1372,7 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
                     std::lock_guard<std::mutex> lock(mutex_);
                     batterySaver_ = (val != 0);
                 }
-                evaluate_and_notify(false, false);
+                evaluate_and_notify(false, false, false);
                 return true;
             }
         } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
@@ -1275,7 +1380,7 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
                 std::lock_guard<std::mutex> lock(mutex_);
                 batterySaver_ = query_initial_battery_saver();
             }
-            evaluate_and_notify(true, true);
+            evaluate_and_notify(true, true, true);
             if (onWallpaperChanged_) {
                 onWallpaperChanged_();
             }
@@ -1283,9 +1388,17 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
         }
     }
 
-    if (msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE) {
-        evaluate_and_notify(false, true);
-        if (msg == WM_SETTINGCHANGE && onWallpaperChanged_) {
+    if (msg == WM_DISPLAYCHANGE) {
+        evaluate_and_notify(false, true, true);
+        return false; // Allow other handlers (e.g. main WndProc) to see it too
+    }
+
+    if (msg == WM_SETTINGCHANGE) {
+        // GA-13 P1-3: coalesce WM_SETTINGCHANGE bursts through debounce + 2s live-wallpaper
+        // detection throttle so broadcast storms do not spam EnumWindows+OpenProcess.
+        const bool wantLiveProbe = should_refresh_env_on_window_event(GetTickCount64());
+        schedule_debounced_eval(wantLiveProbe, true);
+        if (onWallpaperChanged_) {
             bool wallpaperOrThemeChanged =
                 (wParam == SPI_SETDESKWALLPAPER) ||
                 (wParam == 0 && lParam == 0);
@@ -1309,7 +1422,8 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
         || msg == 0x0320u
 #endif
     ) {
-        evaluate_and_notify(false, true);
+        const bool wantLiveProbe = should_refresh_env_on_window_event(GetTickCount64());
+        schedule_debounced_eval(wantLiveProbe, true);
         return false;
     }
 
@@ -1317,7 +1431,7 @@ bool EventDrivenStateMonitor::handle_window_message(UINT msg, WPARAM wParam, LPA
 }
 
 void EventDrivenStateMonitor::refresh() {
-    evaluate_and_notify(true, true);
+    evaluate_and_notify(true, true, true);
 }
 
 StateSignals EventDrivenStateMonitor::current_signals() const {
@@ -1369,18 +1483,19 @@ void EventDrivenStateMonitor::set_cached_taskbar_edge_for_test(TaskbarEdge edge,
 }
 
 void EventDrivenStateMonitor::on_win_event(DWORD /*event*/, HWND /*hwnd*/, LONG /*idObject*/, LONG /*idChild*/) {
-    schedule_debounced_eval(false);
+    schedule_debounced_eval(false, false);
 }
 
-void EventDrivenStateMonitor::schedule_debounced_eval(bool refreshEnvironment) {
+void EventDrivenStateMonitor::schedule_debounced_eval(bool refreshEnvironment, bool refreshTheme) {
     if (!hostHwnd_ || !IsWindow(hostHwnd_)) {
-        evaluate_and_notify(false, refreshEnvironment);
+        evaluate_and_notify(false, refreshEnvironment, refreshTheme);
         return;
     }
     bool needSetTimer = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pendingRefreshEnv_ = pendingRefreshEnv_ || refreshEnvironment;
+        pendingRefreshTheme_ = pendingRefreshTheme_ || refreshTheme;
         if (!debounceTimerActive_) {
             debounceTimerActive_ = true;
             needSetTimer = true;
@@ -1388,33 +1503,48 @@ void EventDrivenStateMonitor::schedule_debounced_eval(bool refreshEnvironment) {
     }
     if (needSetTimer && SetTimer(hostHwnd_, kStateEvalDebounceTimerId, kStateEvalDebounceMs, nullptr) == 0) {
         bool refreshEnv = false;
+        bool refreshThm = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             debounceTimerActive_ = false;
             refreshEnv = pendingRefreshEnv_;
+            refreshThm = pendingRefreshTheme_;
             pendingRefreshEnv_ = false;
+            pendingRefreshTheme_ = false;
         }
-        evaluate_and_notify(false, refreshEnv);
+        evaluate_and_notify(false, refreshEnv, refreshThm);
     }
 }
 
-void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refreshEnvironment) {
+void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refreshEnvironment, bool refreshTheme) {
     bool batterySaver = false;
     bool cachedLive = false;
+    std::vector<uint32_t> cachedLiveMons;
     ShellThemeSignals cachedTheme{};
     TaskbarEdge cachedEdge = TaskbarEdge::Bottom;
     bool hasCachedEdge = false;
+    const uint64_t nowTick = GetTickCount64();
+    const bool allowLiveProbe = refreshEnvironment && (forceNotify || should_refresh_env_on_window_event(nowTick));
     {
         std::lock_guard<std::mutex> lock(mutex_);
         batterySaver = batterySaver_;
         cachedLive = cachedLiveWallpaper_;
+        cachedLiveMons = cachedLiveWallpaperMonitors_;
         cachedTheme = cachedTheme_;
         cachedEdge = cachedTaskbarEdge_;
         hasCachedEdge = hasCachedTaskbarEdge_;
     }
 
+    const bool refreshFastEnv = refreshEnvironment || refreshTheme;
     StateSignals nextSignals = collect_signals_impl(
-        batterySaver, refreshEnvironment, cachedLive, cachedTheme, cachedEdge, hasCachedEdge);
+        batterySaver,
+        allowLiveProbe,
+        refreshFastEnv,
+        cachedLive,
+        cachedLiveMons,
+        cachedTheme,
+        cachedEdge,
+        hasCachedEdge);
     DynamicStateId nextState = resolve_dynamic_state(nextSignals);
 
     bool changed = false;
@@ -1422,11 +1552,14 @@ void EventDrivenStateMonitor::evaluate_and_notify(bool forceNotify, bool refresh
         std::lock_guard<std::mutex> lock(mutex_);
         cachedTaskbarEdge_ = nextSignals.taskbarEdge;
         hasCachedTaskbarEdge_ = true;
-        if (refreshEnvironment) {
-            cachedLiveWallpaper_ = nextSignals.liveWallpaperDetected;
+        if (refreshFastEnv) {
             cachedTheme_.systemUsesLightTheme = nextSignals.systemUsesLightTheme;
             cachedTheme_.transparencyEnabled = nextSignals.transparencyEnabled;
             cachedTheme_.highContrast = nextSignals.highContrast;
+        }
+        if (allowLiveProbe) {
+            cachedLiveWallpaper_ = nextSignals.liveWallpaperDetected;
+            cachedLiveWallpaperMonitors_ = nextSignals.liveWallpaperMonitors;
             lastEnvRefreshTick_ = GetTickCount64();
         }
         if (!initialized_ || forceNotify || nextSignals != lastSignals_ || nextState != lastState_) {
@@ -1480,6 +1613,15 @@ TierRoutingOutcome route_material_tier(
     if (!signals.transparencyEnabled) {
         out.effectiveTier = RenderTier::T0_Static;
         out.fallbackReason = AppearanceFallbackReason::TransparencyDisabled;
+        return out;
+    }
+    // P0-G2 (GA-10 FS-1): pause live T3 WGC / T2 decorations immediately on any monitor
+    // hosting an active fullscreen app or game; resumes immediately on fullscreen exit.
+    if (signals.fullscreenApp) {
+        out.effectiveTier = RenderTier::T0_Static;
+        out.fallbackReason = AppearanceFallbackReason::GpuBudget;
+        out.needsRenderPrep = false;
+        out.tryNativeMica = false;
         return out;
     }
 
@@ -1757,15 +1899,59 @@ size_t RenderRestartBudget::recent_count(uint64_t nowMs) noexcept {
     return timestamps_.size();
 }
 
+bool all_monitors_fullscreen(
+    const StateSignals& signals,
+    const std::vector<uint32_t>& trackedMonitorKeys) noexcept {
+    if (!signals.fullscreenApp) return false;
+    if (signals.fullscreenMonitors.empty()) return true;
+    if (trackedMonitorKeys.empty()) return true;
+    bool hasAnyKey = false;
+    for (uint32_t key : trackedMonitorKeys) {
+        if (key == 0u) continue;
+        hasAnyKey = true;
+        if (!signals.is_monitor_fullscreen(key)) {
+            return false;
+        }
+    }
+    return hasAnyKey || signals.fullscreenApp;
+}
+
 bool config_needs_render_worker(
     const RoundlyConfigSnapshot& cfg,
     const StateSignals& signals,
     bool sessionMicaBrushUnavailable,
-    bool analysisPending) noexcept {
+    bool analysisPending,
+    const std::vector<uint32_t>& trackedMonitorKeys) noexcept {
     if (cfg.enabled == 0) return false;
     if (signals.highContrast) return false;
     if (!signals.transparencyEnabled) return false;
+    // P0-G2 (GA-10 FS-1): stop forcing render worker wakeups when all monitors are in fullscreen.
+    if (all_monitors_fullscreen(signals, trackedMonitorKeys)) return false;
     if (analysisPending) return true;
+
+    // Evaluate per-monitor when tracked keys are provided so mixed fullscreen/desktop setups
+    // keep the render worker running for any non-fullscreen monitor that needs T2/T3.
+    if (!trackedMonitorKeys.empty() && !signals.fullscreenMonitors.empty()) {
+        for (uint32_t key : trackedMonitorKeys) {
+            if (key == 0u || signals.is_monitor_fullscreen(key)) continue;
+            StateSignals monSig = signals;
+            monSig.fullscreenApp = false;
+            monSig.liveWallpaperDetected = signals.is_monitor_live_wallpaper(key);
+            const EffectiveConfig eff = resolve_effective_config(cfg, monSig);
+            if (!eff.enabled) continue;
+            RoundlyWallpaperAnalysisPayload analysis{};
+            analysis.flags = kAnalysisValid | kAnalysisHasMica;
+            const TierRoutingOutcome outcome = route_material_tier(
+                eff.material,
+                analysis,
+                monSig,
+                eff.enabled,
+                monSig.liveWallpaperDetected,
+                sessionMicaBrushUnavailable);
+            if (outcome.needsRenderPrep) return true;
+        }
+        return false;
+    }
 
     const EffectiveConfig eff = resolve_effective_config(cfg, signals);
     if (!eff.enabled) return false;
@@ -1783,6 +1969,15 @@ bool config_needs_render_worker(
         liveWallpaper,
         sessionMicaBrushUnavailable);
     return outcome.needsRenderPrep;
+}
+
+bool config_needs_render_worker(
+    const RoundlyConfigSnapshot& cfg,
+    const StateSignals& signals,
+    bool sessionMicaBrushUnavailable,
+    bool analysisPending) noexcept {
+    return config_needs_render_worker(
+        cfg, signals, sessionMicaBrushUnavailable, analysisPending, {});
 }
 
 RenderLifecycleController::LifecycleAction RenderLifecycleController::evaluate(
@@ -2558,18 +2753,25 @@ MonitorRoutingDecision MonitorAppearanceCoordinator::evaluate_monitor(
     }
 
     MonitorAppearanceEntry& entry = it->second;
-    const EffectiveConfig eff = resolve_effective_config(cfg, signals);
+    const bool monFullscreen = signals.is_monitor_fullscreen(entry.monitorKey);
+    const bool liveWallpaper =
+        ((entry.analysis.flags & kAnalysisLive) != 0u) ||
+        signals.is_monitor_live_wallpaper(entry.monitorKey);
+    StateSignals monSignals = signals;
+    monSignals.fullscreenApp = monFullscreen;
+    monSignals.liveWallpaperDetected = liveWallpaper;
+
+    const EffectiveConfig eff = resolve_effective_config(cfg, monSignals);
     const bool effectiveEffectsEnabled = eff.enabled && globalEnabled;
-    const bool liveWallpaper = signals.liveWallpaperDetected || ((entry.analysis.flags & kAnalysisLive) != 0u);
 
     TierRoutingOutcome tierOutcome = route_material_tier(
         eff.material,
         entry.analysis,
-        signals,
+        monSignals,
         effectiveEffectsEnabled,
         liveWallpaper,
         sessionMicaBrushUnavailable_);
-    if (entry.t1FallbackLatched) {
+    if (entry.t1FallbackLatched && !monFullscreen) {
         // R14-W2: honest T1 fallback latched by the SurfaceTruthWatchdog after repeated
         // recovery failures; remains visible in appearance/status until cleared by a
         // config change, explorer reattach, or power resume.
@@ -2591,11 +2793,11 @@ MonitorRoutingDecision MonitorAppearanceCoordinator::evaluate_monitor(
         (effKind != MaterialKind::Clear && material_tint_differs(eff.material, factoryRef));
 
     roundly::AppearanceContext ctx{};
-    ctx.systemLight = signals.systemUsesLightTheme;
+    ctx.systemLight = monSignals.systemUsesLightTheme;
     ctx.adaptiveWallpaperColor = codeDec.adaptiveWallpaperColor;
-    ctx.highContrast = signals.highContrast;
-    ctx.transparencyEnabled = signals.transparencyEnabled;
-    ctx.batterySaver = signals.batterySaver;
+    ctx.highContrast = monSignals.highContrast;
+    ctx.transparencyEnabled = monSignals.transparencyEnabled;
+    ctx.batterySaver = monSignals.batterySaver;
     ctx.liveWallpaper = liveWallpaper;
     ctx.configRevision = cfg.revision;
     ctx.activeState = static_cast<uint32_t>(eff.state);
@@ -2604,7 +2806,7 @@ MonitorRoutingDecision MonitorAppearanceCoordinator::evaluate_monitor(
     ctx.customOverride = customOverride;
     ctx.effectsDisabled = !effectiveEffectsEnabled;
     ctx.nativeMica = tierOutcome.tryNativeMica;
-    ctx.surfaceReady = entry.surfaceTransferred;
+    ctx.surfaceReady = tierOutcome.needsRenderPrep && entry.surfaceTransferred;
 
     const roundly::WallpaperAnalysis analysisView = roundly::analysis_from_payload(entry.analysis);
     const roundly::ResolvedMaterialAppearance resolved =

@@ -7375,6 +7375,220 @@ void test_ga1c_ipc_surface_and_power_recovery() {
     }
 }
 
+void test_ga3b_fullscreen_multimon_and_throttle() {
+    std::printf("[TEST] GA-3B: Per-monitor fullscreen pause, live wallpaper isolation, topology prune, broadcast throttle...\n");
+
+    auto makeAnalysis = [](uint32_t monKey, uint32_t flags, uint64_t gen = 1u) {
+        RoundlyWallpaperAnalysisPayload a{};
+        a.version = kAppearancePayloadVersion;
+        a.sizeBytes = sizeof(a);
+        a.monitorKey = monKey;
+        a.flags = flags;
+        a.workerEpoch = 500u;
+        a.generation = gen;
+        a.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+        a.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        a.dominantL = 0.55f;
+        a.dominantA = 0.04f;
+        a.dominantB = -0.06f;
+        a.confidence = 0.9f;
+        a.stripLumaP10 = 0.1f;
+        a.stripLumaP50 = 0.35f;
+        a.stripLumaP90 = 0.7f;
+        return a;
+    };
+
+    const uint32_t kMon1 = 0x10010001u;
+    const uint32_t kMon2 = 0x20020002u;
+
+    // 1. Single-monitor fullscreen gaming pauses T2/T3/WGC and resumes immediately on exit.
+    {
+        MonitorAppearanceCoordinator coord(7777u);
+        coord.set_known_monitor_keys({ kMon1 });
+        CHECK(coord.record_wallpaper_analysis(
+            makeAnalysis(kMon1, kAnalysisValid | kAnalysisHasMica | kAnalysisLive), true));
+        coord.mark_surface_transferred(kMon1, true);
+
+        RoundlyConfigSnapshot cfg = make_default_config(); // LiquidGlass
+        StateSignals desktopSig{};
+        desktopSig.transparencyEnabled = true;
+        desktopSig.liveWallpaperDetected = true;
+
+        MonitorRoutingDecision beforeFs = coord.evaluate_monitor(kMon1, cfg, desktopSig, true);
+        CHECK(beforeFs.valid && beforeFs.needsRenderPrep);
+        CHECK(beforeFs.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+        CHECK((beforeFs.payload.flags & kAppearanceSurfaceReady) != 0u);
+        CHECK(config_needs_render_worker(cfg, desktopSig, false, false));
+
+        StateSignals fsSig = desktopSig;
+        fsSig.fullscreenApp = true;
+        MonitorRoutingDecision duringFs = coord.evaluate_monitor(kMon1, cfg, fsSig, true);
+        CHECK(duringFs.valid && !duringFs.needsRenderPrep && !duringFs.needSurfaceTransfer);
+        CHECK(duringFs.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T0_Static));
+        CHECK(duringFs.payload.activeState == static_cast<uint32_t>(DynamicStateId::FullscreenApp));
+        CHECK(duringFs.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::GpuBudget));
+        CHECK((duringFs.payload.flags & kAppearanceSurfaceReady) == 0u);
+        CHECK(is_valid_monitor_appearance_payload(duringFs.payload));
+
+        // Render worker must NOT be woken during single-monitor fullscreen (even with analysisPending=true).
+        CHECK(!config_needs_render_worker(cfg, fsSig, false, false));
+        CHECK(!config_needs_render_worker(cfg, fsSig, false, true));
+
+        // Immediate resume on fullscreen exit.
+        MonitorRoutingDecision afterFs = coord.evaluate_monitor(kMon1, cfg, desktopSig, true);
+        CHECK(afterFs.valid && afterFs.needsRenderPrep);
+        CHECK(afterFs.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+        CHECK(afterFs.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::None));
+        CHECK(config_needs_render_worker(cfg, desktopSig, false, false));
+    }
+
+    // 2. Per-monitor fullscreen isolation: Monitor 1 fullscreen pauses Monitor 1 while Monitor 2 stays styled.
+    {
+        MonitorAppearanceCoordinator coord(8888u);
+        coord.set_known_monitor_keys({ kMon1, kMon2 });
+        CHECK(coord.record_wallpaper_analysis(
+            makeAnalysis(kMon1, kAnalysisValid | kAnalysisHasMica), true));
+        CHECK(coord.record_wallpaper_analysis(
+            makeAnalysis(kMon2, kAnalysisValid | kAnalysisHasMica), false));
+
+        RoundlyConfigSnapshot cfg = make_default_config();
+        StateSignals mixedFs{};
+        mixedFs.transparencyEnabled = true;
+        mixedFs.fullscreenApp = true;
+        mixedFs.fullscreenMonitors = { kMon1 };
+
+        MonitorRoutingDecision d1 = coord.evaluate_monitor(kMon1, cfg, mixedFs, true);
+        MonitorRoutingDecision d2 = coord.evaluate_monitor(kMon2, cfg, mixedFs, true);
+        CHECK(d1.valid && !d1.needsRenderPrep);
+        CHECK(d1.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T0_Static));
+        CHECK(d1.payload.activeState == static_cast<uint32_t>(DynamicStateId::FullscreenApp));
+        CHECK(d1.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::GpuBudget));
+
+        CHECK(d2.valid && d2.needsRenderPrep);
+        CHECK(d2.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact));
+        CHECK(d2.payload.activeState == static_cast<uint32_t>(DynamicStateId::Desktop));
+        CHECK(d2.payload.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::None));
+
+        // Mixed setup still needs render worker for Monitor 2; all-monitors fullscreen stops render worker.
+        const std::vector<uint32_t> tracked{ kMon1, kMon2 };
+        CHECK(!all_monitors_fullscreen(mixedFs, tracked));
+        CHECK(config_needs_render_worker(cfg, mixedFs, false, false, tracked));
+
+        StateSignals bothFs = mixedFs;
+        bothFs.fullscreenMonitors = { kMon1, kMon2 };
+        CHECK(all_monitors_fullscreen(bothFs, tracked));
+        CHECK(!config_needs_render_worker(cfg, bothFs, false, false, tracked));
+        CHECK(!config_needs_render_worker(cfg, bothFs, false, true, tracked));
+    }
+
+    // 3. Per-monitor live wallpaper isolation: live Monitor 1 + static Monitor 2 stay completely isolated.
+    {
+        MonitorAppearanceCoordinator coord(9999u);
+        coord.set_known_monitor_keys({ kMon1, kMon2 });
+        CHECK(coord.record_wallpaper_analysis(
+            makeAnalysis(kMon1, kAnalysisValid | kAnalysisHasMica), true));
+        CHECK(coord.record_wallpaper_analysis(
+            makeAnalysis(kMon2, kAnalysisValid | kAnalysisHasMica), false));
+
+        RoundlyConfigSnapshot cfg = make_default_config();
+        StateSignals mixedLive{};
+        mixedLive.transparencyEnabled = true;
+        mixedLive.liveWallpaperDetected = true;
+        mixedLive.liveWallpaperMonitors = { kMon1 };
+
+        MonitorRoutingDecision dLive = coord.evaluate_monitor(kMon1, cfg, mixedLive, true);
+        MonitorRoutingDecision dStatic = coord.evaluate_monitor(kMon2, cfg, mixedLive, true);
+        CHECK(dLive.valid && dLive.needsRenderPrep);
+        CHECK(dLive.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T3_LiveExact));
+        CHECK(dStatic.valid && dStatic.needsRenderPrep);
+        CHECK(dStatic.payload.effectiveTier == static_cast<uint32_t>(RenderTier::T2_BakedExact));
+    }
+
+    // 4. Topology prune across coordinator, sceneCache, surfaceTruthWatchdog, and MotionRouter.
+    {
+        MonitorAppearanceCoordinator coord(1234u);
+        coord.set_known_monitor_keys({ kMon1, kMon2 });
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon1, kAnalysisValid | kAnalysisHasMica), true));
+        CHECK(coord.record_wallpaper_analysis(makeAnalysis(kMon2, kAnalysisValid | kAnalysisHasMica), false));
+        CHECK(coord.entry_count() == 2u);
+
+        MonitorSceneCache cache;
+        RoundlyLayoutFrame f1{}; f1.monitorIndex = kMon1; f1.widthPx = 1920u; f1.heightPx = 48u; f1.dpi = 96u;
+        RoundlyLayoutFrame f2{}; f2.monitorIndex = kMon2; f2.widthPx = 2560u; f2.heightPx = 48u; f2.dpi = 144u;
+        cache.note_layout_frame(f1);
+        cache.note_layout_frame(f2);
+        CHECK(cache.monitor_count() == 2u);
+
+        SurfaceTruthWatchdog wd;
+        wd.note_desired_tier(kMon1, static_cast<uint32_t>(RenderTier::T2_BakedExact), 1000ull);
+        wd.note_desired_tier(kMon2, static_cast<uint32_t>(RenderTier::T2_BakedExact), 1000ull);
+        CHECK(wd.monitor_unconverged(kMon1) && wd.monitor_unconverged(kMon2));
+
+        MotionRouter router;
+        RoundlyMotionCapsPayload caps{ kMotionCapsVersion, kMotionCapsKnownFlags };
+        router.note_peer_caps(MotionPeer::Tap, true, caps);
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        RoundlyMotionPointerPayload p1{ kMon1, 1u, 1u, static_cast<uint32_t>(MotionPointerPhase::Move), 10.0f, 10.0f, 100ull };
+        RoundlyMotionPointerPayload p2{ kMon2, 1u, 1u, static_cast<uint32_t>(MotionPointerPhase::Move), 10.0f, 10.0f, 100ull };
+        CHECK(router.route_pointer(p1).accepted);
+        CHECK(router.route_pointer(p2).accepted);
+        CHECK(router.has_monitor(kMon1) && router.has_monitor(kMon2));
+
+        // Monitor 2 unplugged -> atomic prune removes kMon2 from all 4 trackers while keeping kMon1.
+        const std::vector<uint32_t> remaining{ kMon1 };
+        coord.set_known_monitor_keys(remaining);
+        cache.prune_to_known_monitors(remaining);
+        wd.prune_to_known_monitors(remaining);
+        router.prune_to_known_monitors(remaining);
+
+        CHECK(coord.entry_count() == 1u);
+        CHECK(coord.has_analysis(kMon1) && !coord.has_analysis(kMon2));
+        CHECK(cache.monitor_count() == 1u);
+        RoundlyLayoutFrame outF{};
+        CHECK(cache.layout_frame(kMon1, outF) && !cache.layout_frame(kMon2, outF));
+        CHECK(wd.monitor_unconverged(kMon1) && !wd.monitor_unconverged(kMon2));
+        CHECK(router.has_monitor(kMon1) && !router.has_monitor(kMon2));
+    }
+
+    // 5. EventDrivenStateMonitor broadcast burst coalescing through debounce + 2s throttle.
+    {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        const std::wstring cls = L"RoundlyGA3BThrottleTest_" + std::to_wstring(GetTickCount64());
+        wc.lpszClassName = cls.c_str();
+        ATOM atom = RegisterClassExW(&wc);
+        HWND hwnd = CreateWindowExW(0, cls.c_str(), L"", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+        if (hwnd) {
+            int stateChanges = 0;
+            int wallpaperHits = 0;
+            EventDrivenStateMonitor monitor;
+            CHECK(monitor.start(
+                hwnd,
+                [&](const StateSignals&, DynamicStateId) { ++stateChanges; },
+                nullptr,
+                [&]() { ++wallpaperHits; }));
+            const int initialChanges = stateChanges;
+
+            // Burst of 10 WM_SETTINGCHANGE / WM_THEMECHANGED messages must NOT synchronously
+            // spam evaluate_and_notify (they coalesce into the debounce timer).
+            for (int i = 0; i < 5; ++i) {
+                monitor.handle_window_message(WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"Environment"));
+                monitor.handle_window_message(WM_THEMECHANGED, 0, 0);
+            }
+            CHECK(stateChanges == initialChanges);
+            CHECK(wallpaperHits == 0);
+            // Throttle gate blocks immediate re-probe within 2000 ms window.
+            CHECK(!monitor.should_refresh_env_on_window_event(GetTickCount64()));
+
+            monitor.stop();
+            DestroyWindow(hwnd);
+        }
+        if (atom != 0) UnregisterClassW(cls.c_str(), wc.hInstance);
+    }
+}
+
 int main() {
     test_state_engine();
     test_watchdog();
@@ -7410,6 +7624,7 @@ int main() {
     test_r13_modern_tray_menu();
     test_r14w2_surface_v2_daemon();
     test_ga1c_ipc_surface_and_power_recovery();
+    test_ga3b_fullscreen_multimon_and_throttle();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
+#include <deque>
+#include <mutex>
 
 namespace roundly::tap {
 
@@ -192,68 +194,102 @@ bool has_ancestor_matching(const XamlNodeInfo& node, const XamlTreeIndex& tree, 
     return false;
 }
 
-bool matches_selector_rule(const XamlNodeInfo& node, const XamlTreeIndex& tree, const RoundlySelectorRule& rule) {
-    const std::wstring typePat = utf8_field_to_wide(rule.typePattern, sizeof(rule.typePattern));
-    const std::wstring namePat = utf8_field_to_wide(rule.namePattern, sizeof(rule.namePattern));
-    const std::wstring autoId  = utf8_field_to_wide(rule.automationId, sizeof(rule.automationId));
-    const std::wstring ancType = utf8_field_to_wide(rule.ancestorType, sizeof(rule.ancestorType));
-    const std::wstring ancName = utf8_field_to_wide(rule.ancestorName, sizeof(rule.ancestorName));
-
-    const bool hasType = !typePat.empty();
-    const bool hasName = !namePat.empty();
-    const bool hasAuto = !autoId.empty();
-    const bool hasAnc  = !ancType.empty() || !ancName.empty();
-    if (!hasType && !hasName && !hasAuto && !hasAnc) {
+bool matches_compiled_rule(const XamlNodeInfo& node, const XamlTreeIndex& tree, const CompiledSelectorRule& rule) {
+    if (!rule.hasType && !rule.hasName && !rule.hasAuto && !rule.hasAnc) {
         return false;
     }
 
-    const bool typeOk = hasType && SelectorEngine::type_matches(node.type, typePat);
-    const bool nameOk = hasName && (node.name == namePat);
+    const bool typeOk = rule.hasType && SelectorEngine::type_matches(node.type, rule.typePattern);
+    const bool nameOk = rule.hasName && (node.name == rule.namePattern);
     const bool autoPrefix = (rule.flags & kSelectorRuleFlagAutoIdPrefix) != 0;
-    const bool autoOk = hasAuto && (autoPrefix ? starts_with(node.automationId, autoId) : (node.automationId == autoId));
+    const bool autoOk = rule.hasAuto &&
+        (autoPrefix ? starts_with(node.automationId, rule.automationId) : (node.automationId == rule.automationId));
 
     if ((rule.flags & kSelectorRuleFlagAutoIdOrAncestor) != 0) {
-        if (hasType && !typeOk) return false;
-        if (hasName && !nameOk) return false;
-        const bool ancOk = hasAnc && has_ancestor_matching(node, tree, ancType, ancName);
-        return (hasAuto && autoOk) || (hasAnc && ancOk);
+        if (rule.hasType && !typeOk) return false;
+        if (rule.hasName && !nameOk) return false;
+        const bool ancOk = rule.hasAnc && has_ancestor_matching(node, tree, rule.ancestorType, rule.ancestorName);
+        return (rule.hasAuto && autoOk) || (rule.hasAnc && ancOk);
     }
 
     if ((rule.flags & kSelectorRuleFlagTypeOrName) != 0) {
-        const bool identityOk = (hasType && typeOk) || (hasName && nameOk) || (hasAuto && autoOk);
+        const bool identityOk = (rule.hasType && typeOk) || (rule.hasName && nameOk) || (rule.hasAuto && autoOk);
         if (!identityOk) return false;
-        if (hasAnc && !has_ancestor_matching(node, tree, ancType, ancName)) return false;
+        if (rule.hasAnc && !has_ancestor_matching(node, tree, rule.ancestorType, rule.ancestorName)) return false;
         return true;
     }
 
     if ((rule.flags & kSelectorRuleFlagNameOrAutoId) != 0) {
-        if (hasType && !typeOk) return false;
-        const bool idOk = (hasName && nameOk) || (hasAuto && autoOk);
+        if (rule.hasType && !typeOk) return false;
+        const bool idOk = (rule.hasName && nameOk) || (rule.hasAuto && autoOk);
         if (!idOk) return false;
-        if (hasAnc && !has_ancestor_matching(node, tree, ancType, ancName)) return false;
+        if (rule.hasAnc && !has_ancestor_matching(node, tree, rule.ancestorType, rule.ancestorName)) return false;
         return true;
     }
 
     // Strict logical AND across all specified fields
-    if (hasType && !typeOk) return false;
-    if (hasName && !nameOk) return false;
-    if (hasAuto && !autoOk) return false;
-    if (hasAnc && !has_ancestor_matching(node, tree, ancType, ancName)) return false;
+    if (rule.hasType && !typeOk) return false;
+    if (rule.hasName && !nameOk) return false;
+    if (rule.hasAuto && !autoOk) return false;
+    if (rule.hasAnc && !has_ancestor_matching(node, tree, rule.ancestorType, rule.ancestorName)) return false;
     return true;
+}
+
+bool selector_profiles_rules_equal(
+    const RoundlySelectorProfile& a,
+    const RoundlySelectorProfile& b) noexcept {
+    const uint32_t countA = std::min(a.ruleCount, kMaxProfileSelectorRules);
+    const uint32_t countB = std::min(b.ruleCount, kMaxProfileSelectorRules);
+    if (countA != countB) return false;
+    if (countA == 0u) return true;
+    return std::memcmp(a.rules, b.rules, static_cast<size_t>(countA) * sizeof(RoundlySelectorRule)) == 0;
 }
 
 } // namespace
 
 void XamlTreeIndex::upsert(XamlNodeInfo node) {
-    m_nodes[node.handle] = std::move(node);
+    const uint64_t handle = node.handle;
+    const uint64_t newParent = node.parentHandle;
+    auto it = m_nodes.find(handle);
+    if (it != m_nodes.end()) {
+        const uint64_t oldParent = it->second.parentHandle;
+        if (oldParent != newParent && oldParent != 0u && oldParent != handle) {
+            auto pit = m_childrenByParent.find(oldParent);
+            if (pit != m_childrenByParent.end()) {
+                pit->second.erase(handle);
+                if (pit->second.empty()) {
+                    m_childrenByParent.erase(pit);
+                }
+            }
+        }
+        it->second = std::move(node);
+    } else {
+        m_nodes.emplace(handle, std::move(node));
+    }
+    if (handle != 0u && newParent != 0u && newParent != handle) {
+        m_childrenByParent[newParent].insert(handle);
+    }
 }
 
 void XamlTreeIndex::remove(uint64_t handle) {
-    m_nodes.erase(handle);
+    auto it = m_nodes.find(handle);
+    if (it == m_nodes.end()) return;
+    const uint64_t oldParent = it->second.parentHandle;
+    if (oldParent != 0u && oldParent != handle) {
+        auto pit = m_childrenByParent.find(oldParent);
+        if (pit != m_childrenByParent.end()) {
+            pit->second.erase(handle);
+            if (pit->second.empty()) {
+                m_childrenByParent.erase(pit);
+            }
+        }
+    }
+    m_nodes.erase(it);
 }
 
 void XamlTreeIndex::clear() {
     m_nodes.clear();
+    m_childrenByParent.clear();
 }
 
 const XamlNodeInfo* XamlTreeIndex::find(uint64_t handle) const {
@@ -326,21 +362,29 @@ std::vector<uint64_t> XamlTreeIndex::descendant_handles(uint64_t rootHandle) con
     std::vector<uint64_t> out;
     if (rootHandle == 0 || m_nodes.empty()) return out;
 
-    for (const auto& [h, node] : m_nodes) {
-        if (h == 0 || h == rootHandle) continue;
-        std::unordered_set<uint64_t> visited;
-        uint64_t cur = node.parentHandle;
-        size_t steps = 0;
-        while (cur != 0 && steps < kMaxTreeDepth) {
-            if (cur == rootHandle) {
-                out.push_back(h);
-                break;
+    auto rootChildrenIt = m_childrenByParent.find(rootHandle);
+    if (rootChildrenIt == m_childrenByParent.end() || rootChildrenIt->second.empty()) {
+        return out;
+    }
+
+    std::unordered_set<uint64_t> visited;
+    visited.insert(rootHandle);
+    std::deque<std::pair<uint64_t, size_t>> queue;
+    queue.emplace_back(rootHandle, 0u);
+
+    while (!queue.empty()) {
+        const auto [cur, depth] = queue.front();
+        queue.pop_front();
+        if (depth >= kMaxTreeDepth) continue;
+        auto cit = m_childrenByParent.find(cur);
+        if (cit == m_childrenByParent.end()) continue;
+        for (uint64_t childH : cit->second) {
+            if (childH == 0u || !visited.insert(childH).second) continue;
+            if (m_nodes.find(childH) == m_nodes.end()) continue;
+            out.push_back(childH);
+            if (depth + 1u < kMaxTreeDepth) {
+                queue.emplace_back(childH, depth + 1u);
             }
-            if (!visited.insert(cur).second) break;
-            const XamlNodeInfo* anc = find(cur);
-            if (!anc || anc->parentHandle == cur) break;
-            cur = anc->parentHandle;
-            ++steps;
         }
     }
     return out;
@@ -528,15 +572,36 @@ RoundlySelectorProfile SelectorEngine::make_builtin_default_profile() noexcept {
     return profile;
 }
 
-TaskbarNodeRole SelectorEngine::classify_node_with_profile(
+CompiledSelectorProfile SelectorEngine::compile_profile(const RoundlySelectorProfile& profile) {
+    CompiledSelectorProfile out{};
+    const uint32_t count = std::min(profile.ruleCount, kMaxProfileSelectorRules);
+    out.rules.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const RoundlySelectorRule& raw = profile.rules[i];
+        CompiledSelectorRule cr{};
+        cr.role = static_cast<TaskbarNodeRole>(raw.role);
+        cr.flags = raw.flags;
+        cr.typePattern = utf8_field_to_wide(raw.typePattern, sizeof(raw.typePattern));
+        cr.namePattern = utf8_field_to_wide(raw.namePattern, sizeof(raw.namePattern));
+        cr.automationId = utf8_field_to_wide(raw.automationId, sizeof(raw.automationId));
+        cr.ancestorType = utf8_field_to_wide(raw.ancestorType, sizeof(raw.ancestorType));
+        cr.ancestorName = utf8_field_to_wide(raw.ancestorName, sizeof(raw.ancestorName));
+        cr.hasType = !cr.typePattern.empty();
+        cr.hasName = !cr.namePattern.empty();
+        cr.hasAuto = !cr.automationId.empty();
+        cr.hasAnc = !cr.ancestorType.empty() || !cr.ancestorName.empty();
+        out.rules.push_back(std::move(cr));
+    }
+    return out;
+}
+
+TaskbarNodeRole SelectorEngine::classify_node_with_compiled_profile(
     const XamlNodeInfo& node,
     const XamlTreeIndex& tree,
-    const RoundlySelectorProfile& profile) {
-    const uint32_t count = std::min(profile.ruleCount, kMaxProfileSelectorRules);
-    for (uint32_t i = 0; i < count; ++i) {
-        const RoundlySelectorRule& rule = profile.rules[i];
-        if (matches_selector_rule(node, tree, rule)) {
-            return static_cast<TaskbarNodeRole>(rule.role);
+    const CompiledSelectorProfile& compiled) {
+    for (const auto& rule : compiled.rules) {
+        if (matches_compiled_rule(node, tree, rule)) {
+            return rule.role;
         }
     }
     // UAC / attention flash uses an unnamed Border directly under Taskbar.TaskListButton > Grid#IconPanel.
@@ -550,6 +615,26 @@ TaskbarNodeRole SelectorEngine::classify_node_with_profile(
         }
     }
     return TaskbarNodeRole::Unknown;
+}
+
+TaskbarNodeRole SelectorEngine::classify_node_with_profile(
+    const XamlNodeInfo& node,
+    const XamlTreeIndex& tree,
+    const RoundlySelectorProfile& profile) {
+    // Thread-local cache avoids mutex contention and eliminates UTF-8->UTF-16 conversion
+    // inside hot visual-tree classification loops for any unchanged selector profile.
+    struct ProfileCompileCache {
+        bool valid = false;
+        RoundlySelectorProfile raw{};
+        CompiledSelectorProfile compiled{};
+    };
+    thread_local ProfileCompileCache tlsCache;
+    if (!tlsCache.valid || !selector_profiles_rules_equal(tlsCache.raw, profile)) {
+        tlsCache.raw = profile;
+        tlsCache.compiled = compile_profile(profile);
+        tlsCache.valid = true;
+    }
+    return classify_node_with_compiled_profile(node, tree, tlsCache.compiled);
 }
 
 uint32_t SelectorEngine::query_current_os_build() noexcept {
@@ -680,8 +765,8 @@ SelectorEngine::RootRoleMap SelectorEngine::group_roles_by_root(
 }
 
 TaskbarNodeRole SelectorEngine::classify_node(const XamlNodeInfo& node, const XamlTreeIndex& tree) {
-    static const RoundlySelectorProfile kDefaultProfile = make_builtin_default_profile();
-    return classify_node_with_profile(node, tree, kDefaultProfile);
+    static const CompiledSelectorProfile kDefaultCompiled = compile_profile(make_builtin_default_profile());
+    return classify_node_with_compiled_profile(node, tree, kDefaultCompiled);
 }
 
 } // namespace roundly::tap

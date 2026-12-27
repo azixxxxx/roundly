@@ -26,7 +26,10 @@ void RoundlyTapSite::close_external_surface_handle() noexcept {
     }
 }
 
-void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compositor) noexcept {
+void RoundlyTapSite::bind_pending_external_surfaces(
+    const wuc::Compositor& compositor,
+    uint32_t targetMonitorKey,
+    bool isPrimaryTaskbar) noexcept {
     try {
         struct ScopedSurfaceHandle {
             HANDLE h = nullptr;
@@ -66,11 +69,20 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
             std::lock_guard<std::mutex> lock(m_surfaceMutex);
             if (m_pendingSurfacesByMonitor.empty()) return;
             toBind.reserve(m_pendingSurfacesByMonitor.size());
-            for (auto& [monKey, handle] : m_pendingSurfacesByMonitor) {
+            for (auto it = m_pendingSurfacesByMonitor.begin(); it != m_pendingSurfacesByMonitor.end();) {
+                const uint32_t monKey = it->first;
+                const bool matchesRoot =
+                    (targetMonitorKey == 0u) ||
+                    (monKey == targetMonitorKey) ||
+                    (isPrimaryTaskbar && monKey == 0u);
+                if (!matchesRoot) {
+                    ++it;
+                    continue;
+                }
                 PendingBind item{};
                 item.monitorKey = monKey;
-                item.handle.reset(handle);
-                handle = nullptr;
+                item.handle.reset(it->second);
+                it->second = nullptr;
                 const auto serialIt = m_pendingSurfaceBindingSerialByMonitor.find(monKey);
                 item.bindingSerial = serialIt != m_pendingSurfaceBindingSerialByMonitor.end()
                     ? serialIt->second : 0u;
@@ -89,9 +101,9 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
                     item.v2HeightPx = v2H;
                 }
                 toBind.push_back(std::move(item));
+                m_pendingSurfaceBindingSerialByMonitor.erase(monKey);
+                it = m_pendingSurfacesByMonitor.erase(it);
             }
-            m_pendingSurfacesByMonitor.clear();
-            m_pendingSurfaceBindingSerialByMonitor.clear();
         }
 
         auto interop = compositor.try_as<ABI::Windows::UI::Composition::ICompositorInterop>();
@@ -569,14 +581,54 @@ void RoundlyTapSite::cleanup_all_persistent_trees() noexcept {
 
 void RoundlyTapSite::apply_root_hrgn_ui(TapRootApplyContext& ctx) {
     TapApplyPassContext& pass = *ctx.pass;
-    // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication
-    //    and HrgnTransitionEnvelope (P0-C1: union from U to while floating shrink animates).
-    if (ctx.layoutCommit.accepted && ctx.tbHwnd && IsWindow(ctx.tbHwnd)) {
+    // 4. Apply HRGN click-through region in tbHwnd coordinates with EqualRgn deduplication,
+    //    GA-10 Auto-Hide tucked full-region restore, and HrgnTransitionEnvelope (P0-C1).
+    if (!ctx.tbHwnd || !IsWindow(ctx.tbHwnd)) {
+        return;
+    }
+
+    const LastAppliedHrgnKey hrgnKey{
+        static_cast<uint32_t>(pass.mode),
+        ctx.winW,
+        ctx.winH,
+        pass.autoHideActive,
+        ctx.autoHideTucked,
+        ctx.edge,
+        ctx.dpiScale,
+        pass.cfg.baseLayout.clickThroughBetweenIslands,
+        pass.cfg.baseLayout.clickThroughBetweenIcons,
+        pass.cfg.baseLayout.fittsEdgeExtend
+    };
+
+    // P0-G1 (GA-10 AH-1): whenever Auto-Hide is active AND the taskbar is tucked/hidden
+    // (<= 4px inside monitor edge), restore full window region (nullptr) and cancel any
+    // pending HrgnTransitionEnvelope immediately so Windows' 2px reveal strip always works.
+    if (ctx.autoHideTucked) {
+        const auto prevHrgnIt = m_lastHrgnKeyByHwnd.find(ctx.tbHwnd);
+        const bool needRestore =
+            m_hrgnEnvelope.is_holding(ctx.tbHwnd) ||
+            prevHrgnIt == m_lastHrgnKeyByHwnd.end() ||
+            prevHrgnIt->second != hrgnKey;
+        if (needRestore) {
+            bool restored = false;
+            tap_apply_autohide_tucked_rgn(
+                m_rgnDedup, m_hrgnEnvelope, m_dockedRegionGuard, ctx.tbHwnd, true, &restored);
+            if (restored) {
+                m_lastHrgnKeyByHwnd[ctx.tbHwnd] = hrgnKey;
+                queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +
+                    " autohide_tucked=1 hrgn=full", ctx.monitorKey);
+            } else {
+                schedule_layout_refresh(20);
+            }
+        }
+        return;
+    }
+
+    if (ctx.layoutCommit.accepted) {
         const uint64_t hrgnNowMs = static_cast<uint64_t>(GetTickCount64());
         const bool envelopeHolding = m_hrgnEnvelope.is_holding(ctx.tbHwnd);
         const bool envelopeTightenDue = envelopeHolding && m_hrgnEnvelope.is_tighten_due(ctx.tbHwnd, hrgnNowMs);
         const bool envelopeForceClear = envelopeHolding && (pass.mode == LayoutMode::Docked || pass.autoHideActive);
-        const LastAppliedHrgnKey hrgnKey{ static_cast<uint32_t>(pass.mode), ctx.winW, ctx.winH };
         const auto prevHrgnIt = m_lastHrgnKeyByHwnd.find(ctx.tbHwnd);
         const bool needHrgnRecompute =
             ctx.layoutCommit.changed ||
@@ -584,9 +636,7 @@ void RoundlyTapSite::apply_root_hrgn_ui(TapRootApplyContext& ctx) {
             envelopeForceClear ||
             !m_rgnDedup.has_applied(ctx.tbHwnd) ||
             prevHrgnIt == m_lastHrgnKeyByHwnd.end() ||
-            prevHrgnIt->second.mode != hrgnKey.mode ||
-            prevHrgnIt->second.winW != hrgnKey.winW ||
-            prevHrgnIt->second.winH != hrgnKey.winH;
+            prevHrgnIt->second != hrgnKey;
         if (!needHrgnRecompute && envelopeHolding) {
             const uint32_t remMs = m_hrgnEnvelope.remaining_ms(ctx.tbHwnd, hrgnNowMs);
             if (remMs > 0u) {
@@ -718,7 +768,7 @@ void RoundlyTapSite::apply_root_surface_backdrop_ui(TapRootApplyContext& ctx) {
     if (ctx.layoutCommit.accepted && ctx.bgControl) {
         auto elemVis = wux::Hosting::ElementCompositionPreview::GetElementVisual(ctx.bgControl);
         auto compositor = elemVis.Compositor();
-        bind_pending_external_surfaces(compositor);
+        bind_pending_external_surfaces(compositor, ctx.monitorKey, ctx.isPrimary);
 
         ctx.extSurface = get_bound_surface_for_monitor(ctx.monitorKey, ctx.isPrimary);
         if (ctx.rootEffectsDisabled) {
