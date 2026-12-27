@@ -13,10 +13,13 @@
 #include "tray_icon.h"
 #include "watchdog.h"
 #include "motion_scheduler.h"
+#include "../../src/tap/motion_adapter.h"
 
 #include <Windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+
+#pragma comment(lib, "windowsapp.lib")
 
 #include <chrono>
 #include <cmath>
@@ -5970,7 +5973,6 @@ private:
             acceptedCount_.fetch_add(1, std::memory_order_acq_rel);
             handle_connection(pipe);
             ipc_flush_pipe_bounded(pipe, stopEvent_, kIpcFlushTimeoutMs);
-            DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
         }
     }
@@ -6009,7 +6011,7 @@ void test_r13_persistent_ipc_pool() {
             CHECK(server.accepted_count() == 1);
 
             CHECK(IpcClientPool::kMaxPooledPipes == 8);
-            CHECK(IpcClientPool::kMaxHandlesPerPipe == 2);
+            CHECK(IpcClientPool::kMaxHandlesPerPipe == 1);
             CHECK(IpcClientPool::kIdleTtlMs == 30000);
 
             // invalidate closes pooled handles; next request reconnects transparently
@@ -7079,6 +7081,300 @@ void test_ipc_peer_role_offline() {
     stop(hUnknown);
 }
 
+void test_ga1c_ipc_surface_and_power_recovery() {
+    std::printf("[TEST] GA-1C single-connection persistent IPC, TapSurfaceV2Tracker AlreadyReleased, S0ix watchdog & DeviceLost...\n");
+
+    // 1. Single-connection persistent IPC: 2 concurrent callers (simulating dispatchWorker_ +
+    //    motionDispatchWorker_) serialize on 1 handle with ZERO 2-handle HoL stall.
+    {
+        const std::wstring pipeName = make_test_pipe_name(L"ga1c_no_hol");
+        MockPipeServer server(pipeName, 0);
+        CHECK(server.start());
+        {
+            IpcClientPool pool;
+            std::atomic<int> okCount{ 0 };
+            const auto t0 = std::chrono::steady_clock::now();
+            auto worker = [&]() {
+                for (int i = 0; i < 20; ++i) {
+                    RoundlyIpcHeader hdr{};
+                    std::vector<uint8_t> payload;
+                    if (pool.request(pipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr, payload, 1500, IpcExpectedServer::Any) &&
+                        hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
+                        okCount.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                }
+            };
+            std::thread t1(worker);
+            std::thread t2(worker);
+            t1.join();
+            t2.join();
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(okCount.load() == 40);
+            CHECK(server.accepted_count() == 1);
+            CHECK(server.request_count() == 40);
+            CHECK(pool.stats().activeConnections == 1);
+            CHECK(elapsedMs < 800);
+            pool.clear();
+        }
+        server.stop();
+    }
+
+    // 2. FILE_FLAG_FIRST_PIPE_INSTANCE blocks duplicate server on the same pipe name,
+    //    and DaemonIpcServer serves persistent bursts while yielding immediately to a 2nd client.
+    {
+        const std::wstring pipeName = make_test_pipe_name(L"ga1c_first_inst");
+        DaemonIpcServer server1;
+        DaemonIpcHandlers h1{};
+        CHECK(server1.start(pipeName, std::move(h1)));
+
+        DaemonIpcServer server2;
+        DaemonIpcHandlers h2{};
+        CHECK(!server2.start(pipeName, std::move(h2)));
+
+        // Open persistent client 1 and send 3 requests on the same handle.
+        HANDLE p1 = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, kIpcClientCreateFileFlags, nullptr);
+        CHECK(p1 != INVALID_HANDLE_VALUE);
+        HANDLE ev1 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(ev1 != nullptr);
+        if (p1 != INVALID_HANDLE_VALUE && ev1) {
+            for (int i = 0; i < 3; ++i) {
+                RoundlyIpcHeader hdr{};
+                std::vector<uint8_t> payload;
+                const ULONGLONG dl = GetTickCount64() + 1000ull;
+                CHECK(ipc_send_message_overlapped(p1, RoundlyIpcMsgType::Ping, nullptr, 0, ev1, dl));
+                CHECK(ipc_recv_message_overlapped(p1, hdr, payload, ev1, dl));
+                CHECK(hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            }
+            // While client 1 keeps its handle open, client 2 connects and must not starve.
+            const auto t0 = std::chrono::steady_clock::now();
+            RoundlyIpcHeader hdr2{};
+            std::vector<uint8_t> payload2;
+            CHECK(ipc_client_request(pipeName, RoundlyIpcMsgType::Ping, nullptr, 0, hdr2, payload2, 1000));
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(hdr2.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack));
+            CHECK(elapsedMs < 500);
+        }
+        if (ev1) CloseHandle(ev1);
+        if (p1 != INVALID_HANDLE_VALUE) CloseHandle(p1);
+        server1.stop();
+    }
+
+    // 3. Stale MotionPlan (gen=68 after gen=69 Ack) & protocol error does NOT wipe MotionCaps.
+    {
+        MotionRouter router;
+        const RoundlyMotionCapsPayload caps{
+            kMotionCapsVersion,
+            kMotionCapsFlagPlan | kMotionCapsFlagPointer | kMotionCapsFlagSurface
+        };
+        router.note_peer_caps(MotionPeer::Tap, true, caps);
+        router.note_peer_caps(MotionPeer::Render, true, caps);
+        CHECK(router.can_forward_plan());
+
+        const uint64_t hz = kMotionQpcHzDefault;
+        const uint64_t t0 = 5000000ull;
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 0.0f, 0.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        rec.to = RoundlyShapeRect{ 0.0f, 40.0f, 48.0f, 48.0f, 24.0f, 4.0f, 1u, 0u };
+        const size_t wireBytes = motion_plan_wire_size(1u);
+
+        RoundlyMotionPlanHeader h69{};
+        h69.monitorKey = 1001u;
+        h69.epoch = 1u;
+        h69.generation = 69u;
+        h69.transitionId = 690u;
+        h69.startQpc = t0;
+        h69.durationMs = 200u;
+        h69.count = 1u;
+        const auto d69 = router.route_plan(h69, &rec, wireBytes, t0, hz);
+        CHECK(d69.accepted && d69.forward);
+
+        // Stale gen=68 arrives after gen=69 Ack -> rejected as StaleGeneration, caps stay intact!
+        RoundlyMotionPlanHeader h68 = h69;
+        h68.generation = 68u;
+        h68.transitionId = 680u;
+        const auto d68 = router.route_plan(h68, &rec, wireBytes, t0 + 1000u, hz);
+        CHECK(!d68.accepted && d68.reason == MotionRejectReason::StaleGeneration);
+        CHECK(router.can_forward_plan());
+        CHECK(router.peer_caps(MotionPeer::Render).negotiated);
+
+        // Subsequent gen=70 still succeeds cleanly without renegotiation.
+        RoundlyMotionPlanHeader h70 = h69;
+        h70.generation = 70u;
+        h70.transitionId = 700u;
+        const auto d70 = router.route_plan(h70, &rec, wireBytes, t0 + 2000u, hz);
+        CHECK(d70.accepted && d70.forward);
+    }
+
+    // 4. TapSurfaceV2Tracker: AlreadyReleased on replayed closed handle (zero DUPLICATE_CLOSE_SOURCE)
+    //    and explicit surface invalidation (on_invalidated).
+    {
+        roundly::tap::TapSurfaceV2Tracker tracker;
+        const uint32_t mon = 2002u;
+        auto makeTransfer = [mon](uint64_t epoch, uint64_t gen, uint64_t serial, uint64_t handle) {
+            RoundlySurfaceTransferV2Payload p{};
+            p.version = kSurfaceV2PayloadVersion;
+            p.sizeBytes = sizeof(p);
+            p.key = SurfaceKey{ epoch, mon, gen };
+            p.flags = 0u;
+            p.transferSerial = serial;
+            p.surfaceHandleValue = handle;
+            p.targetPid = 4242u;
+            p.widthPx = 1920u;
+            p.heightPx = 48u;
+            return p;
+        };
+        auto makePres = [mon](uint64_t epoch, uint64_t gen, uint64_t count) {
+            RoundlyPresentedSurfacePayload p{};
+            p.version = kSurfaceV2PayloadVersion;
+            p.sizeBytes = sizeof(p);
+            p.key = SurfaceKey{ epoch, mon, gen };
+            p.flags = kPresentedSurfaceAllFlags;
+            p.presentCount = count;
+            p.layoutSignature = 0x5555ull;
+            p.widthPx = 1920u;
+            p.heightPx = 48u;
+            p.configRevision = 1u;
+            p.backdropSource = static_cast<uint32_t>(PresentedBackdropSource::Wallpaper);
+            return p;
+        };
+
+        // Accept and bind handle 0xA001 on epoch=100, gen=1, serial=1 (TAP closes the Win32 HANDLE).
+        const auto t1 = makeTransfer(100ull, 1ull, 1ull, 0xA001ull);
+        CHECK(tracker.on_transfer_v2(t1, false).disposition ==
+              roundly::tap::TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t1.key, t1.transferSerial, t1.surfaceHandleValue, 1920u, 48u));
+        CHECK(tracker.on_presented(makePres(100ull, 1ull, 1ull)) ==
+              roundly::tap::TapSurfaceV2PresentResult::Accepted);
+        CHECK(tracker.is_ready_for_display(mon, 1920u, 48u));
+
+        // Explicit surface invalidation immediately clears display readiness.
+        const auto inv = make_invalidated_presented_surface_payload(100ull, mon, 1ull, 0ull);
+        CHECK(tracker.on_invalidated(inv));
+        CHECK(!tracker.is_ready_for_display(mon, 1920u, 48u));
+
+        // New worker epoch=200 arrives with a fresh handle 0xB002.
+        const auto t2 = makeTransfer(200ull, 1ull, 1ull, 0xB002ull);
+        CHECK(tracker.on_transfer_v2(t2, false).disposition ==
+              roundly::tap::TapSurfaceV2TransferDisposition::AcceptedPending);
+        CHECK(tracker.mark_bound(mon, t2.key, t2.transferSerial, t2.surfaceHandleValue, 1920u, 48u));
+
+        // Replayed t1 from retired epoch=100 for already-closed handle 0xA001 MUST return
+        // AlreadyReleased (Ack) instead of RejectedStale, so Daemon never runs DUPLICATE_CLOSE_SOURCE!
+        const auto replayOldEpoch = tracker.on_transfer_v2(t1, true);
+        CHECK(replayOldEpoch.disposition == roundly::tap::TapSurfaceV2TransferDisposition::AlreadyReleased);
+        CHECK(!replayOldEpoch.closeCandidate);
+
+        // Unknown handle from retired epoch still returns RejectedStale.
+        const auto unknownOld = makeTransfer(100ull, 2ull, 2ull, 0xDEADull);
+        CHECK(tracker.on_transfer_v2(unknownOld, true).disposition ==
+              roundly::tap::TapSurfaceV2TransferDisposition::RejectedStale);
+    }
+
+    // 5. S0ix / Lock / RDP watchdog freeze + 12s startup grace + progress-aware suppression +
+    //    reversible T1 fallback latch + exit-code-3 DeviceLost classification.
+    {
+        const uint32_t mon = 0x55667788u;
+        const uint32_t kT2 = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+        SurfaceTruthWatchdog wd;
+        const uint64_t t0 = 500000ull;
+
+        wd.note_desired_tier(mon, kT2, t0);
+        CHECK(wd.any_unconverged());
+
+        // Freeze during S0ix / Lock / RDP disconnect: 1 hour passes with zero escalations!
+        wd.set_paused(true, t0 + 400u);
+        CHECK(wd.is_paused());
+        CHECK(!wd.any_unconverged());
+        CHECK(wd.tick(t0 + 3600000u).empty());
+        CHECK(wd.recovery_cycles(mon) == 0u);
+        CHECK(!wd.t1_fallback_latched(mon));
+
+        // Resume shifts anchors by paused duration: immediate tick does NOT escalate!
+        wd.set_paused(false, t0 + 3600400u);
+        CHECK(!wd.is_paused());
+        CHECK(wd.any_unconverged());
+        const auto afterResume = wd.tick(t0 + 3600500u);
+        for (const auto& a : afterResume) {
+            CHECK(a.action == SurfaceTruthWatchdog::Action::RetrySync);
+        }
+        CHECK(wd.recovery_cycles(mon) == 0u);
+
+        // Startup grace (12s): suppresses RecoveryReplay/RecoveryRestart while worker starts.
+        SurfaceTruthWatchdog wdGrace;
+        wdGrace.note_desired_tier(mon, kT2, t0);
+        wdGrace.note_worker_starting(mon, t0);
+        const auto midGrace = wdGrace.tick(t0 + 5000u);
+        CHECK(wdGrace.recovery_cycles(mon) == 0u);
+        for (const auto& a : midGrace) {
+            CHECK(a.action == SurfaceTruthWatchdog::Action::RetrySync);
+        }
+
+        // Progress-aware suppression: advancing token every 1000ms prevents kill/escalation.
+        SurfaceTruthWatchdog wdProg;
+        wdProg.note_desired_tier(mon, kT2, t0);
+        for (uint64_t step = 1; step <= 5; ++step) {
+            wdProg.note_progress(mon, step, t0 + step * 1000u);
+            const auto acts = wdProg.tick(t0 + step * 1000u + 100u);
+            for (const auto& a : acts) {
+                CHECK(a.action == SurfaceTruthWatchdog::Action::RetrySync);
+            }
+        }
+        CHECK(wdProg.recovery_cycles(mon) == 0u);
+
+        // Reversible T1 fallback latch + all_tracked_monitors_t1_latched stops restart spin.
+        MonitorAppearanceCoordinator coord(4242u);
+        RoundlyWallpaperAnalysisPayload an{};
+        an.version = kAppearancePayloadVersion;
+        an.sizeBytes = sizeof(an);
+        an.monitorKey = mon;
+        an.flags = kAnalysisValid | kAnalysisHasMica;
+        an.workerEpoch = 10ull;
+        an.generation = 1ull;
+        an.colorSource = static_cast<uint32_t>(WallpaperColorSource::StaticWallpaper);
+        an.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        an.confidence = 0.8f;
+        an.stripLumaP10 = 0.1f;
+        an.stripLumaP50 = 0.3f;
+        an.stripLumaP90 = 0.6f;
+        CHECK(coord.record_wallpaper_analysis(an, true));
+        CHECK(!coord.all_tracked_monitors_t1_latched());
+        CHECK(coord.latch_t1_fallback(mon));
+        CHECK(coord.all_tracked_monitors_t1_latched());
+        coord.clear_t1_fallback(mon);
+        CHECK(!coord.all_tracked_monitors_t1_latched());
+
+        // Exit code classification: 0 -> CleanExit, 3 -> DeviceLost, other -> UnexpectedCrash.
+        RenderLifecycleController lc;
+        lc.note_process_started();
+        CHECK(lc.classify_exit(0u) == RenderLifecycleController::ExitClassification::CleanExit);
+        lc.note_process_started();
+        CHECK(lc.classify_exit(3u) == RenderLifecycleController::ExitClassification::DeviceLost);
+        lc.note_process_started();
+        CHECK(lc.classify_exit(99u) == RenderLifecycleController::ExitClassification::UnexpectedCrash);
+        lc.note_process_started();
+        lc.mark_intentional_stop_started();
+        CHECK(lc.classify_exit(0u) == RenderLifecycleController::ExitClassification::IntentionalStop);
+
+        // DeviceLost fallback records AppearanceFallbackReason::DeviceLost.
+        RoundlyConfigSnapshot cfg = make_default_config();
+        StateSignals sig{};
+        sig.transparencyEnabled = true;
+        const auto dec = coord.evaluate_monitor(mon, cfg, sig, true);
+        CHECK(dec.valid);
+        coord.record_device_lost_fallback();
+        RoundlyMonitorAppearancePayload queried{};
+        std::string err;
+        CHECK(coord.query_monitor_appearance(mon, mon, queried, err));
+        CHECK(queried.fallbackReason == static_cast<uint32_t>(AppearanceFallbackReason::DeviceLost));
+        CHECK((queried.flags & kAppearanceSurfaceReady) == 0u);
+    }
+}
+
 int main() {
     test_state_engine();
     test_watchdog();
@@ -7113,6 +7409,7 @@ int main() {
     test_r13_lazy_render_and_try_mode();
     test_r13_modern_tray_menu();
     test_r14w2_surface_v2_daemon();
+    test_ga1c_ipc_surface_and_power_recovery();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

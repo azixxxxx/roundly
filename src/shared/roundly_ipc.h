@@ -170,6 +170,7 @@ inline constexpr uint32_t kWallpaperLiveChanged      = 1u << 2;
 inline constexpr uint32_t kWallpaperDeviceChanged    = 1u << 3;
 inline constexpr uint32_t kWallpaperMonitorRemoved   = 1u << 4;
 inline constexpr uint32_t kWallpaperSurfacePresented = 1u << 5;
+inline constexpr uint32_t kWallpaperSurfaceInvalidated = 1u << 6;
 
 inline constexpr uint32_t kSurfaceV2PayloadVersion = 2u;
 
@@ -183,10 +184,14 @@ enum class PresentedBackdropSource : uint32_t {
 inline constexpr uint32_t kPresentedSurfaceFlagValid       = 1u << 0;
 inline constexpr uint32_t kPresentedSurfaceFlagHasGeometry = 1u << 1;
 inline constexpr uint32_t kPresentedSurfaceFlagHasBackdrop = 1u << 2;
+inline constexpr uint32_t kPresentedSurfaceFlagInvalidated = 1u << 3;
 inline constexpr uint32_t kPresentedSurfaceAllFlags =
     kPresentedSurfaceFlagValid |
     kPresentedSurfaceFlagHasGeometry |
     kPresentedSurfaceFlagHasBackdrop;
+
+inline constexpr DWORD kIpcClientCreateFileFlags =
+    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
 inline constexpr uint32_t kSurfaceTransferV2AllFlags = 0u;
 
@@ -596,6 +601,34 @@ inline constexpr bool is_valid_presented_surface_payload(const RoundlyPresentedS
            is_valid_presented_backdrop_source(p.backdropSource);
 }
 
+inline constexpr bool is_presented_surface_invalidated(const RoundlyPresentedSurfacePayload& p) noexcept {
+    return p.version == kSurfaceV2PayloadVersion &&
+           p.sizeBytes == sizeof(RoundlyPresentedSurfacePayload) &&
+           (p.flags & kPresentedSurfaceFlagInvalidated) != 0u &&
+           (p.flags & ~(kPresentedSurfaceAllFlags | kPresentedSurfaceFlagInvalidated)) == 0u &&
+           p.key.workerEpoch != 0ull &&
+           p.key.monitorKey != 0u;
+}
+
+inline constexpr bool is_valid_presented_surface_wire_payload(const RoundlyPresentedSurfacePayload& p) noexcept {
+    return is_valid_presented_surface_payload(p) || is_presented_surface_invalidated(p);
+}
+
+inline constexpr RoundlyPresentedSurfacePayload make_invalidated_presented_surface_payload(
+    uint64_t workerEpoch,
+    uint32_t monitorKey,
+    uint64_t surfaceGeneration = 0ull,
+    uint64_t presentCount = 0ull) noexcept {
+    RoundlyPresentedSurfacePayload p{};
+    p.version = kSurfaceV2PayloadVersion;
+    p.sizeBytes = static_cast<uint32_t>(sizeof(RoundlyPresentedSurfacePayload));
+    p.key = SurfaceKey{ workerEpoch, monitorKey, surfaceGeneration };
+    p.flags = kPresentedSurfaceFlagInvalidated;
+    p.presentCount = presentCount;
+    p.backdropSource = static_cast<uint32_t>(PresentedBackdropSource::None);
+    return p;
+}
+
 inline constexpr bool is_presented_surface_stale(
     const RoundlyPresentedSurfacePayload& current,
     const RoundlyPresentedSurfacePayload& incoming) noexcept {
@@ -739,7 +772,7 @@ struct CurrentUserSecurityAttributes {
         }
         std::wstring sddl = L"D:P(A;;GA;;;";
         sddl += sidStr;
-        sddl += L")";
+        sddl += L")S:(ML;;NW;;;ME)";
         LocalFree(sidStr);
 
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -943,43 +976,15 @@ inline bool ipc_recv_message_overlapped(
     return true;
 }
 
-struct IpcFlushThreadCtx {
-    HANDLE pipe = nullptr;
-};
-
-inline DWORD WINAPI ipc_flush_thread_proc(LPVOID param) noexcept {
-    IpcFlushThreadCtx* ctx = static_cast<IpcFlushThreadCtx*>(param);
-    if (ctx) {
-        if (ctx->pipe) {
-            FlushFileBuffers(ctx->pipe);
-        }
-        delete ctx;
-    }
-    return 0;
-}
-
 inline bool ipc_flush_pipe_bounded(HANDLE pipe, HANDLE stopEvent, DWORD timeoutMs) noexcept {
     if (!pipe || pipe == INVALID_HANDLE_VALUE) return false;
-    IpcFlushThreadCtx* ctx = new (std::nothrow) IpcFlushThreadCtx{ pipe };
-    if (!ctx) return false;
-    HANDLE th = CreateThread(nullptr, 0, &ipc_flush_thread_proc, ctx, 0, nullptr);
-    if (!th) {
-        delete ctx;
+    (void)timeoutMs;
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
         return false;
     }
-    HANDLE waits[2] = { th, stopEvent };
-    const DWORD count = stopEvent ? 2u : 1u;
-    const DWORD w = WaitForMultipleObjects(count, waits, FALSE, timeoutMs);
-    bool flushed = (w == WAIT_OBJECT_0);
-    if (!flushed) {
-        CancelSynchronousIo(th);
-        if (WaitForSingleObject(th, 200) == WAIT_TIMEOUT) {
-            DisconnectNamedPipe(pipe);
-            WaitForSingleObject(th, 1000);
-        }
-    }
-    CloseHandle(th);
-    return flushed;
+    // Overlapped WriteFile already commits the framed response into the kernel pipe
+    // buffer. Never spawn a per-message OS thread or block the server loop on FlushFileBuffers.
+    return true;
 }
 
 inline bool ipc_get_named_pipe_client_pid(HANDLE pipe, DWORD& outPid) noexcept {

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace roundly {
@@ -1319,6 +1320,34 @@ struct WorkerPresentedSurfaceResult {
     RoundlyPresentedSurfacePayload payload{};
 };
 
+// Worker-level monotonic surfaceGeneration allocator (S2-02 / MM-01).
+// Lives on RenderWorker (never on MonitorPipeline) so pipeline detach (>500ms) +
+// recreate, hot-plug replug, DPMS/RDP resume, or resize within the same workerEpoch
+// ALWAYS issues strictly increasing surfaceGeneration values per monitorKey.
+class WorkerSurfaceGenerationRegistry {
+public:
+    uint64_t next_generation(uint32_t monitorKey) noexcept {
+        uint64_t& gen = nextGenByMonitorKey_[monitorKey];
+        ++gen;
+        if (gen == 0ull) {
+            gen = 1ull;
+        }
+        return gen;
+    }
+
+    uint64_t current_generation(uint32_t monitorKey) const noexcept {
+        auto it = nextGenByMonitorKey_.find(monitorKey);
+        return (it == nextGenByMonitorKey_.end()) ? 0ull : it->second;
+    }
+
+    void reset() noexcept {
+        nextGenByMonitorKey_.clear();
+    }
+
+private:
+    std::unordered_map<uint32_t, uint64_t> nextGenByMonitorKey_;
+};
+
 // Pure state tracker for sticky per-monitor Surface v2 PresentedSurface publication.
 // Tracks surfaceGeneration (>= 1), incrementing on resize/reset and clearing sticky state
 // so no stale pre-resize or pre-reset PresentedSurface can be served.
@@ -1327,6 +1356,18 @@ public:
     uint64_t surface_generation() const noexcept { return surfaceGeneration_; }
     bool has_presented() const noexcept { return hasPresented_; }
     const RoundlyPresentedSurfacePayload& latest() const noexcept { return latest_; }
+
+    void set_surface_generation(uint64_t nextGen) noexcept {
+        surfaceGeneration_ = (nextGen == 0ull) ? 1ull : nextGen;
+        hasPresented_ = false;
+        presentCount_ = 0ull;
+        latest_ = {};
+        hasNotified_ = false;
+        lastNotifiedKey_ = {};
+        lastNotifiedWidthPx_ = 0u;
+        lastNotifiedHeightPx_ = 0u;
+        lastNotifiedBackdropSource_ = 0u;
+    }
 
     uint64_t on_resize_or_reset() noexcept {
         ++surfaceGeneration_;

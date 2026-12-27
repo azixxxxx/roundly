@@ -326,8 +326,17 @@ WorkerClientRecvResult ov_recv_message_wakeable(
     ULONGLONG timerDeadline,
     HANDLE paceTimer,
     const HANDLE* extraWakeEvents = nullptr,
-    DWORD extraWakeCount = 0u) {
+    DWORD extraWakeCount = 0u,
+    HANDLE nextConnectEvent = nullptr) {
     if (reader.stage == WorkerClientMessageReader::Stage::Done) reader = {};
+    const auto cancelPending = [&]() noexcept {
+        if (reader.pending) {
+            CancelIoEx(hPipe, &reader.ov);
+            DWORD bytes = 0u;
+            GetOverlappedResult(hPipe, &reader.ov, &bytes, TRUE);
+            reader.pending = false;
+        }
+    };
     const auto advance = [&reader]() {
         if (reader.stage == WorkerClientMessageReader::Stage::Header) {
             const bool allowAnyVersion = roundly::is_version_agnostic_control_msg(reader.header.type);
@@ -357,6 +366,17 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             return WorkerClientRecvResult::Message;
         }
         const bool headerStage = reader.stage == WorkerClientMessageReader::Stage::Header;
+        const bool betweenMessages = headerStage && reader.total == 0u;
+        if (deadline != 0u && GetTickCount64() >= deadline) {
+            cancelPending();
+            return WorkerClientRecvResult::Disconnected;
+        }
+        if (betweenMessages && nextConnectEvent &&
+            WaitForSingleObject(nextConnectEvent, 0) == WAIT_OBJECT_0 &&
+            !pipe_has_buffered_bytes(hPipe)) {
+            cancelPending();
+            return WorkerClientRecvResult::Disconnected;
+        }
         const uint32_t targetSize = headerStage
             ? static_cast<uint32_t>(sizeof(reader.header))
             : static_cast<uint32_t>(reader.payload.size());
@@ -396,6 +416,8 @@ WorkerClientRecvResult ov_recv_message_wakeable(
         waits[0] = ioEvent;
         waits[1] = stopEvent;
         DWORD waitCount = 2u;
+        const DWORD nextConnectIndex = waitCount;
+        if (betweenMessages && nextConnectEvent) waits[waitCount++] = nextConnectEvent;
         const DWORD wakeIndex = waitCount;
         if (wakeEvent) waits[waitCount++] = wakeEvent;
         const DWORD paceIndex = waitCount;
@@ -410,6 +432,10 @@ WorkerClientRecvResult ov_recv_message_wakeable(
         }
         const DWORD extraEnd = waitCount;
         const ULONGLONG now = GetTickCount64();
+        if (deadline != 0u && now >= deadline) {
+            cancelPending();
+            return WorkerClientRecvResult::Disconnected;
+        }
         ULONGLONG waitDeadline = deadline;
         if (timerDeadline != 0u && (waitDeadline == 0u || timerDeadline < waitDeadline)) {
             waitDeadline = timerDeadline;
@@ -429,12 +455,11 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             continue;
         }
         if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_FAILED) {
-            if (reader.pending) {
-                CancelIoEx(hPipe, &reader.ov);
-                DWORD bytes = 0u;
-                GetOverlappedResult(hPipe, &reader.ov, &bytes, TRUE);
-                reader.pending = false;
-            }
+            cancelPending();
+            return WorkerClientRecvResult::Disconnected;
+        }
+        if (betweenMessages && nextConnectEvent && wait == WAIT_OBJECT_0 + nextConnectIndex) {
+            cancelPending();
             return WorkerClientRecvResult::Disconnected;
         }
         if (wait == WAIT_TIMEOUT) {
@@ -444,12 +469,7 @@ WorkerClientRecvResult ov_recv_message_wakeable(
             if (timerDeadline != 0u && (deadline == 0u || timerDeadline <= deadline)) {
                 return WorkerClientRecvResult::Timer;
             }
-            if (reader.pending) {
-                CancelIoEx(hPipe, &reader.ov);
-                DWORD bytes = 0u;
-                GetOverlappedResult(hPipe, &reader.ov, &bytes, TRUE);
-                reader.pending = false;
-            }
+            cancelPending();
             return WorkerClientRecvResult::Disconnected;
         }
         if (paceTimer && wait == WAIT_OBJECT_0 + paceIndex) return WorkerClientRecvResult::Timer;
@@ -459,14 +479,20 @@ WorkerClientRecvResult ov_recv_message_wakeable(
         if (wait >= WAIT_OBJECT_0 + extraStart && wait < WAIT_OBJECT_0 + extraEnd) {
             return WorkerClientRecvResult::Wake;
         }
+        cancelPending();
         return WorkerClientRecvResult::Disconnected;
     }
 }
 
-HANDLE create_render_pipe_instance(const std::wstring& pipeName, LPSECURITY_ATTRIBUTES sa) {
+HANDLE create_render_pipe_instance(
+    const std::wstring& pipeName,
+    LPSECURITY_ATTRIBUTES sa,
+    bool firstInstance = false) {
+    const DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+        (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
     return CreateNamedPipeW(
         pipeName.c_str(),
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        openMode,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES,
         65536,
@@ -1578,7 +1604,7 @@ private:
                     0,
                     nullptr,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    roundly::kIpcClientCreateFileFlags,
                     nullptr));
                 if (pipe.valid()) return pipe;
             }
@@ -1833,7 +1859,7 @@ public:
 
         // Heap-allocate OVERLAPPED inside PipeListenSlot so the kernel's OVERLAPPED*
         // address stays invariant across nextSlot -> curSlot swap/handoff.
-        auto armSlot = [&](PipeListenSlot& slot) -> bool {
+        auto armSlot = [&](PipeListenSlot& slot, bool firstInstance) -> bool {
             slot.closeSafe();
             if (!slot.connectEvent.valid()) {
                 slot.connectEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -1843,7 +1869,7 @@ public:
             }
             ResetEvent(slot.connectEvent.h);
 
-            HANDLE p = create_render_pipe_instance(m_opt.pipeName, &secAttr.sa);
+            HANDLE p = create_render_pipe_instance(m_opt.pipeName, &secAttr.sa, firstInstance);
             if (p == INVALID_HANDLE_VALUE) {
                 return false;
             }
@@ -1857,11 +1883,13 @@ public:
 
             if (ConnectNamedPipe(slot.pipe, slot.ov.get())) {
                 slot.immediate = true;
+                SetEvent(slot.connectEvent.h);
                 return true;
             }
             const DWORD err = GetLastError();
             if (err == ERROR_PIPE_CONNECTED) {
                 slot.immediate = true;
+                SetEvent(slot.connectEvent.h);
                 return true;
             }
             if (err == ERROR_IO_PENDING) {
@@ -1874,7 +1902,7 @@ public:
 
         PipeListenSlot curSlot;
         PipeListenSlot nextSlot;
-        if (!armSlot(curSlot)) {
+        if (!armSlot(curSlot, true)) {
             fwprintf(stderr, L"[roundly_render] CreateNamedPipeW/ConnectNamedPipe failed: %lu\n", GetLastError());
             g_stopEvent.store(nullptr, std::memory_order_release);
             return 2;
@@ -2002,7 +2030,7 @@ public:
                 curSlot.pendingConnect = false;
                 if (!gotConnect) {
                     curSlot.closeSafe();
-                    if (!armSlot(curSlot)) {
+                    if (!armSlot(curSlot, false)) {
                         break;
                     }
                     continue;
@@ -2010,11 +2038,10 @@ public:
             }
 
             // Pre-create next listening instance BEFORE servicing/disconnecting current client
-            armSlot(nextSlot);
+            armSlot(nextSlot, false);
 
-            HandleClientConnection(curSlot.pipe, ioEvent.h, stopEvent.h);
+            HandleClientConnection(curSlot.pipe, ioEvent.h, stopEvent.h, nextSlot.connectEvent.h);
             roundly::ipc_flush_pipe_bounded(curSlot.pipe, stopEvent.h, roundly::kIpcFlushTimeoutMs);
-            DisconnectNamedPipe(curSlot.pipe);
             CloseHandle(curSlot.pipe);
             curSlot.pipe = INVALID_HANDLE_VALUE;
             curSlot.ov.reset();
@@ -2026,7 +2053,7 @@ public:
             std::swap(curSlot, nextSlot);
             if (curSlot.pipe == INVALID_HANDLE_VALUE) {
                 Sleep(50);
-                if (!armSlot(curSlot)) {
+                if (!armSlot(curSlot, false)) {
                     break;
                 }
             }
@@ -2189,24 +2216,6 @@ private:
         return false;
     }
 
-    void PruneStalePipelines() {
-        const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
-        if (monitors.empty()) return;
-        std::unordered_set<uint32_t> active;
-        active.reserve(monitors.size() + 1);
-        for (const auto& m : monitors) {
-            active.insert(m.monitorKey);
-        }
-        if (m_primaryMonitorKey != 0) active.insert(m_primaryMonitorKey);
-        for (auto it = m_pipelines.begin(); it != m_pipelines.end();) {
-            if (active.find(it->first) == active.end()) {
-                it = m_pipelines.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
     RECT ResolveMonitorRectForKey(uint32_t monitorKey, uint32_t fallbackW, uint32_t fallbackH) const {
         const auto monitors = roundly::render::WallpaperBaker::EnumerateDisplayMonitors();
         for (const auto& m : monitors) {
@@ -2240,7 +2249,9 @@ private:
         bool deferBackdropPrep = false,
         HRESULT* outHr = nullptr) {
         if (outHr) *outHr = S_OK;
-        PruneStalePipelines();
+        // S2-02: never immediately erase pipelines without the 500ms confirmed-detach
+        // grace window. Stale removal is unified in ReconcileTopologyAndStale().
+        ScheduleTopologyCheck();
         uint32_t key = 0;
         if (!TryNormalizeMonitorKey(rawMonitorKey, key)) {
             if (outHr) *outHr = E_INVALIDARG;
@@ -2271,7 +2282,8 @@ private:
                     roundly::log::global_logger().log(roundly::log::LogLevel::Warn, "render", resizeErrMsg);
                     return nullptr;
                 }
-                existing->presentedTracker.on_resize_or_reset();
+                existing->presentedTracker.set_surface_generation(
+                    m_surfaceGenRegistry.next_generation(key));
             }
             bool edgeChanged = explicitLayout && (edge != existing->edge);
             if (edgeChanged) {
@@ -2364,6 +2376,7 @@ private:
         pipe->localSurface.reset(surfHandle);
         pipe->refreshHz = query_display_refresh_hz(monRect);
         pipe->glintOwner.update(false, false, false);
+        pipe->presentedTracker.set_surface_generation(m_surfaceGenRegistry.next_generation(key));
 
         hr = pipe->renderer.InitializeWithSharedDevice(
             m_sharedAdapter.get(),
@@ -3493,7 +3506,10 @@ private:
                     }
                     m_prep.CancelMonitor(staleKey);
                     m_pipelines.erase(pit);
-                    NotifyWallpaperAnalysisChanged(staleKey, removedGeneration, roundly::kWallpaperMonitorRemoved);
+                    NotifyWallpaperAnalysisChanged(
+                        staleKey,
+                        removedGeneration,
+                        roundly::kWallpaperMonitorRemoved | roundly::kWallpaperSurfaceInvalidated);
                     char msg[160]{};
                     std::snprintf(
                         msg,
@@ -3814,11 +3830,18 @@ private:
         } guard{ m_inRefreshBackdrop };
         const uint64_t nowQpc = worker_qpc_now();
         const auto clearTransparent = [&]() {
+            const bool wasPresented = pipe.presentedTracker.has_presented();
             pipe.presentedTracker.invalidate_without_bump();
             SetFrameSource(pipe, WorkerFrameSource::Transparent, pipe.wallpaperGeneration);
             const HRESULT hr = pipe.renderer.ClearTransparent(true);
             HandleDeviceLostIfNeeded(pipe.renderer, hr);
             if (SUCCEEDED(hr) && !m_deviceLostExit) NotePresented(pipe, nowQpc);
+            if (wasPresented) {
+                NotifyWallpaperAnalysisChanged(
+                    pipe.monitorKey,
+                    pipe.wallpaperGeneration,
+                    roundly::kWallpaperSurfaceInvalidated);
+            }
         };
 
         if (m_config.enabled == 0) {
@@ -3986,10 +4009,60 @@ private:
         }
     }
 
-    void HandleClientConnection(HANDLE hPipe, HANDLE ioEvent, HANDLE stopEvent) {
+    struct RemoteSurfaceHandleGuard {
+        DWORD targetPid = 0u;
+        uint64_t handleValue = 0ull;
+        bool armed = false;
+
+        RemoteSurfaceHandleGuard(DWORD pid, uint64_t val) noexcept
+            : targetPid(pid), handleValue(val), armed(pid != 0u && val != 0ull) {}
+        ~RemoteSurfaceHandleGuard() noexcept { close_if_armed(); }
+        RemoteSurfaceHandleGuard(const RemoteSurfaceHandleGuard&) = delete;
+        RemoteSurfaceHandleGuard& operator=(const RemoteSurfaceHandleGuard&) = delete;
+
+        void release() noexcept { armed = false; }
+
+        void close_if_armed() noexcept {
+            if (!armed || targetPid == 0u || handleValue == 0ull) return;
+            armed = false;
+            ScopedHandle hTarget(OpenProcess(PROCESS_DUP_HANDLE, FALSE, targetPid));
+            if (!hTarget.valid()) return;
+            HANDLE localDup = nullptr;
+            if (DuplicateHandle(
+                    hTarget.h,
+                    reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handleValue)),
+                    GetCurrentProcess(),
+                    &localDup,
+                    0,
+                    FALSE,
+                    DUPLICATE_CLOSE_SOURCE) && localDup) {
+                CloseHandle(localDup);
+            }
+        }
+    };
+
+    void HandleClientConnection(
+        HANDLE hPipe,
+        HANDLE ioEvent,
+        HANDLE stopEvent,
+        HANDLE nextConnectEvent = nullptr) {
         roundly::RoundlyIpcHeader hdr{};
         std::vector<uint8_t> payload;
         WorkerClientMessageReader reader;
+        // Guarantee any pending overlapped ReadFile on stack-local reader.ov is cancelled
+        // and completed before HandleClientConnection exits on any path.
+        struct ReaderCancelGuard {
+            HANDLE pipe = INVALID_HANDLE_VALUE;
+            WorkerClientMessageReader* r = nullptr;
+            ~ReaderCancelGuard() noexcept {
+                if (r && r->pending && pipe && pipe != INVALID_HANDLE_VALUE) {
+                    CancelIoEx(pipe, &r->ov);
+                    DWORD dummy = 0u;
+                    GetOverlappedResult(pipe, &r->ov, &dummy, TRUE);
+                    r->pending = false;
+                }
+            }
+        } readerGuard{ hPipe, &reader };
 
         DWORD clientPid = 0;
         const bool sameUserSession = roundly::ipc_verify_client_same_user_and_session(hPipe, &clientPid);
@@ -4001,13 +4074,18 @@ private:
         }
 
         uint32_t messagesSinceTick = 0u;
+        // Anchor recvDeadline outside Wake/Timer iterations so WGC or pace timers
+        // can never push the client idle deadline out forever.
+        ULONGLONG recvDeadline = GetTickCount64() + roundly::kIpcServerClientTimeoutMs;
         while (!g_stopRequested.load(std::memory_order_acquire)) {
             if (!pipe_has_buffered_bytes(hPipe) || messagesSinceTick >= 16u) {
                 ProcessPendingTimersAndCrossfades();
                 messagesSinceTick = 0u;
             }
             const ULONGLONG recvNow = GetTickCount64();
-            const ULONGLONG recvDeadline = recvNow + roundly::kIpcServerClientTimeoutMs;
+            if (recvNow >= recvDeadline) {
+                break;
+            }
             // Persistent IPC clients use the same sub-ms clock as the outer
             // loop. Keep the coarse timeout only as a timer creation fallback.
             int64_t due100Ns = 0;
@@ -4035,7 +4113,7 @@ private:
                         continue;
                     }
                     if (HANDLE wEv = pipePtr->wgc.FrameEvent()) {
-                        if (wgcWakeCount < MAXIMUM_WAIT_OBJECTS - 4u) {
+                        if (wgcWakeCount < MAXIMUM_WAIT_OBJECTS - 5u) {
                             wgcWakeHandles[wgcWakeCount++] = wEv;
                         }
                     }
@@ -4051,7 +4129,8 @@ private:
                 timerDeadline,
                 paceTimer,
                 wgcWakeHandles,
-                wgcWakeCount);
+                wgcWakeCount,
+                nextConnectEvent);
             if (paceTimer) CancelWaitableTimer(paceTimer);
             if (recv == WorkerClientRecvResult::Wake || recv == WorkerClientRecvResult::Timer) {
                 ProcessPendingTimersAndCrossfades();
@@ -4063,6 +4142,7 @@ private:
             payload = std::move(reader.payload);
             reader = {};
             m_lastActivityTick = GetTickCount64();
+            recvDeadline = m_lastActivityTick + roundly::kIpcServerClientTimeoutMs;
             const ULONGLONG msgDeadline = GetTickCount64() + roundly::kIpcServerClientTimeoutMs;
             const auto msgType = static_cast<roundly::RoundlyIpcMsgType>(hdr.type);
             switch (msgType) {
@@ -4408,6 +4488,7 @@ private:
                         ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
+                    RemoteSurfaceHandleGuard dupGuard(static_cast<DWORD>(targetPid), dupHandleVal);
 
                     roundly::RoundlySurfaceTransferPayload resp{};
                     resp.surfaceHandleValue = dupHandleVal;
@@ -4415,8 +4496,10 @@ private:
                     resp.heightPx = pipe->renderer.Height();
                     resp.monitorIndex = (reqMonKey != 0) ? pipe->monitorKey : 0u;
                     resp.reserved = static_cast<uint32_t>(targetPid);
-                    ov_send_message(
-                        hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline);
+                    if (ov_send_message(
+                            hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceHandle, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline)) {
+                        dupGuard.release();
+                    }
                     break;
                 }
 
@@ -4482,6 +4565,7 @@ private:
                         ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
+                    RemoteSurfaceHandleGuard dupGuard(static_cast<DWORD>(targetPid), dupHandleVal);
 
                     roundly::RoundlySurfaceTransferV2Payload resp{};
                     resp.version = roundly::kSurfaceV2PayloadVersion;
@@ -4501,8 +4585,10 @@ private:
                         ov_send_message(hPipe, roundly::RoundlyIpcMsgType::Error, nullptr, 0, ioEvent, stopEvent, msgDeadline);
                         break;
                     }
-                    ov_send_message(
-                        hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceV2, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline);
+                    if (ov_send_message(
+                            hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceV2, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline)) {
+                        dupGuard.release();
+                    }
                     break;
                 }
 
@@ -4728,7 +4814,12 @@ private:
                         pipePtr->motionFailedSent = false;
                         pipePtr->pointerState.reset();
                         pipePtr->surfaceLifecycle = {};
-                        pipePtr->presentedTracker.on_resize_or_reset();
+                        pipePtr->presentedTracker.set_surface_generation(
+                            m_surfaceGenRegistry.next_generation(key));
+                        NotifyWallpaperAnalysisChanged(
+                            key,
+                            pipePtr->wallpaperGeneration,
+                            roundly::kWallpaperSurfaceInvalidated);
                         pipePtr->styleTransition = {};
                         pipePtr->currentMaterial = m_config.baseMaterial;
                         pipePtr->deadlines.clear();
@@ -4788,6 +4879,7 @@ private:
     bool m_primaryPrepared = false;
     uint64_t m_workerEpoch = 0;
     uint64_t m_nextTransferSerial = 0ull;
+    roundly::WorkerSurfaceGenerationRegistry m_surfaceGenRegistry;
     bool m_firstPresentFailureArmed = false;
     std::unordered_map<uint32_t, roundly::RoundlyLayoutFrame> m_pendingLayouts;
     std::unordered_map<uint32_t, std::unique_ptr<MonitorPipeline>> m_pipelines;

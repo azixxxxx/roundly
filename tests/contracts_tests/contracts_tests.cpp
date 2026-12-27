@@ -2789,6 +2789,76 @@ void test_surface_v2_ipc_contracts() {
     CHECK(!ipc_role_allowed_for_message(IpcPeerRole::Settings, RoundlyIpcMsgType::PresentedSurface));
 }
 
+void test_ga1c_ipc_hardening_and_invalidation_contracts() {
+    std::printf("--- GA-1C IPC hardening & Surface v2 invalidation contracts ---\n");
+
+    // Packed struct sizes remain strictly backward-compatible.
+    CHECK(sizeof(RoundlySurfaceTransferV2Payload) == 60u);
+    CHECK(sizeof(RoundlyPresentedSurfacePayload) == 64u);
+
+    // Explicit invalidation flag is additive and never mistaken for a display-ready surface.
+    const RoundlyPresentedSurfacePayload inv =
+        make_invalidated_presented_surface_payload(777ull, 0x12345678u, 2ull, 0ull);
+    CHECK(is_presented_surface_invalidated(inv));
+    CHECK(is_valid_presented_surface_wire_payload(inv));
+    CHECK(!is_valid_presented_surface_payload(inv));
+
+    // Invalidated payload requires non-zero workerEpoch and monitorKey.
+    {
+        auto badEpoch = inv;
+        badEpoch.key.workerEpoch = 0ull;
+        CHECK(!is_presented_surface_invalidated(badEpoch));
+        CHECK(!is_valid_presented_surface_wire_payload(badEpoch));
+
+        auto badMon = inv;
+        badMon.key.monitorKey = 0u;
+        CHECK(!is_presented_surface_invalidated(badMon));
+        CHECK(!is_valid_presented_surface_wire_payload(badMon));
+    }
+
+    // Separate change flag for surface invalidation.
+    CHECK(kWallpaperSurfaceInvalidated != 0u);
+    CHECK((kWallpaperSurfaceInvalidated & kWallpaperSurfacePresented) == 0u);
+    CHECK((kWallpaperSurfaceInvalidated & kWallpaperMonitorRemoved) == 0u);
+
+    // Win32 SQOS client flags block token impersonation.
+    CHECK((kIpcClientCreateFileFlags & FILE_FLAG_OVERLAPPED) != 0u);
+    CHECK((kIpcClientCreateFileFlags & SECURITY_SQOS_PRESENT) != 0u);
+    CHECK((kIpcClientCreateFileFlags & SECURITY_IDENTIFICATION) != 0u);
+
+    // CurrentUserSecurityAttributes includes Mandatory Integrity Label S:(ML;;NW;;;ME).
+    {
+        CurrentUserSecurityAttributes sec;
+        CHECK(sec.init());
+        CHECK(sec.sd != nullptr);
+        LPWSTR labelSddl = nullptr;
+        const BOOL ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sec.sd,
+            SDDL_REVISION_1,
+            LABEL_SECURITY_INFORMATION,
+            &labelSddl,
+            nullptr);
+        CHECK(ok != FALSE && labelSddl != nullptr);
+        if (labelSddl) {
+            const std::wstring s(labelSddl);
+            CHECK(s.find(L"ML;;NW;;;ME") != std::wstring::npos);
+            LocalFree(labelSddl);
+        }
+    }
+
+    // ipc_flush_pipe_bounded never spawns threads and rejects invalid handle / signaled stop.
+    {
+        CHECK(!ipc_flush_pipe_bounded(nullptr, nullptr, 100));
+        CHECK(!ipc_flush_pipe_bounded(INVALID_HANDLE_VALUE, nullptr, 100));
+        HANDLE stopEvt = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+        CHECK(stopEvt != nullptr);
+        if (stopEvt) {
+            CHECK(!ipc_flush_pipe_bounded(stopEvt, stopEvt, 100));
+            CloseHandle(stopEvt);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2815,6 +2885,7 @@ int main() {
     test_liquid_v2_contracts();
     test_render_api_types();
     test_surface_v2_ipc_contracts();
+    test_ga1c_ipc_hardening_and_invalidation_contracts();
 
     std::printf("roundly_contracts_tests: checks=%d failures=%d\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
