@@ -767,6 +767,7 @@ private:
             capsBackoff_.reset_all();
             pointerMailbox_.reset();
             renderConfigGate_.invalidate();
+            resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
         }
         cleanup_all_pending_surface_ownership();
         stateMonitor_.refresh();
@@ -846,17 +847,27 @@ private:
                     true);
             } else if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
                 const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
-                const bool isDisplaySetting =
-                    IsEqualGUID(pbs->PowerSetting, GUID_CONSOLE_DISPLAY_STATE) ||
-                    IsEqualGUID(pbs->PowerSetting, GUID_SESSION_DISPLAY_STATUS);
-                if (isDisplaySetting && pbs->DataLength >= sizeof(DWORD)) {
+                const bool isConsoleDisplay = IsEqualGUID(pbs->PowerSetting, GUID_CONSOLE_DISPLAY_STATE);
+                const bool isSessionDisplay = IsEqualGUID(pbs->PowerSetting, GUID_SESSION_DISPLAY_STATUS);
+                if ((isConsoleDisplay || isSessionDisplay) && pbs->DataLength >= sizeof(DWORD)) {
                     DWORD displayState = 1u;
                     std::memcpy(&displayState, pbs->Data, sizeof(DWORD));
                     const bool isOff = (displayState == 0u);
+                    const bool isRemoteSession = (GetSystemMetrics(SM_REMOTESESSION) != 0);
+                    // In an active RDP session, physical console display power-off does not mean
+                    // the remote session display is off; rely on GUID_SESSION_DISPLAY_STATUS.
+                    if (isConsoleDisplay && isRemoteSession) {
+                        return 0;
+                    }
                     bool changed = false;
                     {
                         std::lock_guard<std::mutex> lock(stateMutex_);
-                        if (sessionPowerState_.displayOff != isOff) {
+                        if (isSessionDisplay) {
+                            hasSessionDisplayStatus_ = true;
+                        }
+                        if (isConsoleDisplay && hasSessionDisplayStatus_) {
+                            changed = false;
+                        } else if (sessionPowerState_.displayOff != isOff) {
                             sessionPowerState_.displayOff = isOff;
                             changed = true;
                         }
@@ -1918,7 +1929,7 @@ private:
                                 if ((analysis.flags & kAnalysisLive) != 0u) {
                                     status_.liveWallpaperDetected = 1u;
                                 }
-                                surfaceTruthWatchdog_.note_progress(
+                                surfaceTruthWatchdog_.note_analysis_progress(
                                     analysis.monitorKey,
                                     analysis.generation,
                                     query_unbiased_time_ms());
@@ -2302,6 +2313,16 @@ private:
                     if (resetEpoch_.load(std::memory_order_acquire) != args.epoch ||
                         dispatchStop_.load(std::memory_order_acquire)) {
                         break;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(surfaceOwnershipMutex_);
+                        auto ownIt = pendingSurfaceOwnership_.find(ownershipKey);
+                        if (ownIt == pendingSurfaceOwnership_.end() ||
+                            !ownIt->second.isV2 ||
+                            ownIt->second.payloadV2.surfaceHandleValue != v2.surfaceHandleValue) {
+                            // Ownership was canceled or superseded concurrently; never send a stale/closed handle.
+                            break;
+                        }
                     }
                     RoundlyIpcHeader tapHdr{};
                     std::vector<uint8_t> tapPayload;
@@ -2830,7 +2851,8 @@ private:
             std::lock_guard<std::mutex> lock(stateMutex_);
             coordinator_.note_presented_surface_forwarded(key, pres);
             sceneCache_.note_presented(key, pres);
-            surfaceTruthWatchdog_.note_progress(key, pres.presentCount, query_unbiased_time_ms());
+            surfaceTruthWatchdog_.note_present_progress(
+                key, pres.key.surfaceGeneration, pres.presentCount, query_unbiased_time_ms());
         }
     }
 
@@ -3870,10 +3892,12 @@ private:
         }
 
         bool safe = false;
+        bool alreadyRecordedByMarker = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            alreadyRecordedByMarker = (watchdog_.active_injection_pid() != 0u);
             safe = watchdog_.on_explorer_exited(current_unix_seconds(), attribution);
-            if (attribution != CrashAttribution::Unknown) {
+            if (attribution != CrashAttribution::Unknown || alreadyRecordedByMarker) {
                 watchdog_.mark_exit_attributed(exitedPid, exitTickMs);
             }
             status_.tapAttached = 0;
@@ -3908,7 +3932,8 @@ private:
                 ", faultModule=" + (crashCheck.faultingModule.empty() ? "none" : crashCheck.faultingModule) +
                 ", safeMode=" + (safe ? "1" : "0") + ")");
         tray_.update_state(build_tray_state());
-        if (attribution == CrashAttribution::Unknown && !safe && hwnd_ && !shuttingDown_.load(std::memory_order_acquire)) {
+        if (attribution == CrashAttribution::Unknown && !alreadyRecordedByMarker && !safe && hwnd_ &&
+            !shuttingDown_.load(std::memory_order_acquire)) {
             pendingWerPid_ = exitedPid;
             pendingWerExitTickMs_ = exitTickMs;
             pendingWerStep_ = 0u;
@@ -3927,10 +3952,17 @@ private:
         if (shuttingDown_.load(std::memory_order_acquire) || pendingWerPid_ == 0u) {
             return;
         }
+        // Query Application Event Log OUTSIDE stateMutex_ so IPC handlers never block on .evtx I/O.
+        const EventLogCrashCheck crashCheck = check_application_log_for_tap_crash(pendingWerPid_, 120);
         DelayedAttributionResult res{};
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            res = watchdog_.recheck_explorer_crash_attribution(pendingWerPid_, pendingWerExitTickMs_);
+            res = watchdog_.evaluate_delayed_wer_attribution(
+                pendingWerPid_,
+                pendingWerExitTickMs_,
+                GetTickCount64(),
+                current_unix_seconds(),
+                crashCheck);
             if (res.safeModeActive) {
                 status_.safeModeActive = 1u;
                 status_.activeRenderTier = static_cast<uint32_t>(RenderTier::Auto);
@@ -4736,6 +4768,7 @@ private:
     RenderRestartBudget renderRestartBudget_;
     RenderLifecycleController renderLifecycle_;
     SessionPowerState sessionPowerState_{};
+    bool hasSessionDisplayStatus_ = false;
     bool wtsSessionNotifyRegistered_ = false;
     HPOWERNOTIFY consoleDisplayNotify_ = nullptr;
     HPOWERNOTIFY sessionDisplayNotify_ = nullptr;

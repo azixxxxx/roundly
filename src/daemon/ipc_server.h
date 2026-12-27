@@ -135,12 +135,12 @@ private:
     void prune_expired_locked(ULONGLONG now) noexcept;
     uint64_t current_pipe_epoch_locked(const std::wstring& pipeName) const;
     void return_to_pool(PooledPipe& slot) noexcept;
-    std::shared_ptr<std::mutex> get_pipe_lock(const std::wstring& pipeName);
+    std::shared_ptr<std::timed_mutex> get_pipe_lock(const std::wstring& pipeName);
 
     mutable std::mutex mutex_;
     std::vector<PooledPipe> slots_;
     std::unordered_map<std::wstring, uint64_t> invalidateEpochs_;
-    std::unordered_map<std::wstring, std::shared_ptr<std::mutex>> pipeLocks_;
+    std::unordered_map<std::wstring, std::shared_ptr<std::timed_mutex>> pipeLocks_;
     uint64_t clearEpoch_ = 0;
     IpcClientPoolStats stats_{};
 };

@@ -314,7 +314,21 @@ void RoundlyTapSite::inbound_server_main() noexcept {
 
         TapListenSlot curSlot;
         TapListenSlot nextSlot;
-        if (!arm_slot(curSlot, true)) {
+        bool initialArmed = false;
+        for (int retry = 0; retry < 20 && !m_stopping.load(std::memory_order_acquire); ++retry) {
+            if (arm_slot(curSlot, true)) {
+                initialArmed = true;
+                break;
+            }
+            const DWORD armErr = GetLastError();
+            if (armErr != ERROR_ACCESS_DENIED && armErr != ERROR_PIPE_BUSY) {
+                break;
+            }
+            if (WaitForSingleObject(m_stopEvent, 100) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
+        if (!initialArmed) {
             CloseHandle(ioEvent);
             return;
         }

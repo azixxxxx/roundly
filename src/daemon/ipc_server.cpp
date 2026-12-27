@@ -887,11 +887,11 @@ IpcClientPoolStats IpcClientPool::stats() {
     return out;
 }
 
-std::shared_ptr<std::mutex> IpcClientPool::get_pipe_lock(const std::wstring& pipeName) {
+std::shared_ptr<std::timed_mutex> IpcClientPool::get_pipe_lock(const std::wstring& pipeName) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto& mtx = pipeLocks_[pipeName];
     if (!mtx) {
-        mtx = std::make_shared<std::mutex>();
+        mtx = std::make_shared<std::timed_mutex>();
     }
     return mtx;
 }
@@ -907,14 +907,20 @@ bool IpcClientPool::request(
     IpcExpectedServer expectedServer,
     DWORD expectedServerPid,
     HANDLE stopEvent) {
-    // Enforce 1 serialized persistent connection per pipe name so concurrent daemon workers
-    // (dispatchWorker_ + motionDispatchWorker_) reuse the single handle instead of opening
-    // a 2nd handle that stalls behind RenderWorker's single-threaded pipe loop.
-    std::shared_ptr<std::mutex> pipeLock = get_pipe_lock(pipeName);
-    std::lock_guard<std::mutex> pipeGuard(*pipeLock);
-
+    // Enforce 1 serialized persistent connection per pipe name with bounded lock wait
+    // so short-budget motion requests (50/150 ms) never stall unboundedly behind slower
+    // analysis/surface calls.
     const ULONGLONG deadline = GetTickCount64() + waitTimeoutMs;
     outPayload.clear();
+
+    std::shared_ptr<std::timed_mutex> pipeLock = get_pipe_lock(pipeName);
+    std::unique_lock<std::timed_mutex> pipeGuard(*pipeLock, std::defer_lock);
+    if (!pipeGuard.try_lock_for(std::chrono::milliseconds(waitTimeoutMs))) {
+        return false;
+    }
+    if (GetTickCount64() >= deadline) {
+        return false;
+    }
 
     PooledPipe borrowed{};
     bool haveBorrowed = false;

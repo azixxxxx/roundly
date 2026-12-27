@@ -927,9 +927,15 @@ public:
     // Startup/prep grace (12s): suppresses escalation/kill while the worker is starting
     // or preparing backdrop resources, while still allowing bounded RetrySync steps.
     void note_worker_starting(uint32_t monitorKey, uint64_t nowMs) noexcept;
-    // Progress-aware suppression: advancing analysis.generation or presentCount resets
-    // the escalation anchor so active progress never triggers a kill.
+    // Progress-aware suppression: advancing analysis.generation or (surfaceGeneration, presentCount)
+    // resets the escalation anchor independently so resize/reset presentCount reset never hides progress.
     void note_progress(uint32_t monitorKey, uint64_t progressToken, uint64_t nowMs) noexcept;
+    void note_analysis_progress(uint32_t monitorKey, uint64_t analysisGeneration, uint64_t nowMs) noexcept;
+    void note_present_progress(
+        uint32_t monitorKey,
+        uint64_t surfaceGeneration,
+        uint64_t presentCount,
+        uint64_t nowMs) noexcept;
     // desiredTier == 0 clears the T2/T3 desire (disabled / SafeMode / T0 / T1 / latched).
     // A changed or newly-desired tier starts a fresh desire phase (backoff + cycles reset).
     void note_desired_tier(uint32_t monitorKey, uint32_t desiredTier, uint64_t nowMs) noexcept;
@@ -969,6 +975,9 @@ private:
         uint64_t backoffStartMs = 0u;
         uint64_t startupGraceUntilMs = 0u;
         uint64_t lastProgressToken = 0ull;
+        uint64_t lastAnalysisGeneration = 0ull;
+        uint64_t lastPresentSurfaceGen = 0ull;
+        uint64_t lastPresentCount = 0ull;
         uint32_t nextBackoffIndex = 0u;
         uint32_t recoveryCycles = 0u;
     };

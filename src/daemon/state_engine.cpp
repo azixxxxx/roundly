@@ -3084,6 +3084,53 @@ void SurfaceTruthWatchdog::note_progress(uint32_t monitorKey, uint64_t progressT
     }
 }
 
+void SurfaceTruthWatchdog::note_analysis_progress(
+    uint32_t monitorKey,
+    uint64_t analysisGeneration,
+    uint64_t nowMs) noexcept {
+    if (monitorKey == 0u || analysisGeneration == 0ull) {
+        return;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return;
+    }
+    MonitorTruth& st = it->second;
+    if (analysisGeneration > st.lastAnalysisGeneration) {
+        st.lastAnalysisGeneration = analysisGeneration;
+        if (nowMs > st.escalationAnchorMs) {
+            st.escalationAnchorMs = nowMs;
+        }
+    }
+}
+
+void SurfaceTruthWatchdog::note_present_progress(
+    uint32_t monitorKey,
+    uint64_t surfaceGeneration,
+    uint64_t presentCount,
+    uint64_t nowMs) noexcept {
+    if (monitorKey == 0u || (surfaceGeneration == 0ull && presentCount == 0ull)) {
+        return;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return;
+    }
+    MonitorTruth& st = it->second;
+    bool progressed = false;
+    if (surfaceGeneration > st.lastPresentSurfaceGen) {
+        st.lastPresentSurfaceGen = surfaceGeneration;
+        st.lastPresentCount = presentCount;
+        progressed = true;
+    } else if (surfaceGeneration == st.lastPresentSurfaceGen && presentCount > st.lastPresentCount) {
+        st.lastPresentCount = presentCount;
+        progressed = true;
+    }
+    if (progressed && nowMs > st.escalationAnchorMs) {
+        st.escalationAnchorMs = nowMs;
+    }
+}
+
 void SurfaceTruthWatchdog::clear_t1_fallback(uint32_t monitorKey) noexcept {
     auto it = monitors_.find(monitorKey);
     if (it != monitors_.end()) {

@@ -220,15 +220,15 @@ void write_minidump_internal(EXCEPTION_POINTERS* ep) noexcept {
 }
 
 LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* ep) {
-    // P0-H3: write minidump FIRST before touching logger locks or flushing.
+    // P0-H3: write minidump FIRST and never block on logger mutexes in crash context
+    // (a crash inside the logger itself would otherwise deadlock process termination).
     write_minidump_internal(ep);
-    global_logger().log(LogLevel::Error, "crash", "Unhandled structured exception captured; minidump written");
-    (void)global_logger().flush(FileLogger::kDefaultFlushTimeoutMs);
+    OutputDebugStringA("[Roundly] Unhandled structured exception captured; minidump written\n");
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
 void write_synthetic_dump_and_abort(DWORD code, const char* reason) {
-    // P0-H3: capture context and write minidump FIRST before touching logger.
+    // P0-H3: capture context and write minidump FIRST without acquiring blocking logger locks.
     CONTEXT ctx{};
     RtlCaptureContext(&ctx);
     EXCEPTION_RECORD rec{};
@@ -237,8 +237,7 @@ void write_synthetic_dump_and_abort(DWORD code, const char* reason) {
     EXCEPTION_POINTERS ep{ &rec, &ctx };
     write_minidump_internal(&ep);
 
-    global_logger().log(LogLevel::Error, "crash", reason ? reason : "Fatal CRT error");
-    (void)global_logger().flush(FileLogger::kDefaultFlushTimeoutMs);
+    OutputDebugStringA(reason ? reason : "[Roundly] Fatal CRT error; minidump written\n");
     std::abort();
 }
 
