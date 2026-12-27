@@ -63,6 +63,7 @@ constexpr UINT_PTR kRenderRestartTimerId = 0x52454E44u; // "REND"
 constexpr UINT_PTR kRenderIdleStopTimerId = 0x5249444Cu; // "RIDL"
 constexpr UINT_PTR kTruthWatchdogTimerId = 0x54525554u; // "TRUT"
 constexpr UINT_PTR kSessionResumeDebounceTimerId = 0x52534D45u; // "RSME"
+constexpr UINT_PTR kWerAttributionTimerId = 0x57455241u; // "WERA"
 constexpr UINT kSessionResumeDebounceMs = 300u;
 
 std::atomic<HWND> g_consoleCtrlHwnd{ nullptr };
@@ -493,16 +494,29 @@ public:
                 watchdog_.set_read_only(true);
                 config_ = make_try_mode_config();
             } else {
-                const ConfigLoadStatus loadStatus = configStore_.load_status(config_);
+                const size_t cleanedTmp = configStore_.cleanup_orphaned_temp_files();
+                if (cleanedTmp > 0u) {
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Info,
+                        "daemon",
+                        "Cleaned " + std::to_string(cleanedTmp) + " orphaned config temp file(s)");
+                }
+                std::wstring quarantinedPath;
+                const ConfigLoadStatus loadStatus = configStore_.load_or_recover(config_, &quarantinedPath);
                 if (loadStatus == ConfigLoadStatus::Missing) {
                     config_ = make_default_config();
                     configStore_.save(config_);
+                } else if (loadStatus == ConfigLoadStatus::Recovered) {
+                    roundly::log::global_logger().log(
+                        roundly::log::LogLevel::Warn,
+                        "daemon",
+                        "Corrupt/zero-byte config.json quarantined and recovered cleanly");
                 } else if (loadStatus == ConfigLoadStatus::Error) {
                     config_ = make_default_config();
                     roundly::log::global_logger().log(
                         roundly::log::LogLevel::Warn,
                         "daemon",
-                        "config.json could not be loaded (corrupt, unreadable, incompatible protocol, or migration failed); preserving original file and using in-memory defaults");
+                        "config.json could not be loaded; using in-memory defaults");
                 } else if (loadStatus == ConfigLoadStatus::Migrated) {
                     roundly::log::global_logger().log(
                         roundly::log::LogLevel::Info,
@@ -905,6 +919,10 @@ private:
                 }
                 if (wParam == kSessionResumeDebounceTimerId) {
                     on_session_resume_debounced();
+                    return 0;
+                }
+                if (wParam == kWerAttributionTimerId) {
+                    on_delayed_wer_attribution_timer();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -3840,6 +3858,7 @@ private:
             return;
         }
         const DWORD exitedPid = pid;
+        const uint64_t exitTickMs = GetTickCount64();
         clear_explorer_watch();
 
         EventLogCrashCheck crashCheck = check_application_log_for_tap_crash(exitedPid, 120);
@@ -3854,6 +3873,9 @@ private:
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             safe = watchdog_.on_explorer_exited(current_unix_seconds(), attribution);
+            if (attribution != CrashAttribution::Unknown) {
+                watchdog_.mark_exit_attributed(exitedPid, exitTickMs);
+            }
             status_.tapAttached = 0;
             status_.explorerPid = 0;
             status_.safeModeActive = safe ? 1u : 0u;
@@ -3886,7 +3908,68 @@ private:
                 ", faultModule=" + (crashCheck.faultingModule.empty() ? "none" : crashCheck.faultingModule) +
                 ", safeMode=" + (safe ? "1" : "0") + ")");
         tray_.update_state(build_tray_state());
+        if (attribution == CrashAttribution::Unknown && !safe && hwnd_ && !shuttingDown_.load(std::memory_order_acquire)) {
+            pendingWerPid_ = exitedPid;
+            pendingWerExitTickMs_ = exitTickMs;
+            pendingWerStep_ = 0u;
+            if (SetTimer(hwnd_, kWerAttributionTimerId, 500u, nullptr) != 0) {
+                werAttributionTimerActive_ = true;
+            }
+        }
         // Wait passively for Windows to broadcast TaskbarCreated once explorer restarts (zero polling).
+    }
+
+    void on_delayed_wer_attribution_timer() {
+        if (hwnd_ && werAttributionTimerActive_) {
+            KillTimer(hwnd_, kWerAttributionTimerId);
+            werAttributionTimerActive_ = false;
+        }
+        if (shuttingDown_.load(std::memory_order_acquire) || pendingWerPid_ == 0u) {
+            return;
+        }
+        DelayedAttributionResult res{};
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            res = watchdog_.recheck_explorer_crash_attribution(pendingWerPid_, pendingWerExitTickMs_);
+            if (res.safeModeActive) {
+                status_.safeModeActive = 1u;
+                status_.activeRenderTier = static_cast<uint32_t>(RenderTier::Auto);
+                coordinator_.reset_all(true);
+                motionRouter_.reset_all();
+                reset_surface_truth_state_locked();
+                effectiveConfigGate_.invalidate();
+                resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+        if (res.status == DelayedAttributionStatus::Pending && pendingWerStep_ < 2u && hwnd_) {
+            static constexpr UINT kDelaysMs[2] = { 1000u, 2000u };
+            const UINT nextDelay = kDelaysMs[pendingWerStep_++];
+            if (SetTimer(hwnd_, kWerAttributionTimerId, nextDelay, nullptr) != 0) {
+                werAttributionTimerActive_ = true;
+            }
+            return;
+        }
+        if (res.crashRecorded) {
+            roundly::log::global_logger().log(
+                res.safeModeActive ? roundly::log::LogLevel::Error : roundly::log::LogLevel::Warn,
+                "daemon",
+                "Delayed WER attribution matched RoundlyTAP crash (pid=" + std::to_string(pendingWerPid_) +
+                    ", faultModule=" + (res.faultingModule.empty() ? "none" : res.faultingModule) +
+                    ", safeMode=" + (res.safeModeActive ? "1" : "0") + ")");
+        }
+        pendingWerPid_ = 0u;
+        pendingWerExitTickMs_ = 0ull;
+        pendingWerStep_ = 0u;
+        if (res.safeModeActive) {
+            update_truth_watchdog_timer();
+            schedule_render_lifecycle_eval();
+            RoundlyIpcHeader detachHdr{};
+            std::vector<uint8_t> detachPayload;
+            outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::ResetTaskbar, nullptr, 0, detachHdr, detachPayload, 250, IpcExpectedServer::Tap);
+            outboundIpcPool_.request(kTapPipeName, RoundlyIpcMsgType::Detach, nullptr, 0, detachHdr, detachPayload, 250, IpcExpectedServer::Tap);
+            outboundIpcPool_.invalidate(kTapPipeName);
+            tray_.update_state(build_tray_state());
+        }
     }
 
     void replay_effective_layout_all_monitors() {
@@ -4499,7 +4582,13 @@ private:
                     CloseHandle(hCheck);
                 }
             }
-            if (explorerExitedDuringInject) {
+            const bool explorerAlive = !explorerExitedDuringInject;
+            bool markerPreserved = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                markerPreserved = watchdog_.on_injection_call_failed(explorerPid, explorerAlive);
+            }
+            if (markerPreserved) {
                 roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
                     std::string("InitializeXamlDiagnosticsEx failed and explorer.exe exited during inject (hr=") +
                     hrBuf + ", conn=" + connLabel + "); preserving injecting.marker for crash attribution");
@@ -4507,9 +4596,6 @@ private:
                 roundly::log::global_logger().log(roundly::log::LogLevel::Error, "daemon",
                     std::string("InitializeXamlDiagnosticsEx failed (hr=") + hrBuf +
                     ", conn=" + connLabel + ", packaged=" + (packaged ? "1" : "0") + ")");
-                // Injection itself did not take place (e.g., XAML endpoint unavailable); clear marker cleanly.
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                watchdog_.clear_injection_marker();
             }
         } else {
             roundly::log::global_logger().log(roundly::log::LogLevel::Info, "daemon",
@@ -4537,6 +4623,10 @@ private:
         if (truthWatchdogTimerActive_ && hwnd_) {
             KillTimer(hwnd_, kTruthWatchdogTimerId);
             truthWatchdogTimerActive_ = false;
+        }
+        if (werAttributionTimerActive_ && hwnd_) {
+            KillTimer(hwnd_, kWerAttributionTimerId);
+            werAttributionTimerActive_ = false;
         }
         unregister_session_and_power_notifications();
         // Stop input/IPC/dispatch workers BEFORE try-mode teardown so no concurrent worker
@@ -4656,6 +4746,10 @@ private:
     bool renderRetryTimerActive_ = false;
     bool renderIdleTimerActive_ = false;
     bool truthWatchdogTimerActive_ = false;
+    bool werAttributionTimerActive_ = false;
+    DWORD pendingWerPid_ = 0;
+    uint64_t pendingWerExitTickMs_ = 0;
+    uint32_t pendingWerStep_ = 0;
     std::atomic<uint64_t> resetCommandEpoch_{ 0 };
     std::atomic<uint64_t> resetCompletedEpoch_{ 0 };
     std::atomic<bool> shuttingDown_{ false };

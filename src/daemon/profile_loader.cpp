@@ -695,13 +695,25 @@ ProfileSelectionResult select_profile_for_build(
     uint32_t ubr) {
     ProfileSelectionResult res{};
 
+    constexpr uint32_t kMinSupportedWin11Build = 26100u;
     if (db.profiles.empty()) {
         res.matchedExactProfile = false;
         res.supported = false;
         res.observationOnly = true;
         res.wireProfile = make_default_observation_profile();
-        res.selectedProfileId = res.wireProfile.profileId;
-        res.reason = "No profiles loaded; using built-in observation profile";
+        if (buildNumber < kMinSupportedWin11Build) {
+            res.selectedProfileId = "unsupported-legacy";
+            res.wireProfile.minBuild = buildNumber;
+            res.wireProfile.maxBuild = buildNumber;
+            res.wireProfile.flags = kProfileFlagObservationOnly; // Never apply styling on <26100
+            copy_cstr(res.wireProfile.profileId, res.selectedProfileId);
+            copy_cstr(res.wireProfile.displayName, "Unsupported Windows Build");
+            res.reason = "Build " + std::to_string(buildNumber) +
+                         " is below minimum supported build " + std::to_string(kMinSupportedWin11Build);
+        } else {
+            res.selectedProfileId = res.wireProfile.profileId;
+            res.reason = "No profiles loaded; using built-in observation profile";
+        }
         return res;
     }
 
