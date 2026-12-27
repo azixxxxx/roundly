@@ -2256,7 +2256,20 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params, uint64_
         m_heightDips = std::max(0.0f, params.heightDips);
         const wfn::float2 fullSize{ m_widthDips, m_heightDips };
 
-        apply_implicit_animations(params.animationsEnabled);
+        // GA-02 P1-4: Disable 200ms implicit Opacity/Size animations while frame-by-frame
+        // motion sampling is driving visuals on T1 fallback so they never fight each other.
+        const bool localStatesDriving =
+            params.useLocalShapeStates && !params.clipRects.empty() &&
+            params.localShapeStates.size() == params.clipRects.size();
+        const bool frameDrivenMotion =
+            !params.useExternalSurface &&
+            (localStatesDriving ||
+             params.motionClipTransition ||
+             std::fabs(params.motionOffsetX) > 1e-4f ||
+             std::fabs(params.motionOffsetY) > 1e-4f ||
+             std::fabs(params.motionScale - 1.0f) > 1e-4f ||
+             std::fabs(params.motionOpacity - 1.0f) > 1e-4f);
+        apply_implicit_animations(params.animationsEnabled && !frameDrivenMotion);
 
         // Stream D: reduced motion, High Contrast or Battery Saver immediately cancel all decorative effects.
         const bool saverActive = ((params.appearanceFlags & kAppearanceSaver) != 0u);
@@ -2281,7 +2294,15 @@ void PersistentGlassVisualTree::update(const VisualUpdateParams& params, uint64_
         if (policySafeT1 && (m_sourceSwitchActive || m_activeSource == T1SourceKind::External)) {
             cancel_source_switch_for_policy(T1SourceFallbackReason::PolicyRestricted);
         }
-        advance_source_switch(sampleNow);
+        if (m_sourceSwitchActive && params.animationsEnabled && frameDrivenMotion) {
+            // Preserve source-switch cross-fade blending when system animations are on,
+            // while keeping 200ms implicit Size/Opacity animations detached from T1 visuals.
+            m_animationsApplied = true;
+            advance_source_switch(sampleNow);
+            m_animationsApplied = false;
+        } else {
+            advance_source_switch(sampleNow);
+        }
 
         m_root.Size(fullSize);
         m_glass.Size(fullSize);
@@ -3506,7 +3527,7 @@ void PersistentGlassVisualTree::set_hover_active(
     bool animationsEnabled) noexcept {
     if (!m_highlightSprite || !m_compositor) return;
     try {
-        apply_implicit_animations(animationsEnabled);
+        apply_implicit_animations(animationsEnabled && !m_localShapeStatesActive);
         const bool effectiveAnimations = animationsEnabled && !m_systemEffectsBlocked;
         const bool wucHoverAllowed = !m_sourceSwitchActive &&
             !(m_activeSource == T1SourceKind::External && m_externalShown);

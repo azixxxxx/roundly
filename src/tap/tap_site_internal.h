@@ -214,6 +214,7 @@ struct TapRootApplyContext {
     bool anyLayoutPropWritten = false;
     MotionProfile motionProfile = MotionProfile::Fluid;
     std::unordered_map<uint64_t, anim_sync::GlyphVisibility> glyphProbeByHandle;
+    std::unordered_map<uint64_t, anim_sync::SlotMotionDirection> slotDirectionByHandle;
 
     bool belongs_to_taskbar_frame(uint64_t h);
     bool is_effectively_visible(const wux::FrameworkElement& fe);
@@ -555,6 +556,7 @@ private:
     std::mutex m_timerMutex;
     PTP_TIMER m_timer = nullptr;
     ULONGLONG m_timerDueTick = 0ull;
+    anim_sync::TransitionPollBurst m_transitionPollBurst;
     std::atomic<DWORD> m_timerThreadId{ 0 };
 
     uint32_t m_configRevision = 1;
@@ -586,12 +588,14 @@ private:
     XamlPropertyRollbackBackend m_xamlBackend;
     PropertyRollbackJournal m_rollback;
     HwndRgnDeduplicator m_rgnDedup;
+    HrgnTransitionEnvelope m_hrgnEnvelope;
     TapDockedRegionGuard m_dockedRegionGuard;
 
     // Stream A (anim-sync): per-root/HWND/instance/generation geometry store,
-    // reveal lifecycle trackers, and local transition trace state. UI-thread only
-    // except m_traceMetaByMonitor (guarded by m_outboundMutex).
+    // reveal lifecycle trackers, directional slot presence history, and local transition trace state.
+    // UI-thread only except m_traceMetaByMonitor (guarded by m_outboundMutex).
     anim_sync::GeometryStore m_animGeometry;
+    std::unordered_map<uint64_t, anim_sync::SlotPresenceHistory> m_slotPresenceByHandle;
     std::unordered_map<uint64_t, anim_sync::RevealTracker> m_animRevealByToken;
     std::unordered_map<uint32_t, AnimTransitionKey> m_animTransitionKeyByMonitor;
     std::unordered_map<uint32_t, uint64_t> m_animTransitionIdByMonitor;

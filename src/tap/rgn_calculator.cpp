@@ -139,6 +139,7 @@ const ElementStyleParams& style_for_kind(const LayoutGeometryParams& layout, Tas
             return layout.appButtons;
         case TaskbarElementKind::TrayArea:
         case TaskbarElementKind::TrayIcon:
+        case TaskbarElementKind::TrayChevron:
         case TaskbarElementKind::InputIndicator:
         case TaskbarElementKind::Widgets:
             return layout.trayArea;
@@ -154,6 +155,7 @@ const ElementStyleParams& style_for_group(const LayoutGeometryParams& layout, ui
     switch (groupId) {
         case 1: return layout.startButton;
         case 2: return layout.appButtons;
+        case 4: return layout.notificationArea;
         case 3:
         case 0:
         default:
@@ -165,13 +167,19 @@ ChromeFitPlan compute_plan_for_input(const LayoutCalcInput& input, bool vertical
     const float dpiScale = static_cast<float>(input.dpi > 0 ? input.dpi : 96u) / 96.0f;
     std::vector<float> iconDims;
     float maxTextCross = 0.0f;
+    const float halfCross = crossSize * 0.5f;
 
     for (const auto& el : input.elements) {
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
-        if (el.isText) {
+        if (el.isText || el.kind == TaskbarElementKind::Clock) {
             if (el.content.valid()) {
                 const AxisSpan cb = to_axis(el.content, vertical);
-                maxTextCross = std::max(maxTextCross, cb.crossEnd - cb.crossStart);
+                const float widthCross = cb.crossEnd - cb.crossStart;
+                const float farCross = std::max(
+                    std::fabs(halfCross - cb.crossStart),
+                    std::fabs(cb.crossEnd - halfCross));
+                const float asymSpan = std::min(crossSize, 2.0f * farCross);
+                maxTextCross = std::max(maxTextCross, std::max(widthCross, asymSpan));
             }
         } else if (!is_system_tray_kind(el.kind) && el.content.valid()) {
             const float d = std::max(el.content.w, el.content.h);
@@ -187,6 +195,35 @@ ChromeFitPlan compute_plan_for_input(const LayoutCalcInput& input, bool vertical
         medianIcon = iconDims[iconDims.size() / 2];
     }
     return compute_chrome_fit(input.layout, input.dpi, static_cast<int>(std::lround(crossSize)), medianIcon, maxTextCross);
+}
+
+void expand_cross_bounds_for_element(
+    const MeasuredElement& el,
+    const ChromeFitPlan& plan,
+    bool vertical,
+    float crossSize,
+    float& ioCrossStart,
+    float& ioCrossEnd) noexcept {
+    auto include_box = [&](const Box& b) noexcept {
+        if (!b.valid()) return;
+        const AxisSpan sp = to_axis(b, vertical);
+        if (sp.crossEnd <= 0.5f || sp.crossStart >= crossSize - 0.5f) return;
+        const float lo = std::clamp(std::floor(sp.crossStart), 0.0f, crossSize);
+        const float hi = std::clamp(std::ceil(sp.crossEnd), 0.0f, crossSize);
+        if (hi > lo) {
+            ioCrossStart = std::min(ioCrossStart, lo);
+            ioCrossEnd = std::max(ioCrossEnd, hi);
+        }
+    };
+    include_box(el.content);
+    // Protect fitted off-center tray/clock chrome without letting unfitted 40-DIP native
+    // borders override the planned ChromebookPill / Islands band thickness before chrome_fit runs.
+    if ((is_system_tray_kind(el.kind) || el.isText) && el.chrome.valid()) {
+        const AxisSpan chSp = to_axis(el.chrome, vertical);
+        if ((chSp.crossEnd - chSp.crossStart) <= static_cast<float>(plan.bandPx) + 0.5f) {
+            include_box(el.chrome);
+        }
+    }
 }
 
 void compute_unified_cross_bounds(
@@ -274,14 +311,40 @@ void resolve_shape_rounding(
 }
 
 // Protected outer bounds guarantee every native chrome slot and text/icon chord fits inside the island/pill.
+// Uses actual asymmetric farCross distance from the pill's cross-axis center so off-center
+// Clock/SystemTray content on vertical taskbars is never clipped by rounded corners.
 std::pair<float, float> protected_main_span(
     const MeasuredElement& el,
     const LayoutGeometryParams& layout,
     const ChromeFitPlan& plan,
-    bool vertical) noexcept {
+    bool vertical,
+    float pillCrossCenter = -1.0f,
+    float pillCrossHalfBand = -1.0f) noexcept {
     const AxisSpan vb = to_axis(visual_box_of(el), vertical);
     const auto mode = static_cast<LayoutMode>(layout.mode);
-    const float halfBand = static_cast<float>(plan.bandPx) * 0.5f;
+    const float halfBand = (pillCrossHalfBand > 0.0f)
+        ? pillCrossHalfBand
+        : (static_cast<float>(plan.bandPx) * 0.5f);
+
+    auto compute_chord_margin = [&](const AxisSpan& cSpan, bool fullStadium) noexcept -> float {
+        const float halfContentCross = (cSpan.crossEnd - cSpan.crossStart) * 0.5f;
+        const float farCross = (pillCrossCenter >= 0.0f)
+            ? std::max(halfContentCross,
+                  std::max(std::fabs(pillCrossCenter - cSpan.crossStart),
+                           std::fabs(cSpan.crossEnd - pillCrossCenter)))
+            : halfContentCross;
+        const float effHalfBand = std::max(halfBand, farCross);
+        const float rChord = fullStadium
+            ? effHalfBand
+            : std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, effHalfBand);
+        const float straightHalfCross = std::max(0.0f, effHalfBand - rChord);
+        const float dy = std::clamp(farCross - straightHalfCross, 0.0f, rChord);
+        float chordPad = 0.0f;
+        if (dy > 0.0f && rChord > 0.0f) {
+            chordPad = rChord - std::sqrt(std::max(0.0f, rChord * rChord - dy * dy));
+        }
+        return std::ceil(chordPad + 2.0f * plan.scale);
+    };
 
     if (!is_system_tray_kind(el.kind)) {
         const float center = std::round((vb.mainStart + vb.mainEnd) * 0.5f);
@@ -289,15 +352,7 @@ std::pair<float, float> protected_main_span(
         float hi = std::max(vb.mainEnd, center + halfBand);
         if (mode == LayoutMode::ChromebookPill && el.content.valid()) {
             const AxisSpan cSpan = to_axis(el.content, vertical);
-            const float rChord = std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, halfBand);
-            const float straightHalfCross = std::max(0.0f, halfBand - rChord);
-            const float halfContentCross = (cSpan.crossEnd - cSpan.crossStart) * 0.5f;
-            const float dy = std::clamp(halfContentCross - straightHalfCross, 0.0f, rChord);
-            float chordPad = 0.0f;
-            if (dy > 0.0f && rChord > 0.0f) {
-                chordPad = rChord - std::sqrt(std::max(0.0f, rChord * rChord - dy * dy));
-            }
-            const float margin = std::ceil(chordPad + 2.0f * plan.scale);
+            const float margin = compute_chord_margin(cSpan, false);
             lo = std::min(lo, cSpan.mainStart - margin);
             hi = std::max(hi, cSpan.mainEnd + margin);
         }
@@ -330,17 +385,7 @@ std::pair<float, float> protected_main_span(
 
     if (el.content.valid()) {
         const AxisSpan cSpan = to_axis(el.content, vertical);
-        const float rChord = isRoundedTrayEnd
-            ? halfBand
-            : std::clamp(static_cast<float>(plan.islandRadiusPx), 0.0f, halfBand);
-        const float straightHalfCross = std::max(0.0f, halfBand - rChord);
-        const float halfContentCross = (cSpan.crossEnd - cSpan.crossStart) * 0.5f;
-        const float dy = std::clamp(halfContentCross - straightHalfCross, 0.0f, rChord);
-        float chordPad = 0.0f;
-        if (dy > 0.0f && rChord > 0.0f) {
-            chordPad = rChord - std::sqrt(std::max(0.0f, rChord * rChord - dy * dy));
-        }
-        const float margin = std::ceil(chordPad + 2.0f * plan.scale);
+        const float margin = compute_chord_margin(cSpan, isRoundedTrayEnd);
         lo = std::min(lo, cSpan.mainStart - margin);
         hi = std::max(hi, cSpan.mainEnd + margin);
     }
@@ -377,6 +422,8 @@ std::vector<IslandBox> build_islands(
     struct GroupAcc {
         float minMain = std::numeric_limits<float>::max();
         float maxMain = std::numeric_limits<float>::lowest();
+        float minCross = 0.0f;
+        float maxCross = 0.0f;
         bool hovered = false;
         bool active = false;
         bool textCorridor = false;
@@ -384,20 +431,40 @@ std::vector<IslandBox> build_islands(
     };
     std::map<uint32_t, GroupAcc> groups;
 
+    // Pass 1: resolve actual cross-axis bounds [minCross, maxCross] per island group so
+    // off-center Clock / SystemTray content is never clipped under tight or Airy margins.
     for (const auto& el : input.elements) {
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
-        const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
         uint32_t gid = RgnCalculator::element_group_id(el.kind);
         if (splitClockIsland && el.kind == TaskbarElementKind::Clock) {
             gid = 4u; // Split Clock into candidate separate island horizontally when Islands contract allows
         }
         auto& g = groups[gid];
+        if (!g.hasAny) {
+            g.minCross = crossStart;
+            g.maxCross = crossEnd;
+            g.hasAny = true;
+        }
+        expand_cross_bounds_for_element(el, plan, vertical, crossSize, g.minCross, g.maxCross);
+    }
+
+    // Pass 2: compute main-axis spans using each island's real cross-axis center & half-band.
+    for (const auto& el : input.elements) {
+        if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
+        uint32_t gid = RgnCalculator::element_group_id(el.kind);
+        if (splitClockIsland && el.kind == TaskbarElementKind::Clock) {
+            gid = 4u;
+        }
+        auto& g = groups[gid];
+        const float groupCrossCenter = (g.minCross + g.maxCross) * 0.5f;
+        const float groupHalfBand = (g.maxCross - g.minCross) * 0.5f;
+        const auto [pLo, pHi] = protected_main_span(
+            el, input.layout, plan, vertical, groupCrossCenter, groupHalfBand);
         g.minMain = std::min(g.minMain, pLo);
         g.maxMain = std::max(g.maxMain, pHi);
         g.hovered = g.hovered || el.hovered;
         g.active = g.active || el.active;
         g.textCorridor = g.textCorridor || is_system_tray_kind(el.kind);
-        g.hasAny = true;
     }
 
     std::vector<IslandBox> islands;
@@ -411,8 +478,8 @@ std::vector<IslandBox> build_islands(
         box.groupId = gid;
         box.mainStart = s;
         box.mainEnd = e;
-        box.crossStart = crossStart;
-        box.crossEnd = crossEnd;
+        box.crossStart = std::clamp(acc.minCross, 0.0f, std::max(0.0f, crossSize - 1.0f));
+        box.crossEnd = std::clamp(acc.maxCross, box.crossStart + 1.0f, crossSize);
         box.flags = kShapeFlagIsland;
         if (acc.hovered) box.flags |= kShapeFlagHovered;
         if (acc.active) box.flags |= kShapeFlagActive;
@@ -476,6 +543,8 @@ std::vector<IslandBox> build_islands(
                 : minGap;
             if ((cur.mainStart - prev.mainEnd) < pairThreshold) {
                 prev.mainEnd = std::max(prev.mainEnd, cur.mainEnd);
+                prev.crossStart = std::min(prev.crossStart, cur.crossStart);
+                prev.crossEnd = std::max(prev.crossEnd, cur.crossEnd);
                 prev.flags |= (cur.flags & (kShapeFlagHovered | kShapeFlagActive | kShapeFlagTextCorridor));
                 if (isClockPair) {
                     prev.groupId = 3u;
@@ -506,14 +575,26 @@ std::vector<RoundlyShapeRect> build_element_shapes(
 
     bool hasTray = false;
     AxisSpan trayUnion{};
+    trayUnion.crossStart = crossStart;
+    trayUnion.crossEnd = crossEnd;
     bool trayHovered = false;
     bool trayActive = false;
 
     for (const auto& el : input.elements) {
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
+        if (is_system_tray_kind(el.kind)) {
+            expand_cross_bounds_for_element(el, plan, vertical, crossSize, trayUnion.crossStart, trayUnion.crossEnd);
+        }
+    }
+    const float trayCrossCenter = (trayUnion.crossStart + trayUnion.crossEnd) * 0.5f;
+    const float trayHalfBand = (trayUnion.crossEnd - trayUnion.crossStart) * 0.5f;
+
+    for (const auto& el : input.elements) {
+        if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
 
         if (is_system_tray_kind(el.kind)) {
-            const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
+            const auto [pLo, pHi] = protected_main_span(
+                el, input.layout, plan, vertical, trayCrossCenter, trayHalfBand);
             if (!hasTray) {
                 trayUnion.mainStart = pLo;
                 trayUnion.mainEnd = pHi;
@@ -585,8 +666,8 @@ std::vector<RoundlyShapeRect> build_element_shapes(
         AxisSpan sysSpan{};
         sysSpan.mainStart = std::clamp(trayUnion.mainStart, 0.0f, std::max(0.0f, mainSize - 1.0f));
         sysSpan.mainEnd = std::clamp(trayUnion.mainEnd, sysSpan.mainStart + 1.0f, mainSize);
-        sysSpan.crossStart = crossStart;
-        sysSpan.crossEnd = crossEnd;
+        sysSpan.crossStart = std::clamp(trayUnion.crossStart, 0.0f, std::max(0.0f, crossSize - 1.0f));
+        sysSpan.crossEnd = std::clamp(trayUnion.crossEnd, sysSpan.crossStart + 1.0f, crossSize);
 
         RoundlyShapeRect r{};
         from_axis(sysSpan, vertical, r.x, r.y, r.w, r.h);
@@ -790,12 +871,26 @@ uint32_t RgnCalculator::element_group_id(TaskbarElementKind kind) noexcept {
     }
 }
 
+const ElementStyleParams& RgnCalculator::style_for_kind(
+    const LayoutGeometryParams& layout,
+    TaskbarElementKind kind) noexcept {
+    return roundly::tap::style_for_kind(layout, kind);
+}
+
+const ElementStyleParams& RgnCalculator::style_for_group(
+    const LayoutGeometryParams& layout,
+    uint32_t groupId) noexcept {
+    return roundly::tap::style_for_group(layout, groupId);
+}
+
 std::pair<float, float> RgnCalculator::compute_protected_main_span(
     const MeasuredElement& el,
     const LayoutGeometryParams& layout,
     const ChromeFitPlan& plan,
-    bool vertical) noexcept {
-    return protected_main_span(el, layout, plan, vertical);
+    bool vertical,
+    float pillCrossCenter,
+    float pillCrossHalfBand) noexcept {
+    return protected_main_span(el, layout, plan, vertical, pillCrossCenter, pillCrossHalfBand);
 }
 
 RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& input) {
@@ -852,6 +947,15 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         float crossEnd = crossSize;
         compute_unified_cross_bounds(input, plan, vertical, mainSize, crossSize, crossStart, crossEnd);
 
+        float pillCrossStart = crossStart;
+        float pillCrossEnd = crossEnd;
+        for (const auto& el : input.elements) {
+            if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
+            expand_cross_bounds_for_element(el, plan, vertical, crossSize, pillCrossStart, pillCrossEnd);
+        }
+        const float pillCrossCenter = (pillCrossStart + pillCrossEnd) * 0.5f;
+        const float pillHalfBand = (pillCrossEnd - pillCrossStart) * 0.5f;
+
         float minMain = std::numeric_limits<float>::max();
         float maxMain = std::numeric_limits<float>::lowest();
         bool hasAny = false;
@@ -861,7 +965,8 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         bool hasTrayCluster = false;
         for (const auto& el : input.elements) {
             if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
-            const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
+            const auto [pLo, pHi] = protected_main_span(
+                el, input.layout, plan, vertical, pillCrossCenter, pillHalfBand);
             minMain = std::min(minMain, pLo);
             maxMain = std::max(maxMain, pHi);
             hasAny = true;
@@ -903,8 +1008,8 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
             pill.mainStart = clampLo;
             pill.mainEnd = std::max(clampLo + 1.0f, mainSize - clampLo);
         }
-        pill.crossStart = crossStart;
-        pill.crossEnd = crossEnd;
+        pill.crossStart = std::clamp(pillCrossStart, 0.0f, std::max(0.0f, crossSize - 1.0f));
+        pill.crossEnd = std::clamp(pillCrossEnd, pill.crossStart + 1.0f, crossSize);
 
         RoundlyShapeRect s{};
         from_axis(pill, vertical, s.x, s.y, s.w, s.h);

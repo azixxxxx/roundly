@@ -271,6 +271,143 @@ inline bool element_visible_for_layout(
     return true;
 }
 
+// P0-C2: Directional 0ms slot gate. Tracks per-slot previous main-axis extent so
+// newly opening / growing / stable slots are structurally included at t = 0 ms
+// even while their inner contentBox is sliding in from off-edge (e.g. x = -50 px).
+// The 0.92x shrink collapse threshold applies ONLY when a slot is genuinely shrinking.
+enum class SlotMotionDirection : uint8_t {
+    Appearing = 0,
+    Growing   = 1,
+    Stable    = 2,
+    Shrinking = 3
+};
+
+struct SlotPresenceHistory {
+    float lastMainExtentPx = 0.0f;
+    bool wasPresent = false;
+};
+
+struct DirectionalSlotGateInput {
+    bool baseVisible = true;
+    RectF outerBox{};
+    RectF contentBox{};
+    bool isAppButton = false;
+    bool circlesMode = false;
+    bool isVerticalEdge = false;
+    float dpiScale = 1.0f;
+    float peerAppMedianExtentPx = 0.0f;
+    GlyphVisibility rawGlyph = GlyphVisibility::Unknown;
+    SlotPresenceHistory previous{};
+};
+
+struct DirectionalSlotGateResult {
+    SlotMotionDirection direction = SlotMotionDirection::Appearing;
+    bool structuralVisible = false;
+    bool decorativeVisible = false;
+    bool collapsing = false;
+    GlyphVisibility effectiveGlyph = GlyphVisibility::Unknown;
+    SlotPresenceHistory nextHistory{};
+};
+
+inline DirectionalSlotGateResult evaluate_directional_slot_gate(
+    const DirectionalSlotGateInput& in) noexcept {
+    DirectionalSlotGateResult out{};
+    const bool validOuter = in.outerBox.valid();
+    const float curMainExtent = validOuter
+        ? (in.isVerticalEdge ? in.outerBox.h : in.outerBox.w)
+        : 0.0f;
+
+    if (!in.previous.wasPresent || in.previous.lastMainExtentPx <= 0.5f) {
+        out.direction = SlotMotionDirection::Appearing;
+    } else if (curMainExtent > in.previous.lastMainExtentPx + 0.5f) {
+        out.direction = SlotMotionDirection::Growing;
+    } else if (curMainExtent < in.previous.lastMainExtentPx - 0.5f) {
+        out.direction = SlotMotionDirection::Shrinking;
+    } else {
+        out.direction = SlotMotionDirection::Stable;
+    }
+
+    const float safeDpi = (std::isfinite(in.dpiScale) && in.dpiScale >= 0.5f)
+        ? in.dpiScale : 1.0f;
+    out.collapsing =
+        in.isAppButton &&
+        validOuter &&
+        out.direction == SlotMotionDirection::Shrinking &&
+        in.peerAppMedianExtentPx > 16.0f * safeDpi &&
+        curMainExtent < kSlotCollapseExtentRatio * in.peerAppMedianExtentPx;
+
+    out.effectiveGlyph = out.collapsing ? GlyphVisibility::Hidden : in.rawGlyph;
+
+    if (!in.baseVisible || !validOuter) {
+        out.structuralVisible = false;
+        out.decorativeVisible = false;
+        out.nextHistory = SlotPresenceHistory{};
+        return out;
+    }
+
+    // Fail-open structural invariant (GA-1A + P0-C2): any live arranged button
+    // with a valid outerBox is immediately included at t = 0 ms in Islands and
+    // ChromebookPill regardless of whether its inner contentBox is mid-slide.
+    out.structuralVisible = true;
+    if (in.circlesMode && in.isAppButton) {
+        out.decorativeVisible =
+            !out.collapsing &&
+            in.contentBox.valid() &&
+            out.effectiveGlyph == GlyphVisibility::Visible;
+    } else {
+        out.decorativeVisible = true;
+    }
+
+    out.nextHistory.wasPresent = true;
+    out.nextHistory.lastMainExtentPx = curMainExtent;
+    return out;
+}
+
+// Bounded 8 ms transition poll burst triggered on AppButton / ItemsRepeater visual
+// tree add/remove mutations so fast native icon slide-in/out transitions are captured
+// within 8-16 ms and strictly stop to 0.000% idle CPU after hard caps.
+class TransitionPollBurst {
+public:
+    static constexpr uint32_t kTickIntervalMs = 8u;
+    static constexpr uint32_t kMaxDurationMs  = 260u;
+    static constexpr uint32_t kMaxTicks       = 32u;
+
+    void trigger(uint64_t nowMs) noexcept {
+        active_ = true;
+        startMs_ = nowMs;
+        ticksRemaining_ = kMaxTicks;
+    }
+
+    uint32_t consume_tick(uint64_t nowMs) noexcept {
+        if (!active_) return 0u;
+        const uint64_t elapsed = (nowMs >= startMs_) ? (nowMs - startMs_) : 0ull;
+        if (ticksRemaining_ == 0u || elapsed >= kMaxDurationMs) {
+            stop();
+            return 0u;
+        }
+        --ticksRemaining_;
+        if (ticksRemaining_ == 0u) {
+            stop();
+            return 0u;
+        }
+        const uint64_t remainingMs = kMaxDurationMs - elapsed;
+        return static_cast<uint32_t>(std::min<uint64_t>(kTickIntervalMs, remainingMs));
+    }
+
+    void stop() noexcept {
+        active_ = false;
+        ticksRemaining_ = 0u;
+    }
+
+    bool active() const noexcept { return active_; }
+    uint32_t ticks_remaining() const noexcept { return ticksRemaining_; }
+
+private:
+    bool active_ = false;
+    uint64_t startMs_ = 0ull;
+    uint32_t ticksRemaining_ = 0u;
+};
+
 enum class BackingMode : uint8_t {
     Hidden = 0,         // space reserved, no active circle/backing
     NeutralCommon = 1,  // neutral shared backing while glyph signal unknown
@@ -671,13 +808,65 @@ struct ElementFrameInput {
     bool glyphUnknown = false;
 };
 
+struct RunningIndicatorLimitKey {
+    int circlePx = 0;
+    int targetPx = 0;
+    int deltaCenterQuarterPx = 0;
+    int scaleFactorMilli = 1000;
+    uint32_t dpi = 96u;
+    uint32_t edge = 0u;
+
+    bool operator==(const RunningIndicatorLimitKey& o) const noexcept {
+        return circlePx == o.circlePx &&
+               targetPx == o.targetPx &&
+               deltaCenterQuarterPx == o.deltaCenterQuarterPx &&
+               scaleFactorMilli == o.scaleFactorMilli &&
+               dpi == o.dpi &&
+               edge == o.edge;
+    }
+    bool operator!=(const RunningIndicatorLimitKey& o) const noexcept {
+        return !(*this == o);
+    }
+};
+
 struct RunningIndicatorLimitState {
     int nativeThickPx = 0;
     double nativeMainDips = -1.0; // -1 means native Auto (NaN)
     double appliedMainDips = -1.0;
     int appliedCirclePx = 0;      // circlePx that last wrote MaxWidth/MaxHeight
     double appliedMaxMainDips = -1.0;
+    bool hasAppliedKey = false;
+    RunningIndicatorLimitKey appliedKey{};
 };
+
+// Validates whether a live TransformToVisual iconBox is settled inside its owning
+// button's corridor. During native slide-in/out animations, iconBox moves off-edge
+// (edgeDistPx < 0 or outside outerBox); the RunningIndicator must freeze its current
+// corridor offset instead of rolling back or erasing m_pipOriginByHandle.
+inline bool is_icon_box_in_button_corridor(
+    const RectF& iconBox,
+    const RectF& outerBox,
+    float edgeDistPx,
+    float dpiScale = 1.0f) noexcept {
+    if (!iconBox.valid() || !std::isfinite(edgeDistPx)) {
+        return false;
+    }
+    if (edgeDistPx < 0.0f) {
+        return false;
+    }
+    if (!outerBox.valid()) {
+        return true;
+    }
+    const float safeDpi = (std::isfinite(dpiScale) && dpiScale >= 0.5f) ? dpiScale : 1.0f;
+    const float tolPx = std::max(2.0f, 2.0f * safeDpi);
+    if (iconBox.x < outerBox.x - tolPx ||
+        iconBox.y < outerBox.y - tolPx ||
+        iconBox.x + iconBox.w > outerBox.x + outerBox.w + tolPx ||
+        iconBox.y + iconBox.h > outerBox.y + outerBox.h + tolPx) {
+        return false;
+    }
+    return true;
+}
 
 struct GeometryRecord {
     uint64_t token = 0;               // unique instance token
@@ -974,17 +1163,55 @@ inline int resolve_running_indicator_thickness(
 inline double resolve_running_indicator_main_limit(
     const RunningIndicatorLimitState& state,
     double currentExplicitDips,
-    double maxDips) noexcept {
-    const bool owned = state.appliedMainDips > 0.0 &&
+    double maxDips,
+    double currentActualDips = -1.0) noexcept {
+    if (!std::isfinite(maxDips) || maxDips <= 0.0) {
+        return currentExplicitDips;
+    }
+    const bool owned = std::isfinite(state.appliedMainDips) && state.appliedMainDips > 0.0 &&
         dip_values_equal(currentExplicitDips, state.appliedMainDips);
     if (owned) {
-        if (state.nativeMainDips < 0.0) return std::numeric_limits<double>::quiet_NaN();
+        if (state.nativeMainDips < 0.0) {
+            // Native Auto (NaN): release back to NaN ONLY when maxDips relaxed above
+            // the previously applied cap. In steady-state (or tighter caps), keep
+            // maxDips so consecutive frames never oscillate Auto(NaN) <-> maxDips.
+            if (maxDips > state.appliedMainDips + 0.05) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            return maxDips;
+        }
         return (std::min)(state.nativeMainDips, maxDips);
+    }
+    if (std::isnan(currentExplicitDips)) {
+        if (std::isfinite(currentActualDips) && currentActualDips > 0.0 &&
+            currentActualDips <= maxDips + 0.05) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return maxDips;
     }
     if (std::isfinite(currentExplicitDips) && currentExplicitDips > 0.5 && currentExplicitDips < maxDips - 0.05) {
         return currentExplicitDips;
     }
     return maxDips;
+}
+
+inline RunningIndicatorLimitKey make_running_indicator_limit_key(
+    int circlePx,
+    int targetPx,
+    float deltaCenterPx,
+    float scaleFactor,
+    uint32_t dpi,
+    uint32_t edge) noexcept {
+    RunningIndicatorLimitKey key{};
+    key.circlePx = circlePx;
+    key.targetPx = targetPx;
+    key.deltaCenterQuarterPx = std::isfinite(deltaCenterPx)
+        ? static_cast<int>(std::lround(deltaCenterPx * 4.0f)) : 0;
+    key.scaleFactorMilli = (std::isfinite(scaleFactor) && scaleFactor > 0.0f)
+        ? static_cast<int>(std::lround(scaleFactor * 1000.0f)) : 1000;
+    key.dpi = dpi;
+    key.edge = edge;
+    return key;
 }
 
 // Convert the safe chord to the native XAML property units.
@@ -1008,6 +1235,17 @@ inline double resolve_running_indicator_max_main(
     int circlePx,
     double desiredDips) noexcept {
     if (state.appliedCirclePx == circlePx && state.appliedMaxMainDips > 0.0) {
+        return state.appliedMaxMainDips;
+    }
+    return desiredDips;
+}
+
+// Full-key cache lookup including circlePx, target, deltaCenter, scaleFactor, dpi, edge.
+inline double resolve_running_indicator_max_main(
+    const RunningIndicatorLimitState& state,
+    const RunningIndicatorLimitKey& key,
+    double desiredDips) noexcept {
+    if (state.hasAppliedKey && state.appliedKey == key && state.appliedMaxMainDips > 0.0) {
         return state.appliedMaxMainDips;
     }
     return desiredDips;

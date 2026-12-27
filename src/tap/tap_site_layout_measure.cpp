@@ -467,6 +467,7 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
     ctx.appGroupElements.clear();
     ctx.inRepeaterHandles.clear();
     ctx.glyphProbeByHandle.clear();
+    ctx.slotDirectionByHandle.clear();
     ctx.hasUnarrangedElement = false;
 
     std::unordered_set<uint64_t> measuredHandles;
@@ -643,11 +644,12 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
     append_measured(TaskbarNodeRole::NotificationCenterButton, TaskbarElementKind::Clock, true);
     append_measured(TaskbarNodeRole::TrayIcon, TaskbarElementKind::TrayIcon, false);
     append_measured(TaskbarNodeRole::ShowDesktopButton, TaskbarElementKind::ShowDesktop, false);
-    // Mark AppButtons shrunk below 0.92x of the peer AppButton median main-axis extent
-    // as Hidden / in-transit (decorative glyph probe only). Never fall back to StartButton
-    // when fewer than 2 AppButtons exist: StartButton can be taller/wider on high-DPI
-    // taskbars, which would falsely hide the sole remaining open app.
+    // P0-C2: Directional 0ms slot gate. Track per-slot previous main-axis extent so
+    // appearing / growing / stable slots are structurally included at t = 0 ms even when
+    // contentBox is mid-slide, and apply the 0.92x collapse threshold ONLY when shrinking.
     {
+        const bool circlesMode = pass.mode == LayoutMode::IndividualElements &&
+            static_cast<ElementShapeKind>(pass.cfg.baseLayout.appButtons.shape) == ElementShapeKind::Circle;
         std::vector<float> appMainExtents;
         for (const auto& me : ctx.winElements) {
             if (me.kind == TaskbarElementKind::AppButton) {
@@ -655,16 +657,29 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
             }
         }
         const float medianAppMainExtent = anim_sync::compute_peer_app_median_extent(appMainExtents);
-        if (medianAppMainExtent > 16.0f * ctx.dpiScale) {
-            for (const auto& me : ctx.winElements) {
-                if (me.kind != TaskbarElementKind::AppButton || me.handle == 0) continue;
-                const float ext = ctx.vertical ? me.h : me.w;
-                // R14-W3 synchronous close: slot collapse below 0.92 * median means the
-                // native glyph is leaving, so drop the decorative orb instead of lingering empty.
-                if (ext < anim_sync::kSlotCollapseExtentRatio * medianAppMainExtent) {
-                    ctx.glyphProbeByHandle[me.handle] = anim_sync::GlyphVisibility::Hidden;
-                }
+        for (const auto& me : ctx.winElements) {
+            if (me.handle == 0) continue;
+            const auto rawIt = ctx.glyphProbeByHandle.find(me.handle);
+            const anim_sync::GlyphVisibility rawGv = (rawIt != ctx.glyphProbeByHandle.end())
+                ? rawIt->second : anim_sync::GlyphVisibility::Unknown;
+            const auto prevIt = m_slotPresenceByHandle.find(me.handle);
+            anim_sync::DirectionalSlotGateInput gin{};
+            gin.baseVisible = me.visible;
+            gin.outerBox = anim_sync::RectF{ me.x, me.y, me.w, me.h };
+            gin.contentBox = anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h };
+            gin.isAppButton = (me.kind == TaskbarElementKind::AppButton);
+            gin.circlesMode = circlesMode;
+            gin.isVerticalEdge = ctx.vertical;
+            gin.dpiScale = ctx.dpiScale;
+            gin.peerAppMedianExtentPx = medianAppMainExtent;
+            gin.rawGlyph = rawGv;
+            if (prevIt != m_slotPresenceByHandle.end()) {
+                gin.previous = prevIt->second;
             }
+            const anim_sync::DirectionalSlotGateResult gres = anim_sync::evaluate_directional_slot_gate(gin);
+            ctx.glyphProbeByHandle[me.handle] = gres.effectiveGlyph;
+            ctx.slotDirectionByHandle[me.handle] = gres.direction;
+            m_slotPresenceByHandle[me.handle] = gres.nextHistory;
         }
     }
     if (ctx.showDesktopHandle != 0 && !measuredHandles.count(ctx.showDesktopHandle) && ctx.showDesktopEl &&
@@ -817,7 +832,11 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
         rin.staggerIndex = animNewSeen;
         rin.nowMs = animNowMs;
         const auto rdec = tracker.evaluate(rin);
-        if (rdec.glyphReady) ctx.animReadyTokens.insert(rec->token);
+        const auto dirIt = ctx.slotDirectionByHandle.find(fi.handle);
+        const bool slotNotShrinking = (dirIt == ctx.slotDirectionByHandle.end()) ||
+            (dirIt->second != anim_sync::SlotMotionDirection::Shrinking);
+        const bool structuralReady0ms = !circlesMode && fi.visible && fi.measured.valid() && slotNotShrinking;
+        if (rdec.glyphReady || structuralReady0ms) ctx.animReadyTokens.insert(rec->token);
         if (rec->newInstance && animNewSeen < 64u) ++animNewSeen;
         if (rdec.mode == anim_sync::BackingMode::NeutralCommon) animNeutralBacking = true;
         // Fast 8 ms refresh while a newly opened element is still waiting for its

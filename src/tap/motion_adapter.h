@@ -1630,14 +1630,13 @@ inline RoundlyLayoutFrame tap_build_interaction_region(
 
 inline bool tap_element_ready_for_layout(
     const MeasuredElement& element, bool circles, anim_sync::GlyphVisibility glyph) noexcept {
-    if (!element.visible) return false;
-    if (circles && element.kind == TaskbarElementKind::AppButton) {
-        return element.w > 0.5f && element.h > 0.5f && element.content.valid() &&
-               glyph == anim_sync::GlyphVisibility::Visible;
-    }
-    if (element.kind == TaskbarElementKind::AppButton || element.kind == TaskbarElementKind::Widgets ||
-        element.kind == TaskbarElementKind::StartButton) return glyph != anim_sync::GlyphVisibility::Hidden;
-    return true;
+    return anim_sync::element_visible_for_layout(
+        element.visible,
+        element.w > 0.5f && element.h > 0.5f,
+        element.content.valid(),
+        element.kind == TaskbarElementKind::AppButton,
+        circles,
+        glyph);
 }
 
 // Per-monitor epoch/generation/transition ordering for MotionPlan emission.

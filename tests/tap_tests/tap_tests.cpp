@@ -6976,7 +6976,9 @@ void test_r13_calm_physics_and_clean_motion() {
         CHECK(decode_motion_profile(1u << 19) == MotionProfile::Calm);
         CHECK(decode_motion_profile(2u << 19) == MotionProfile::Instant);
         CHECK(decode_motion_profile(3u << 19) == MotionProfile::Fluid); // reserved maps to Fluid
-        CHECK(resolve_effective_motion_profile(1u << 19, true, false, false) == MotionProfile::Fluid); // Calm codec runs native Fluid
+        CHECK(resolve_effective_motion_profile(0u, true, false, false) == MotionProfile::Fluid);
+        CHECK(resolve_effective_motion_profile(1u << 19, true, false, false) == MotionProfile::Calm);
+        CHECK(resolve_effective_motion_profile(2u << 19, true, false, false) == MotionProfile::Instant);
         CHECK(resolve_effective_motion_profile(1u << 19, false, false, false) == MotionProfile::Instant);
         CHECK(resolve_effective_motion_profile(1u << 19, true, true, false) == MotionProfile::Instant);
         CHECK(resolve_effective_motion_profile(2u << 19, true, false, true) == MotionProfile::Instant);
@@ -9250,6 +9252,526 @@ void test_ga1_tap_safety_p0_fixes() {
     }
 }
 
+void test_ga2_motion_geometry_p0_fixes() {
+    std::printf("--- test_ga2_motion_geometry_p0_fixes (P0-C1..C4 + P0-A3) ---\n");
+
+    // 1. P0-C1: HrgnTransitionEnvelope holds (from U to) during close and tightens cleanly after settle.
+    {
+        HWND dummyHwnd = CreateWindowExW(
+            0, L"STATIC", L"RoundlyGa2HrgnEnvelopeTest",
+            0, 0, 0, 96, 2160, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        CHECK(dummyHwnd != nullptr);
+
+        auto make_v_input = [](bool includeSecondApp) {
+            LayoutCalcInput in{};
+            in.monitorIndex = 2001u;
+            in.edge = TaskbarEdge::Left;
+            in.dpi = 192u;
+            in.widthPx = 96u;
+            in.heightPx = 2160u;
+            in.layout = make_default_layout(LayoutMode::Islands);
+            in.layout.clickThroughBetweenIslands = 1u;
+            in.layout.clickThroughBetweenIcons = 0u;
+            in.layout.fittsEdgeExtend = 1u;
+            in.elements = {
+                { TaskbarElementKind::StartButton, 4.0f,   24.0f, 88.0f,  96.0f, true, false, false, Box{ 4.0f,   24.0f, 88.0f,  96.0f }, Box{ 24.0f,   48.0f, 48.0f, 48.0f } },
+                { TaskbarElementKind::AppButton,   4.0f,  200.0f, 88.0f,  88.0f, true, false, true,  Box{ 4.0f,  200.0f, 88.0f,  88.0f }, Box{ 24.0f,  220.0f, 48.0f, 48.0f } },
+                { TaskbarElementKind::TrayArea,    4.0f, 1880.0f, 88.0f, 240.0f, true, false, false, Box{ 4.0f, 1880.0f, 88.0f, 240.0f }, Box{ 20.0f, 1900.0f, 56.0f, 200.0f } },
+            };
+            if (includeSecondApp) {
+                in.elements.push_back(
+                    { TaskbarElementKind::AppButton, 4.0f, 296.0f, 88.0f, 88.0f, true, false, false, Box{ 4.0f, 296.0f, 88.0f, 88.0f }, Box{ 24.0f, 316.0f, 48.0f, 48.0f } });
+            }
+            return in;
+        };
+
+        HrgnTransitionEnvelope env;
+        const LayoutCalcInput in2 = make_v_input(true);
+        const RoundlyLayoutFrame frame2 = RgnCalculator::compute_layout_frame(in2);
+        RgnResult rgn2 = RgnCalculator::compute_window_rgn(in2, frame2);
+        CHECK(RgnCalculator::hit_test(rgn2, 48, 340, in2.widthPx, in2.heightPx));
+
+        // Initial settled 2-app state: no hold needed.
+        const auto d0 = env.resolve(dummyHwnd, rgn2, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 1000ull);
+        CHECK(!d0.holdingEnvelope && !d0.needsTightenTimer && d0.tightenDelayMs == 0u);
+        CHECK(!env.is_holding(dummyHwnd));
+
+        // Close 2nd app: settled `to` shrinks, so envelope MUST hold (from U to) on frame 0 (0 guillotine cut!).
+        const LayoutCalcInput in1 = make_v_input(false);
+        const RoundlyLayoutFrame frame1 = RgnCalculator::compute_layout_frame(in1);
+        RgnResult rgn1 = RgnCalculator::compute_window_rgn(in1, frame1);
+        CHECK(!RgnCalculator::hit_test(rgn1, 48, 340, in1.widthPx, in1.heightPx)); // raw `to` would cut at y=340
+
+        const auto dClose = env.resolve(dummyHwnd, rgn1, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 1010ull);
+        CHECK(dClose.holdingEnvelope);
+        CHECK(dClose.needsTightenTimer);
+        CHECK(dClose.tightenDelayMs > 0u && dClose.tightenDelayMs <= HrgnTransitionEnvelope::kMaxHoldDurationMs);
+        CHECK(env.is_holding(dummyHwnd));
+        CHECK(!env.is_tighten_due(dummyHwnd, 1050ull));
+        // Union envelope covers BOTH remaining app (y=244) AND closing app (y=340) during animation!
+        CHECK(RgnCalculator::hit_test(rgn1, 48, 244, in1.widthPx, in1.heightPx));
+        CHECK(RgnCalculator::hit_test(rgn1, 48, 340, in1.widthPx, in1.heightPx));
+        CHECK(!RgnCalculator::hit_test(rgn1, 48, 1000, in1.widthPx, in1.heightPx)); // empty desktop stays click-through
+
+        // Mid-animation tick (+50ms): still holding union envelope.
+        RgnResult rgnMid = RgnCalculator::compute_window_rgn(in1, frame1);
+        const auto dMid = env.resolve(dummyHwnd, rgnMid, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 1060ull);
+        CHECK(dMid.holdingEnvelope && dMid.needsTightenTimer);
+        CHECK(RgnCalculator::hit_test(rgnMid, 48, 340, in1.widthPx, in1.heightPx));
+
+        // After settle timeout (<= 220ms): tightens cleanly to settled `to`, zero lingering timer!
+        const uint64_t settleMs = 1010ull + dClose.tightenDelayMs;
+        CHECK(env.is_tighten_due(dummyHwnd, settleMs));
+        RgnResult rgnSettled = RgnCalculator::compute_window_rgn(in1, frame1);
+        const auto dSettle = env.resolve(dummyHwnd, rgnSettled, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, settleMs);
+        CHECK(!dSettle.holdingEnvelope && !dSettle.needsTightenTimer && dSettle.tightenDelayMs == 0u);
+        CHECK(!env.is_holding(dummyHwnd));
+        CHECK(RgnCalculator::hit_test(rgnSettled, 48, 244, in1.widthPx, in1.heightPx));
+        CHECK(!RgnCalculator::hit_test(rgnSettled, 48, 340, in1.widthPx, in1.heightPx)); // tightened cleanly!
+
+        // Immediate clear on Docked, Auto-Hide, or layout mode change!
+        RgnResult rgnReopen = RgnCalculator::compute_window_rgn(in2, frame2);
+        const auto dOpen = env.resolve(dummyHwnd, rgnReopen, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 2000ull);
+        CHECK(!dOpen.holdingEnvelope); // expanding never holds an envelope
+        RgnResult rgnClose2 = RgnCalculator::compute_window_rgn(in1, frame1);
+        const auto dClose2 = env.resolve(dummyHwnd, rgnClose2, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 2010ull);
+        CHECK(dClose2.holdingEnvelope && env.is_holding(dummyHwnd));
+
+        RgnResult rgnAutoHide{};
+        const auto dAuto = env.resolve(dummyHwnd, rgnAutoHide, LayoutMode::Islands, 96u, 2160u, true, true, kFluidIslandMs, 2020ull);
+        CHECK(!dAuto.holdingEnvelope && !dAuto.needsTightenTimer && !env.is_holding(dummyHwnd));
+
+        // Re-arm and verify Docked / mode change clears immediately.
+        RgnResult rgn2b = RgnCalculator::compute_window_rgn(in2, frame2);
+        env.resolve(dummyHwnd, rgn2b, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 3000ull);
+        RgnResult rgn1b = RgnCalculator::compute_window_rgn(in1, frame1);
+        CHECK(env.resolve(dummyHwnd, rgn1b, LayoutMode::Islands, 96u, 2160u, false, true, kFluidIslandMs, 3010ull).holdingEnvelope);
+        RgnResult rgnDocked{};
+        env.resolve(dummyHwnd, rgnDocked, LayoutMode::Docked, 96u, 2160u, false, true, kFluidIslandMs, 3020ull);
+        CHECK(!env.is_holding(dummyHwnd));
+
+        env.clear_all();
+        if (dummyHwnd) DestroyWindow(dummyHwnd);
+    }
+
+    // 2. P0-C2: Directional 0ms slot gate + Bounded 8ms Transition Poll Burst.
+    {
+        // Newly opening AppButton on left taskbar with contentBox.x = -50 px (sliding in).
+        anim_sync::CompositorGlyphProbe restingProbe{};
+        restingProbe.hasVisual = true;
+        anim_sync::SlotGlyphGeometry slidingGeom{};
+        slidingGeom.outerBox = { 4.0f, 360.0f, 88.0f, 88.0f };
+        slidingGeom.contentBox = { -50.0f, 380.0f, 48.0f, 48.0f };
+        slidingGeom.isVerticalEdge = true;
+        slidingGeom.dpiScale = 2.0f;
+        slidingGeom.taskbarCrossMaxPx = 96.0f;
+        const auto rawGlyph = anim_sync::evaluate_slot_glyph_visibility(restingProbe, slidingGeom);
+        CHECK(rawGlyph == anim_sync::GlyphVisibility::Hidden);
+
+        // Directional gate in Islands: Appearing -> immediately structurally visible at t = 0 ms!
+        anim_sync::DirectionalSlotGateInput openIn{};
+        openIn.baseVisible = true;
+        openIn.outerBox = slidingGeom.outerBox;
+        openIn.contentBox = slidingGeom.contentBox;
+        openIn.isAppButton = true;
+        openIn.circlesMode = false;
+        openIn.isVerticalEdge = true;
+        openIn.dpiScale = 2.0f;
+        openIn.peerAppMedianExtentPx = 88.0f;
+        openIn.rawGlyph = rawGlyph;
+        openIn.previous = anim_sync::SlotPresenceHistory{}; // brand-new slot
+
+        const auto openRes = anim_sync::evaluate_directional_slot_gate(openIn);
+        CHECK(openRes.direction == anim_sync::SlotMotionDirection::Appearing);
+        CHECK(openRes.structuralVisible);
+        CHECK(openRes.decorativeVisible); // Islands structural mode: visible at t = 0 ms!
+        CHECK(!openRes.collapsing);
+
+        // Growing slot below 0.92 * median (40px -> 72px) is NOT collapsing!
+        anim_sync::DirectionalSlotGateInput growIn = openIn;
+        growIn.outerBox = { 4.0f, 360.0f, 88.0f, 72.0f };
+        growIn.rawGlyph = anim_sync::GlyphVisibility::Visible;
+        growIn.circlesMode = true;
+        growIn.previous = { 40.0f, true };
+        const auto growRes = anim_sync::evaluate_directional_slot_gate(growIn);
+        CHECK(growRes.direction == anim_sync::SlotMotionDirection::Growing);
+        CHECK(!growRes.collapsing);
+        CHECK(growRes.decorativeVisible);
+
+        // Shrinking slot below 0.92 * median (88px -> 72px) IS collapsing -> hides decorative Circles orb!
+        anim_sync::DirectionalSlotGateInput shrinkIn = growIn;
+        shrinkIn.previous = { 88.0f, true };
+        const auto shrinkRes = anim_sync::evaluate_directional_slot_gate(shrinkIn);
+        CHECK(shrinkRes.direction == anim_sync::SlotMotionDirection::Shrinking);
+        CHECK(shrinkRes.collapsing);
+        CHECK(shrinkRes.effectiveGlyph == anim_sync::GlyphVisibility::Hidden);
+        CHECK(shrinkRes.structuralVisible);  // GA-1A fail-open structural invariant intact
+        CHECK(!shrinkRes.decorativeVisible); // Circles decorative orb drops on collapse
+
+        // End-to-end Islands frame at t = 0 ms includes newly opened app with contentBox.x = -50!
+        LayoutCalcInput islandOpen{};
+        islandOpen.monitorIndex = 2002u;
+        islandOpen.edge = TaskbarEdge::Left;
+        islandOpen.dpi = 192u;
+        islandOpen.widthPx = 96u;
+        islandOpen.heightPx = 2160u;
+        islandOpen.layout = make_default_layout(LayoutMode::Islands);
+        islandOpen.elements = {
+            { TaskbarElementKind::StartButton, 4.0f,   24.0f, 88.0f,  96.0f, true, false, false, Box{ 4.0f,   24.0f, 88.0f,  96.0f }, Box{ 24.0f,   48.0f, 48.0f, 48.0f } },
+            { TaskbarElementKind::AppButton,   4.0f,  260.0f, 88.0f,  88.0f, true, false, false, Box{ 4.0f,  260.0f, 88.0f,  88.0f }, Box{ 24.0f,  280.0f, 48.0f, 48.0f } },
+            { TaskbarElementKind::AppButton,   4.0f,  356.0f, 88.0f,  88.0f, openRes.structuralVisible, false, true, Box{ 4.0f, 356.0f, 88.0f, 88.0f }, Box{ -50.0f, 376.0f, 48.0f, 48.0f } },
+            { TaskbarElementKind::TrayArea,    4.0f, 1880.0f, 88.0f, 240.0f, true, false, false, Box{ 4.0f, 1880.0f, 88.0f, 240.0f }, Box{ 20.0f, 1900.0f, 56.0f, 200.0f } },
+        };
+        const RoundlyLayoutFrame openFrame = RgnCalculator::compute_layout_frame(islandOpen);
+        CHECK(openFrame.shapeCount == 3u);
+        // Apps island (shape 1) MUST already cover y = 356..444 at t = 0 ms!
+        CHECK(openFrame.shapes[1].y <= 261.0f && (openFrame.shapes[1].y + openFrame.shapes[1].h) >= 443.0f);
+
+        // Bounded 8 ms TransitionPollBurst: yields 8 ms ticks and strictly terminates <= 32 ticks / <= 260 ms.
+        anim_sync::TransitionPollBurst burst;
+        CHECK(!burst.active() && burst.consume_tick(1000ull) == 0u);
+        burst.trigger(1000ull);
+        CHECK(burst.active());
+        uint32_t tickCount = 0u;
+        uint64_t nowMs = 1000ull;
+        while (true) {
+            const uint32_t delay = burst.consume_tick(nowMs);
+            if (delay == 0u) break;
+            CHECK(delay <= anim_sync::TransitionPollBurst::kTickIntervalMs);
+            ++tickCount;
+            nowMs += delay;
+            CHECK(tickCount <= anim_sync::TransitionPollBurst::kMaxTicks);
+        }
+        CHECK(tickCount > 0u && tickCount <= anim_sync::TransitionPollBurst::kMaxTicks);
+        CHECK((nowMs - 1000ull) <= anim_sync::TransitionPollBurst::kMaxDurationMs);
+        CHECK(!burst.active());
+        CHECK(burst.consume_tick(nowMs + 8ull) == 0u); // 0.000% idle CPU after burst stops
+    }
+
+    // 3. P0-C3: RunningIndicator corridor freeze + zero NaN 60Hz oscillation + full cache key.
+    {
+        // Corridor freeze: mid-exit iconBox (edge_dist < 0 or outside outerBox) fails validation -> FREEZE!
+        const anim_sync::RectF outer{ 4.0f, 200.0f, 88.0f, 88.0f };
+        const anim_sync::RectF settledIcon{ 24.0f, 220.0f, 48.0f, 48.0f };
+        const anim_sync::RectF slidingOutIcon{ -40.0f, 220.0f, 48.0f, 48.0f };
+        const anim_sync::RectF outsideOuterIcon{ 4.0f, 120.0f, 48.0f, 48.0f };
+        CHECK(anim_sync::is_icon_box_in_button_corridor(settledIcon, outer, 20.0f, 2.0f));
+        CHECK(!anim_sync::is_icon_box_in_button_corridor(slidingOutIcon, outer, -44.0f, 2.0f));
+        CHECK(!anim_sync::is_icon_box_in_button_corridor(outsideOuterIcon, outer, 0.0f, 2.0f));
+
+        // Zero NaN <-> maxDips 60Hz oscillation over 10 consecutive ticks on native Auto (NaN) indicator!
+        double curExplicit = std::numeric_limits<double>::quiet_NaN();
+        double appliedMain = -1.0;
+        const double maxDips = 10.0;
+        uint32_t writes = 0u;
+        for (int tick = 0; tick < 10; ++tick) {
+            const double curActual = std::isnan(curExplicit) ? 16.0 : curExplicit;
+            const double next = anim_sync::resolve_running_indicator_main_limit(
+                anim_sync::RunningIndicatorLimitState{ 3, -1.0, appliedMain },
+                curExplicit, maxDips, curActual);
+            if (!anim_sync::dip_values_equal(curExplicit, next)) {
+                ++writes;
+                curExplicit = next;
+                appliedMain = std::isnan(next) ? -1.0 : next;
+            }
+        }
+        CHECK(writes == 1u); // Exactly 1 write on tick 0; 0 writes on ticks 1..9!
+        CHECK(anim_sync::dip_values_equal(curExplicit, maxDips));
+
+        // When maxDips relaxes above actual (18.0 > 16.0), releases cleanly to NaN and stays at 0 writes!
+        uint32_t relaxWrites = 0u;
+        for (int tick = 0; tick < 10; ++tick) {
+            const double curActual = std::isnan(curExplicit) ? 16.0 : curExplicit;
+            const double next = anim_sync::resolve_running_indicator_main_limit(
+                anim_sync::RunningIndicatorLimitState{ 3, -1.0, appliedMain },
+                curExplicit, 18.0, curActual);
+            if (!anim_sync::dip_values_equal(curExplicit, next)) {
+                ++relaxWrites;
+                curExplicit = next;
+                appliedMain = std::isnan(next) ? -1.0 : next;
+            }
+        }
+        CHECK(relaxWrites == 1u);
+        CHECK(std::isnan(curExplicit));
+
+        // Full RunningIndicatorLimitKey cache invalidates on circlePx, target, deltaCenter, scaleFactor, dpi, edge.
+        anim_sync::RunningIndicatorLimitState limState{};
+        const auto baseKey = anim_sync::make_running_indicator_limit_key(48, 4, 0.0f, 1.0f, 192u, static_cast<uint32_t>(TaskbarEdge::Left));
+        limState.appliedCirclePx = 48;
+        limState.appliedKey = baseKey;
+        limState.hasAppliedKey = true;
+        limState.appliedMaxMainDips = 9.0;
+        // Same key -> cache hit (0 steady-state writes over 10 ticks).
+        for (int tick = 0; tick < 10; ++tick) {
+            CHECK(anim_sync::resolve_running_indicator_max_main(limState, baseKey, -1.0) == 9.0);
+        }
+        // Any changed dimension invalidates cache (-1.0 -> recompute):
+        CHECK(anim_sync::resolve_running_indicator_max_main(limState,
+            anim_sync::make_running_indicator_limit_key(44, 4, 0.0f, 1.0f, 192u, static_cast<uint32_t>(TaskbarEdge::Left)), -1.0) < 0.0);
+        CHECK(anim_sync::resolve_running_indicator_max_main(limState,
+            anim_sync::make_running_indicator_limit_key(48, 6, 0.0f, 1.0f, 192u, static_cast<uint32_t>(TaskbarEdge::Left)), -1.0) < 0.0);
+        CHECK(anim_sync::resolve_running_indicator_max_main(limState,
+            anim_sync::make_running_indicator_limit_key(48, 4, 2.0f, 1.0f, 192u, static_cast<uint32_t>(TaskbarEdge::Left)), -1.0) < 0.0);
+        CHECK(anim_sync::resolve_running_indicator_max_main(limState,
+            anim_sync::make_running_indicator_limit_key(48, 4, 0.0f, 1.25f, 192u, static_cast<uint32_t>(TaskbarEdge::Left)), -1.0) < 0.0);
+        CHECK(anim_sync::resolve_running_indicator_max_main(limState,
+            anim_sync::make_running_indicator_limit_key(48, 4, 0.0f, 1.0f, 144u, static_cast<uint32_t>(TaskbarEdge::Left)), -1.0) < 0.0);
+        CHECK(anim_sync::resolve_running_indicator_max_main(limState,
+            anim_sync::make_running_indicator_limit_key(48, 4, 0.0f, 1.0f, 192u, static_cast<uint32_t>(TaskbarEdge::Bottom)), -1.0) < 0.0);
+    }
+
+    // 4. P0-A3: Cross-axis Clock protection (FITCHECK viol=0 on all 4 edges 100%-250% DPI Airy) + TrayChevron/group 4 mappings.
+    {
+        // Mapping consistency fixes (GA-08):
+        LayoutGeometryParams mappingLayout = make_default_layout(LayoutMode::Islands);
+        CHECK(&RgnCalculator::style_for_kind(mappingLayout, TaskbarElementKind::TrayChevron) == &mappingLayout.trayArea);
+        CHECK(&RgnCalculator::style_for_group(mappingLayout, 4u) == &mappingLayout.notificationArea);
+        CHECK(&RgnCalculator::style_for_group(mappingLayout, 3u) == &mappingLayout.trayArea);
+
+        // Asymmetric Clock chord test: farCross = 40 vs halfContentCross = 28.5 on vertical 96px bar.
+        LayoutCalcInput asymIn{};
+        asymIn.monitorIndex = 2003u;
+        asymIn.edge = TaskbarEdge::Left;
+        asymIn.dpi = 192u;
+        asymIn.widthPx = 96u;
+        asymIn.heightPx = 2160u;
+        asymIn.layout = make_default_layout(LayoutMode::Islands);
+        asymIn.layout.outerMarginEdge = 8.0f; // Airy margin -> bandPx = 64 ([16..80])!
+        asymIn.layout.capsuleCornerRadius = 16.0f;
+        MeasuredElement asymClock{};
+        asymClock.kind = TaskbarElementKind::Clock;
+        asymClock.isText = true;
+        asymClock.visible = true;
+        asymClock.x = 6.0f;  asymClock.y = 2010.0f; asymClock.w = 84.0f; asymClock.h = 92.0f;
+        asymClock.chrome  = Box{ 8.0f,  2012.0f, 80.0f, 88.0f };
+        asymClock.content = Box{ 31.0f, 2020.0f, 57.0f, 72.0f }; // [31..88] -> farCross = 40 from 48, exceeds Airy band [16..80]!
+        asymIn.elements = {
+            { TaskbarElementKind::StartButton, 8.0f,   24.0f, 80.0f,  88.0f, true, false, false, Box{ 16.0f,   28.0f, 64.0f,  80.0f }, Box{ 24.0f,   44.0f, 48.0f, 48.0f } },
+            { TaskbarElementKind::AppButton,   8.0f,  200.0f, 80.0f,  88.0f, true, false, true,  Box{ 16.0f,  204.0f, 64.0f,  80.0f }, Box{ 24.0f,  220.0f, 48.0f, 48.0f } },
+            asymClock,
+        };
+        const ChromeFitPlan asymPlan = RgnCalculator::compute_chrome_fit_plan(asymIn);
+        const auto [symLo, symHi] = RgnCalculator::compute_protected_main_span(asymClock, asymIn.layout, asymPlan, true);
+        const auto [asymLo, asymHi] = RgnCalculator::compute_protected_main_span(asymClock, asymIn.layout, asymPlan, true, 48.0f, 40.0f);
+        CHECK((asymHi - asymLo) > (symHi - symLo)); // Asymmetric farCross=40 requires wider chord guard than symmetric 28.5!
+
+        // FITCHECK viol=0 across all 4 edges at 100%, 150%, 200%, 250% DPI with Airy margin!
+        const TaskbarEdge allEdges[4] = { TaskbarEdge::Left, TaskbarEdge::Right, TaskbarEdge::Top, TaskbarEdge::Bottom };
+        const uint32_t allDpis[4] = { 96u, 144u, 192u, 240u };
+        const LayoutMode allModes[3] = { LayoutMode::Islands, LayoutMode::ChromebookPill, LayoutMode::IndividualElements };
+        for (TaskbarEdge edge : allEdges) {
+            const bool vert = RgnCalculator::is_vertical_edge(edge);
+            for (uint32_t dpi : allDpis) {
+                const float s = static_cast<float>(dpi) / 96.0f;
+                const uint32_t crossPx = static_cast<uint32_t>(std::lround(48.0f * s));
+                const uint32_t mainPx = static_cast<uint32_t>(std::lround(1080.0f * s));
+                for (LayoutMode mode : allModes) {
+                    LayoutCalcInput in{};
+                    in.monitorIndex = 2010u;
+                    in.edge = edge;
+                    in.dpi = dpi;
+                    in.widthPx = vert ? crossPx : mainPx;
+                    in.heightPx = vert ? mainPx : crossPx;
+                    in.layout = make_default_layout(mode);
+                    in.layout.outerMarginEdge = 8.0f; // Airy margin
+                    in.layout.capsuleCornerRadius = 16.0f;
+
+                    auto make_el = [&](TaskbarElementKind kind, bool isText, float mainStart, float mainLen,
+                                       float cStart, float cLen, float chStart, float chLen) {
+                        MeasuredElement e{};
+                        e.kind = kind;
+                        e.isText = isText;
+                        e.visible = true;
+                        if (vert) {
+                            e.x = 0.0f; e.y = mainStart; e.w = static_cast<float>(crossPx); e.h = mainLen;
+                            e.chrome  = Box{ chStart, mainStart + 2.0f * s, chLen, mainLen - 4.0f * s };
+                            e.content = Box{ cStart,  mainStart + 4.0f * s, cLen,  mainLen - 8.0f * s };
+                        } else {
+                            e.x = mainStart; e.y = 0.0f; e.w = mainLen; e.h = static_cast<float>(crossPx);
+                            e.chrome  = Box{ mainStart + 2.0f * s, chStart, mainLen - 4.0f * s, chLen };
+                            e.content = Box{ mainStart + 4.0f * s, cStart,  mainLen - 8.0f * s, cLen };
+                        }
+                        return e;
+                    };
+
+                    in.elements = {
+                        make_el(TaskbarElementKind::StartButton, false,  16.0f * s, 44.0f * s, 12.0f * s, 24.0f * s, 8.0f * s, 32.0f * s),
+                        make_el(TaskbarElementKind::AppButton,   false, 120.0f * s, 44.0f * s, 12.0f * s, 24.0f * s, 8.0f * s, 32.0f * s),
+                        make_el(TaskbarElementKind::TrayChevron, false, 900.0f * s, 32.0f * s, 14.0f * s, 20.0f * s, 10.0f * s, 28.0f * s),
+                        // Asymmetric Clock sticking past Airy band ([15.5*s .. 44*s] -> farCross = 20*s vs 14.25*s)
+                        // with fitted tray chrome (width 30*s <= Airy band 32*s, shifted off-center [12*s .. 42*s]).
+                        make_el(TaskbarElementKind::Clock,       true,  960.0f * s, 64.0f * s, 15.5f * s, 28.5f * s, 12.0f * s, 30.0f * s),
+                    };
+
+                    const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+                    CHECK(frame.shapeCount > 0u);
+                    // Verify Clock content & chrome are inside their covering shape with FITCHECK viol == 0!
+                    const MeasuredElement& clk = in.elements.back();
+                    bool clockCovered = false;
+                    for (uint32_t si = 0; si < frame.shapeCount; ++si) {
+                        const auto& sh = frame.shapes[si];
+                        const anim_sync::RectF sr{ sh.x, sh.y, sh.w, sh.h };
+                        if (anim_sync::fitcheck_box_within_shape(
+                                anim_sync::RectF{ clk.content.x, clk.content.y, clk.content.w, clk.content.h },
+                                sr, 1.0f, s) &&
+                            anim_sync::fitcheck_box_within_shape(
+                                anim_sync::RectF{ clk.chrome.x, clk.chrome.y, clk.chrome.w, clk.chrome.h },
+                                sr, 1.5f, s)) {
+                            clockCovered = true;
+                            break;
+                        }
+                    }
+                    CHECK(clockCovered);
+                }
+            }
+        }
+    }
+
+    // 5. P0-C4: MotionSampler Remove restoration, zero reversal overshoot, 3 distinct profiles, T1 implicit disable.
+    {
+        const uint64_t hz = 1000ull;
+        const uint64_t t0 = 5000ull;
+
+        // 5a. submit_native preserves Remove records and element deltas (no snap on close!).
+        {
+            MotionSampler sm;
+            RoundlyMotionPlanHeader h{};
+            h.monitorKey = 2020u; h.epoch = 1u; h.generation = 1u;
+            h.durationMs = kFluidIslandMs; h.count = 2u; h.transitionId = 101u;
+            h.flags = motion_profile_plan_flags(MotionProfile::Fluid);
+            h.startQpc = t0;
+            RoundlyMotionPlanRecord recs[2]{};
+            recs[0].token = 1u;
+            recs[0].role = static_cast<uint32_t>(MotionRole::AppButton);
+            recs[0].action = static_cast<uint32_t>(MotionAction::Move);
+            recs[0].from = { 10.0f, 4.0f, 40.0f, 40.0f, 20.0f, 2.0f, 2u, kShapeFlagElement };
+            recs[0].to   = { 50.0f, 4.0f, 40.0f, 40.0f, 20.0f, 2.0f, 2u, kShapeFlagElement };
+            recs[1].token = 2u;
+            recs[1].role = static_cast<uint32_t>(MotionRole::AppButton);
+            recs[1].action = static_cast<uint32_t>(MotionAction::Remove);
+            recs[1].from = { 100.0f, 4.0f, 40.0f, 40.0f, 20.0f, 2.0f, 2u, kShapeFlagElement };
+            recs[1].to   = motion_shape_scaled_about_center(recs[1].from, 0.94f);
+            CHECK(sm.submit_native(h, recs, t0, hz));
+            const MotionSample mid = sm.sample(t0 + 25ull);
+            CHECK(mid.count == 2u);
+            CHECK(mid.shapes[0].shape.x > 12.0f && mid.shapes[0].shape.x < 48.0f); // element delta preserved!
+            CHECK(mid.shapes[1].action == static_cast<uint32_t>(MotionAction::Remove));
+            CHECK(mid.shapes[1].presence > 0.05f && mid.shapes[1].presence < 0.95f); // Remove smoothly animates out!
+            const MotionSample done = sm.sample(t0 + 250ull);
+            CHECK(done.shapes[1].presence <= 0.001f);
+        }
+
+        // 5b. Rapid open -> close reversal has <= 0.5 px overshoot (fixes +16.6 px bulge!).
+        for (MotionProfile prof : { MotionProfile::Fluid, MotionProfile::Calm }) {
+            MotionSampler sm;
+            RoundlyMotionPlanHeader h{};
+            h.monitorKey = 2021u; h.epoch = 1u; h.generation = 1u;
+            h.durationMs = (prof == MotionProfile::Calm) ? kCalmIslandMs : kFluidIslandMs;
+            h.count = 1u; h.transitionId = 201u;
+            h.flags = motion_profile_plan_flags(prof);
+            h.startQpc = t0;
+            RoundlyMotionPlanRecord r{};
+            r.token = 99u;
+            r.role = static_cast<uint32_t>(MotionRole::Background);
+            r.action = static_cast<uint32_t>(MotionAction::Morph);
+            r.from = { 10.0f, 4.0f, 200.0f, 48.0f, 24.0f, 2.0f, 2u, kShapeFlagIsland };
+            r.to   = { 10.0f, 4.0f, 340.0f, 48.0f, 24.0f, 2.0f, 2u, kShapeFlagIsland };
+            CHECK(sm.submit_native(h, &r, t0, hz));
+
+            // Sample at peak expansion velocity (+20ms), then immediately reverse back to w = 200!
+            const float turnaroundW = sm.sample(t0 + 20ull).shapes[0].shape.w;
+            CHECK(turnaroundW > 220.0f && turnaroundW < 330.0f);
+            h.generation = 2u;
+            h.transitionId = 202u;
+            h.startQpc = t0 + 20ull;
+            r.from = r.to;
+            r.to = { 10.0f, 4.0f, 200.0f, 48.0f, 24.0f, 2.0f, 2u, kShapeFlagIsland };
+            CHECK(sm.submit_native(h, &r, t0 + 20ull, hz));
+
+            float maxOvershootPx = 0.0f;
+            float minUndershootPx = 0.0f;
+            for (uint64_t dt = 0; dt <= 300; ++dt) {
+                const float w = sm.sample(t0 + 20ull + dt).shapes[0].shape.w;
+                if (w > turnaroundW) maxOvershootPx = (std::max)(maxOvershootPx, w - turnaroundW);
+                if (w < 200.0f) minUndershootPx = (std::max)(minUndershootPx, 200.0f - w);
+            }
+            CHECK(maxOvershootPx <= 0.5f);
+            CHECK(minUndershootPx <= 0.5f);
+        }
+
+        // 5c. Fluid vs Calm vs Instant produce 3 genuinely distinct trajectories in submit_native!
+        {
+            auto run_profile = [&](MotionProfile prof, uint64_t sampleOffsetMs, bool& outActive) -> float {
+                MotionSampler sm;
+                RoundlyMotionPlanHeader h{};
+                h.monitorKey = 2022u; h.epoch = 1u; h.generation = 1u;
+                h.durationMs = kFluidIslandMs; h.count = 1u; h.transitionId = 301u;
+                h.flags = motion_profile_plan_flags(prof);
+                h.startQpc = t0;
+                RoundlyMotionPlanRecord r{};
+                r.token = 77u;
+                r.role = static_cast<uint32_t>(MotionRole::Background);
+                r.action = static_cast<uint32_t>(MotionAction::Morph);
+                r.from = { 10.0f, 4.0f, 100.0f, 48.0f, 24.0f, 2.0f, 2u, kShapeFlagIsland };
+                r.to   = { 10.0f, 4.0f, 300.0f, 48.0f, 24.0f, 2.0f, 2u, kShapeFlagIsland };
+                CHECK(sm.submit_native(h, &r, t0, hz));
+                outActive = sm.active(t0 + sampleOffsetMs);
+                return sm.sample(t0 + sampleOffsetMs).shapes[0].shape.w;
+            };
+            bool activeFluid = false, activeCalm = false, activeInstant = false;
+            const float wFluid = run_profile(MotionProfile::Fluid, 40ull, activeFluid);
+            const float wCalm = run_profile(MotionProfile::Calm, 40ull, activeCalm);
+            const float wInstant = run_profile(MotionProfile::Instant, 0ull, activeInstant);
+            CHECK(!activeInstant && std::fabs(wInstant - 300.0f) < 0.01f); // Instant: 0ms snap
+            CHECK(activeCalm && activeFluid);
+            CHECK(wFluid > 110.0f && wFluid < 280.0f);
+            CHECK(wCalm > wFluid + 15.0f && wCalm < 299.0f); // Calm (~110ms) noticeably brisker than Fluid (~165ms)!
+        }
+
+        // 5d. GA-02 P1-4: PersistentGlassVisualTree disables 200ms implicit animations when
+        // frame-by-frame motion sampling drives T1 local shape states.
+        {
+            auto dqCtrl = winrt::Windows::System::DispatcherQueueController::CreateOnDedicatedThread();
+            auto dq = dqCtrl.DispatcherQueue();
+            HANDLE doneEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            bool okStaticImplicit = false;
+            bool okFrameDrivenDisabled = false;
+            dq.TryEnqueue([&]() {
+                try {
+                    wuc::Compositor comp;
+                    PersistentGlassVisualTree tree;
+                    if (tree.ensure_initialized(comp)) {
+                        VisualUpdateParams vp{};
+                        vp.widthDips = 400.0f;
+                        vp.heightDips = 48.0f;
+                        vp.dpiScale = 1.0f;
+                        vp.animationsEnabled = true;
+                        vp.clipEnabled = true;
+                        vp.clipRects = { SquircleRect{ 10.0f, 4.0f, 200.0f, 40.0f, 20.0f, 2.0f } };
+                        vp.useLocalShapeStates = false;
+                        tree.update(vp, 1000ull);
+                        okStaticImplicit = (tree.root_visual().ImplicitAnimations() != nullptr);
+
+                        // Enable frame-driven local shape states -> 200ms implicit animations MUST detach!
+                        vp.useLocalShapeStates = true;
+                        vp.localShapeStates = { T1LocalShapeState{ 0.6f, 0.97f, 0.0f, 0.0f, true } };
+                        tree.update(vp, 1016ull);
+                        okFrameDrivenDisabled = (tree.root_visual().ImplicitAnimations() == nullptr);
+                        tree.reset();
+                    }
+                } catch (...) {
+                }
+                SetEvent(doneEvt);
+            });
+            WaitForSingleObject(doneEvt, 5000);
+            CloseHandle(doneEvt);
+            dqCtrl.ShutdownQueueAsync().get();
+            CHECK(okStaticImplicit);
+            CHECK(okFrameDrivenDisabled);
+        }
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -9294,6 +9816,7 @@ int wmain(int argc, wchar_t** argv) {
     test_v13_surface_v2_site_delivery();
     test_v12_motion_composition_tree();
     test_ga1_tap_safety_p0_fixes();
+    test_ga2_motion_geometry_p0_fixes();
 #if defined(ROUNDLY_TAP_HAS_D3_MOTION_HOOK)
     run_composition_motion_cases();
 #endif
