@@ -1688,9 +1688,9 @@ bool test_phase3_t2_and_preview_gates() {
     using namespace roundly::render;
     const char* kName = "Phase3T2AndPreviewGates";
 
-    // 1. D3DReflect cbuffer size == 288 B (zero HLSL warnings) and t3..t6 bindings present
+    // 1. D3DReflect cbuffer size == 496 B (zero HLSL warnings, zero per-pixel GetDimensions) and t3..t6 bindings present
     {
-        static_assert(sizeof(GlassParamsGpu) == 288, "GPU cbuffer size must be 288 B");
+        static_assert(sizeof(GlassParamsGpu) == 496, "GPU cbuffer size must be 496 B");
         static_assert(sizeof(GlassShapeGpu) == 64, "GPU shape size must be 64 B");
         const std::filesystem::path hlslPath =
             std::filesystem::path(ROUNDLY_SOURCE_DIR) / L"src" / L"render" / L"shaders" / L"roundly_glass.hlsl";
@@ -1710,13 +1710,33 @@ bool test_phase3_t2_and_preview_gates() {
         CHECK(kName, cb != nullptr, "GlassParams cbuffer missing in HLSL");
         D3D11_SHADER_BUFFER_DESC cbDesc{};
         CHECK(kName, SUCCEEDED(cb->GetDesc(&cbDesc)), "GetDesc failed for GlassParams");
-        CHECK(kName, cbDesc.Size == 288u, "D3DReflect GlassParams size mismatch (expected 288 B)");
-        D3D11_SHADER_VARIABLE_DESC motionVar{};
-        ID3D11ShaderReflectionVariable* motionVarRefl = refl->GetVariableByName("gMotionOptics");
-        CHECK(kName, motionVarRefl != nullptr && SUCCEEDED(motionVarRefl->GetDesc(&motionVar)),
-            "gMotionOptics variable missing in GlassParams cbuffer");
-        CHECK(kName, motionVar.StartOffset == 272u && motionVar.Size == 16u,
-            "gMotionOptics must be at cbuffer offset 272 (16 B)");
+        CHECK(kName, cbDesc.Size == 496u, "D3DReflect GlassParams size mismatch (expected 496 B)");
+        const struct { const char* name; UINT offset; } kCbOffsets[] = {
+            { "gMotionOptics",         272u },
+            { "gLiquidUvBounds",       288u },
+            { "gResolvedTintLinear",   304u },
+            { "gResolvedStrokeLinear", 320u },
+            { "gActiveBounds",         336u },
+            { "gBinAxisParams",        352u },
+            { "gBinMaskLo0",           368u },
+            { "gBinMaskHi3",           480u }
+        };
+        for (const auto& expectedVar : kCbOffsets) {
+            D3D11_SHADER_VARIABLE_DESC vd{};
+            ID3D11ShaderReflectionVariable* varRefl = cb->GetVariableByName(expectedVar.name);
+            CHECK(kName, varRefl != nullptr && SUCCEEDED(varRefl->GetDesc(&vd)),
+                "Expected GlassParams variable missing in HLSL cbuffer");
+            CHECK(kName, vd.StartOffset == expectedVar.offset && vd.Size == 16u,
+                "GlassParams variable cbuffer offset/size mismatch");
+        }
+        winrt::com_ptr<ID3DBlob> disasm;
+        if (SUCCEEDED(D3DDisassemble(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), 0, nullptr, disasm.put())) && disasm) {
+            const std::string asmText(
+                static_cast<const char*>(disasm->GetBufferPointer()),
+                disasm->GetBufferSize());
+            CHECK(kName, asmText.find("resinfo") == std::string::npos,
+                "PSMain must not execute per-pixel GetDimensions (resinfo)");
+        }
 
         const struct { const char* name; UINT slot; } kBindings[] = {
             { "gBlurredBackdrop",     3u },
@@ -2741,7 +2761,7 @@ bool test_phase3_t2_and_preview_gates() {
         winuiMock->Release();
     }
 
-    std::printf("[PASS] %s (D3DReflect 288B, worker blurredSrv/micaSrv, 4-mip pyramid, T1<->T2, worker IPC 17/18, 4-edge preview, 100-cycle async cancel stress)\n", kName);
+    std::printf("[PASS] %s (D3DReflect 496B, worker blurredSrv/micaSrv, 5-mip linear pyramid, T1<->T2, worker IPC 17/18, 4-edge preview, 100-cycle async cancel stress)\n", kName);
     return true;
 }
 
@@ -4656,7 +4676,7 @@ bool test_v12_motion_settle_releases_plan() {
 bool test_v12_motion_render_contracts() {
     using namespace roundly::render;
     const char* kName = "V12MotionRenderContracts";
-    static_assert(sizeof(GlassParamsGpu) == 288, "GlassParamsGpu must be 288 B with motionOptics");
+    static_assert(sizeof(GlassParamsGpu) == 496, "GlassParamsGpu must be 496 B with motionOptics and GA-2B precomputed fields");
 
     // C4/v1.3 motionOptics defaults and external WUC glint exclusivity: the owner flag only
     // controls w (shader glint), continuous x/y/z (hover/press/parallax) stay intact.
@@ -5560,6 +5580,17 @@ GlassParamsGpu make_diag_params(const roundly::GlassMaterialParams& mat) {
     set_diag4(p.micaUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
     set_diag4(p.prevMicaUvRect, 0.0f, 0.0f, 1.0f, 1.0f);
     set_diag4(p.motionOptics, 0.0f, 0.0f, 0.0f, 1.0f);
+    set_diag4(p.liquidUvBounds, 4.0f / 256.0f, 4.0f / 128.0f, 1.0f - 4.0f / 256.0f, 1.0f - 4.0f / 128.0f);
+    const float tr = roundly::srgb_to_linear(p.resolvedTint[0]);
+    const float tg = roundly::srgb_to_linear(p.resolvedTint[1]);
+    const float tb = roundly::srgb_to_linear(p.resolvedTint[2]);
+    set_diag4(p.resolvedTintLinear, tr, tg, tb, 0.2126f * tr + 0.7152f * tg + 0.0722f * tb);
+    set_diag4(
+        p.resolvedStrokeLinear,
+        roundly::srgb_to_linear(p.resolvedStroke[0]),
+        roundly::srgb_to_linear(p.resolvedStroke[1]),
+        roundly::srgb_to_linear(p.resolvedStroke[2]),
+        p.resolvedStroke[3]);
     return p;
 }
 
@@ -5621,11 +5652,12 @@ bool test_v13_gpu_optics_readback() {
             const float pixelUvX = (static_cast<float>(x) + 0.5f) / 256.0f;
             const float pixelUvY = (static_cast<float>(y) + 0.5f) / 128.0f;
             const auto hit = roundly::liquid_optics::evaluate_scene(
-                &cpuPill, 1u, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.0f, 100.0f);
+                &cpuPill, 1u, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.0f, 100.0f,
+                true, true);
             CHECK(kName, hit.valid, "CPU scene reference did not hit pill");
             const auto li = roundly::liquid_optics::lens_input_from_scene(
                 hit, mat.edgeWidth, mat.refraction, mat.dispersion, mat.blur, 1.0f, true, true, true, false);
-            const auto expected = roundly::liquid_optics::evaluate_lens(li);
+            const auto expected = roundly::liquid_optics::evaluate_lens(li, true);
 
             const float gpuDxPx = (uvRg.z - pixelUvX) * 256.0f;
             const float gpuDyPx = (uvRg.w - pixelUvY) * 128.0f;
@@ -5835,10 +5867,11 @@ bool test_v13_gpu_optics_readback() {
         cpuShape.press = vec.press;
         cpuShape.presence = vec.presence;
         const auto hit = roundly::liquid_optics::evaluate_scene(
-            &cpuShape, 1u, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.0f, 100.0f);
+            &cpuShape, 1u, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.0f, 100.0f,
+            true, true);
         const auto li = roundly::liquid_optics::lens_input_from_scene(
             hit, mat.edgeWidth, mat.refraction, mat.dispersion, mat.blur, 1.0f, true, true, true, false);
-        const auto expected = roundly::liquid_optics::evaluate_lens(li);
+        const auto expected = roundly::liquid_optics::evaluate_lens(li, true);
         const DiagFloat4 uvRg = out.planes[0][idx];
         const float dyPx = (uvRg.w - (static_cast<float>(y) + 0.5f) / 128.0f) * 128.0f;
         CHECK(kName, std::fabs(dyPx - expected.uvShiftDip.y) <= 0.20f,
@@ -5963,11 +5996,12 @@ bool test_v13_gpu_optics_readback() {
         for (const auto& pt : kNeckPts) {
             const float fx = static_cast<float>(pt.x) + 0.5f;
             const float fy = static_cast<float>(pt.y) + 0.5f;
-            const auto hit = roundly::liquid_optics::evaluate_scene(cpuShapes, 2u, fx, fy, mat.smoothK, 100.0f);
+            const auto hit = roundly::liquid_optics::evaluate_scene(
+                cpuShapes, 2u, fx, fy, mat.smoothK, 100.0f, true, true);
             CHECK(kName, hit.valid && hit.blendActivity > 0.1f, "Merged neck point must have non-zero blendActivity");
             const auto li = roundly::liquid_optics::lens_input_from_scene(
                 hit, mat.edgeWidth, mat.refraction, mat.dispersion, mat.blur, 1.0f, true, true, true, false);
-            const auto expected = roundly::liquid_optics::evaluate_lens(li);
+            const auto expected = roundly::liquid_optics::evaluate_lens(li, true);
             const size_t idx = static_cast<size_t>(pt.y) * 256u + pt.x;
             const DiagFloat4 uvRg = out.planes[0][idx];
             const float gpuDxPx = (uvRg.z - fx / 256.0f) * 256.0f;
@@ -8037,6 +8071,533 @@ bool test_ga1c_monotonic_surface_generation_and_invalidation() {
     return true;
 }
 
+bool write_vertical_stripe_bmp24(
+    const std::wstring& path,
+    uint32_t w,
+    uint32_t h,
+    uint8_t rA, uint8_t gA, uint8_t bA,
+    uint8_t rB, uint8_t gB, uint8_t bB,
+    uint32_t stripePeriodPx = 2u) {
+    const uint32_t rowStride = ((w * 3u + 3u) / 4u) * 4u;
+    const uint32_t pixelBytes = rowStride * h;
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + pixelBytes;
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h);
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = pixelBytes;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(f, &bfh, sizeof(bfh), &written, nullptr) &&
+              WriteFile(f, &bih, sizeof(bih), &written, nullptr);
+    std::vector<uint8_t> row(rowStride, 0u);
+    const uint32_t period = std::max(2u, stripePeriodPx);
+    const uint32_t half = period / 2u;
+    for (uint32_t x = 0; x < w; ++x) {
+        const bool first = ((x % period) < half);
+        row[x * 3u + 0u] = first ? bA : bB;
+        row[x * 3u + 1u] = first ? gA : gB;
+        row[x * 3u + 2u] = first ? rA : rB;
+    }
+    for (uint32_t y = 0; y < h && ok; ++y) {
+        ok = WriteFile(f, row.data(), rowStride, &written, nullptr) && (written == rowStride);
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+// ============================================================================
+// GA-2B: Coupled droplet materialization (all materials, zero shadow ghost ring),
+// C2 sminCubic blend, linear-light blur pyramid brightness, Light Mode inner rim,
+// scissor rect clipping, SetLayoutFrameWithStates, and shader cache memory hygiene.
+// ============================================================================
+bool test_ga2b_optics_shader_and_perf() {
+    using namespace roundly;
+    using namespace roundly::render;
+    static constexpr const char* kName = "GA2BOpticsShaderAndPerf";
+
+    // 0. Shader cache state must not retain duplicate vsBytes/psBytes std::vectors after shader creation.
+    CHECK(kName, !GlassRenderer::DeviceShaderCacheRetainsBytecodeVectorsForTests(),
+        "DeviceShaderCacheState must release vsBytes/psBytes after shader creation");
+
+    // 1. P0-C4: Smooth monotonic presence ramp (0.0 -> 0.25 -> 0.5 -> 0.75 -> 1.0),
+    //    scale-about-center (0.88 -> 1.0), and zero shadow ghost ring at presence = 0.0 / 0.1
+    //    across ALL materials (LiquidGlass, Acrylic, Mica, Solid, Blur).
+    {
+        constexpr uint32_t kW = 320u;
+        constexpr uint32_t kH = 96u;
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(kW, kH, false)), "GA-2B presence renderer init failed");
+        r.SetDpi(96u);
+        r.SetCursor(-1000.0f, -1000.0f);
+
+        BakedWallpaper lightWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(
+            r.Device(), RGB(240, 244, 248), 1920u, 1080u, lightWp)), "GA-2B light backdrop failed");
+        r.SetCustomBackdrop(
+            lightWp.srv.get(), lightWp.stripUvInTexture, lightWp.backgroundColor, lightWp.isTiled,
+            lightWp.blurredSrv.get(), lightWp.micaSrv.get(), lightWp.monitorBackdropUv);
+
+        const RoundlyShapeRect pill{ 60.0f, 16.0f, 200.0f, 64.0f, 20.0f, 4.2f, 1u, 0u };
+        const uint32_t cx = 160u;
+        const uint32_t cy = 48u;
+
+        const struct {
+            const char* name;
+            GlassMaterialParams mat;
+        } kMaterials[] = {
+            { "LiquidGlass", make_liquid_glass_material(35u) },
+            { "Acrylic",     make_material(MaterialId::Acrylic) },
+            { "Mica",        make_material(MaterialId::Mica) },
+            { "Solid",       make_material(MaterialId::Solid) },
+            { "WindowsBlur", make_material(MaterialId::Blur) },
+        };
+
+        const float kRamp[5] = { 0.0f, 0.25f, 0.50f, 0.75f, 1.0f };
+        for (const auto& mc : kMaterials) {
+            r.SetPreviewSystemLight(false);
+            r.SetMaterial(mc.mat);
+
+            // 1a. Transparent overlay target (!drawPreviewBg): monotonic center alpha & zero ghost ring.
+            r.SetPreviewBackdropMode(false);
+            uint32_t alphas[5]{};
+            uint32_t activeSpans[5]{};
+            for (int step = 0; step < 5; ++step) {
+                ShapeVisualState st{ kRamp[step], 0.0f, 0.0f };
+                r.SetShapes(&pill, 1u, &st);
+                CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B overlay presence render failed");
+                std::vector<uint32_t> px;
+                uint32_t rw = 0u, rh = 0u;
+                CHECK(kName, SUCCEEDED(r.ReadbackPixels(px, rw, rh)) && rw == kW && rh == kH,
+                    "GA-2B overlay readback failed");
+
+                if (step == 0) {
+                    uint32_t nonZero = 0u;
+                    for (uint32_t v : px) {
+                        if (v != 0u) ++nonZero;
+                    }
+                    CHECK(kName, nonZero == 0u, "presence=0.0 must emit 100% transparent pixels (zero shadow ghost)");
+                }
+
+                const uint32_t centerPx = px[static_cast<size_t>(cy) * kW + cx];
+                alphas[step] = (centerPx >> 24u) & 0xFFu;
+
+                uint32_t minActiveX = kW, maxActiveX = 0u;
+                for (uint32_t x = 0u; x < kW; ++x) {
+                    const uint32_t a = (px[static_cast<size_t>(cy) * kW + x] >> 24u) & 0xFFu;
+                    if (a >= 4u) {
+                        minActiveX = std::min(minActiveX, x);
+                        maxActiveX = std::max(maxActiveX, x);
+                    }
+                }
+                activeSpans[step] = (maxActiveX >= minActiveX) ? (maxActiveX - minActiveX + 1u) : 0u;
+                if (step > 0) {
+                    // Verify expansion is centered around cx = 160 (+/- 2 px).
+                    const int midX = static_cast<int>(minActiveX + maxActiveX) / 2;
+                    CHECK(kName, std::abs(midX - static_cast<int>(cx)) <= 2,
+                        "Coupled droplet scale-about-center must stay centered on shape center");
+                }
+            }
+
+            std::printf("[INFO] %s: %-11s overlay alpha=[%u, %u, %u, %u, %u] spanPx=[%u, %u, %u, %u, %u]\n",
+                kName, mc.name,
+                alphas[0], alphas[1], alphas[2], alphas[3], alphas[4],
+                activeSpans[0], activeSpans[1], activeSpans[2], activeSpans[3], activeSpans[4]);
+
+            for (int step = 1; step < 5; ++step) {
+                CHECK(kName, alphas[step] > alphas[step - 1],
+                    "Overlay center alpha must increase strictly monotonically across presence 0 -> 0.25 -> 0.5 -> 0.75 -> 1.0");
+            }
+            CHECK(kName, alphas[1] * 100u < alphas[4] * 30u,
+                "presence=0.25 must not suffer from 10ms alpha pop cliff (< 30% of settled alpha)");
+            CHECK(kName, alphas[2] * 100u > alphas[4] * 35u && alphas[2] * 100u < alphas[4] * 65u,
+                "presence=0.50 must sit smoothly near midpoint of settled alpha");
+            CHECK(kName, activeSpans[1] + 10u < activeSpans[4] && activeSpans[1] <= activeSpans[2] &&
+                         activeSpans[2] <= activeSpans[3] && activeSpans[3] <= activeSpans[4],
+                "Coupled droplet width must expand monotonically from ~0.88x toward 1.0x");
+
+            // Check presence = 0.10: zero alpha cliff and zero exterior shadow ghost ring!
+            {
+                ShapeVisualState st01{ 0.10f, 0.0f, 0.0f };
+                r.SetShapes(&pill, 1u, &st01);
+                CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B presence=0.10 render failed");
+                std::vector<uint32_t> px01;
+                uint32_t rw = 0u, rh = 0u;
+                CHECK(kName, SUCCEEDED(r.ReadbackPixels(px01, rw, rh)), "GA-2B presence=0.10 readback failed");
+                const uint32_t centerA01 = (px01[static_cast<size_t>(cy) * kW + cx] >> 24u) & 0xFFu;
+                CHECK(kName, centerA01 <= 12u,
+                    "presence=0.10 must have low nascent droplet alpha (<= 12/255, no 10ms pop)");
+                // Exterior shadow band outside unscaled & scaled top edge (y = 4..18 at x = cx):
+                uint32_t maxShadowA01 = 0u;
+                for (uint32_t y = 4u; y <= 17u; ++y) {
+                    const uint32_t a = (px01[static_cast<size_t>(y) * kW + cx] >> 24u) & 0xFFu;
+                    maxShadowA01 = std::max(maxShadowA01, a);
+                }
+                CHECK(kName, maxShadowA01 <= 1u,
+                    "presence=0.10 must have zero dark shadow ghost ring around disappearing edges");
+            }
+
+            // 1b. Preview composited over bright backdrop (drawPreviewBg=true):
+            //     color shift from backdrop must ramp monotonically across all materials,
+            //     and presence=0.10 must never form a dark halo darker than both backdrop and interior!
+            r.SetPreviewBackdropMode(true);
+            double bgDist[5]{};
+            for (int step = 0; step < 5; ++step) {
+                ShapeVisualState st{ kRamp[step], 0.0f, 0.0f };
+                r.SetShapes(&pill, 1u, &st);
+                CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B preview presence render failed");
+                std::vector<uint32_t> px;
+                uint32_t rw = 0u, rh = 0u;
+                CHECK(kName, SUCCEEDED(r.ReadbackPixels(px, rw, rh)), "GA-2B preview readback failed");
+                const uint32_t bgPx = px[2u * kW + 2u];
+                const uint32_t cPx = px[static_cast<size_t>(cy) * kW + cx];
+                const double dr = static_cast<double>((cPx >> 16u) & 0xFFu) - static_cast<double>((bgPx >> 16u) & 0xFFu);
+                const double dg = static_cast<double>((cPx >> 8u) & 0xFFu) - static_cast<double>((bgPx >> 8u) & 0xFFu);
+                const double db = static_cast<double>(cPx & 0xFFu) - static_cast<double>(bgPx & 0xFFu);
+                bgDist[step] = std::sqrt(dr * dr + dg * dg + db * db);
+            }
+            CHECK(kName, bgDist[0] == 0.0, "Preview presence=0.0 center must equal backdrop");
+            for (int step = 1; step < 5; ++step) {
+                CHECK(kName, bgDist[step] > bgDist[step - 1] + 2.0,
+                    "Preview composited material contrast must ramp monotonically across all materials (no hardcoded materialPresence=1.0)");
+            }
+
+            {
+                ShapeVisualState st01{ 0.10f, 0.0f, 0.0f };
+                r.SetShapes(&pill, 1u, &st01);
+                CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B preview presence=0.10 render failed");
+                std::vector<uint32_t> px01;
+                uint32_t rw = 0u, rh = 0u;
+                CHECK(kName, SUCCEEDED(r.ReadbackPixels(px01, rw, rh)), "GA-2B preview presence=0.10 readback failed");
+                const auto srgbLuma = [](uint32_t c) -> double {
+                    return 0.2126 * static_cast<double>((c >> 16u) & 0xFFu) +
+                           0.7152 * static_cast<double>((c >> 8u) & 0xFFu) +
+                           0.0722 * static_cast<double>(c & 0xFFu);
+                };
+                const double bgL = srgbLuma(px01[2u * kW + 2u]);
+                const double inL = srgbLuma(px01[static_cast<size_t>(cy) * kW + cx]);
+                const double minAllowed = std::min(bgL, inL) - 1.5;
+                for (uint32_t y = 4u; y < cy; ++y) {
+                    const double rowL = srgbLuma(px01[static_cast<size_t>(y) * kW + cx]);
+                    CHECK(kName, rowL >= minAllowed,
+                        "Disappearing shape at presence=0.10 must not leave a dark shadow ring below interior/backdrop luma");
+                }
+            }
+        }
+        r.Shutdown();
+    }
+
+    // 2. P0-C4: C2 cubic polynomial sminCubic continuity (analytical C0/C1/C2 vs C1 quadratic + GPU merged islands).
+    {
+        constexpr float kSmoothK = 12.0f;
+        constexpr float kStep = 0.25f;
+        float prevF = 0.0f, prevD1 = 0.0f, prevD2 = 0.0f, prevH = 0.0f;
+        float prevQuadF = 0.0f, prevQuadD1 = 0.0f, prevQuadD2 = 0.0f;
+        bool has0 = false, has1 = false, has2 = false;
+        float maxD2Step = 0.0f;
+        float maxQuadD2Step = 0.0f;
+        float maxHStep = 0.0f;
+        for (int idx = -80; idx <= 80; ++idx) {
+            const float a = static_cast<float>(idx) * kStep; // [-20, +20], crosses +/-1.5*k = +/-18 and +/-k = +/-12
+            float h = 0.0f;
+            const float f = liquid_optics::smin_cubic(a, 0.0f, kSmoothK, h);
+            const float hq = std::clamp(0.5f + 0.5f * (0.0f - a) / kSmoothK, 0.0f, 1.0f);
+            const float fq = (0.0f + (a - 0.0f) * hq) - kSmoothK * hq * (1.0f - hq);
+            if (has0) {
+                const float d1 = (f - prevF) / kStep;
+                const float qd1 = (fq - prevQuadF) / kStep;
+                maxHStep = std::max(maxHStep, std::fabs(h - prevH));
+                CHECK(kName, std::fabs(0.5f * (h + prevH) - d1) < 2e-3f,
+                    "sminCubic outH must equal exact analytical derivative d(smin)/da");
+                if (has1) {
+                    const float d2 = (d1 - prevD1) / kStep;
+                    const float qd2 = (qd1 - prevQuadD1) / kStep;
+                    if (has2) {
+                        maxD2Step = std::max(maxD2Step, std::fabs(d2 - prevD2));
+                        maxQuadD2Step = std::max(maxQuadD2Step, std::fabs(qd2 - prevQuadD2));
+                    }
+                    prevD2 = d2;
+                    prevQuadD2 = qd2;
+                    has2 = true;
+                }
+                prevD1 = d1;
+                prevQuadD1 = qd1;
+                has1 = true;
+            }
+            prevF = f;
+            prevQuadF = fq;
+            prevH = h;
+            has0 = true;
+        }
+        float midH = 0.0f;
+        const float midVal = liquid_optics::smin_cubic(0.0f, 0.0f, kSmoothK, midH);
+        std::printf("[INFO] %s: sminCubic(k=12) midVal=%.4f midH=%.4f maxCurvatureStep=%.6f (quad=%.6f) maxHStep=%.6f\n",
+            kName, midVal, midH, maxD2Step, maxQuadD2Step, maxHStep);
+        CHECK(kName, std::fabs(midVal - (-0.25f * kSmoothK)) < 1e-5f && std::fabs(midH - 0.5f) < 1e-5f,
+            "sminCubic midpoint sag must equal -k/4 with h=0.5");
+        CHECK(kName, maxD2Step < 0.002f && maxQuadD2Step > 0.018f && maxQuadD2Step > 20.0f * maxD2Step,
+            "sminCubic must eliminate quadratic smin's C2 curvature jump at support boundary");
+
+        // GPU diagnostic readback across merging islands: UV displacement across the bridge has no kink.
+        OpticsDiagnosticHarness h;
+        CHECK(kName, h.Initialize(), "GA-2B diagnostic harness init failed");
+        GlassMaterialParams mat = make_liquid_glass_material(35u);
+        mat.smoothK = 12.0f;
+        GlassParamsGpu params = make_diag_params(mat);
+        params.shapeCount = 2;
+        const GlassShapeGpu cLeft = make_diag_circle(112.0f, 64.0f, 20.0f);
+        const GlassShapeGpu cRight = make_diag_circle(144.0f, 64.0f, 20.0f);
+        DiagTargets diagOut{};
+        CHECK(kName, h.Render(params, { cLeft, cRight }, diagOut), "GA-2B sminCubic GPU diag render failed");
+        GlassParamsGpu unmergedParams = params;
+        unmergedParams.smoothK = 0.0f;
+        DiagTargets unmergedOut{};
+        CHECK(kName, h.Render(unmergedParams, { cLeft, cRight }, unmergedOut),
+            "GA-2B unmerged GPU diag render failed");
+        // Point (128, 50) lies above the intersection of the two r=20 circles (min d = +1.32 px > 0)
+        // and is pulled inside (d < 0) solely by the C2 sminCubic liquid bridge!
+        CHECK(kName, diagOut.planes[2][50u * 256u + 128u].y > 0.99f &&
+                     unmergedOut.planes[2][50u * 256u + 128u].y == 0.0f,
+            "sminCubic must form a liquid metaball bridge across adjacent islands");
+
+        float prevDx = 0.0f, prevDiff = 0.0f;
+        bool hasDx = false, hasDiff = false;
+        float maxGpuStep = 0.0f, maxGpuCurv = 0.0f;
+        for (uint32_t x = 104u; x <= 152u; ++x) {
+            const DiagFloat4 uvRg = diagOut.planes[0][64u * 256u + x];
+            const float dxPx = (uvRg.z - (static_cast<float>(x) + 0.5f) / 256.0f) * 256.0f;
+            if (hasDx) {
+                const float diff = dxPx - prevDx;
+                maxGpuStep = std::max(maxGpuStep, std::fabs(diff));
+                if (hasDiff) {
+                    maxGpuCurv = std::max(maxGpuCurv, std::fabs(diff - prevDiff));
+                }
+                prevDiff = diff;
+                hasDiff = true;
+            }
+            prevDx = dxPx;
+            hasDx = true;
+        }
+        std::printf("[INFO] %s: GPU sminCubic bridge maxDxStep=%.4f maxDxCurvature=%.4f\n",
+            kName, maxGpuStep, maxGpuCurv);
+        CHECK(kName, maxGpuStep < 0.75f && maxGpuCurv < 0.45f,
+            "GPU sminCubic merged island bridge must remain smooth without UV curvature spikes");
+    }
+
+    // 3. P0-5 / P0-6: Linear-light static blur pyramid brightness preservation + Light Mode crisp inner rim.
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        const DWORD len = GetTempPathW(MAX_PATH, tempDir);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring bwPath = std::wstring(tempDir) + L"roundly_ga2b_bw_" + std::to_wstring(GetCurrentProcessId()) + L".bmp";
+        const std::wstring rcPath = std::wstring(tempDir) + L"roundly_ga2b_rc_" + std::to_wstring(GetCurrentProcessId()) + L".bmp";
+        struct FileCleanup {
+            std::wstring a, b;
+            ~FileCleanup() { DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); }
+        } cleanup{ bwPath, rcPath };
+
+        // 2-px period stripes (1 px #000000 / 1 px #FFFFFF, and 1 px #FF0000 / 1 px #00FFFF).
+        // Linear 50/50 energy is 0.50 -> linear_to_srgb(0.50) * 255 = 188 (vs muddy sRGB average 128!).
+        CHECK(kName, write_vertical_stripe_bmp24(bwPath, 512u, 144u, 0u, 0u, 0u, 255u, 255u, 255u, 2u),
+            "write B/W stripe BMP failed");
+        CHECK(kName, write_vertical_stripe_bmp24(rcPath, 512u, 144u, 255u, 0u, 0u, 0u, 255u, 255u, 2u),
+            "write Red/Cyan stripe BMP failed");
+
+        const RECT monRect{ 0, 0, 512, 144 };
+        CpuBakedBackdrop bwCpu{}, rcCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            bwPath, DWPOS_STRETCH, RGB(0, 0, 0), monRect, TaskbarEdge::Bottom, 512u, 48u, 48u, bwCpu)),
+            "DecodeStripFromImageFileCpu(B/W) failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            rcPath, DWPOS_STRETCH, RGB(0, 0, 0), monRect, TaskbarEdge::Bottom, 512u, 48u, 48u, rcCpu)),
+            "DecodeStripFromImageFileCpu(Red/Cyan) failed");
+
+        const auto checkMidMip = [&](const char* label, const std::vector<uint32_t>& mip, uint32_t mw, uint32_t mh) -> bool {
+            const uint32_t px = mip[static_cast<size_t>(mh / 2u) * mw + (mw / 2u)];
+            const uint32_t b = px & 0xFFu;
+            const uint32_t g = (px >> 8u) & 0xFFu;
+            const uint32_t r = (px >> 16u) & 0xFFu;
+            std::printf("[INFO] %s: %s center RGB=(%u, %u, %u)\n", kName, label, r, g, b);
+            CHECK(kName, r >= 180u && r <= 194u && g >= 180u && g <= 194u && b >= 180u && b <= 194u,
+                "Linear-light blur of 50/50 high-contrast stripes must preserve ~188 sRGB midtone (not muddy ~128)");
+            return true;
+        };
+        if (!checkMidMip("BW mip0", bwCpu.mip0, bwCpu.bw0, bwCpu.bh0)) return false;
+        if (!checkMidMip("BW mip2", bwCpu.mip2, bwCpu.bw2, bwCpu.bh2)) return false;
+        if (!checkMidMip("RedCyan mip0", rcCpu.mip0, rcCpu.bw0, rcCpu.bh0)) return false;
+        if (!checkMidMip("RedCyan mip2", rcCpu.mip2, rcCpu.bw2, rcCpu.bh2)) return false;
+
+        // GPU end-to-end check: WindowsBlur + Light Mode LiquidGlass over Red/Cyan stripe stay luminous,
+        // and Light Mode inner rim [1.15px, 2.15px] is brighter than the outer dark stroke [0.15px, 1.15px].
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(512u, 96u, false)), "GA-2B linear blur GPU init failed");
+        r.SetDpi(96u);
+        BakedWallpaper rcWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::UploadCpuBackdropToGpu(r.Device(), rcCpu, rcWp)),
+            "UploadCpuBackdropToGpu(Red/Cyan) failed");
+        r.SetBakedWallpaper(std::move(rcWp), TaskbarEdge::Bottom);
+        const RoundlyShapeRect fullPill{ 64.0f, 12.0f, 384.0f, 72.0f, 20.0f, 2.0f, 1u, 0u };
+        r.SetShapes(&fullPill, 1u);
+        r.SetPreviewSystemLight(true);
+        r.SetMaterial(make_material(MaterialId::Blur));
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B Blur over Red/Cyan render failed");
+        std::vector<uint32_t> blurPx;
+        uint32_t rw = 0u, rh = 0u;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(blurPx, rw, rh)), "GA-2B Blur readback failed");
+        const uint32_t cBlur = blurPx[48u * 512u + 256u];
+        const uint32_t cBlurG = (cBlur >> 8u) & 0xFFu;
+        std::printf("[INFO] %s: GPU Light WindowsBlur over Red/Cyan center RGB=(%u, %u, %u)\n",
+            kName, (cBlur >> 16u) & 0xFFu, cBlurG, cBlur & 0xFFu);
+        CHECK(kName, cBlurG >= 180u, "GPU blurred backdrop over Red/Cyan stripes must stay luminous (>= 180 sRGB)");
+
+        // Light Mode crisp inner rim separation check on both dark (#000000) and white (#FFFFFF) backdrops:
+        // Top edge of pill is at y = 12.0f (grad = (0, -1), lit by default top-left lightDir).
+        // Pixel center y = 12 (y_center = 12.5 -> edgeDist = 0.50 px) sits in outer dark stroke [0.15, 1.15].
+        // Pixel center y = 13 (y_center = 13.5 -> edgeDist = 1.50 px) sits in crisp inner rim [1.15, 2.15].
+        BakedWallpaper blackWp{}, whiteWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(0, 0, 0), 1920u, 1080u, blackWp)),
+            "CreateSolidBackdrop(black) failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(r.Device(), RGB(255, 255, 255), 1920u, 1080u, whiteWp)),
+            "CreateSolidBackdrop(white) failed");
+        r.SetPreviewBackdropMode(true);
+        r.SetPreviewSystemLight(true);
+        r.SetMaterial(make_liquid_glass_material(35u));
+        const auto pxLinY = [](uint32_t c) -> float {
+            return 0.2126f * srgb_to_linear(((c >> 16u) & 0xFFu) / 255.0f) +
+                   0.7152f * srgb_to_linear(((c >> 8u) & 0xFFu) / 255.0f) +
+                   0.0722f * srgb_to_linear((c & 0xFFu) / 255.0f);
+        };
+        for (int bgCase = 0; bgCase < 2; ++bgCase) {
+            const BakedWallpaper& wp = (bgCase == 0) ? whiteWp : blackWp;
+            r.SetCustomBackdrop(
+                wp.srv.get(), wp.stripUvInTexture, wp.backgroundColor, wp.isTiled,
+                wp.blurredSrv.get(), wp.micaSrv.get(), wp.monitorBackdropUv);
+            r.SetPreviewSystemLight(true);
+            CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "Light Mode inner rim render failed");
+            std::vector<uint32_t> rimPx;
+            CHECK(kName, SUCCEEDED(r.ReadbackPixels(rimPx, rw, rh)), "Light Mode inner rim readback failed");
+            const float yStroke = pxLinY(rimPx[12u * 512u + 256u]);   // edgeDist = 0.5 px (outer dark stroke)
+            const float yInnerRim = pxLinY(rimPx[13u * 512u + 256u]); // edgeDist = 1.5 px (crisp inner rim)
+            const float yNextPx = pxLinY(rimPx[14u * 512u + 256u]);   // edgeDist = 2.5 px (immediately past inner rim)
+            std::printf("[INFO] %s: Light Liquid35 on %s yStroke(0.5px)=%.4f yInnerRim(1.5px)=%.4f yNext(2.5px)=%.4f\n",
+                kName, (bgCase == 0) ? "#FFFFFF" : "#000000", yStroke, yInnerRim, yNextPx);
+            CHECK(kName, yInnerRim > yStroke + 0.02f,
+                "Light Mode crisp inner rim [1.15, 2.15px] must sit cleanly brighter than outer dark stroke [0.15, 1.15px]");
+            if (bgCase == 1) {
+                CHECK(kName, yInnerRim > 0.22f && yInnerRim > yStroke + 0.05f,
+                    "Light Mode inner rim on dark wallpaper must keep luminous crystal definition");
+            }
+        }
+        r.Shutdown();
+    }
+
+    // 4. GA-13: Scissor rect clipping (tight union-AABB + exact pixel equivalence vs full viewport)
+    //    and SetLayoutFrameWithStates single-pass parity.
+    {
+        constexpr uint32_t kW = 2880u;
+        constexpr uint32_t kH = 96u;
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(kW, kH, false)), "GA-2B scissor renderer init failed");
+        r.SetDpi(96u);
+        r.SetMaterial(make_liquid_glass_material(35u));
+
+        RoundlyLayoutFrame layout{};
+        layout.protocolVersion = kProtocolVersion;
+        layout.edge = static_cast<uint32_t>(TaskbarEdge::Bottom);
+        layout.dpi = 96u;
+        layout.widthPx = kW;
+        layout.heightPx = kH;
+        layout.cursorX = 1100.0f;
+        layout.cursorY = 48.0f;
+        layout.shapeCount = 4u;
+        // Unsorted groupIds (3, 1, 2, 2) covering x in [520..2260] (leaving ~1140 px of empty margins).
+        layout.shapes[0] = { 2040.0f, 14.0f, 220.0f, 68.0f, 20.0f, 4.2f, 3u, 1u | kShapeFlagTextCorridor };
+        layout.shapes[1] = {  520.0f, 14.0f, 140.0f, 68.0f, 20.0f, 4.2f, 1u, 1u };
+        layout.shapes[2] = { 1020.0f, 14.0f, 180.0f, 68.0f, 20.0f, 4.2f, 2u, 1u };
+        layout.shapes[3] = { 1192.0f, 14.0f, 180.0f, 68.0f, 20.0f, 4.2f, 2u, 1u };
+        ShapeVisualState states[4] = {
+            { 0.85f, 0.20f, 0.00f },
+            { 1.00f, 0.00f, 0.00f },
+            { 1.00f, 0.90f, 0.40f },
+            { 0.65f, 0.10f, 0.00f },
+        };
+
+        // Compare combined SetLayoutFrameWithStates vs legacy SetLayoutFrame + SetShapeVisualStates.
+        r.SetLayoutFrame(layout);
+        r.SetShapeVisualStates(states, 4u);
+        const auto legacyGpu = r.ShapesGpu();
+        const float legacyHover = r.ShapeMaxHover();
+        const float legacyPress = r.ShapeMaxPress();
+
+        GlassRenderer rCombined;
+        CHECK(kName, SUCCEEDED(rCombined.InitializeOffscreen(kW, kH, false)), "GA-2B combined helper init failed");
+        rCombined.SetLayoutFrameWithStates(layout, states);
+        const auto combinedGpu = rCombined.ShapesGpu();
+        CHECK(kName, combinedGpu.size() == legacyGpu.size() &&
+                     std::memcmp(combinedGpu.data(), legacyGpu.data(), combinedGpu.size() * sizeof(GlassShapeGpu)) == 0,
+            "SetLayoutFrameWithStates must build bit-identical sorted m_shapesGpu in one pass");
+        CHECK(kName, near_eq(rCombined.ShapeMaxHover(), legacyHover) &&
+                     near_eq(rCombined.ShapeMaxPress(), legacyPress),
+            "SetLayoutFrameWithStates must compute identical ShapeMaxHover/ShapeMaxPress");
+        rCombined.Shutdown();
+
+        // Render with scissor optimization ON vs OFF and verify 100% pixel identity across all 2880x96 pixels!
+        r.SetScissorOptimizationEnabledForTests(true);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B scissor ON render failed");
+        const D3D11_RECT scOn = r.LastScissorRect();
+        std::printf("[INFO] %s: Scissor ON rect=(%ld, %ld, %ld, %ld) on 2880x96\n",
+            kName, scOn.left, scOn.top, scOn.right, scOn.bottom);
+        CHECK(kName, scOn.left >= 480 && scOn.right <= 2300 && scOn.top >= 0 && scOn.bottom <= 96,
+            "Scissor rect must clip tightly to union-AABB + cullPad and skip outside pixels");
+        std::vector<uint32_t> pxScissorOn;
+        uint32_t rw = 0u, rh = 0u;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxScissorOn, rw, rh)) && rw == kW && rh == kH,
+            "GA-2B scissor ON readback failed");
+
+        r.SetScissorOptimizationEnabledForTests(false);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B scissor OFF render failed");
+        const D3D11_RECT scOff = r.LastScissorRect();
+        CHECK(kName, scOff.left == 0 && scOff.top == 0 && scOff.right == static_cast<LONG>(kW) &&
+                     scOff.bottom == static_cast<LONG>(kH),
+            "Disabled scissor test mode must use full viewport scissor");
+        std::vector<uint32_t> pxScissorOff;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxScissorOff, rw, rh)), "GA-2B scissor OFF readback failed");
+        CHECK(kName, pxScissorOn == pxScissorOff,
+            "Scissor rect clipping + 16-bin bitmask must produce 100% bit-identical pixels across entire 2880x96 target");
+
+        // Re-enable scissor: preview backdrop mode must automatically use full-viewport scissor,
+        // and all-zero presence in overlay mode must collapse scissor to {0,0,0,0}.
+        r.SetScissorOptimizationEnabledForTests(true);
+        r.SetPreviewBackdropMode(true);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B preview scissor render failed");
+        const D3D11_RECT scPreview = r.LastScissorRect();
+        CHECK(kName, scPreview.left == 0 && scPreview.top == 0 &&
+                     scPreview.right == static_cast<LONG>(kW) && scPreview.bottom == static_cast<LONG>(kH),
+            "Preview backdrop mode must keep full-viewport scissor");
+
+        r.SetPreviewBackdropMode(false);
+        ShapeVisualState zeroStates[4] = {
+            { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }
+        };
+        r.SetLayoutFrameWithStates(layout, zeroStates, 4u);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "GA-2B zero-presence scissor render failed");
+        const D3D11_RECT scEmpty = r.LastScissorRect();
+        CHECK(kName, scEmpty.left == 0 && scEmpty.top == 0 && scEmpty.right == 0 && scEmpty.bottom == 0,
+            "Zero active shapes in overlay mode must collapse scissor rect to {0,0,0,0}");
+        r.Shutdown();
+    }
+
+    std::printf("[PASS] %s (coupled droplet ramp across all materials, zero ghost ring, C2 sminCubic, linear-light blur, Light inner rim, scissor & SetLayoutFrameWithStates)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8081,6 +8642,7 @@ int main(int argc, char** argv) {
     test_r14_w2_surface_v2_tracker_and_worker();
     test_pairwise_material_delta_e_and_swatch_export();
     test_ga1c_monotonic_surface_generation_and_invalidation();
+    test_ga2b_optics_shader_and_perf();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

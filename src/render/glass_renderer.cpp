@@ -26,11 +26,10 @@ namespace roundly::render {
 struct DeviceShaderCacheState {
     ID3D11Device* device = nullptr;
     uint64_t bytecodeHash = 0;
-    std::vector<uint8_t> vsBytes;
-    std::vector<uint8_t> psBytes;
     winrt::com_ptr<ID3D11VertexShader> vs;
     winrt::com_ptr<ID3D11PixelShader> ps;
     winrt::com_ptr<ID3D11SamplerState> sampler;
+    winrt::com_ptr<ID3D11RasterizerState> scissorRasterizer;
     uint32_t refs = 0;
 };
 
@@ -94,18 +93,113 @@ std::mutex g_deviceCacheMutex;
 std::unordered_map<ID3D11Device*, std::vector<std::shared_ptr<DeviceShaderCacheState>>> g_deviceShaderCaches;
 
 uint64_t shader_pair_hash(const std::vector<uint8_t>& vsBytes, const std::vector<uint8_t>& psBytes) noexcept {
-    uint64_t h = 1469598103934665603ull;
+    uint64_t h = 14695981039346656037ull;
+    const auto mix_u64 = [&](uint64_t v) noexcept {
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v & 0xFFull);
+            h *= 1099511628211ull;
+            v >>= 8u;
+        }
+    };
+    mix_u64(static_cast<uint64_t>(vsBytes.size()));
     for (uint8_t b : vsBytes) {
         h ^= static_cast<uint64_t>(b);
         h *= 1099511628211ull;
     }
-    h ^= 0xFFu;
-    h *= 1099511628211ull;
+    mix_u64(0xA5A55A5AF0F00F0Full ^ static_cast<uint64_t>(psBytes.size()));
     for (uint8_t b : psBytes) {
         h ^= static_cast<uint64_t>(b);
         h *= 1099511628211ull;
     }
+    h ^= (h >> 30u);
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= (h >> 27u);
+    h *= 0x94d049bb133111ebull;
+    h ^= (h >> 31u);
     return h;
+}
+
+void query_srv_tex2d_dims(ID3D11ShaderResourceView* srv, uint32_t& outW, uint32_t& outH) noexcept {
+    outW = 0u;
+    outH = 0u;
+    if (!srv) {
+        return;
+    }
+    winrt::com_ptr<ID3D11Resource> res;
+    srv->GetResource(res.put());
+    if (!res) {
+        return;
+    }
+    winrt::com_ptr<ID3D11Texture2D> tex2d = res.try_as<ID3D11Texture2D>();
+    if (!tex2d) {
+        return;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    tex2d->GetDesc(&td);
+    outW = td.Width;
+    outH = td.Height;
+}
+
+struct CpuLiquidUvBounds {
+    float loX = -1e20f;
+    float loY = -1e20f;
+    float hiX = 1e20f;
+    float hiY = 1e20f;
+    bool valid = true;
+};
+
+void intersect_cpu_uv_dimensions(
+    CpuLiquidUvBounds& bounds,
+    const UvRect& uvRect,
+    float halfTexelX,
+    float halfTexelY) noexcept {
+    const float spanX = uvRect.u1 - uvRect.u0;
+    if (std::fabs(spanX) < 1e-6f) {
+        if (uvRect.u0 < halfTexelX || uvRect.u0 > 1.0f - halfTexelX) bounds.valid = false;
+    } else {
+        const float t0 = (halfTexelX - uvRect.u0) / spanX;
+        const float t1 = (1.0f - halfTexelX - uvRect.u0) / spanX;
+        bounds.loX = std::max(bounds.loX, std::min(t0, t1));
+        bounds.hiX = std::min(bounds.hiX, std::max(t0, t1));
+    }
+    const float spanY = uvRect.v1 - uvRect.v0;
+    if (std::fabs(spanY) < 1e-6f) {
+        if (uvRect.v0 < halfTexelY || uvRect.v0 > 1.0f - halfTexelY) bounds.valid = false;
+    } else {
+        const float t0 = (halfTexelY - uvRect.v0) / spanY;
+        const float t1 = (1.0f - halfTexelY - uvRect.v0) / spanY;
+        bounds.loY = std::max(bounds.loY, std::min(t0, t1));
+        bounds.hiY = std::min(bounds.hiY, std::max(t0, t1));
+    }
+    bounds.valid = bounds.valid && (bounds.loX <= bounds.hiX) && (bounds.loY <= bounds.hiY);
+}
+
+void intersect_cpu_texture_uv_bounds(
+    CpuLiquidUvBounds& bounds,
+    uint32_t sharpW,
+    uint32_t sharpH,
+    const UvRect& uvRect,
+    bool tiled,
+    bool hasBlur,
+    uint32_t blurW,
+    uint32_t blurH) noexcept {
+    if (tiled) {
+        return;
+    }
+    if (sharpW == 0u || sharpH == 0u) {
+        bounds.valid = false;
+        return;
+    }
+    intersect_cpu_uv_dimensions(
+        bounds, uvRect, 0.5f / static_cast<float>(sharpW), 0.5f / static_cast<float>(sharpH));
+    if (hasBlur) {
+        if (blurW == 0u || blurH == 0u) {
+            bounds.valid = false;
+            return;
+        }
+        intersect_cpu_uv_dimensions(
+            bounds, uvRect, 4.0f / static_cast<float>(blurW), 4.0f / static_cast<float>(blurH));
+    }
 }
 
 std::shared_ptr<DeviceShaderCacheState> acquire_device_shader_cache(
@@ -119,8 +213,7 @@ std::shared_ptr<DeviceShaderCacheState> acquire_device_shader_cache(
     std::lock_guard<std::mutex> lock(g_deviceCacheMutex);
     auto& entries = g_deviceShaderCaches[device];
     for (auto& existing : entries) {
-        if (existing && existing->bytecodeHash == hash &&
-            existing->vsBytes == vsBytes && existing->psBytes == psBytes) {
+        if (existing && existing->bytecodeHash == hash) {
             ++existing->refs;
             return existing;
         }
@@ -129,8 +222,6 @@ std::shared_ptr<DeviceShaderCacheState> acquire_device_shader_cache(
     auto state = std::make_shared<DeviceShaderCacheState>();
     state->device = device;
     state->bytecodeHash = hash;
-    state->vsBytes = vsBytes;
-    state->psBytes = psBytes;
     if (FAILED(device->CreateVertexShader(vsBytes.data(), vsBytes.size(), nullptr, state->vs.put())) || !state->vs) {
         if (entries.empty()) g_deviceShaderCaches.erase(device);
         return nullptr;
@@ -153,6 +244,23 @@ std::shared_ptr<DeviceShaderCacheState> acquire_device_shader_cache(
         if (entries.empty()) g_deviceShaderCaches.erase(device);
         return nullptr;
     }
+
+    D3D11_RASTERIZER_DESC rsd{};
+    rsd.FillMode = D3D11_FILL_SOLID;
+    rsd.CullMode = D3D11_CULL_NONE;
+    rsd.FrontCounterClockwise = FALSE;
+    rsd.DepthBias = D3D11_DEFAULT_DEPTH_BIAS;
+    rsd.DepthBiasClamp = D3D11_DEFAULT_DEPTH_BIAS_CLAMP;
+    rsd.SlopeScaledDepthBias = D3D11_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+    rsd.DepthClipEnable = TRUE;
+    rsd.ScissorEnable = TRUE;
+    rsd.MultisampleEnable = FALSE;
+    rsd.AntialiasedLineEnable = FALSE;
+    if (FAILED(device->CreateRasterizerState(&rsd, state->scissorRasterizer.put())) || !state->scissorRasterizer) {
+        if (entries.empty()) g_deviceShaderCaches.erase(device);
+        return nullptr;
+    }
+
     state->refs = 1;
     entries.push_back(state);
     return state;
@@ -753,6 +861,7 @@ HRESULT GlassRenderer::CompileShaders(bool forceEmbeddedShader) {
     m_vs = m_deviceShaderCache->vs;
     m_ps = m_deviceShaderCache->ps;
     m_sampler = m_deviceShaderCache->sampler;
+    m_scissorRasterizer = m_deviceShaderCache->scissorRasterizer;
     m_shaderFromFile = fromFile;
     m_shaderSource = std::move(shaderSource);
     return S_OK;
@@ -1491,6 +1600,11 @@ uint32_t GlassRenderer::GetDeviceShaderCacheEntries() noexcept {
     return count;
 }
 
+bool GlassRenderer::DeviceShaderCacheRetainsBytecodeVectorsForTests() noexcept {
+    return sizeof(DeviceShaderCacheState) >
+        (sizeof(ID3D11Device*) + sizeof(uint64_t) + 4u * sizeof(winrt::com_ptr<IUnknown>) + sizeof(uint64_t));
+}
+
 void GlassRenderer::SetTestShaderBytecodeOverrideForTests(
     const std::vector<uint8_t>& vsBytes,
     const std::vector<uint8_t>& psBytes) {
@@ -1615,6 +1729,10 @@ void GlassRenderer::Shutdown() {
     m_prevMicaSrv = nullptr;
     m_prevBlurredSrv = nullptr;
     m_prevBackdropSrv = nullptr;
+    m_prevBackdropW = 0u;
+    m_prevBackdropH = 0u;
+    m_prevBlurredW = 0u;
+    m_prevBlurredH = 0u;
     m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevBackdropTiled = false;
@@ -1622,6 +1740,10 @@ void GlassRenderer::Shutdown() {
     m_activeMicaSrv = nullptr;
     m_activeBlurredSrv = nullptr;
     m_activeBackdropSrv = nullptr;
+    m_activeBackdropW = 0u;
+    m_activeBackdropH = 0u;
+    m_activeBlurredW = 0u;
+    m_activeBlurredH = 0u;
     m_micaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_wallpaper = {};
     m_systemLight = false;
@@ -1635,6 +1757,7 @@ void GlassRenderer::Shutdown() {
     m_animateAppearance = false;
     m_appearanceTransitionDurationMs = 180u;
     m_appearanceTransition = {};
+    m_scissorRasterizer = nullptr;
     m_sampler = nullptr;
     m_shapeSrv = nullptr;
     m_shapeBuffer = nullptr;
@@ -1682,6 +1805,8 @@ void GlassRenderer::Shutdown() {
     m_motionOptics[0] = m_motionOptics[1] = m_motionOptics[2] = m_motionOptics[3] = 0.0f;
     m_motionHover = m_motionPress = 0.0f;
     m_externalGlintActive = true;
+    m_lastScissorRect = D3D11_RECT{ 0, 0, 0, 0 };
+    m_scissorEnabledForTests = true;
 }
 
 HRESULT GlassRenderer::Resize(uint32_t widthPx, uint32_t heightPx) {
@@ -1963,11 +2088,23 @@ void GlassRenderer::SetShapes(
     m_shapeSourceIndices.clear();
     m_shapeSourceIndices.reserve(clamped);
     m_visualStates.clear();
+    m_shapeMaxHover = 0.0f;
+    m_shapeMaxPress = 0.0f;
     if (shapes && clamped > 0) {
         m_shapesSource.assign(shapes, shapes + clamped);
         m_visualStates.resize(clamped, ShapeVisualState{});
         if (visualStates) {
             std::copy_n(visualStates, clamped, m_visualStates.begin());
+        }
+        for (size_t i = 0; i < m_visualStates.size(); ++i) {
+            ShapeVisualState& state = m_visualStates[i];
+            state.presence = std::isfinite(state.presence) ? std::clamp(state.presence, 0.0f, 1.0f) : 1.0f;
+            state.hover = std::isfinite(state.hover) ? std::clamp(state.hover, 0.0f, 1.0f) : 0.0f;
+            state.press = std::isfinite(state.press) ? std::clamp(state.press, 0.0f, 1.0f) : 0.0f;
+            if (state.presence > 0.0001f) {
+                m_shapeMaxHover = std::max(m_shapeMaxHover, state.hover);
+                m_shapeMaxPress = std::max(m_shapeMaxPress, state.press);
+            }
         }
     }
 
@@ -2041,7 +2178,7 @@ void GlassRenderer::SetShapes(
         }
     }
 
-    ApplyShapeVisualStates();
+    m_shapesDirty = true;
     m_previewHoverTransitions.resize(m_shapesSource.size());
     m_previewPressTransitions.resize(m_shapesSource.size());
     if (m_previewHoverTarget >= static_cast<int32_t>(m_shapesSource.size())) m_previewHoverTarget = -1;
@@ -2057,6 +2194,13 @@ void GlassRenderer::UpdateShapeVisualStates(const ShapeVisualState* visualStates
 }
 
 void GlassRenderer::SetLayoutFrame(const RoundlyLayoutFrame& frame) {
+    SetLayoutFrameWithStates(frame, nullptr, 0u);
+}
+
+void GlassRenderer::SetLayoutFrameWithStates(
+    const RoundlyLayoutFrame& frame,
+    const ShapeVisualState* visualStates,
+    uint32_t stateCount) {
     m_hasPreviewConfig = false;
     m_previewBackdropMode = false;
     m_dpi = (frame.dpi > 0) ? frame.dpi : 96u;
@@ -2065,7 +2209,18 @@ void GlassRenderer::SetLayoutFrame(const RoundlyLayoutFrame& frame) {
         m_cursorY = frame.cursorY;
         m_pointerPositionValid = std::isfinite(frame.cursorX) && std::isfinite(frame.cursorY);
     }
-    SetShapes(frame.shapes, frame.shapeCount);
+    const uint32_t clampedShapes = std::min(frame.shapeCount, kMaxShapes);
+    if (!visualStates || stateCount == 0u || clampedShapes == 0u) {
+        SetShapes(frame.shapes, frame.shapeCount, nullptr);
+        return;
+    }
+    if (stateCount >= clampedShapes) {
+        SetShapes(frame.shapes, frame.shapeCount, visualStates);
+        return;
+    }
+    std::array<ShapeVisualState, kMaxShapes> paddedStates{};
+    std::copy_n(visualStates, stateCount, paddedStates.begin());
+    SetShapes(frame.shapes, frame.shapeCount, paddedStates.data());
 }
 
 void GlassRenderer::SetPreviewEdge(TaskbarEdge edge) {
@@ -2688,6 +2843,12 @@ HRESULT GlassRenderer::LoadSyntheticBackdrop() {
     m_activeBackdropSrv = m_wallpaper.srv;
     m_activeBlurredSrv = m_wallpaper.blurredSrv;
     m_activeMicaSrv = m_wallpaper.micaSrv;
+    m_activeBackdropW = m_wallpaper.textureWidth;
+    m_activeBackdropH = m_wallpaper.textureHeight;
+    if (m_activeBackdropW == 0u || m_activeBackdropH == 0u) {
+        query_srv_tex2d_dims(m_activeBackdropSrv.get(), m_activeBackdropW, m_activeBackdropH);
+    }
+    query_srv_tex2d_dims(m_activeBlurredSrv.get(), m_activeBlurredW, m_activeBlurredH);
     m_backdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_micaUvRect = m_wallpaper.monitorBackdropUv;
     m_backdropBgColor = m_wallpaper.backgroundColor;
@@ -2717,6 +2878,12 @@ void GlassRenderer::SetBakedWallpaper(BakedWallpaper&& wp, TaskbarEdge edge) noe
     m_activeBackdropSrv = m_wallpaper.srv;
     m_activeBlurredSrv = m_wallpaper.blurredSrv;
     m_activeMicaSrv = m_wallpaper.micaSrv;
+    m_activeBackdropW = m_wallpaper.textureWidth;
+    m_activeBackdropH = m_wallpaper.textureHeight;
+    if (m_activeBackdropW == 0u || m_activeBackdropH == 0u) {
+        query_srv_tex2d_dims(m_activeBackdropSrv.get(), m_activeBackdropW, m_activeBackdropH);
+    }
+    query_srv_tex2d_dims(m_activeBlurredSrv.get(), m_activeBlurredW, m_activeBlurredH);
     mark_backdrop_counted(m_wallpaper.srv != nullptr || m_wallpaper.micaSrv != nullptr);
     m_backdropUvRect = WallpaperBaker::ComputeStripUvRect(m_wallpaper, edge, m_width, m_height);
     if ((m_hasPreviewConfig || m_previewBackdropMode || m_mode == RenderTargetMode::CompositionSwapChain) &&
@@ -2744,6 +2911,8 @@ void GlassRenderer::SetCustomBackdrop(
     m_activeBackdropSrv.copy_from(srv);
     m_activeBlurredSrv.copy_from(blurredSrv);
     m_activeMicaSrv.copy_from(micaSrv);
+    query_srv_tex2d_dims(srv, m_activeBackdropW, m_activeBackdropH);
+    query_srv_tex2d_dims(blurredSrv, m_activeBlurredW, m_activeBlurredH);
     m_idleGpuReleased = false;
     mark_backdrop_counted(srv != nullptr || blurredSrv != nullptr || micaSrv != nullptr);
     m_backdropUvRect = uvRect;
@@ -2776,6 +2945,10 @@ void GlassRenderer::ReleaseIdleGpuResources() noexcept {
     m_prevBackdropSrv = nullptr;
     m_prevBlurredSrv = nullptr;
     m_prevMicaSrv = nullptr;
+    m_prevBackdropW = 0u;
+    m_prevBackdropH = 0u;
+    m_prevBlurredW = 0u;
+    m_prevBlurredH = 0u;
     m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevBackdropTiled = false;
@@ -2783,6 +2956,10 @@ void GlassRenderer::ReleaseIdleGpuResources() noexcept {
     m_activeMicaSrv = nullptr;
     m_activeBlurredSrv = nullptr;
     m_activeBackdropSrv = nullptr;
+    m_activeBackdropW = 0u;
+    m_activeBackdropH = 0u;
+    m_activeBlurredW = 0u;
+    m_activeBlurredH = 0u;
     m_micaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_wallpaper = std::move(semantic);
     if (hadBackdrop) {
@@ -2804,6 +2981,8 @@ void GlassRenderer::SetCrossfadeBackdrop(
     m_prevBackdropSrv.copy_from(prevSrv);
     m_prevBlurredSrv.copy_from(prevBlurredSrv);
     m_prevMicaSrv.copy_from(prevMicaSrv);
+    query_srv_tex2d_dims(prevSrv, m_prevBackdropW, m_prevBackdropH);
+    query_srv_tex2d_dims(prevBlurredSrv, m_prevBlurredW, m_prevBlurredH);
     m_prevBackdropUvRect = prevUv;
     m_prevMicaUvRect = prevMicaUvRect;
     m_prevBackdropTiled = prevTiled;
@@ -2814,6 +2993,10 @@ void GlassRenderer::ClearCrossfade() {
     m_prevBackdropSrv = nullptr;
     m_prevBlurredSrv = nullptr;
     m_prevMicaSrv = nullptr;
+    m_prevBackdropW = 0u;
+    m_prevBackdropH = 0u;
+    m_prevBlurredW = 0u;
+    m_prevBlurredH = 0u;
     m_prevBackdropUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevMicaUvRect = UvRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     m_prevBackdropTiled = false;
@@ -2954,6 +3137,81 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         m_shapesDirty = false;
     }
 
+    const float dpiScale = static_cast<float>(m_dpi > 0 ? m_dpi : 96u) / 96.0f;
+    const float shadowExt = roundly::kVisualBleedDips * dpiScale;
+    const bool drawPreviewBg = (m_hasPreviewConfig || m_previewBackdropMode);
+    const roundly::ResolvedMaterialAppearance& shownAppearance =
+        m_hasDisplayAppearance ? m_displayAppearance : m_resolvedAppearance;
+    const bool effectsDisabled = ((shownAppearance.flags & roundly::kAppearanceDisabled) != 0u);
+
+    // Precompute active union-AABB (+ cullPad) and 16-bin 64-bit active shape bitmasks once per frame.
+    const float cullPad = shadowExt + 1.5f * std::max(m_material.smoothK, 0.0f) + 3.0f;
+    const float viewW = static_cast<float>(std::max(1u, m_width));
+    const float viewH = static_cast<float>(std::max(1u, m_height));
+    const bool useYAxis = (m_height > m_width);
+    const float majorDim = useYAxis ? viewH : viewW;
+    const float minorDim = useYAxis ? viewW : viewH;
+    const float invBinWidth = 16.0f / std::max(majorDim, 1.0f);
+
+    float activeMinX = viewW;
+    float activeMinY = viewH;
+    float activeMaxX = 0.0f;
+    float activeMaxY = 0.0f;
+    bool hasActiveShapes = false;
+    uint64_t binMasks[16]{};
+
+    const uint32_t gpuCount = static_cast<uint32_t>(std::min<size_t>(m_shapesGpu.size(), kMaxShapes));
+    for (uint32_t i = 0; i < gpuCount; ++i) {
+        const GlassShapeGpu& g = m_shapesGpu[i];
+        const uint32_t inversePresence = (g.packedFlags >> 8u) & 0xFFu;
+        if (inversePresence >= 255u) {
+            continue;
+        }
+        const float x0 = g.rect[0] - cullPad;
+        const float y0 = g.rect[1] - cullPad;
+        const float x1 = g.rect[0] + g.rect[2] + cullPad;
+        const float y1 = g.rect[1] + g.rect[3] + cullPad;
+        if (x1 <= 0.0f || y1 <= 0.0f || x0 >= viewW || y0 >= viewH) {
+            continue;
+        }
+        hasActiveShapes = true;
+        activeMinX = std::min(activeMinX, x0);
+        activeMinY = std::min(activeMinY, y0);
+        activeMaxX = std::max(activeMaxX, x1);
+        activeMaxY = std::max(activeMaxY, y1);
+
+        const float majorLo = (useYAxis ? y0 : x0) - 1.0f;
+        const float majorHi = (useYAxis ? y1 : x1) + 1.0f;
+        const float minorLo = (useYAxis ? x0 : y0) - 1.0f;
+        const float minorHi = (useYAxis ? x1 : y1) + 1.0f;
+        if (minorHi >= 0.0f && minorLo <= minorDim) {
+            const int b0 = std::clamp(static_cast<int>(std::floor(majorLo * invBinWidth)), 0, 15);
+            const int b1 = std::clamp(static_cast<int>(std::floor(majorHi * invBinWidth)), 0, 15);
+            const uint64_t bit = (1ull << i);
+            for (int b = b0; b <= b1; ++b) {
+                binMasks[b] |= bit;
+            }
+        }
+    }
+
+    D3D11_RECT scissorRect{ 0, 0, static_cast<LONG>(m_width), static_cast<LONG>(m_height) };
+    if (!drawPreviewBg && m_scissorEnabledForTests) {
+        if (effectsDisabled || !hasActiveShapes) {
+            scissorRect = D3D11_RECT{ 0, 0, 0, 0 };
+        } else {
+            const LONG left = std::clamp<LONG>(
+                static_cast<LONG>(std::floor(activeMinX)), 0L, static_cast<LONG>(m_width));
+            const LONG top = std::clamp<LONG>(
+                static_cast<LONG>(std::floor(activeMinY)), 0L, static_cast<LONG>(m_height));
+            const LONG right = std::clamp<LONG>(
+                static_cast<LONG>(std::ceil(activeMaxX)), left, static_cast<LONG>(m_width));
+            const LONG bottom = std::clamp<LONG>(
+                static_cast<LONG>(std::ceil(activeMaxY)), top, static_cast<LONG>(m_height));
+            scissorRect = D3D11_RECT{ left, top, right, bottom };
+        }
+    }
+    m_lastScissorRect = scissorRect;
+
     // Upload constant buffer
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -2964,12 +3222,11 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         }
 
         auto* p = reinterpret_cast<GlassParamsGpu*>(mapped.pData);
-        const float dpiScale = static_cast<float>(m_dpi > 0 ? m_dpi : 96u) / 96.0f;
         p->viewportSize[0] = static_cast<float>(m_width);
         p->viewportSize[1] = static_cast<float>(m_height);
         p->cursorPos[0] = m_pointerPositionValid ? m_cursorX : -10000.0f;
         p->cursorPos[1] = m_pointerPositionValid ? m_cursorY : -10000.0f;
-        p->shapeCount = static_cast<int32_t>(m_shapesGpu.size());
+        p->shapeCount = static_cast<int32_t>(gpuCount);
         p->materialKind = static_cast<int32_t>(m_material.material);
         p->refraction = m_material.refraction;
         p->edgeWidth = m_material.edgeWidth;
@@ -3004,16 +3261,13 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->crossfadeParams[0] = m_prevBackdropSrv ? m_crossfadeAlpha : 1.0f;
         p->crossfadeParams[1] = m_prevBackdropTiled ? 1.0f : 0.0f;
         p->crossfadeParams[2] = m_prevBackdropSrv ? 1.0f : 0.0f;
-        p->crossfadeParams[3] = (m_hasPreviewConfig || m_previewBackdropMode) ? 1.0f : 0.0f;
+        p->crossfadeParams[3] = drawPreviewBg ? 1.0f : 0.0f;
 
-        const float shadowExt = roundly::kVisualBleedDips * dpiScale;
         p->shadowParams[0] = shadowExt;
         p->shadowParams[1] = std::max(0.75f, shadowExt * 0.30f);
-        p->shadowParams[2] = (m_hasPreviewConfig || m_previewBackdropMode) ? 0.34f : 0.28f;
+        p->shadowParams[2] = drawPreviewBg ? 0.34f : 0.28f;
         p->shadowParams[3] = m_activeBlurredSrv ? 1.0f : 0.0f;
 
-        const roundly::ResolvedMaterialAppearance& shownAppearance =
-            m_hasDisplayAppearance ? m_displayAppearance : m_resolvedAppearance;
         p->resolvedTint[0] = shownAppearance.tint.r;
         p->resolvedTint[1] = shownAppearance.tint.g;
         p->resolvedTint[2] = shownAppearance.tint.b;
@@ -3052,6 +3306,81 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
         p->motionOptics[2] = m_motionOptics[2];
         p->motionOptics[3] = m_motionOptics[3];
 
+        // Precompute Liquid UV bounds (replaces 4x GetDimensions per pixel in HLSL).
+        CpuLiquidUvBounds uvBounds{};
+        intersect_cpu_texture_uv_bounds(
+            uvBounds,
+            m_activeBackdropW,
+            m_activeBackdropH,
+            m_backdropUvRect,
+            m_backdropTiled,
+            m_activeBlurredSrv != nullptr,
+            m_activeBlurredW,
+            m_activeBlurredH);
+        if (m_prevBackdropSrv != nullptr && m_crossfadeAlpha < 0.999f) {
+            intersect_cpu_texture_uv_bounds(
+                uvBounds,
+                m_prevBackdropW,
+                m_prevBackdropH,
+                m_prevBackdropUvRect,
+                m_prevBackdropTiled,
+                m_prevBlurredSrv != nullptr,
+                m_prevBlurredW,
+                m_prevBlurredH);
+        }
+        if (uvBounds.valid) {
+            p->liquidUvBounds[0] = uvBounds.loX;
+            p->liquidUvBounds[1] = uvBounds.loY;
+            p->liquidUvBounds[2] = uvBounds.hiX;
+            p->liquidUvBounds[3] = uvBounds.hiY;
+        } else {
+            p->liquidUvBounds[0] = 1.0f;
+            p->liquidUvBounds[1] = 1.0f;
+            p->liquidUvBounds[2] = -1.0f;
+            p->liquidUvBounds[3] = -1.0f;
+        }
+
+        // Precompute linear RGB tint & stroke (replaces 6x pow(..., 2.4) per pixel in HLSL).
+        const float tintLinR = roundly::srgb_to_linear(shownAppearance.tint.r);
+        const float tintLinG = roundly::srgb_to_linear(shownAppearance.tint.g);
+        const float tintLinB = roundly::srgb_to_linear(shownAppearance.tint.b);
+        p->resolvedTintLinear[0] = tintLinR;
+        p->resolvedTintLinear[1] = tintLinG;
+        p->resolvedTintLinear[2] = tintLinB;
+        p->resolvedTintLinear[3] = 0.2126f * tintLinR + 0.7152f * tintLinG + 0.0722f * tintLinB;
+
+        p->resolvedStrokeLinear[0] = roundly::srgb_to_linear(shownAppearance.stroke.r);
+        p->resolvedStrokeLinear[1] = roundly::srgb_to_linear(shownAppearance.stroke.g);
+        p->resolvedStrokeLinear[2] = roundly::srgb_to_linear(shownAppearance.stroke.b);
+        p->resolvedStrokeLinear[3] = shownAppearance.strokeOpacity;
+
+        if (hasActiveShapes) {
+            p->activeBounds[0] = activeMinX - 1.0f;
+            p->activeBounds[1] = activeMinY - 1.0f;
+            p->activeBounds[2] = activeMaxX + 1.0f;
+            p->activeBounds[3] = activeMaxY + 1.0f;
+        } else {
+            p->activeBounds[0] = 1.0f;
+            p->activeBounds[1] = 1.0f;
+            p->activeBounds[2] = -1.0f;
+            p->activeBounds[3] = -1.0f;
+        }
+        p->binAxisParams[0] = invBinWidth;
+        p->binAxisParams[1] = useYAxis ? 1.0f : 0.0f;
+        p->binAxisParams[2] = 1.0f;
+        p->binAxisParams[3] = 0.0f;
+
+        for (int k = 0; k < 4; ++k) {
+            p->binMaskLo0[k] = static_cast<uint32_t>(binMasks[k] & 0xFFFFFFFFull);
+            p->binMaskLo1[k] = static_cast<uint32_t>(binMasks[4 + k] & 0xFFFFFFFFull);
+            p->binMaskLo2[k] = static_cast<uint32_t>(binMasks[8 + k] & 0xFFFFFFFFull);
+            p->binMaskLo3[k] = static_cast<uint32_t>(binMasks[12 + k] & 0xFFFFFFFFull);
+            p->binMaskHi0[k] = static_cast<uint32_t>((binMasks[k] >> 32u) & 0xFFFFFFFFull);
+            p->binMaskHi1[k] = static_cast<uint32_t>((binMasks[4 + k] >> 32u) & 0xFFFFFFFFull);
+            p->binMaskHi2[k] = static_cast<uint32_t>((binMasks[8 + k] >> 32u) & 0xFFFFFFFFull);
+            p->binMaskHi3[k] = static_cast<uint32_t>((binMasks[12 + k] >> 32u) & 0xFFFFFFFFull);
+        }
+
         m_context->Unmap(m_constantBuffer.get(), 0);
     }
 
@@ -3061,6 +3390,8 @@ HRESULT GlassRenderer::RenderFrame(float* outGpuMs, bool present) {
 
     m_context->OMSetRenderTargets(1, rtvs, nullptr);
     m_context->RSSetViewports(1, &vp);
+    m_context->RSSetState(m_scissorRasterizer.get());
+    m_context->RSSetScissorRects(1, &scissorRect);
     m_context->ClearRenderTargetView(m_rtv.get(), clearCol);
 
     const bool recordTiming = !m_suppressGpuTiming && !slot.inFlight;
@@ -3193,6 +3524,7 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     const bool savedPreviewConfig = m_hasPreviewConfig;
     const bool savedSuppressGpuTiming = m_suppressGpuTiming;
     const uint64_t savedFrameCounter = m_frameCounter;
+    const D3D11_RECT savedScissor = m_lastScissorRect;
     m_rtv = snapshotRtv;
     // Capture the visible raw backdrop blend. Reusing the lit frame here would apply optics twice.
     m_material = make_material_clear();
@@ -3217,6 +3549,7 @@ HRESULT GlassRenderer::CaptureVisibleFrameAsBackdrop(BakedWallpaper& outSnapshot
     m_hasPreviewConfig = savedPreviewConfig;
     m_suppressGpuTiming = savedSuppressGpuTiming;
     m_frameCounter = savedFrameCounter;
+    m_lastScissorRect = savedScissor;
     if (FAILED(hr)) {
         return hr;
     }
