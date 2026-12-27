@@ -507,6 +507,34 @@
                 </Grid>
             </Border>
 
+            <!-- 5. Motion & Feel (3-profile MotionProfile selector: Fluid / Calm / Instant) -->
+            <Border Style="{StaticResource SettingsCardBorderStyle}" Padding="16,12">
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock x:Uid="AppearanceMotionTitle" Text="Motion &amp; Feel" FontWeight="SemiBold" />
+                        <TextBlock x:Name="MotionStatusText" Style="{StaticResource CaptionMutedStyle}" />
+                    </StackPanel>
+                    <Border
+                        Grid.Column="1"
+                        VerticalAlignment="Center"
+                        Padding="3"
+                        CornerRadius="8"
+                        Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                            <Button x:Name="MotionFluidBtn" Tag="0" x:Uid="AppearanceMotionFluid" Content="Fluid" Padding="12,4" FontSize="12" CornerRadius="6" BorderThickness="0" Click="MotionProfileBtn_Click" />
+                            <Button x:Name="MotionCalmBtn" Tag="1" x:Uid="AppearanceMotionCalm" Content="Calm" Padding="12,4" FontSize="12" CornerRadius="6" BorderThickness="0" Click="MotionProfileBtn_Click" />
+                            <Button x:Name="MotionInstantBtn" Tag="2" x:Uid="AppearanceMotionInstant" Content="Instant" Padding="12,4" FontSize="12" CornerRadius="6" BorderThickness="0" Click="MotionProfileBtn_Click" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+
             <!-- 5. Optional Collapsible Fine-tune Expander (7 high-level controls) -->
             <Expander x:Name="FineTuneExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
                 <Expander.Header>

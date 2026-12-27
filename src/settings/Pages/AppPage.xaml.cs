@@ -244,9 +244,9 @@ public sealed partial class AppPage : Page, IDisposable
             ActiveTierReadoutText.Text = StringsService.Get("System_DaemonOffline");
             ActiveTierReasonText.Text = StringsService.Get("Appearance_EngineOfflineHint");
             DaemonStatusValue.Text = StringsService.Get("System_DaemonOffline");
-            DaemonPidCaption.Text = StringsService.Get("System_DaemonPidOffline");
+            DaemonPidCaption.Text = StringsService.Get("System_ServiceStoppedHint");
             TapStatusValue.Text = StringsService.Get("System_TapNoLink");
-            ExplorerPidCaption.Text = "explorer.exe PID: -";
+            ExplorerPidCaption.Text = StringsService.Get("System_TapWaitingHint");
             GpuMsValue.Text = StringsService.Get("System_GpuPlaceholder");
             RenderTierCaption.Text = StringsService.Format("System_ActiveTierPrefix", "-");
             ActiveStateValue.Text = "-";
@@ -283,12 +283,14 @@ public sealed partial class AppPage : Page, IDisposable
         }
 
         DaemonStatusValue.Text = StringsService.Get("System_DaemonConnected");
-        DaemonPidCaption.Text = $"PID: {st.DaemonPid}";
+        DaemonPidCaption.Text = StringsService.Get("System_ServiceRunningHint");
 
         TapStatusValue.Text = st.TapAttached != 0
             ? StringsService.Get("System_TapAttached")
             : StringsService.Get("System_TapWaiting");
-        ExplorerPidCaption.Text = st.ExplorerPid != 0 ? $"explorer.exe PID: {st.ExplorerPid}" : "explorer.exe PID: -";
+        ExplorerPidCaption.Text = st.TapAttached != 0
+            ? StringsService.Get("System_TapActiveHint")
+            : StringsService.Get("System_TapWaitingHint");
 
         GpuMsValue.Text = StringsService.Format("System_GpuFormat", st.LastRenderGpuMs);
         RenderTierCaption.Text = StringsService.Format("System_ActiveTierPrefix", PresetCatalog.GetRenderTierDisplayName((RenderTier)st.ActiveRenderTier));
@@ -452,10 +454,15 @@ public sealed partial class AppPage : Page, IDisposable
             if (result.Success)
             {
                 string fileName = Path.GetFileName(result.ZipPath);
+                string exportMsg = StringsService.Format("System_DiagnosticsExportedFormat", fileName, result.FileCount, dumpsState);
+                if (result.IncludedCrashDumps)
+                {
+                    exportMsg += " " + StringsService.Get("SystemIncludeDumpsPrivacyNote.Text");
+                }
                 ShowFeedback(
                     InfoBarSeverity.Success,
                     StringsService.Get("System_DiagnosticsReadyTitle"),
-                    StringsService.Format("System_DiagnosticsExportedFormat", fileName, result.FileCount, dumpsState));
+                    exportMsg);
             }
             else
             {
@@ -469,19 +476,6 @@ public sealed partial class AppPage : Page, IDisposable
         {
             ExportDiagnosticsButton.IsEnabled = true;
         }
-    }
-
-    private void VerifyAbiButton_Click(object sender, RoutedEventArgs e)
-    {
-        StructVerificationReport report = NativeStructs.VerifyStructSizes(throwOnMismatch: false);
-        AbiCheckSummaryText.Text = report.FormatSummary().TrimEnd();
-        AbiCheckSummaryText.Visibility = Visibility.Visible;
-        ShowFeedback(
-            report.AllPassed ? InfoBarSeverity.Success : InfoBarSeverity.Error,
-            report.AllPassed
-                ? StringsService.Format("System_AbiAllMatchedFormat", report.Items.Count)
-                : StringsService.Get("System_AbiMismatchTitle"),
-            StringsService.Get(report.AllPassed ? "System_AbiReadyMsg" : "System_AbiCheckDetailsMsg"));
     }
 
     public void Dispose()

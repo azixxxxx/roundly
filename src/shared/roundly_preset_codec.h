@@ -128,6 +128,7 @@ inline constexpr uint32_t encode_preset_schema4(
     CompactDockPref compactPref = CompactDockPref::ThemeDefault,
     bool adaptiveWallpaperColor = false,
     MotionProfile motionProfile = MotionProfile::Fluid) noexcept {
+    (void)compactPref;
     const uint32_t safeId = is_valid_material_id(id)
         ? static_cast<uint32_t>(id)
         : static_cast<uint32_t>(MaterialId::LiquidGlass);
@@ -137,14 +138,13 @@ inline constexpr uint32_t encode_preset_schema4(
          variant > kLiquidFrostMax)
             ? kLiquidFrostMax
             : (variant & 0xFFu);
-    const CompactDockPref safeCompact = sanitize_compact_pref(static_cast<uint32_t>(compactPref));
     const MotionProfile safeMotion = sanitize_motion_profile(static_cast<uint32_t>(motionProfile));
     const uint32_t adaptBit = adaptiveWallpaperColor ? kPresetAdaptiveMask : 0u;
     const uint32_t motionBits = static_cast<uint32_t>(safeMotion) << kPresetMotionProfileShift;
+    // Compact Dock bits 16..17 are retired/inert; always write 0 (ThemeDefault) 1:1 with C# PresetCodec.
     return (kPresetSchemaV4 << kPresetSchemaShift)
          | adaptBit
          | motionBits
-         | (static_cast<uint32_t>(safeCompact) << kPresetCompactPrefShift)
          | (safeVar << kPresetVariantShift)
          | safeId;
 }
@@ -321,7 +321,7 @@ inline constexpr uint32_t with_adaptive_wallpaper_color(uint32_t code, bool adap
     if (d.isFutureSchema) {
         return code;
     }
-    return encode_preset_schema4(d.materialId, d.variant, d.compactPref, adaptive, d.motionProfile);
+    return encode_preset_schema4(d.materialId, d.variant, CompactDockPref::ThemeDefault, adaptive, d.motionProfile);
 }
 
 inline constexpr uint32_t with_motion_profile(uint32_t code, MotionProfile profile) noexcept {
@@ -329,7 +329,7 @@ inline constexpr uint32_t with_motion_profile(uint32_t code, MotionProfile profi
     if (d.isFutureSchema) {
         return code;
     }
-    return encode_preset_schema4(d.materialId, d.variant, d.compactPref, d.adaptiveWallpaperColor, profile);
+    return encode_preset_schema4(d.materialId, d.variant, CompactDockPref::ThemeDefault, d.adaptiveWallpaperColor, profile);
 }
 
 inline constexpr uint32_t with_material(
@@ -340,15 +340,16 @@ inline constexpr uint32_t with_material(
     if (d.isFutureSchema) {
         return code;
     }
-    return encode_preset_schema4(id, variant, d.compactPref, d.adaptiveWallpaperColor, d.motionProfile);
+    return encode_preset_schema4(id, variant, CompactDockPref::ThemeDefault, d.adaptiveWallpaperColor, d.motionProfile);
 }
 
 inline constexpr uint32_t with_compact_pref_v4(uint32_t code, CompactDockPref pref) noexcept {
+    (void)pref;
     const DecodedMaterialCode d = decode_material_code(code);
     if (d.isFutureSchema) {
         return code;
     }
-    return encode_preset_schema4(d.materialId, d.variant, pref, d.adaptiveWallpaperColor, d.motionProfile);
+    return encode_preset_schema4(d.materialId, d.variant, CompactDockPref::ThemeDefault, d.adaptiveWallpaperColor, d.motionProfile);
 }
 
 inline constexpr uint32_t preset_schema(uint32_t v) noexcept {
@@ -372,12 +373,13 @@ inline constexpr uint32_t with_compact_pref(uint32_t code, CompactDockPref pref)
 }
 
 // Compile-time Schema v4 bit-packing & decoding golden vectors.
+// Compact bits (16..17) are retired and always encoded as 0, while legacy non-zero bits still decode cleanly.
 static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 0u, CompactDockPref::ThemeDefault, false) == 0x04000000u);
 static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 50u, CompactDockPref::ThemeDefault, true) == 0x04043200u);
-static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 50u, CompactDockPref::ExplicitOn, true) == 0x04063200u);
+static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 50u, CompactDockPref::ExplicitOn, true) == 0x04043200u);
 static_assert(encode_preset_schema4(MaterialId::Mica, 0u, CompactDockPref::ThemeDefault, false) == 0x04000008u);
 static_assert(encode_preset_schema4(MaterialId::MicaAlt, 0u, CompactDockPref::ThemeDefault, true) == 0x04040009u);
-static_assert(encode_preset_schema4(MaterialId::Blur, 0u, CompactDockPref::ExplicitOff, false) == 0x04010007u);
+static_assert(encode_preset_schema4(MaterialId::Blur, 0u, CompactDockPref::ExplicitOff, false) == 0x04000007u);
 static_assert(encode_preset_schema4(MaterialId::Acrylic, kVariantCustom, CompactDockPref::ThemeDefault, false) == 0x0400FF06u);
 static_assert(decode_material_code(0x04063200u).materialId == MaterialId::LiquidGlass &&
               decode_material_code(0x04063200u).variant == 50u &&
@@ -429,13 +431,14 @@ static_assert(with_motion_profile(0x04000000u, MotionProfile::Calm) == 0x0408000
 static_assert(with_motion_profile(0x04080000u, MotionProfile::Instant) == 0x04100000u);
 static_assert(with_motion_profile(0x04080000u, MotionProfile::Reserved) == 0x04000000u);
 static_assert(with_adaptive_wallpaper_color(0x04080000u, true) == 0x040C0000u);
-static_assert(with_compact_pref_v4(0x04080000u, CompactDockPref::ExplicitOn) == 0x040A0000u);
+static_assert(with_compact_pref_v4(0x04080000u, CompactDockPref::ExplicitOn) == 0x04080000u);
+static_assert(with_compact_pref_v4(0x040A0000u, CompactDockPref::ExplicitOn) == 0x04080000u);
 static_assert(with_material(0x04080000u, MaterialId::Mica, 0u) == 0x04080008u);
 static_assert(decode_material_code(0x05080000u).isFutureSchema == true &&
               decode_material_code(0x05080000u).motionProfile == MotionProfile::Calm);
 static_assert(with_motion_profile(0x05080000u, MotionProfile::Instant) == 0x05080000u);
 static_assert(encode_preset_schema4(MaterialId::LiquidGlass, 50u, CompactDockPref::ExplicitOn, true,
-                                    MotionProfile::Calm) == 0x040E3200u);
+                                    MotionProfile::Calm) == 0x040C3200u);
 static_assert(decode_material_code(0x040E3200u).motionProfile == MotionProfile::Calm &&
               decode_material_code(0x040E3200u).variant == 50u &&
               decode_material_code(0x040E3200u).compactPref == CompactDockPref::ExplicitOn &&

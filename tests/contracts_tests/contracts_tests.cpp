@@ -454,14 +454,14 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
         CHECK(is_valid_material_id(id) == expected);
     }
 
-    // Golden vectors from spec & fixture JSON
+    // Golden vectors from spec & fixture JSON (bits 16..17 are retired/inert and always 0 on encode)
     const std::array<uint32_t, 7> goldenCodes = {
         0x04000000u,
         0x04043200u,
-        0x04063200u,
+        0x04043200u,
         0x04000008u,
         0x04040009u,
-        0x04010007u,
+        0x04000007u,
         0x0400FF06u
     };
     CHECK(encode_preset_schema4(MaterialId::LiquidGlass, 0u, CompactDockPref::ThemeDefault, false) == goldenCodes[0]);
@@ -471,6 +471,18 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
     CHECK(encode_preset_schema4(MaterialId::MicaAlt, 0u, CompactDockPref::ThemeDefault, true) == goldenCodes[4]);
     CHECK(encode_preset_schema4(MaterialId::Blur, 0u, CompactDockPref::ExplicitOff, false) == goldenCodes[5]);
     CHECK(encode_preset_schema4(MaterialId::Acrylic, kVariantCustom, CompactDockPref::ThemeDefault, false) == goldenCodes[6]);
+
+    // Legacy non-zero compact bits (16..17) still decode cleanly without error.
+    {
+        const DecodedMaterialCode legacyOn = decode_material_code(0x04063200u);
+        CHECK(legacyOn.valid && !legacyOn.isFutureSchema && legacyOn.materialId == MaterialId::LiquidGlass &&
+              legacyOn.variant == 50u && legacyOn.compactPref == CompactDockPref::ExplicitOn &&
+              legacyOn.adaptiveWallpaperColor == true);
+        const DecodedMaterialCode legacyOff = decode_material_code(0x04010007u);
+        CHECK(legacyOff.valid && !legacyOff.isFutureSchema && legacyOff.materialId == MaterialId::Blur &&
+              legacyOff.variant == 0u && legacyOff.compactPref == CompactDockPref::ExplicitOff &&
+              legacyOff.adaptiveWallpaperColor == false);
+    }
 
     // Check fixture JSON schema4Vectors parity
     CHECK(!migrationJson.empty());
@@ -519,6 +531,7 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
                 for (bool adapt : { false, true }) {
                     const uint32_t code = encode_preset_schema4(mat, var, pref, adapt);
                     CHECK((code & kPresetReservedMask) == 0u);
+                    CHECK((code & kPresetCompactPrefMask) == 0u);
                     CHECK(preset_schema(code) == kPresetSchemaV4);
                     const DecodedMaterialCode d = decode_material_code(code);
                     CHECK(d.schema == kPresetSchemaV4);
@@ -526,18 +539,17 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
                     CHECK(!d.isFutureSchema);
                     CHECK(d.materialId == mat);
                     CHECK(d.variant == var);
-                    const CompactDockPref expectedPref = (pref == CompactDockPref::Reserved)
-                        ? CompactDockPref::ThemeDefault
-                        : pref;
-                    CHECK(d.compactPref == expectedPref);
+                    CHECK(d.compactPref == CompactDockPref::ThemeDefault);
                     CHECK(d.adaptiveWallpaperColor == adapt);
 
                     const uint32_t toggledAdapt = with_adaptive_wallpaper_color(code, !adapt);
+                    CHECK((toggledAdapt & kPresetCompactPrefMask) == 0u);
                     CHECK(decode_material_code(toggledAdapt).adaptiveWallpaperColor == !adapt);
-                    CHECK(decode_material_code(toggledAdapt).compactPref == expectedPref);
+                    CHECK(decode_material_code(toggledAdapt).compactPref == CompactDockPref::ThemeDefault);
 
                     const uint32_t flippedCompact = with_compact_pref(code, CompactDockPref::ExplicitOff);
-                    CHECK(decode_material_code(flippedCompact).compactPref == CompactDockPref::ExplicitOff);
+                    CHECK((flippedCompact & kPresetCompactPrefMask) == 0u);
+                    CHECK(decode_material_code(flippedCompact).compactPref == CompactDockPref::ThemeDefault);
                     CHECK(decode_material_code(flippedCompact).adaptiveWallpaperColor == adapt);
 
                     for (LayoutMode mode : modes) {
@@ -565,6 +577,7 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
                         for (bool adapt : { false, true }) {
                             const uint32_t code = encode_preset_schema4(mat, var, pref, adapt, prof);
                             CHECK((code & kPresetReservedMask) == 0u);
+                            CHECK((code & kPresetCompactPrefMask) == 0u);
                             CHECK((code & kPresetMotionProfileMask) == expectedBits[pi]);
                             CHECK(preset_schema(code) == kPresetSchemaV4);
                             const DecodedMaterialCode d = decode_material_code(code);
@@ -572,10 +585,7 @@ void test_schema4_codec_and_sweep(const std::string& migrationJson) {
                             CHECK(d.materialId == mat);
                             CHECK(d.variant == var);
                             CHECK(d.adaptiveWallpaperColor == adapt);
-                            const CompactDockPref expectedPref = (pref == CompactDockPref::Reserved)
-                                ? CompactDockPref::ThemeDefault
-                                : pref;
-                            CHECK(d.compactPref == expectedPref);
+                            CHECK(d.compactPref == CompactDockPref::ThemeDefault);
                             CHECK(d.motionProfile == prof);
                             CHECK(preset_motion_profile(code) == prof);
                             CHECK(decode_material_code(with_adaptive_wallpaper_color(code, !adapt)).motionProfile == prof);
@@ -714,9 +724,27 @@ void test_frost_curve_and_presets(const std::string& appearanceJson) {
     CHECK(!resolve_compact_dock_enabled(defCfg.activePresetIndex, LayoutMode::Islands));
     CHECK(!decode_material_code(defCfg.activePresetIndex).adaptiveWallpaperColor);
 
+    // Parity checks for make_material_clear (lightDir), make_material_acrylic, frost default 28u, and MotionProfile
+    {
+        const GlassMaterialParams clr = make_material_clear();
+        CHECK(clr.material == static_cast<uint32_t>(MaterialKind::Clear));
+        CHECK(clr.preferredTier == static_cast<uint32_t>(RenderTier::T0_Static));
+        CHECK(near_eq(clr.lightDirX, -0.52f) && near_eq(clr.lightDirY, -0.85f));
+        const GlassMaterialParams acr = make_material_acrylic();
+        CHECK(acr.material == static_cast<uint32_t>(MaterialKind::Acrylic));
+        CHECK(acr.preferredTier == static_cast<uint32_t>(RenderTier::Auto));
+        CHECK(near_eq(acr.blur, 22.0f) && near_eq(acr.saturation, 1.18f) && near_eq(acr.tintOpacity, 0.22f));
+        CHECK(kDefaultLiquidFrostVariant == 28u);
+        const RoundlyConfigSnapshot calmCfg = make_material_config(
+            MaterialId::Mica, LayoutMode::Islands, kVariantDefault,
+            CompactDockPref::ExplicitOn, true, MotionProfile::Calm);
+        CHECK((calmCfg.activePresetIndex & kPresetCompactPrefMask) == 0u);
+        CHECK(preset_motion_profile(calmCfg.activePresetIndex) == MotionProfile::Calm);
+    }
+
     RoundlyConfigSnapshot ortho = defCfg;
     ortho.activePresetIndex = with_adaptive_wallpaper_color(
-        with_compact_pref_v4(ortho.activePresetIndex, CompactDockPref::ExplicitOff), true);
+        with_motion_profile(ortho.activePresetIndex, MotionProfile::Calm), true);
     ortho.baseLayout.sizeMode = static_cast<uint32_t>(TaskbarSizeMode::Custom);
     ortho.baseLayout.customThicknessPx = 56.0f;
     ortho.baseLayout.clickThroughBetweenIcons = 1u;
@@ -726,7 +754,8 @@ void test_frost_curve_and_presets(const std::string& appearanceJson) {
 
     apply_material_selection(ortho, MaterialId::MicaAlt, 0u);
     CHECK(decode_material_code(ortho.activePresetIndex).materialId == MaterialId::MicaAlt);
-    CHECK(decode_material_code(ortho.activePresetIndex).compactPref == CompactDockPref::ExplicitOff);
+    CHECK(decode_material_code(ortho.activePresetIndex).compactPref == CompactDockPref::ThemeDefault);
+    CHECK(decode_material_code(ortho.activePresetIndex).motionProfile == MotionProfile::Calm);
     CHECK(decode_material_code(ortho.activePresetIndex).adaptiveWallpaperColor == true);
     CHECK(ortho.baseLayout.mode == static_cast<uint32_t>(LayoutMode::Islands));
     CHECK(near_eq(ortho.baseLayout.customThicknessPx, 56.0f));
@@ -882,11 +911,11 @@ void test_migration(const std::string& migrationJson) {
         assert_idempotent(circles);
     }
 
-    // 8. v3 ID 6 (ChromebookPill compact ON) -> ExplicitOn preserved, layout untouched
+    // 8. v3 ID 6 (ChromebookPill) -> compact bits normalized to 0, layout untouched
     {
         RoundlyConfigSnapshot pillAcrylic = make_material_config(MaterialId::Acrylic, LayoutMode::ChromebookPill);
         pillAcrylic.activePresetIndex = 0x03000006u;
-        pillAcrylic.baseMaterial = make_material_acrylic();
+        pillAcrylic.baseMaterial = detail::make_v3_acrylic();
         pillAcrylic.baseLayout.capsuleCornerRadius = 9.0f;
         pillAcrylic.baseLayout.squircleExp = 3.2f;
         pillAcrylic.baseLayout.islandGap = 12.0f;
@@ -1120,22 +1149,18 @@ void test_migration(const std::string& migrationJson) {
         } else if (name == "v3_fluent_pill_compact_preserved") {
             cfg = make_material_config(MaterialId::Acrylic, LayoutMode::ChromebookPill);
             cfg.activePresetIndex = inCode;
-            cfg.baseMaterial = make_material_acrylic();
+            cfg.baseMaterial = detail::make_v3_acrylic();
         } else if (name == "future_schema_5_untouched") {
             cfg.activePresetIndex = inCode;
         }
 
         const bool changed = migrate_config_snapshot(cfg);
         CHECK_MSG(changed == expChanged, name.c_str());
-        // R13 Wave 1B: migration normalizes compact bits (16..17) to ThemeDefault (0).
-        // Mask them out when comparing against fixture expected codes.
-        constexpr uint32_t kCompactBitsMask = 0x00030000u;
-        CHECK_MSG((cfg.activePresetIndex & ~kCompactBitsMask) == (outCode & ~kCompactBitsMask), name.c_str());
+        CHECK_MSG(cfg.activePresetIndex == outCode, name.c_str());
         const DecodedMaterialCode dec = decode_material_code(cfg.activePresetIndex);
         CHECK(static_cast<uint32_t>(dec.materialId) == static_cast<uint32_t>(expMat));
         CHECK(dec.variant == static_cast<uint32_t>(expVar));
-        // Compact bits are always normalized to ThemeDefault after migration.
-        CHECK(dec.compactPref == CompactDockPref::ThemeDefault);
+        CHECK(static_cast<uint32_t>(dec.compactPref) == static_cast<uint32_t>(expCp));
         CHECK(dec.adaptiveWallpaperColor == expAdapt);
         assert_idempotent(cfg);
 

@@ -853,6 +853,13 @@ public static class PresetCatalog
         return t > 0.0f ? MathF.Pow(t, 0.8f) : 0.0f;
     }
 
+    private static GlassMaterialParams MakeLegacyZeroLightDirClear(uint preferredTier = (uint)RenderTier.T0_Static) => new()
+    {
+        Material = (uint)MaterialKind.Clear,
+        PreferredTier = preferredTier,
+        Saturation = 1.00f
+    };
+
     private static bool IsOldFactoryClearMaterial(in GlassMaterialParams m)
     {
         if (m.Material != (uint)MaterialKind.Clear || !ApproxEq(m.TintOpacity, 0.0f))
@@ -860,6 +867,7 @@ public static class PresetCatalog
             return false;
         }
         return MaterialOpticalApproxEq(in m, MakeMaterial(MaterialId.Clear), true, false, false) ||
+               MaterialOpticalApproxEq(in m, MakeLegacyZeroLightDirClear(), true, false, false) ||
                MaterialOpticalApproxEq(in m, MakeV1001Clear(false), true, false, false) ||
                MaterialOpticalApproxEq(in m, MakeV1001Clear(true), true, false, false);
     }
@@ -1116,9 +1124,17 @@ public static class PresetCatalog
                 else
                 {
                     GlassMaterialParams factoryMat = MakeMaterial(targetMaterial, PresetCodec.VariantDefault, oldMat.PreferredTier);
-                    targetVariant = MaterialOpticalApproxEq(in oldMat, in factoryMat, true, false, false)
-                        ? PresetCodec.VariantDefault
-                        : PresetCodec.VariantCustom;
+                    GlassMaterialParams legacyFactoryMat = MakeLegacyV4R13Material(targetMaterial, PresetCodec.VariantDefault, oldMat.PreferredTier);
+                    if (MaterialOpticalApproxEq(in oldMat, in factoryMat, true, false, false) ||
+                        MaterialOpticalApproxEq(in oldMat, in legacyFactoryMat, true, false, false))
+                    {
+                        cfg.BaseMaterial = MakeMaterial(targetMaterial, PresetCodec.VariantDefault, oldMat.PreferredTier);
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else
+                    {
+                        targetVariant = PresetCodec.VariantCustom;
+                    }
                 }
             }
             else if (preSchema == PresetCodec.PresetSchemaLegacy)
@@ -1195,11 +1211,17 @@ public static class PresetCatalog
                 {
                     targetMaterial = MaterialId.LiquidGlass;
                     if (savedVariant <= PresetCodec.LiquidFrostMax &&
-                        MaterialOpticalApproxEq(
-                            in oldMat,
-                            MakeLiquidGlassMaterial((byte)savedVariant, oldMat.PreferredTier),
-                            true, false, false))
+                        (MaterialOpticalApproxEq(
+                             in oldMat,
+                             MakeLiquidGlassMaterial((byte)savedVariant, oldMat.PreferredTier),
+                             true, false, false) ||
+                         MaterialOpticalApproxEq(
+                             in oldMat,
+                             MakeLegacyV4R13Material(MaterialId.LiquidGlass, savedVariant, oldMat.PreferredTier),
+                             true, false, false)))
                     {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeLiquidGlassMaterial((byte)savedVariant, tier);
                         targetVariant = savedVariant;
                     }
                     else if (savedVariant <= PresetCodec.LiquidFrostMax &&
@@ -1246,8 +1268,10 @@ public static class PresetCatalog
                     targetMaterial = MaterialId.Acrylic;
                     GlassMaterialParams vAero = MakeV1001Aero7();
                     GlassMaterialParams lAero = MakeLegacy0Aero7();
+                    GlassMaterialParams r13Acrylic = MakeLegacyV4R13Material(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier);
                     if (MaterialOpticalApproxEq(in oldMat, in vAero, true, false, false) ||
-                        MaterialOpticalApproxEq(in oldMat, in lAero, true, false, false))
+                        MaterialOpticalApproxEq(in oldMat, in lAero, true, false, false) ||
+                        MaterialOpticalApproxEq(in oldMat, in r13Acrylic, true, false, false))
                     {
                         uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
                         cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
@@ -1265,6 +1289,15 @@ public static class PresetCatalog
                             in oldMat, MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
                             true, false, false))
                     {
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else if (MaterialOpticalApproxEq(
+                                 in oldMat,
+                                 MakeLegacyV4R13Material(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                                 true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
                         targetVariant = PresetCodec.VariantDefault;
                     }
                     else if (MaterialOpticalApproxEq(in oldMat, MakeV3PillAcrylic(oldMat.PreferredTier), true, false, false))
@@ -1297,6 +1330,16 @@ public static class PresetCatalog
                     {
                         targetVariant = PresetCodec.VariantDefault;
                         matchedFactory = true;
+                    }
+                    else if (MaterialOpticalApproxEq(
+                                 in oldMat,
+                                 MakeLegacyV4R13Material(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                                 true, false, false))
+                    {
+                        matchedFactory = true;
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, factoryTier, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
+                        targetVariant = PresetCodec.VariantDefault;
                     }
                     else if (MaterialOpticalApproxEq(in oldMat, MakeV3IslandsAcrylic(oldMat.PreferredTier), true, false, false))
                     {
@@ -1339,6 +1382,15 @@ public static class PresetCatalog
                     {
                         targetVariant = 0u;
                     }
+                    else if (MaterialOpticalApproxEq(
+                                 in oldMat,
+                                 MakeLegacyV4R13Material(MaterialId.LiquidGlass, 0u, oldMat.PreferredTier),
+                                 true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, (uint)RenderTier.Auto, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeLiquidGlassMaterial(0, tier);
+                        targetVariant = 0u;
+                    }
                     else if (MaterialOpticalApproxEq(in oldMat, MakeV3CirclesGlass(oldMat.PreferredTier), true, false, false) ||
                              MaterialOpticalApproxEq(in oldMat, MakeV1001CirclesCrystal(), true, false, false) ||
                              MaterialOpticalApproxEq(in oldMat, MakeLegacy0Ios26(), true, false, false))
@@ -1365,6 +1417,15 @@ public static class PresetCatalog
                             in oldMat, MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
                             true, false, false))
                     {
+                        targetVariant = PresetCodec.VariantDefault;
+                    }
+                    else if (MaterialOpticalApproxEq(
+                                 in oldMat,
+                                 MakeLegacyV4R13Material(MaterialId.Acrylic, PresetCodec.VariantDefault, oldMat.PreferredTier),
+                                 true, false, false))
+                    {
+                        uint tier = PreserveCustomTier(oldMat.PreferredTier, oldT1, (uint)RenderTier.Auto);
+                        cfg.BaseMaterial = MakeMaterial(MaterialId.Acrylic, PresetCodec.VariantDefault, tier);
                         targetVariant = PresetCodec.VariantDefault;
                     }
                     else if (MaterialOpticalApproxEq(in oldMat, MakeV3Acrylic(oldMat.PreferredTier), true, false, false) ||

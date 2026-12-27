@@ -86,11 +86,104 @@ public sealed partial class BehaviorPage : Page
         });
     }
 
-    private static bool IsRuleUninitialized(in StateRuleOverride r)
+    internal static bool IsRuleUninitialized(in StateRuleOverride r)
         => r.Enabled == 0 &&
            r.Material.Saturation <= 0.01f &&
            r.Material.TintOpacity <= 0.001f &&
            r.Layout.CustomThicknessPx <= 0.01f;
+
+    internal static StateRuleOverride ResolveRuleForCard(in RoundlyConfigSnapshot cfg, DynamicStateId stateId)
+    {
+        StateRuleOverride rule = cfg.GetState(stateId);
+        if (stateId == DynamicStateId.StartOpen)
+        {
+            StateRuleOverride searchRule = cfg.GetState(DynamicStateId.SearchOpen);
+            if ((rule.Enabled == 0u && searchRule.Enabled != 0u) ||
+                (IsRuleUninitialized(in rule) && !IsRuleUninitialized(in searchRule)))
+            {
+                return searchRule;
+            }
+        }
+        return rule;
+    }
+
+    internal static RoundlyConfigSnapshot ApplyRuleToggle(
+        in RoundlyConfigSnapshot current,
+        DynamicStateId stateId,
+        bool enabled)
+    {
+        RoundlyConfigSnapshot cfg = current;
+        StateRuleOverride existing = ResolveRuleForCard(in cfg, stateId);
+        if (enabled && IsRuleUninitialized(in existing))
+        {
+            existing = AppStateService.MakeDefaultScenarioRule(stateId, in cfg);
+        }
+        else
+        {
+            if (IsRuleUninitialized(in existing))
+            {
+                existing.Layout = cfg.BaseLayout;
+                existing.Material = cfg.BaseMaterial;
+            }
+            existing.Enabled = enabled ? 1u : 0u;
+        }
+        existing.Layout.StyleTrayOverflow = 0u;
+        existing.Material.AeroReflections &= ~1u;
+        WriteRuleWithMirror(ref cfg, stateId, in existing);
+        return cfg;
+    }
+
+    internal static RoundlyConfigSnapshot ApplyRuleMaterialSelection(
+        in RoundlyConfigSnapshot current,
+        DynamicStateId stateId,
+        MaterialKind matKind)
+    {
+        RoundlyConfigSnapshot cfg = current;
+        StateRuleOverride existing = ResolveRuleForCard(in cfg, stateId);
+        if (IsRuleUninitialized(in existing))
+        {
+            existing.Layout = cfg.BaseLayout;
+            existing.Material = cfg.BaseMaterial;
+        }
+
+        uint prevTier = existing.Material.PreferredTier;
+        GlassMaterialParams nextMat = PresetCatalog.MakeDefaultMaterial(matKind);
+        nextMat.PreferredTier = prevTier;
+        nextMat.AeroReflections &= ~1u;
+
+        existing.Material = nextMat;
+        existing.Layout.StyleTrayOverflow = 0u;
+        WriteRuleWithMirror(ref cfg, stateId, in existing);
+        return cfg;
+    }
+
+    internal static RoundlyConfigSnapshot ApplyRuleShapeSelection(
+        in RoundlyConfigSnapshot current,
+        DynamicStateId stateId,
+        LayoutMode layMode)
+    {
+        RoundlyConfigSnapshot cfg = current;
+        StateRuleOverride existing = ResolveRuleForCard(in cfg, stateId);
+        if (IsRuleUninitialized(in existing))
+        {
+            existing.Layout = cfg.BaseLayout;
+            existing.Material = cfg.BaseMaterial;
+        }
+
+        LayoutGeometryParams prevLay = existing.Layout;
+        LayoutGeometryParams nextLay = PresetCatalog.MakeDefaultLayout(layMode);
+        nextLay.SizeMode = prevLay.SizeMode;
+        nextLay.CustomThicknessPx = prevLay.CustomThicknessPx;
+        nextLay.ClickThroughBetweenIslands = prevLay.ClickThroughBetweenIslands;
+        nextLay.ClickThroughBetweenIcons = prevLay.ClickThroughBetweenIcons;
+        nextLay.FittsEdgeExtend = prevLay.FittsEdgeExtend;
+        nextLay.StyleTrayOverflow = 0u;
+
+        existing.Layout = nextLay;
+        existing.Material.AeroReflections &= ~1u;
+        WriteRuleWithMirror(ref cfg, stateId, in existing);
+        return cfg;
+    }
 
     private static uint NormalizeCardMaterialValue(uint materialVal) => (MaterialKind)materialVal switch
     {
@@ -142,15 +235,7 @@ public sealed partial class BehaviorPage : Page
         {
             foreach (RuleCardBinding card in _cards)
             {
-                StateRuleOverride rule = cfg.GetState(card.StateId);
-                if (card.StateId == DynamicStateId.StartOpen && rule.Enabled == 0)
-                {
-                    StateRuleOverride searchRule = cfg.GetState(DynamicStateId.SearchOpen);
-                    if (searchRule.Enabled != 0)
-                    {
-                        rule = searchRule;
-                    }
-                }
+                StateRuleOverride rule = ResolveRuleForCard(in cfg, card.StateId);
                 bool enabled = rule.Enabled != 0;
                 card.Toggle.IsOn = enabled;
                 card.OptionsPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
@@ -202,27 +287,9 @@ public sealed partial class BehaviorPage : Page
         if (!TryParseStateTag(sw.Tag, out DynamicStateId stateId)) return;
 
         bool on = sw.IsOn;
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            StateRuleOverride existing = cfg.GetState(stateId);
-            if (on && IsRuleUninitialized(in existing))
-            {
-                existing = AppStateService.MakeDefaultScenarioRule(stateId, in cfg);
-            }
-            else
-            {
-                if (IsRuleUninitialized(in existing))
-                {
-                    existing.Layout = cfg.BaseLayout;
-                    existing.Material = cfg.BaseMaterial;
-                }
-                existing.Enabled = on ? 1u : 0u;
-            }
-            existing.Layout.StyleTrayOverflow = 0u;
-            existing.Material.AeroReflections &= ~1u;
-            WriteRuleWithMirror(ref cfg, stateId, in existing);
-            return cfg;
-        }, debouncePush: false);
+        AppStateService.Current.UpdateConfig(
+            cfg => ApplyRuleToggle(in cfg, stateId, on),
+            debouncePush: false);
     }
 
     private void RuleMaterialCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -231,34 +298,9 @@ public sealed partial class BehaviorPage : Page
         if (!TryParseStateTag(combo.Tag, out DynamicStateId stateId)) return;
 
         var matKind = (MaterialKind)GetSelectedComboTag(combo, (uint)MaterialKind.Acrylic);
-
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            StateRuleOverride existing = cfg.GetState(stateId);
-            if (stateId == DynamicStateId.StartOpen && existing.Enabled == 0u)
-            {
-                StateRuleOverride legacySearch = cfg.GetState(DynamicStateId.SearchOpen);
-                if (legacySearch.Enabled != 0u)
-                {
-                    existing = legacySearch;
-                }
-            }
-            if (IsRuleUninitialized(in existing))
-            {
-                existing.Layout = cfg.BaseLayout;
-                existing.Material = cfg.BaseMaterial;
-            }
-
-            uint prevTier = existing.Material.PreferredTier;
-            GlassMaterialParams nextMat = PresetCatalog.MakeDefaultMaterial(matKind);
-            nextMat.PreferredTier = prevTier;
-            nextMat.AeroReflections &= ~1u;
-
-            existing.Material = nextMat;
-            existing.Layout.StyleTrayOverflow = 0u;
-            WriteRuleWithMirror(ref cfg, stateId, in existing);
-            return cfg;
-        }, debouncePush: false);
+        AppStateService.Current.UpdateConfig(
+            cfg => ApplyRuleMaterialSelection(in cfg, stateId, matKind),
+            debouncePush: false);
     }
 
     private void RuleShapeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -267,37 +309,8 @@ public sealed partial class BehaviorPage : Page
         if (!TryParseStateTag(combo.Tag, out DynamicStateId stateId)) return;
 
         var layMode = (LayoutMode)GetSelectedComboTag(combo, (uint)LayoutMode.Docked);
-
-        AppStateService.Current.UpdateConfig(cfg =>
-        {
-            StateRuleOverride existing = cfg.GetState(stateId);
-            if (stateId == DynamicStateId.StartOpen && existing.Enabled == 0u)
-            {
-                StateRuleOverride legacySearch = cfg.GetState(DynamicStateId.SearchOpen);
-                if (legacySearch.Enabled != 0u)
-                {
-                    existing = legacySearch;
-                }
-            }
-            if (IsRuleUninitialized(in existing))
-            {
-                existing.Layout = cfg.BaseLayout;
-                existing.Material = cfg.BaseMaterial;
-            }
-
-            LayoutGeometryParams prevLay = existing.Layout;
-            LayoutGeometryParams nextLay = PresetCatalog.MakeDefaultLayout(layMode);
-            nextLay.SizeMode = prevLay.SizeMode;
-            nextLay.CustomThicknessPx = prevLay.CustomThicknessPx;
-            nextLay.ClickThroughBetweenIslands = prevLay.ClickThroughBetweenIslands;
-            nextLay.ClickThroughBetweenIcons = prevLay.ClickThroughBetweenIcons;
-            nextLay.FittsEdgeExtend = prevLay.FittsEdgeExtend;
-            nextLay.StyleTrayOverflow = 0u;
-
-            existing.Layout = nextLay;
-            existing.Material.AeroReflections &= ~1u;
-            WriteRuleWithMirror(ref cfg, stateId, in existing);
-            return cfg;
-        }, debouncePush: false);
+        AppStateService.Current.UpdateConfig(
+            cfg => ApplyRuleShapeSelection(in cfg, stateId, layMode),
+            debouncePush: false);
     }
 }
