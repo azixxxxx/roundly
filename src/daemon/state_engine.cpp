@@ -1824,6 +1824,14 @@ RenderLifecycleController::LifecycleAction RenderLifecycleController::evaluate(
     return LifecycleAction::None;
 }
 
+uint64_t query_unbiased_time_ms() noexcept {
+    ULONGLONG ticks100ns = 0ull;
+    if (QueryUnbiasedInterruptTime(&ticks100ns) && ticks100ns != 0ull) {
+        return static_cast<uint64_t>(ticks100ns / 10000ull);
+    }
+    return static_cast<uint64_t>(GetTickCount64());
+}
+
 void RenderLifecycleController::mark_intentional_stop_started() noexcept {
     intentionalStopInFlight_ = true;
 }
@@ -1835,6 +1843,24 @@ RenderLifecycleController::ExitClassification RenderLifecycleController::classif
     idleSinceMs_ = 0ull;
     running_ = false;
     return intentional ? ExitClassification::IntentionalStop : ExitClassification::UnexpectedCrash;
+}
+
+RenderLifecycleController::ExitClassification RenderLifecycleController::classify_exit(DWORD exitCode) noexcept {
+    const bool intentional = intentionalStopInFlight_;
+    intentionalStopInFlight_ = false;
+    idleTimerArmed_ = false;
+    idleSinceMs_ = 0ull;
+    running_ = false;
+    if (intentional) {
+        return ExitClassification::IntentionalStop;
+    }
+    if (exitCode == 0u) {
+        return ExitClassification::CleanExit;
+    }
+    if (exitCode == kDeviceLostExitCode) {
+        return ExitClassification::DeviceLost;
+    }
+    return ExitClassification::UnexpectedCrash;
 }
 
 void RenderLifecycleController::note_process_started() noexcept {
@@ -1991,6 +2017,7 @@ bool DaemonDispatchQueue::is_replaceable(DispatchKind kind) noexcept {
         case DispatchKind::RemoveMonitorAppearance:
         case DispatchKind::RefreshRenderStatus:
         case DispatchKind::SyncPresentedSurface:
+        case DispatchKind::InvalidateTapSurface:
             return true;
         case DispatchKind::NotifyWallpaperChanged:
         case DispatchKind::ResetAll:
@@ -2011,6 +2038,7 @@ uint32_t DaemonDispatchQueue::item_key(const DispatchItem& item) noexcept {
         case DispatchKind::RequestAndForwardSurface:
         case DispatchKind::ForwardMotionPointer:
         case DispatchKind::SyncPresentedSurface:
+        case DispatchKind::InvalidateTapSurface:
             return item.monitorKey;
         case DispatchKind::PushConfig:
         case DispatchKind::PushSelectorProfile:
@@ -2350,6 +2378,37 @@ bool MonitorAppearanceCoordinator::t1_fallback_latched(uint32_t monitorKey) cons
     }
     auto it = entries_.find(targetKey);
     return it != entries_.end() && it->second.t1FallbackLatched;
+}
+
+bool MonitorAppearanceCoordinator::all_tracked_monitors_t1_latched() const noexcept {
+    if (entries_.empty()) {
+        return false;
+    }
+    for (const auto& [key, entry] : entries_) {
+        (void)key;
+        if (!entry.t1FallbackLatched) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void MonitorAppearanceCoordinator::record_device_lost_fallback() noexcept {
+    for (auto& [key, entry] : entries_) {
+        (void)key;
+        entry.surfaceTransferred = false;
+        entry.hasTransferredSurfaceKey = false;
+        entry.transferredSurfaceKey = SurfaceKey{};
+        entry.hasForwardedPresented = false;
+        entry.forwardedPresented = RoundlyPresentedSurfacePayload{};
+        if (entry.hasRequestedAppearance) {
+            entry.requestedAppearance.effectiveTier = static_cast<uint32_t>(RenderTier::T1_CompositionLive);
+            entry.requestedAppearance.fallbackReason =
+                static_cast<uint32_t>(AppearanceFallbackReason::DeviceLost);
+            entry.requestedAppearance.flags &= ~kAppearanceSurfaceReady;
+            entry.requestedAppearance.phase = static_cast<uint32_t>(AppearancePhase::ApplyTap);
+        }
+    }
 }
 
 void MonitorAppearanceCoordinator::remove_monitor(uint32_t monitorKey) noexcept {
@@ -2923,6 +2982,20 @@ void MonitorSceneCache::remove_monitor(uint32_t monitorKey) noexcept {
     records_.erase(monitorKey);
 }
 
+void MonitorSceneCache::prune_to_known_monitors(const std::vector<uint32_t>& activeKeys) noexcept {
+    if (activeKeys.empty()) {
+        return;
+    }
+    for (auto it = records_.begin(); it != records_.end();) {
+        if (it->first != 0u &&
+            std::find(activeKeys.begin(), activeKeys.end(), it->first) == activeKeys.end()) {
+            it = records_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void MonitorSceneCache::clear() noexcept {
     records_.clear();
     hasConfig_ = false;
@@ -2947,6 +3020,95 @@ bool SurfaceTruthWatchdog::monitor_converged(const MonitorTruth& st) const noexc
 
 void SurfaceTruthWatchdog::reset() noexcept {
     monitors_.clear();
+}
+
+void SurfaceTruthWatchdog::set_paused(bool paused, uint64_t nowMs) noexcept {
+    if (paused == paused_) {
+        return;
+    }
+    if (paused) {
+        paused_ = true;
+        pausedAtMs_ = nowMs;
+        return;
+    }
+    const uint64_t pausedDelta = (nowMs >= pausedAtMs_) ? (nowMs - pausedAtMs_) : 0ull;
+    for (auto& [key, st] : monitors_) {
+        (void)key;
+        st.escalationAnchorMs += pausedDelta;
+        st.backoffStartMs += pausedDelta;
+        if (st.startupGraceUntilMs != 0ull) {
+            st.startupGraceUntilMs += pausedDelta;
+        }
+    }
+    paused_ = false;
+    pausedAtMs_ = 0ull;
+}
+
+void SurfaceTruthWatchdog::note_worker_starting(uint32_t monitorKey, uint64_t nowMs) noexcept {
+    auto applyGrace = [nowMs](MonitorTruth& st) noexcept {
+        const uint64_t until = nowMs + kStartupGraceMs;
+        if (until > st.startupGraceUntilMs) {
+            st.startupGraceUntilMs = until;
+        }
+        if (nowMs > st.escalationAnchorMs) {
+            st.escalationAnchorMs = nowMs;
+        }
+    };
+    if (monitorKey == 0u) {
+        for (auto& [key, st] : monitors_) {
+            (void)key;
+            applyGrace(st);
+        }
+        return;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (it != monitors_.end()) {
+        applyGrace(it->second);
+    }
+}
+
+void SurfaceTruthWatchdog::note_progress(uint32_t monitorKey, uint64_t progressToken, uint64_t nowMs) noexcept {
+    if (monitorKey == 0u || progressToken == 0ull) {
+        return;
+    }
+    auto it = monitors_.find(monitorKey);
+    if (it == monitors_.end()) {
+        return;
+    }
+    MonitorTruth& st = it->second;
+    if (progressToken > st.lastProgressToken) {
+        st.lastProgressToken = progressToken;
+        if (nowMs > st.escalationAnchorMs) {
+            st.escalationAnchorMs = nowMs;
+        }
+    }
+}
+
+void SurfaceTruthWatchdog::clear_t1_fallback(uint32_t monitorKey) noexcept {
+    auto it = monitors_.find(monitorKey);
+    if (it != monitors_.end()) {
+        it->second.t1Latched = false;
+    }
+}
+
+void SurfaceTruthWatchdog::clear_all_t1_fallbacks() noexcept {
+    for (auto& [key, st] : monitors_) {
+        (void)key;
+        st.t1Latched = false;
+    }
+}
+
+void SurfaceTruthWatchdog::prune_to_known_monitors(const std::vector<uint32_t>& activeKeys) noexcept {
+    if (activeKeys.empty()) {
+        return;
+    }
+    for (auto it = monitors_.begin(); it != monitors_.end();) {
+        if (std::find(activeKeys.begin(), activeKeys.end(), it->first) == activeKeys.end()) {
+            it = monitors_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void SurfaceTruthWatchdog::note_desired_tier(uint32_t monitorKey, uint32_t desiredTier, uint64_t nowMs) noexcept {
@@ -3039,6 +3201,9 @@ bool SurfaceTruthWatchdog::monitor_unconverged(uint32_t monitorKey) const noexce
 }
 
 bool SurfaceTruthWatchdog::any_unconverged() const noexcept {
+    if (paused_) {
+        return false;
+    }
     for (const auto& [key, st] : monitors_) {
         (void)key;
         if (!monitor_converged(st)) {
@@ -3073,17 +3238,23 @@ bool SurfaceTruthWatchdog::t1_fallback_latched(uint32_t monitorKey) const noexce
 
 std::vector<SurfaceTruthWatchdog::TickAction> SurfaceTruthWatchdog::tick(uint64_t nowMs) noexcept {
     std::vector<TickAction> actions;
+    if (paused_) {
+        return actions;
+    }
     for (auto& [key, st] : monitors_) {
         if (monitor_converged(st)) {
             continue;
         }
+        const bool inStartupGrace =
+            st.startupGraceUntilMs != 0ull && nowMs < st.startupGraceUntilMs;
         const uint64_t sinceAnchor =
             (nowMs >= st.escalationAnchorMs) ? (nowMs - st.escalationAnchorMs) : 0ull;
 
         // > 1500 ms without TAP confirmation (measured from the desire start or the last
         // recovery cycle start): escalate to the next recovery cycle, or latch the honest
-        // T1 fallback once all kMaxRecoveryCycles cycles have failed.
-        if (sinceAnchor > kRecoveryWindowMs) {
+        // T1 fallback once all kMaxRecoveryCycles cycles have failed. Suppressed while
+        // the worker is within its startup/prep grace window.
+        if (!inStartupGrace && sinceAnchor > kRecoveryWindowMs) {
             TickAction action{};
             action.monitorKey = key;
             if (st.recoveryCycles < kMaxRecoveryCycles) {

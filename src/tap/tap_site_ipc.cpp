@@ -12,11 +12,17 @@ bool ov_wait_io(HANDLE h, OVERLAPPED& ov, HANDLE stopEvent, DWORD& outBytes, DWO
     return ipc_wait_overlapped_io(h, ov, deadline, stopEvent, outBytes);
 }
 
-bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0) noexcept {
+bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0, HANDLE yieldEvent = nullptr) noexcept {
     if (deadline == 0) deadline = GetTickCount64() + 5000ull;
     auto* out = static_cast<uint8_t*>(dst);
     uint32_t total = 0;
     while (total < bytes) {
+        if (yieldEvent && total == 0 && WaitForSingleObject(yieldEvent, 0) == WAIT_OBJECT_0) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
+                return false;
+            }
+        }
         ResetEvent(ioEvent);
         OVERLAPPED ov{};
         ov.hEvent = ioEvent;
@@ -24,7 +30,31 @@ bool ov_read_exact(HANDLE h, void* dst, uint32_t bytes, HANDLE stopEvent, HANDLE
         BOOL ok = ReadFile(h, out + total, bytes - total, &rd, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) return false;
-            if (!ov_wait_io(h, ov, stopEvent, rd, 5000, deadline)) return false;
+            if (yieldEvent && total == 0) {
+                const ULONGLONG now = GetTickCount64();
+                if (deadline <= now) {
+                    CancelIoEx(h, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(h, &ov, &dummy, TRUE);
+                    return false;
+                }
+                const ULONGLONG rem = deadline - now;
+                const DWORD waitMs = (rem > 0xFFFFFFFFull) ? INFINITE : static_cast<DWORD>(rem);
+                HANDLE waits[3] = { ioEvent, stopEvent, yieldEvent };
+                const DWORD count = stopEvent ? 3u : 2u;
+                if (!stopEvent) waits[1] = yieldEvent;
+                const DWORD w = WaitForMultipleObjects(count, waits, FALSE, waitMs);
+                if (w == WAIT_OBJECT_0) {
+                    if (!GetOverlappedResult(h, &ov, &rd, FALSE)) return false;
+                } else {
+                    CancelIoEx(h, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(h, &ov, &dummy, TRUE);
+                    return false;
+                }
+            } else if (!ov_wait_io(h, ov, stopEvent, rd, 5000, deadline)) {
+                return false;
+            }
         }
         if (rd == 0) return false;
         total += rd;
@@ -52,9 +82,9 @@ bool ov_write_exact(HANDLE h, const void* src, uint32_t bytes, HANDLE stopEvent,
     return true;
 }
 
-bool ov_recv_msg(HANDLE h, RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0) noexcept {
+bool ov_recv_msg(HANDLE h, RoundlyIpcHeader& hdr, std::vector<uint8_t>& payload, HANDLE stopEvent, HANDLE ioEvent, ULONGLONG deadline = 0, HANDLE yieldEvent = nullptr) noexcept {
     if (deadline == 0) deadline = GetTickCount64() + 5000ull;
-    if (!ov_read_exact(h, &hdr, sizeof(hdr), stopEvent, ioEvent, deadline)) return false;
+    if (!ov_read_exact(h, &hdr, sizeof(hdr), stopEvent, ioEvent, deadline, yieldEvent)) return false;
     const bool allowAnyVersion = is_version_agnostic_control_msg(hdr.type);
     if (hdr.magic != kIpcMagic ||
         (!allowAnyVersion && hdr.version != kProtocolVersion) ||
@@ -81,6 +111,92 @@ bool ov_send_msg(HANDLE h, RoundlyIpcMsgType type, const void* payload, uint32_t
     return true;
 }
 
+// Persistent outbound pipe handle owned by outbound_client_main() for its lifetime.
+// Eliminates per-message CreateFileW / CreateEventW / CloseHandle overhead on high-rate
+// MotionPointer / LayoutUpdate traffic and reconnects automatically on broken pipe.
+struct TapPersistentDaemonPipe {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE ioEvent = nullptr;
+    std::wstring pipeName;
+    DWORD verifiedServerPid = 0;
+
+    ~TapPersistentDaemonPipe() noexcept { close(); }
+
+    void close() noexcept {
+        if (pipe != INVALID_HANDLE_VALUE && pipe != nullptr) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+        }
+        if (ioEvent) {
+            CloseHandle(ioEvent);
+            ioEvent = nullptr;
+        }
+        pipeName.clear();
+        verifiedServerPid = 0;
+    }
+
+    bool is_healthy_for(const std::wstring& targetPipe, DWORD expectedPid) noexcept {
+        if (pipe == INVALID_HANDLE_VALUE || pipe == nullptr || !ioEvent) return false;
+        if (verifiedServerPid != expectedPid || pipeName != targetPipe) return false;
+        DWORD avail = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) || avail != 0) {
+            return false;
+        }
+        return true;
+    }
+};
+
+thread_local TapPersistentDaemonPipe* g_tlsOutboundDaemonPipe = nullptr;
+
+struct ScopedTlsDaemonPipe {
+    TapPersistentDaemonPipe pipe;
+    TapPersistentDaemonPipe* prev = nullptr;
+    ScopedTlsDaemonPipe() noexcept {
+        prev = g_tlsOutboundDaemonPipe;
+        g_tlsOutboundDaemonPipe = &pipe;
+    }
+    ~ScopedTlsDaemonPipe() noexcept {
+        pipe.close();
+        g_tlsOutboundDaemonPipe = prev;
+    }
+    ScopedTlsDaemonPipe(const ScopedTlsDaemonPipe&) = delete;
+    ScopedTlsDaemonPipe& operator=(const ScopedTlsDaemonPipe&) = delete;
+};
+
+struct MonitorPlanGenWatermark {
+    uint32_t epoch = 0u;
+    uint32_t maxQueuedGen = 0u;
+    uint32_t maxAckedGen = 0u;
+
+    void note_queued(uint32_t ep, uint32_t gen) noexcept {
+        if (ep > epoch) {
+            epoch = ep;
+            maxQueuedGen = gen;
+            maxAckedGen = 0u;
+        } else if (ep == epoch && gen > maxQueuedGen) {
+            maxQueuedGen = gen;
+        }
+    }
+
+    void note_acked(uint32_t ep, uint32_t gen) noexcept {
+        if (ep > epoch) {
+            epoch = ep;
+            maxQueuedGen = gen;
+            maxAckedGen = gen;
+        } else if (ep == epoch) {
+            if (gen > maxAckedGen) maxAckedGen = gen;
+            if (gen > maxQueuedGen) maxQueuedGen = gen;
+        }
+    }
+
+    bool is_stale_for_retry(uint32_t ep, uint32_t gen) const noexcept {
+        if (epoch == 0u) return false;
+        if (ep < epoch) return true;
+        if (ep > epoch) return false;
+        return gen <= maxAckedGen || gen < maxQueuedGen;
+    }
+};
+
 } // namespace
 
 
@@ -89,8 +205,8 @@ void RoundlyTapSite::inbound_server_main() noexcept {
         CurrentUserSecurityAttributes secAttrs;
         if (!secAttrs.init()) return;
 
-        HANDLE ovEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ovEvent) return;
+        HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ioEvent) return;
 
         std::wstring tapPipeName;
         {
@@ -98,10 +214,49 @@ void RoundlyTapSite::inbound_server_main() noexcept {
             tapPipeName = m_tapPipeName.empty() ? std::wstring(roundly::kTapPipeName) : m_tapPipeName;
         }
 
-        auto make_pipe = [&]() -> HANDLE {
+        struct TapListenSlot {
+            HANDLE pipe = INVALID_HANDLE_VALUE;
+            HANDLE connectEvent = nullptr;
+            std::unique_ptr<OVERLAPPED> ov;
+            bool immediate = false;
+            bool pendingConnect = false;
+
+            ~TapListenSlot() noexcept { close_safe(); }
+
+            void swap_with(TapListenSlot& other) noexcept {
+                std::swap(pipe, other.pipe);
+                std::swap(connectEvent, other.connectEvent);
+                std::swap(ov, other.ov);
+                std::swap(immediate, other.immediate);
+                std::swap(pendingConnect, other.pendingConnect);
+            }
+
+            void close_safe() noexcept {
+                if (pipe != INVALID_HANDLE_VALUE) {
+                    if (pendingConnect && ov) {
+                        CancelIoEx(pipe, ov.get());
+                        DWORD dummy = 0;
+                        GetOverlappedResult(pipe, ov.get(), &dummy, TRUE);
+                    }
+                    CloseHandle(pipe);
+                    pipe = INVALID_HANDLE_VALUE;
+                }
+                ov.reset();
+                immediate = false;
+                pendingConnect = false;
+                if (connectEvent) {
+                    CloseHandle(connectEvent);
+                    connectEvent = nullptr;
+                }
+            }
+        };
+
+        auto make_pipe = [&](bool firstInstance) -> HANDLE {
+            const DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+                (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
             return CreateNamedPipeW(
                 tapPipeName.c_str(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                openMode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
@@ -110,70 +265,127 @@ void RoundlyTapSite::inbound_server_main() noexcept {
                 &secAttrs.sa);
         };
 
-        HANDLE pipe = make_pipe();
-        if (pipe == INVALID_HANDLE_VALUE) {
-            CloseHandle(ovEvent);
+        auto arm_slot = [&](TapListenSlot& slot, bool firstInstance) -> bool {
+            if (slot.pipe != INVALID_HANDLE_VALUE) {
+                if (slot.pendingConnect && slot.ov) {
+                    CancelIoEx(slot.pipe, slot.ov.get());
+                    DWORD dummy = 0;
+                    GetOverlappedResult(slot.pipe, slot.ov.get(), &dummy, TRUE);
+                }
+                CloseHandle(slot.pipe);
+                slot.pipe = INVALID_HANDLE_VALUE;
+            }
+            slot.ov.reset();
+            slot.immediate = false;
+            slot.pendingConnect = false;
+            if (!slot.connectEvent) {
+                slot.connectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!slot.connectEvent) return false;
+            }
+            ResetEvent(slot.connectEvent);
+
+            HANDLE p = make_pipe(firstInstance);
+            if (p == INVALID_HANDLE_VALUE) return false;
+            auto ovPtr = std::make_unique<OVERLAPPED>();
+            ovPtr->hEvent = slot.connectEvent;
+            slot.pipe = p;
+            slot.ov = std::move(ovPtr);
+
+            if (ConnectNamedPipe(slot.pipe, slot.ov.get())) {
+                slot.immediate = true;
+                SetEvent(slot.connectEvent);
+                return true;
+            }
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                slot.immediate = true;
+                SetEvent(slot.connectEvent);
+                return true;
+            }
+            if (err == ERROR_IO_PENDING) {
+                slot.pendingConnect = true;
+                return true;
+            }
+            CloseHandle(slot.pipe);
+            slot.pipe = INVALID_HANDLE_VALUE;
+            slot.ov.reset();
+            return false;
+        };
+
+        TapListenSlot curSlot;
+        TapListenSlot nextSlot;
+        if (!arm_slot(curSlot, true)) {
+            CloseHandle(ioEvent);
             return;
         }
 
         while (!m_stopping.load(std::memory_order_acquire)) {
-            if (pipe == INVALID_HANDLE_VALUE) {
-                pipe = make_pipe();
-                if (pipe == INVALID_HANDLE_VALUE) {
+            if (curSlot.pipe == INVALID_HANDLE_VALUE) {
+                if (!arm_slot(curSlot, false)) {
                     if (WaitForSingleObject(m_stopEvent, 200) == WAIT_OBJECT_0) break;
                     continue;
                 }
             }
 
-            ResetEvent(ovEvent);
-            OVERLAPPED ov{};
-            ov.hEvent = ovEvent;
-            BOOL connected = ConnectNamedPipe(pipe, &ov);
-            if (!connected) {
-                DWORD err = GetLastError();
-                if (err == ERROR_PIPE_CONNECTED) {
-                    connected = TRUE;
-                } else if (err == ERROR_IO_PENDING) {
-                    HANDLE waits[2] = { m_stopEvent, ovEvent };
-                    DWORD wres = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                    if (wres == WAIT_OBJECT_0) {
-                        CancelIoEx(pipe, &ov);
-                        DWORD dummy = 0;
-                        GetOverlappedResult(pipe, &ov, &dummy, TRUE);
-                        break;
-                    }
+            BOOL connected = curSlot.immediate ? TRUE : FALSE;
+            if (!connected && curSlot.pendingConnect) {
+                HANDLE waits[2] = { m_stopEvent, curSlot.connectEvent };
+                DWORD wres = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wres == WAIT_OBJECT_0) {
+                    CancelIoEx(curSlot.pipe, curSlot.ov.get());
                     DWORD dummy = 0;
-                    connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE);
+                    GetOverlappedResult(curSlot.pipe, curSlot.ov.get(), &dummy, TRUE);
+                    curSlot.pendingConnect = false;
+                    break;
                 }
+                DWORD dummy = 0;
+                connected = GetOverlappedResult(curSlot.pipe, curSlot.ov.get(), &dummy, FALSE);
+                curSlot.pendingConnect = false;
             }
 
             if (connected) {
-                // Pre-create next listening instance before handling/closing current one
-                HANDLE nextPipe = make_pipe();
+                // Pre-arm next listening instance before servicing current client.
+                arm_slot(nextSlot, false);
                 DWORD clientPid = 0;
-                const bool clientOk = ipc_verify_client_same_user_and_session(pipe, &clientPid);
-                RoundlyIpcHeader hdr{};
-                std::vector<uint8_t> payload;
-                const ULONGLONG recvDeadline = GetTickCount64() + 3000ull;
-                if (clientOk && ov_recv_msg(pipe, hdr, payload, m_stopEvent, ovEvent, recvDeadline)) {
-                    handle_ipc_message(pipe, hdr, payload, ovEvent, clientPid);
-                } else if (!clientOk) {
-                    ov_send_msg(pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ovEvent, GetTickCount64() + 500ull);
+                const bool clientOk = ipc_verify_client_same_user_and_session(curSlot.pipe, &clientPid);
+                if (!clientOk) {
+                    ov_send_msg(curSlot.pipe, RoundlyIpcMsgType::Error, nullptr, 0, m_stopEvent, ioEvent, GetTickCount64() + 500ull);
+                } else {
+                    uint32_t handledCount = 0u;
+                    while (!m_stopping.load(std::memory_order_acquire)) {
+                        RoundlyIpcHeader hdr{};
+                        std::vector<uint8_t> payload;
+                        const ULONGLONG recvDeadline = GetTickCount64() + (handledCount == 0u ? 3000ull : 1000ull);
+                        HANDLE yieldEvt = (handledCount > 0u) ? nextSlot.connectEvent : nullptr;
+                        if (!ov_recv_msg(curSlot.pipe, hdr, payload, m_stopEvent, ioEvent, recvDeadline, yieldEvt)) {
+                            break;
+                        }
+                        ++handledCount;
+                        handle_ipc_message(curSlot.pipe, hdr, payload, ioEvent, clientPid);
+                        if (hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Detach)) {
+                            break;
+                        }
+                    }
                 }
-                ipc_flush_pipe_bounded(pipe, m_stopEvent, kIpcFlushTimeoutMs);
-                DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
-                pipe = nextPipe;
+                ipc_flush_pipe_bounded(curSlot.pipe, m_stopEvent, kIpcFlushTimeoutMs);
+                CloseHandle(curSlot.pipe);
+                curSlot.pipe = INVALID_HANDLE_VALUE;
+                curSlot.ov.reset();
+                curSlot.immediate = false;
+                curSlot.pendingConnect = false;
+                curSlot.swap_with(nextSlot);
             } else {
-                CloseHandle(pipe);
-                pipe = INVALID_HANDLE_VALUE;
+                CloseHandle(curSlot.pipe);
+                curSlot.pipe = INVALID_HANDLE_VALUE;
+                curSlot.ov.reset();
+                curSlot.immediate = false;
+                curSlot.pendingConnect = false;
             }
         }
 
-        if (pipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(pipe);
-        }
-        CloseHandle(ovEvent);
+        curSlot.close_safe();
+        nextSlot.close_safe();
+        CloseHandle(ioEvent);
     } catch (...) {
     }
 }
@@ -185,52 +397,108 @@ RoundlyTapSite::TapSendOutcome RoundlyTapSite::send_one_daemon_request(const std
         expectedDaemonPid = m_daemonPid;
     }
     if (expectedDaemonPid == 0) {
+        if (g_tlsOutboundDaemonPipe) g_tlsOutboundDaemonPipe->close();
         return TapSendOutcome::TransportError;
     }
     const ULONGLONG deadline = GetTickCount64() + 300ull;
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    while (true) {
-        if (m_stopping.load(std::memory_order_acquire)) return TapSendOutcome::TransportError;
-        if (m_stopEvent && WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) {
-            return TapSendOutcome::TransportError;
+
+    auto open_verified = [&](HANDLE& outPipe, HANDLE& outEvent) noexcept -> bool {
+        outPipe = INVALID_HANDLE_VALUE;
+        outEvent = nullptr;
+        while (true) {
+            if (m_stopping.load(std::memory_order_acquire)) return false;
+            if (m_stopEvent && WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) {
+                return false;
+            }
+            HANDLE p = CreateFileW(
+                pipeName.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                nullptr,
+                OPEN_EXISTING,
+                kIpcClientCreateFileFlags,
+                nullptr);
+            if (p != INVALID_HANDLE_VALUE) {
+                DWORD serverPid = 0;
+                if (!ipc_get_named_pipe_server_pid(p, serverPid) ||
+                    serverPid != expectedDaemonPid ||
+                    !ipc_process_same_user_and_session(serverPid)) {
+                    CloseHandle(p);
+                    return false;
+                }
+                HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!ev) {
+                    CloseHandle(p);
+                    return false;
+                }
+                outPipe = p;
+                outEvent = ev;
+                return true;
+            }
+            const DWORD err = GetLastError();
+            if (err != ERROR_PIPE_BUSY) return false;
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return false;
+            DWORD rem = static_cast<DWORD>(deadline - now);
+            if (rem > 100u) rem = 100u;
+            WaitNamedPipeW(pipeName.c_str(), rem);
         }
-        pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) break;
-        const DWORD err = GetLastError();
-        if (err != ERROR_PIPE_BUSY) return TapSendOutcome::TransportError;
-        const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) return TapSendOutcome::TransportError;
-        DWORD rem = static_cast<DWORD>(deadline - now);
-        if (rem > 100u) rem = 100u;
-        WaitNamedPipeW(pipeName.c_str(), rem);
-    }
-    DWORD serverPid = 0;
-    if (!ipc_get_named_pipe_server_pid(pipe, serverPid) ||
-        serverPid != expectedDaemonPid ||
-        !ipc_process_same_user_and_session(serverPid)) {
-        CloseHandle(pipe);
-        return TapSendOutcome::TransportError;
-    }
-    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ioEvent) {
-        CloseHandle(pipe);
-        return TapSendOutcome::TransportError;
-    }
+    };
+
+    auto try_roundtrip = [&](HANDLE p, HANDLE ev, RoundlyIpcHeader& respHdr, std::vector<uint8_t>& respPayload) noexcept -> bool {
+        respPayload.clear();
+        const bool sent = ipc_send_message_overlapped(p, type, payload, payloadSize, ev, deadline, m_stopEvent);
+        return sent && ipc_recv_message_overlapped(p, respHdr, respPayload, ev, deadline, m_stopEvent);
+    };
+
     RoundlyIpcHeader respHdr{};
     std::vector<uint8_t> respPayload;
-    const bool sent = ipc_send_message_overlapped(pipe, type, payload, payloadSize, ioEvent, deadline, m_stopEvent);
-    const bool received = sent && ipc_recv_message_overlapped(pipe, respHdr, respPayload, ioEvent, deadline, m_stopEvent);
-    CloseHandle(ioEvent);
-    CloseHandle(pipe);
+    bool received = false;
+
+    if (TapPersistentDaemonPipe* persistent = g_tlsOutboundDaemonPipe) {
+        // Fast path: reuse persistent outbound pipe handle when healthy.
+        if (persistent->is_healthy_for(pipeName, expectedDaemonPid)) {
+            received = try_roundtrip(persistent->pipe, persistent->ioEvent, respHdr, respPayload);
+            if (!received) {
+                persistent->close();
+            }
+        } else if (persistent->pipe != INVALID_HANDLE_VALUE) {
+            persistent->close();
+        }
+        // Reconnect once automatically if not connected or previous persistent handle broke.
+        if (!received && GetTickCount64() < deadline) {
+            HANDLE p = INVALID_HANDLE_VALUE;
+            HANDLE ev = nullptr;
+            if (open_verified(p, ev)) {
+                persistent->pipe = p;
+                persistent->ioEvent = ev;
+                persistent->pipeName = pipeName;
+                persistent->verifiedServerPid = expectedDaemonPid;
+                received = try_roundtrip(persistent->pipe, persistent->ioEvent, respHdr, respPayload);
+                if (!received) {
+                    persistent->close();
+                }
+            }
+        }
+    } else {
+        HANDLE p = INVALID_HANDLE_VALUE;
+        HANDLE ev = nullptr;
+        if (open_verified(p, ev)) {
+            received = try_roundtrip(p, ev, respHdr, respPayload);
+            CloseHandle(ev);
+            CloseHandle(p);
+        }
+    }
+
     if (!received) {
         return TapSendOutcome::TransportError;
     }
     if (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack)) {
-        if (outPayload) *outPayload = respPayload;
+        if (outPayload) *outPayload = std::move(respPayload);
         return TapSendOutcome::Ack;
     }
     if (respHdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Error)) {
-        if (outError) *outError = respPayload;
+        if (outError) *outError = std::move(respPayload);
         return TapSendOutcome::Rejected;
     }
     return TapSendOutcome::Rejected;
@@ -238,6 +506,8 @@ RoundlyTapSite::TapSendOutcome RoundlyTapSite::send_one_daemon_request(const std
 
 void RoundlyTapSite::outbound_client_main() noexcept {
     try {
+        ScopedTlsDaemonPipe persistentPipeScope;
+        std::unordered_map<uint32_t, MonitorPlanGenWatermark> planGenByMonitor;
         HANDLE waitHandles[2] = { m_stopEvent, m_sendEvent };
         while (!m_stopping.load(std::memory_order_acquire)) {
             std::wstring pipeName;
@@ -291,6 +561,7 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                     if (failed) {
                         m_pendingMotionPlans.clear();
                         m_retryMotionPlans.clear();
+                        planGenByMonitor.clear();
                         m_surfaceStateQueue.clear();
                         m_motionRetryAfterTick = 0u;
                         m_pointerMailbox.reset();
@@ -368,7 +639,22 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                     m_motionRetryAfterTick = 0u;
                 } else if (now >= m_motionRetryAfterTick) {
                     for (auto& [mon, plan] : m_retryMotionPlans) {
-                        (void)mon;
+                        // Never promote a stale retry (gen <= maxAckedGen or gen < maxQueuedGen)
+                        // and never overwrite a newer entry already in m_pendingMotionPlans.
+                        const auto wmIt = planGenByMonitor.find(mon);
+                        if (wmIt != planGenByMonitor.end() &&
+                            wmIt->second.is_stale_for_retry(plan.header.epoch, plan.header.generation)) {
+                            continue;
+                        }
+                        auto pit = m_pendingMotionPlans.find(mon);
+                        if (pit != m_pendingMotionPlans.end()) {
+                            const auto& newer = pit->second.header;
+                            if (newer.epoch > plan.header.epoch ||
+                                (newer.epoch == plan.header.epoch &&
+                                 newer.generation >= plan.header.generation)) {
+                                continue;
+                            }
+                        }
                         m_pendingMotionPlans[mon] = std::move(plan);
                     }
                     m_retryMotionPlans.clear();
@@ -428,7 +714,7 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                 }
                 if (m_motionChannel.can_send_plan()) {
                     for (auto& [mon, plan] : m_pendingMotionPlans) {
-                        (void)mon;
+                        planGenByMonitor[mon].note_queued(plan.header.epoch, plan.header.generation);
                         toSendPlans.push_back(std::move(plan));
                     }
                 }
@@ -549,19 +835,45 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                     " geometry=" + format_motion_plan_diag(plan.header, plan.records.data()),
                     plan.header.monitorKey);
                 if (outcome == TapSendOutcome::Rejected) {
+                    const uint32_t mon = plan.header.monitorKey;
                     const uint32_t attempts = plan.rejectAttempts + 1u;
-                    if (tap_motion_retry_allowed(attempts)) {
+                    bool dropStale = planGenByMonitor[mon].is_stale_for_retry(
+                        plan.header.epoch, plan.header.generation);
+                    if (!dropStale && tap_motion_retry_allowed(attempts)) {
                         PendingMotionPlan retry = plan;
                         retry.rejectAttempts = attempts;
                         const ULONGLONG retryAt = GetTickCount64() +
                             tap_motion_reject_retry_delay_ms(plan.rejectAttempts);
                         {
                             std::lock_guard<std::mutex> lock(m_outboundMutex);
-                            m_retryMotionPlans[plan.header.monitorKey] = std::move(retry);
-                            if (m_motionRetryAfterTick == 0u || retryAt < m_motionRetryAfterTick) {
-                                m_motionRetryAfterTick = retryAt;
+                            // Check if a newer plan was already queued by the UI thread.
+                            auto pit = m_pendingMotionPlans.find(mon);
+                            if (pit != m_pendingMotionPlans.end()) {
+                                const auto& pHdr = pit->second.header;
+                                planGenByMonitor[mon].note_queued(pHdr.epoch, pHdr.generation);
+                                if (pHdr.epoch > retry.header.epoch ||
+                                    (pHdr.epoch == retry.header.epoch &&
+                                     pHdr.generation >= retry.header.generation)) {
+                                    dropStale = true;
+                                }
+                            }
+                            if (!dropStale) {
+                                auto rit = m_retryMotionPlans.find(mon);
+                                const bool hasNewerRetry = rit != m_retryMotionPlans.end() &&
+                                    (rit->second.header.epoch > retry.header.epoch ||
+                                     (rit->second.header.epoch == retry.header.epoch &&
+                                      rit->second.header.generation > retry.header.generation));
+                                if (!hasNewerRetry) {
+                                    m_retryMotionPlans[mon] = std::move(retry);
+                                    if (m_motionRetryAfterTick == 0u || retryAt < m_motionRetryAfterTick) {
+                                        m_motionRetryAfterTick = retryAt;
+                                    }
+                                }
                             }
                         }
+                        continue;
+                    }
+                    if (dropStale) {
                         continue;
                     }
                     // A rejected plan is local to that plan. It must not disable
@@ -573,6 +885,8 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                     motionTransportFailed = true;
                     break;
                 }
+                planGenByMonitor[plan.header.monitorKey].note_acked(
+                    plan.header.epoch, plan.header.generation);
                 if (plan.prepareSurface && motion_surface_enabled()) {
                     RoundlySurfaceStatePayload prepare{};
                     prepare.monitorKey = plan.header.monitorKey;
@@ -664,6 +978,7 @@ void RoundlyTapSite::outbound_client_main() noexcept {
                     m_motionPlanResync.store(true, std::memory_order_release);
                     m_pendingMotionPlans.clear();
                     m_retryMotionPlans.clear();
+                    planGenByMonitor.clear();
                     m_motionRetryAfterTick = 0u;
                     m_pointerMailbox.reset();
                     m_pointerMonitors.clear();
@@ -1192,6 +1507,7 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                                 break;
                             }
                             case TapSurfaceV2TransferDisposition::DuplicateSameSerial:
+                            case TapSurfaceV2TransferDisposition::AlreadyReleased:
                                 ok = true;
                                 break;
                             case TapSurfaceV2TransferDisposition::RedundantNewHandle: {
@@ -1233,11 +1549,67 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
             case RoundlyIpcMsgType::PresentedSurface: {
                 bool ok = false;
                 bool stateChanged = false;
+                bool invalidated = false;
                 RoundlyPresentedSurfacePayload ps{};
                 if (is_authorized_daemon_pid(clientPid) &&
                     payload.size() == sizeof(RoundlyPresentedSurfacePayload)) {
                     std::memcpy(&ps, payload.data(), sizeof(ps));
-                    if (is_valid_presented_surface_payload(ps)) {
+                    if (is_presented_surface_invalidated(ps)) {
+                        bool epochChanged = false;
+                        {
+                            std::lock_guard<std::mutex> lock(m_surfaceMutex);
+                            if (m_surfaceV2Tracker.on_invalidated(ps, &epochChanged)) {
+                                ok = true;
+                                invalidated = true;
+                                stateChanged = true;
+                                if (epochChanged) {
+                                    for (auto& [mon, handle] : m_pendingSurfacesByMonitor) {
+                                        (void)mon;
+                                        if (handle) CloseHandle(handle);
+                                    }
+                                    m_pendingSurfacesByMonitor.clear();
+                                    m_pendingSurfaceBindingSerialByMonitor.clear();
+                                    m_boundSurfacesByMonitor.clear();
+                                    m_lastAcceptedSurfaceHandleByMonitor.clear();
+                                } else {
+                                    m_boundSurfacesByMonitor.erase(ps.key.monitorKey);
+                                    if (ps.key.surfaceGeneration == 0ull) {
+                                        auto pit = m_pendingSurfacesByMonitor.find(ps.key.monitorKey);
+                                        if (pit != m_pendingSurfacesByMonitor.end()) {
+                                            if (pit->second) CloseHandle(pit->second);
+                                            m_pendingSurfacesByMonitor.erase(pit);
+                                            m_pendingSurfaceBindingSerialByMonitor.erase(ps.key.monitorKey);
+                                        }
+                                    }
+                                }
+                                std::lock_guard<std::mutex> mlock(m_motionMutex);
+                                m_readySurfaceByMonitor.erase(ps.key.monitorKey);
+                                m_sourceSwitchByMonitor.erase(ps.key.monitorKey);
+                            }
+                        }
+                        if (ok) {
+                            const uint32_t monKey = ps.key.monitorKey;
+                            queue_motion_log("[MOTION] PresentedSurface invalidated mon=" + std::to_string(monKey) +
+                                " epoch=" + std::to_string(ps.key.workerEpoch) +
+                                " gen=" + std::to_string(ps.key.surfaceGeneration), monKey);
+                            dispatch_to_ui([this, monKey]() {
+                                for (auto& [handle, slot] : m_persistentTrees) {
+                                    (void)handle;
+                                    if (slot.monitorKey != monKey) continue;
+                                    const uint64_t activeTid = slot.tree.active_external_transition_id();
+                                    if (activeTid != 0u) {
+                                        slot.tree.notify_source_failed(activeTid);
+                                    } else {
+                                        slot.tree.notify_surface_released(0u);
+                                    }
+                                }
+                                apply_current_config_on_ui_thread();
+                            });
+                            ov_send_msg(pipe, RoundlyIpcMsgType::Ack, nullptr, 0, m_stopEvent, ioEvent);
+                            return;
+                        }
+                    } else if (is_valid_presented_surface_payload(ps)) {
+                        (void)invalidated;
                         bool epochChanged = false;
                         {
                             std::lock_guard<std::mutex> lock(m_surfaceMutex);

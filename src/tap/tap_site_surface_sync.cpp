@@ -28,9 +28,32 @@ void RoundlyTapSite::close_external_surface_handle() noexcept {
 
 void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compositor) noexcept {
     try {
+        struct ScopedSurfaceHandle {
+            HANDLE h = nullptr;
+            ScopedSurfaceHandle() noexcept = default;
+            explicit ScopedSurfaceHandle(HANDLE handle) noexcept : h(handle) {}
+            ~ScopedSurfaceHandle() noexcept { reset(); }
+            ScopedSurfaceHandle(const ScopedSurfaceHandle&) = delete;
+            ScopedSurfaceHandle& operator=(const ScopedSurfaceHandle&) = delete;
+            ScopedSurfaceHandle(ScopedSurfaceHandle&& other) noexcept : h(other.h) { other.h = nullptr; }
+            ScopedSurfaceHandle& operator=(ScopedSurfaceHandle&& other) noexcept {
+                if (this != &other) {
+                    reset();
+                    h = other.h;
+                    other.h = nullptr;
+                }
+                return *this;
+            }
+            void reset(HANDLE next = nullptr) noexcept {
+                if (h && h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(h);
+                }
+                h = next;
+            }
+        };
         struct PendingBind {
             uint32_t monitorKey = 0u;
-            HANDLE handle = nullptr;
+            ScopedSurfaceHandle handle;
             uint64_t bindingSerial = 0u;
             bool isV2 = false;
             SurfaceKey v2Key{};
@@ -43,10 +66,11 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
             std::lock_guard<std::mutex> lock(m_surfaceMutex);
             if (m_pendingSurfacesByMonitor.empty()) return;
             toBind.reserve(m_pendingSurfacesByMonitor.size());
-            for (const auto& [monKey, handle] : m_pendingSurfacesByMonitor) {
+            for (auto& [monKey, handle] : m_pendingSurfacesByMonitor) {
                 PendingBind item{};
                 item.monitorKey = monKey;
-                item.handle = handle;
+                item.handle.reset(handle);
+                handle = nullptr;
                 const auto serialIt = m_pendingSurfaceBindingSerialByMonitor.find(monKey);
                 item.bindingSerial = serialIt != m_pendingSurfaceBindingSerialByMonitor.end()
                     ? serialIt->second : 0u;
@@ -57,14 +81,14 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
                 uint32_t v2H = 0u;
                 if (m_surfaceV2Tracker.pending_transfer(
                         monKey, &v2Key, &v2Serial, &v2Handle, &v2W, &v2H) &&
-                    v2Handle == reinterpret_cast<uint64_t>(handle)) {
+                    v2Handle == reinterpret_cast<uint64_t>(item.handle.h)) {
                     item.isV2 = true;
                     item.v2Key = v2Key;
                     item.v2TransferSerial = v2Serial;
                     item.v2WidthPx = v2W;
                     item.v2HeightPx = v2H;
                 }
-                toBind.push_back(item);
+                toBind.push_back(std::move(item));
             }
             m_pendingSurfacesByMonitor.clear();
             m_pendingSurfaceBindingSerialByMonitor.clear();
@@ -72,7 +96,7 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
 
         auto interop = compositor.try_as<ABI::Windows::UI::Composition::ICompositorInterop>();
         for (auto& item : toBind) {
-            HANDLE hToBind = item.handle;
+            HANDLE hToBind = item.handle.h;
             if (!hToBind) continue;
             bool bound = false;
             if (interop) {
@@ -139,7 +163,7 @@ void RoundlyTapSite::bind_pending_external_surfaces(const wuc::Compositor& compo
                     m_readySurfaceByMonitor.erase(item.monitorKey);
                 }
             }
-            CloseHandle(hToBind);
+            item.handle.reset();
         }
     } catch (...) {
     }

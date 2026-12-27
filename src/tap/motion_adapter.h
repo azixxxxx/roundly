@@ -1841,7 +1841,8 @@ enum class TapSurfaceV2TransferDisposition : uint32_t {
     DuplicateSameSerial = 1u,
     RedundantNewHandle = 2u,
     RejectedStale = 3u,
-    RejectedInvalid = 4u
+    RejectedInvalid = 4u,
+    AlreadyReleased = 5u
 };
 
 struct TapSurfaceV2TransferResult {
@@ -1958,6 +1959,10 @@ public:
         }
         const EpochAdmit admit = admit_epoch(p.key.workerEpoch);
         if (admit == EpochAdmit::RejectedRetired || admit == EpochAdmit::RejectedStale) {
+            if (has_closed_owned_handle(p.key.monitorKey, p.surfaceHandleValue)) {
+                out.disposition = TapSurfaceV2TransferDisposition::AlreadyReleased;
+                return out;
+            }
             out.disposition = TapSurfaceV2TransferDisposition::RejectedStale;
             return out;
         }
@@ -1969,16 +1974,32 @@ public:
             return out;
         }
         if (contains_tuple(s.staleTransfers, tuple)) {
+            if (has_closed_owned_handle(p.key.monitorKey, p.surfaceHandleValue)) {
+                out.disposition = TapSurfaceV2TransferDisposition::AlreadyReleased;
+                return out;
+            }
             out.disposition = TapSurfaceV2TransferDisposition::RejectedStale;
             return out;
         }
-        if (p.key.surfaceGeneration < s.highestKnownGeneration) {
+        const bool staleGen = p.key.surfaceGeneration < s.highestKnownGeneration;
+        const bool staleSerial =
+            p.key.surfaceGeneration == s.highestKnownGeneration &&
+            s.highestTransferSerial != 0ull &&
+            p.transferSerial <= s.highestTransferSerial;
+        if (staleGen || staleSerial) {
+            if (has_closed_owned_handle(p.key.monitorKey, p.surfaceHandleValue)) {
+                out.disposition = TapSurfaceV2TransferDisposition::AlreadyReleased;
+                return out;
+            }
             record_tuple(s.staleTransfers, tuple);
             out.disposition = TapSurfaceV2TransferDisposition::RejectedStale;
             return out;
         }
         if (p.key.surfaceGeneration > s.highestKnownGeneration) {
             s.highestKnownGeneration = p.key.surfaceGeneration;
+        }
+        if (p.transferSerial > s.highestTransferSerial) {
+            s.highestTransferSerial = p.transferSerial;
         }
 
         if (s.hasBound && surface_keys_equal(s.boundKey, p.key) &&
@@ -2012,6 +2033,45 @@ public:
         out.disposition = TapSurfaceV2TransferDisposition::AcceptedPending;
         out.stateChanged = true;
         return out;
+    }
+
+    bool on_invalidated(const RoundlyPresentedSurfacePayload& p, bool* outEpochChanged = nullptr) noexcept {
+        if (outEpochChanged) *outEpochChanged = false;
+        if (!is_presented_surface_invalidated(p)) {
+            return false;
+        }
+        if (activeWorkerEpoch_ != 0ull) {
+            if (p.key.workerEpoch < activeWorkerEpoch_ ||
+                retiredEpochSet_.find(p.key.workerEpoch) != retiredEpochSet_.end()) {
+                return false;
+            }
+            if (p.key.workerEpoch > activeWorkerEpoch_) {
+                const EpochAdmit admit = admit_epoch(p.key.workerEpoch);
+                if (outEpochChanged) *outEpochChanged = (admit == EpochAdmit::AcceptedNew);
+            }
+        }
+        auto it = monitors_.find(p.key.monitorKey);
+        if (it == monitors_.end() || !it->second.tracked) {
+            return true;
+        }
+        MonitorState& s = it->second;
+        if (p.key.surfaceGeneration == 0ull || p.key.surfaceGeneration >= s.highestKnownGeneration) {
+            s.hasPresented = false;
+            s.presented = {};
+            if (p.key.surfaceGeneration == 0ull ||
+                (s.hasBound && p.key.surfaceGeneration >= s.boundKey.surfaceGeneration)) {
+                if (s.hasBound && s.boundHandleValue != 0ull) {
+                    record_closed_owned_handle(p.key.monitorKey, s.boundHandleValue);
+                }
+                s.hasBound = false;
+                s.boundKey = {};
+                s.boundWidthPx = 0u;
+                s.boundHeightPx = 0u;
+                s.boundTransferSerial = 0ull;
+                s.boundHandleValue = 0ull;
+            }
+        }
+        return true;
     }
 
     TapSurfaceV2PresentResult on_presented(
@@ -2084,6 +2144,9 @@ public:
         s.boundHeightPx = heightPx;
         s.boundTransferSerial = transferSerial;
         s.boundHandleValue = handleValue;
+        // bind_pending_external_surfaces closes the Win32 HANDLE right after
+        // CreateCompositionSurfaceForHandle; record it so stale replays hit AlreadyReleased.
+        record_closed_owned_handle(monitorKey, handleValue);
         return true;
     }
 
@@ -2167,6 +2230,7 @@ private:
         bool tracked = false;
         uint64_t epoch = 0ull;
         uint64_t highestKnownGeneration = 0ull;
+        uint64_t highestTransferSerial = 0ull;
 
         bool hasPendingTransfer = false;
         SurfaceKey pendingKey{};
@@ -2258,6 +2322,14 @@ private:
         while (closedOwnedHandles_.size() > kClosedHandleCapacity) {
             closedOwnedHandles_.pop_front();
         }
+    }
+
+    bool has_closed_owned_handle(uint32_t monitorKey, uint64_t handleValue) const noexcept {
+        if (monitorKey == 0u || handleValue == 0ull) return false;
+        for (const auto& entry : closedOwnedHandles_) {
+            if (entry.first == monitorKey && entry.second == handleValue) return true;
+        }
+        return false;
     }
 
     bool consume_closed_owned_handle(uint32_t monitorKey, uint64_t handleValue) noexcept {

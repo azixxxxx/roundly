@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -53,7 +54,7 @@ public:
 
 private:
     void server_loop();
-    void handle_client(HANDLE pipe);
+    void handle_client(HANDLE pipe, HANDLE nextConnectEvent);
 
     std::wstring pipeName_;
     DaemonIpcHandlers handlers_;
@@ -92,7 +93,7 @@ struct IpcClientPoolStats {
 class IpcClientPool {
 public:
     static constexpr size_t kMaxPooledPipes = 8;
-    static constexpr size_t kMaxHandlesPerPipe = 2;
+    static constexpr size_t kMaxHandlesPerPipe = 1;
     static constexpr uint64_t kIdleTtlMs = 30000;
 
     IpcClientPool() = default;
@@ -134,10 +135,12 @@ private:
     void prune_expired_locked(ULONGLONG now) noexcept;
     uint64_t current_pipe_epoch_locked(const std::wstring& pipeName) const;
     void return_to_pool(PooledPipe& slot) noexcept;
+    std::shared_ptr<std::mutex> get_pipe_lock(const std::wstring& pipeName);
 
     mutable std::mutex mutex_;
     std::vector<PooledPipe> slots_;
     std::unordered_map<std::wstring, uint64_t> invalidateEpochs_;
+    std::unordered_map<std::wstring, std::shared_ptr<std::mutex>> pipeLocks_;
     uint64_t clearEpoch_ = 0;
     IpcClientPoolStats stats_{};
 };

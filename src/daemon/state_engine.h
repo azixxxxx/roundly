@@ -528,10 +528,25 @@ bool config_needs_render_worker(
     bool sessionMicaBrushUnavailable,
     bool analysisPending) noexcept;
 
+// Query monotonic unbiased time in milliseconds (excludes S0ix/standby sleep time).
+uint64_t query_unbiased_time_ms() noexcept;
+
+struct SessionPowerState {
+    bool displayOff = false;
+    bool suspended = false;
+    bool sessionLocked = false;
+    bool rdpDisconnected = false;
+
+    bool is_paused() const noexcept {
+        return displayOff || suspended || sessionLocked || rdpDisconnected;
+    }
+};
+
 // R13: lazy render worker lifecycle state machine (30s idle stop, intentional vs crash exit).
 class RenderLifecycleController {
 public:
     static constexpr uint64_t kIdleStopDelayMs = 30000ull;
+    static constexpr DWORD kDeviceLostExitCode = 3u;
 
     enum class LifecycleAction {
         None = 0,
@@ -543,7 +558,9 @@ public:
 
     enum class ExitClassification {
         IntentionalStop = 0,
-        UnexpectedCrash = 1
+        UnexpectedCrash = 1,
+        CleanExit = 2,
+        DeviceLost = 3
     };
 
     LifecycleAction evaluate(
@@ -555,6 +572,7 @@ public:
     void mark_intentional_stop_started() noexcept;
     void note_process_started() noexcept;
     ExitClassification classify_exit() noexcept;
+    ExitClassification classify_exit(DWORD exitCode) noexcept;
 
     bool idle_timer_armed() const noexcept { return idleTimerArmed_; }
     bool intentional_stop_in_flight() const noexcept { return intentionalStopInFlight_; }
@@ -646,7 +664,8 @@ enum class DispatchKind {
     ForwardMotionPointer,
     ForwardSurfaceState,
     RefreshRenderStatus,
-    SyncPresentedSurface
+    SyncPresentedSurface,
+    InvalidateTapSurface
 };
 
 struct DispatchItem {
@@ -663,6 +682,8 @@ struct DispatchItem {
     uint32_t heightPx = 0;
     uint32_t retryAttempt = 0;
     bool renderOnly = false;
+    uint64_t invalidationWorkerEpoch = 0ull;
+    uint64_t invalidationSurfaceGen = 0ull;
 };
 
 // Bounded coalescing dispatch queue: replaceable per-kind/per-key jobs are merged,
@@ -728,6 +749,8 @@ public:
     void clear_t1_fallback(uint32_t monitorKey) noexcept;
     void clear_all_t1_fallbacks() noexcept;
     bool t1_fallback_latched(uint32_t monitorKey) const noexcept;
+    bool all_tracked_monitors_t1_latched() const noexcept;
+    void record_device_lost_fallback() noexcept;
 
     bool record_wallpaper_analysis(const RoundlyWallpaperAnalysisPayload& payload, bool requestedAsPrimary = false) noexcept;
     void mark_analysis_dirty(uint32_t monitorKey, uint64_t minGeneration = 0) noexcept;
@@ -833,6 +856,7 @@ public:
 
     std::vector<uint32_t> monitors_with_layout() const;
     void remove_monitor(uint32_t monitorKey) noexcept;
+    void prune_to_known_monitors(const std::vector<uint32_t>& activeKeys) noexcept;
     void clear() noexcept;
     size_t monitor_count() const noexcept { return records_.size(); }
 
@@ -867,6 +891,7 @@ class SurfaceTruthWatchdog {
 public:
     static constexpr uint64_t kTickIntervalMs = 250ull;
     static constexpr uint64_t kRecoveryWindowMs = 1500ull;
+    static constexpr uint64_t kStartupGraceMs = 12000ull;
     static constexpr uint32_t kMaxRecoveryCycles = 3u;
     static constexpr uint32_t kBackoffStepCount = 5u;
     static constexpr uint64_t kBackoffStepsMs[kBackoffStepCount] =
@@ -894,13 +919,27 @@ public:
     };
 
     void reset() noexcept;
+    // Freeze/unfreeze during DisplayOff / S0ix Standby / Session Lock / RDP Disconnect.
+    // While paused, tick() produces no recovery actions and any_unconverged() is false.
+    // On unpause, anchors shift by the paused duration so sleep never triggers escalation.
+    void set_paused(bool paused, uint64_t nowMs) noexcept;
+    bool is_paused() const noexcept { return paused_; }
+    // Startup/prep grace (12s): suppresses escalation/kill while the worker is starting
+    // or preparing backdrop resources, while still allowing bounded RetrySync steps.
+    void note_worker_starting(uint32_t monitorKey, uint64_t nowMs) noexcept;
+    // Progress-aware suppression: advancing analysis.generation or presentCount resets
+    // the escalation anchor so active progress never triggers a kill.
+    void note_progress(uint32_t monitorKey, uint64_t progressToken, uint64_t nowMs) noexcept;
     // desiredTier == 0 clears the T2/T3 desire (disabled / SafeMode / T0 / T1 / latched).
     // A changed or newly-desired tier starts a fresh desire phase (backoff + cycles reset).
     void note_desired_tier(uint32_t monitorKey, uint32_t desiredTier, uint64_t nowMs) noexcept;
     // TAP Applied confirmation: effective tier + kAppearanceSurfaceReady flag.
     void note_tap_applied(uint32_t monitorKey, uint32_t effectiveTier, bool surfaceReady, uint64_t nowMs) noexcept;
     void note_t1_fallback_latched(uint32_t monitorKey) noexcept;
+    void clear_t1_fallback(uint32_t monitorKey) noexcept;
+    void clear_all_t1_fallbacks() noexcept;
     void remove_monitor(uint32_t monitorKey) noexcept;
+    void prune_to_known_monitors(const std::vector<uint32_t>& activeKeys) noexcept;
 
     bool monitor_unconverged(uint32_t monitorKey) const noexcept;
     bool any_unconverged() const noexcept;
@@ -928,6 +967,8 @@ private:
         // inter-attempt delays) is anchored here and is NOT reset by recovery cycles, so
         // every backoff step observably fires across the unconverged timeline.
         uint64_t backoffStartMs = 0u;
+        uint64_t startupGraceUntilMs = 0u;
+        uint64_t lastProgressToken = 0ull;
         uint32_t nextBackoffIndex = 0u;
         uint32_t recoveryCycles = 0u;
     };
@@ -935,6 +976,8 @@ private:
     static bool tier_desires_exact(uint32_t tier) noexcept;
     bool monitor_converged(const MonitorTruth& st) const noexcept;
 
+    bool paused_ = false;
+    uint64_t pausedAtMs_ = 0ull;
     std::unordered_map<uint32_t, MonitorTruth> monitors_;
 };
 

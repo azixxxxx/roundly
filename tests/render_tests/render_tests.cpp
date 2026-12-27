@@ -7891,6 +7891,152 @@ bool test_pairwise_material_delta_e_and_swatch_export() {
     return true;
 }
 
+// ============================================================================
+// GA-1C: Worker-level monotonic surfaceGeneration & pipe squatting / invalidation
+// ============================================================================
+bool test_ga1c_monotonic_surface_generation_and_invalidation() {
+    static constexpr const char* kName = "test_ga1c_monotonic_surface_generation_and_invalidation";
+    using namespace roundly;
+
+    // 1. WorkerSurfaceGenerationRegistry guarantees strictly monotonic surfaceGeneration
+    //    across MonitorPipeline detach (>500ms) + recreate within the same workerEpoch.
+    {
+        WorkerSurfaceGenerationRegistry reg;
+        const uint32_t monA = 0x11223344u;
+        const uint32_t monB = 0x55667788u;
+        const uint64_t epoch = 42000ull;
+
+        WorkerReadyFrameSnapshot snap{};
+        snap.surfaceIdentity = 100ull;
+        snap.layoutRevision = 1ull;
+        snap.sourceGeneration = 1ull;
+        snap.wallpaperGeneration = 1ull;
+        snap.widthPx = 1920u;
+        snap.heightPx = 48u;
+        snap.shapeCount = 1u;
+        snap.layoutGeometryValid = true;
+        snap.prepPending = false;
+        snap.hasBackdrop = true;
+        snap.hasBlurredBackdrop = true;
+        snap.source = WorkerFrameSource::Wallpaper;
+
+        // First MonitorPipeline lifetime on monA -> gen=1.
+        {
+            WorkerPresentedSurfaceTracker tracker1;
+            tracker1.set_surface_generation(reg.next_generation(monA));
+            CHECK(kName, tracker1.surface_generation() == 1ull, "Initial pipeline surfaceGeneration must be 1");
+            const auto pub1 = tracker1.on_present_result(
+                true, true, RenderTier::T2_BakedExact, snap, snap, epoch, monA, 111ull, 1u);
+            CHECK(kName, pub1.published && pub1.payload.key.surfaceGeneration == 1ull,
+                "First pipeline Present must publish gen=1");
+        }
+        // Pipeline detached (>500ms) and erased; recreate a new MonitorPipeline on same monA/workerEpoch.
+        {
+            WorkerPresentedSurfaceTracker tracker2;
+            tracker2.set_surface_generation(reg.next_generation(monA));
+            CHECK(kName, tracker2.surface_generation() == 2ull,
+                "Recreated pipeline after detach must strictly increment surfaceGeneration to 2");
+            const auto pub2 = tracker2.on_present_result(
+                true, true, RenderTier::T2_BakedExact, snap, snap, epoch, monA, 111ull, 1u);
+            CHECK(kName, pub2.published && pub2.payload.key.surfaceGeneration == 2ull,
+                "Recreated pipeline Present must publish gen=2");
+
+            // Resize bumps strictly to 3.
+            tracker2.set_surface_generation(reg.next_generation(monA));
+            CHECK(kName, tracker2.surface_generation() == 3ull && !tracker2.has_presented(),
+                "Resize must advance surfaceGeneration to 3 and clear sticky presented state");
+        }
+        // Independent monitor key starts at 1 and advances independently.
+        CHECK(kName, reg.next_generation(monB) == 1ull, "monB initial generation must be 1");
+        CHECK(kName, reg.next_generation(monB) == 2ull, "monB second generation must be 2");
+        CHECK(kName, reg.current_generation(monA) == 3ull, "monA generation must remain 3");
+    }
+
+    // 2. Live worker: FILE_FLAG_FIRST_PIPE_INSTANCE blocks duplicate worker on same pipe,
+    //    and ResetTaskbar emits kWallpaperSurfaceInvalidated and bumps surfaceGeneration.
+    {
+        ScopedTestWallpaper wallpaper;
+        CHECK(kName, create_scoped_test_wallpaper(wallpaper), "GA-1C test wallpaper failed");
+        FakeDaemonPipe fake;
+        CHECK(kName, fake.Start(), "GA-1C fake daemon pipe start failed");
+
+        Fix5TestWorker worker;
+        const std::wstring extra =
+            L"--tier t2 --monitor 1 --width 640 --height 48 --test-surface-target"
+            L" --test-wallpaper-path \"" + wallpaper.path + L"\" --daemon-pipe \"" + fake.name + L"\"";
+        CHECK(kName, worker.Start(extra), "GA-1C worker start failed");
+
+        // Second roundly_render.exe trying to bind the exact same pipe name must exit immediately.
+        {
+            std::wstring cmd = L"\"" + std::wstring(ROUNDLY_RENDER_EXE_PATH) +
+                L"\" --pipe \"" + worker.pipeName + L"\" --monitor 1 --width 640 --height 48";
+            std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+            cmdBuf.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            const BOOL spawned = CreateProcessW(
+                ROUNDLY_RENDER_EXE_PATH, cmdBuf.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+            CHECK(kName, spawned != FALSE, "Duplicate worker spawn failed");
+            if (spawned) {
+                CloseHandle(pi.hThread);
+                const DWORD waitRes = WaitForSingleObject(pi.hProcess, 5000);
+                DWORD exitCode = 0;
+                GetExitCodeProcess(pi.hProcess, &exitCode);
+                if (waitRes != WAIT_OBJECT_0) {
+                    TerminateProcess(pi.hProcess, 1);
+                }
+                CloseHandle(pi.hProcess);
+                CHECK(kName, waitRes == WAIT_OBJECT_0 && exitCode != 0u,
+                    "Duplicate worker on same pipe must fail due to FILE_FLAG_FIRST_PIPE_INSTANCE");
+            }
+        }
+
+        // First TransferSurfaceV2 -> gen1.
+        RoundlyIpcHeader hdr{};
+        std::vector<uint8_t> payload;
+        RoundlySurfaceRequestPayload req{};
+        req.targetPid = GetCurrentProcessId();
+        req.monitorKey = 0u;
+        req.widthPx = 640u;
+        req.heightPx = 48u;
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                     payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+            "GA-1C initial TransferSurfaceV2 failed");
+        RoundlySurfaceTransferV2Payload xfr1{};
+        std::memcpy(&xfr1, payload.data(), sizeof(xfr1));
+        CloseHandle(reinterpret_cast<HANDLE>(xfr1.surfaceHandleValue));
+
+        // ResetTaskbar must emit kWallpaperSurfaceInvalidated and bump surfaceGeneration.
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::ResetTaskbar, nullptr, 0) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::Ack),
+            "GA-1C ResetTaskbar failed");
+        CHECK(kName, fake.WaitForAnalysisFlag(kWallpaperSurfaceInvalidated, 2000u, xfr1.key.workerEpoch, 1u),
+            "GA-1C ResetTaskbar did not emit kWallpaperSurfaceInvalidated");
+
+        CHECK(kName, worker.Send(RoundlyIpcMsgType::TransferSurfaceV2, &req, sizeof(req)) &&
+                     worker.Recv(hdr, payload) &&
+                     hdr.type == static_cast<uint32_t>(RoundlyIpcMsgType::TransferSurfaceV2) &&
+                     payload.size() == sizeof(RoundlySurfaceTransferV2Payload),
+            "GA-1C post-reset TransferSurfaceV2 failed");
+        RoundlySurfaceTransferV2Payload xfr2{};
+        std::memcpy(&xfr2, payload.data(), sizeof(xfr2));
+        CloseHandle(reinterpret_cast<HANDLE>(xfr2.surfaceHandleValue));
+        CHECK(kName, xfr2.key.workerEpoch == xfr1.key.workerEpoch &&
+                     xfr2.key.surfaceGeneration > xfr1.key.surfaceGeneration,
+            "GA-1C post-reset surfaceGeneration must strictly increase within same workerEpoch");
+    }
+
+    std::printf("[PASS] %s (monotonic surfaceGeneration across detach/recreate, FIRST_PIPE_INSTANCE guard, ResetTaskbar invalidation)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7934,6 +8080,7 @@ int main(int argc, char** argv) {
     test_startup_bench_cache();
     test_r14_w2_surface_v2_tracker_and_worker();
     test_pairwise_material_delta_e_and_swatch_export();
+    test_ga1c_monotonic_surface_generation_and_invalidation();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {
