@@ -255,8 +255,11 @@ bool TapRootApplyContext::belongs_to_taskbar_frame(uint64_t h) {
 }
 
 bool TapRootApplyContext::is_effectively_visible(const wux::FrameworkElement& fe) {
+    if (!fe) {
+        return false;
+    }
     try {
-        if (!fe || fe.Visibility() != wux::Visibility::Visible || fe.Opacity() <= 0.01) {
+        if (fe.Visibility() != wux::Visibility::Visible || fe.Opacity() <= 0.01) {
             return false;
         }
         wux::DependencyObject cur = fe.try_as<wux::DependencyObject>();
@@ -273,7 +276,9 @@ bool TapRootApplyContext::is_effectively_visible(const wux::FrameworkElement& fe
         }
         return true;
     } catch (...) {
-        return false;
+        // Fail-open (P0-A2): a transient COM exception on a shared ancestor must
+        // never drop every app button on the taskbar or clip them via SetWindowRgn.
+        return true;
     }
 }
 
@@ -446,6 +451,65 @@ uint64_t RoundlyTapSite::resolve_or_register_live_handle(
 }
 
 
+std::wstring RoundlyTapSite::make_active_mutex_name(DWORD pid) noexcept {
+    try {
+        return L"Local\\RoundlyTAP.Active." + std::to_wstring(pid);
+    } catch (...) {
+        return L"Local\\RoundlyTAP.Active";
+    }
+}
+
+bool RoundlyTapSite::acquire_singleton_mutex() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(m_singletonMutex);
+        if (m_activeMutex != nullptr) {
+            return true;
+        }
+        const std::wstring mutexName = make_active_mutex_name(GetCurrentProcessId());
+        SetLastError(ERROR_SUCCESS);
+        HANDLE h = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+        const DWORD createErr = GetLastError();
+        if (!h) {
+            return false;
+        }
+        if (createErr == ERROR_ALREADY_EXISTS) {
+            CloseHandle(h);
+            return false;
+        }
+        const DWORD waitRes = WaitForSingleObject(h, 0u);
+        if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
+            CloseHandle(h);
+            return false;
+        }
+        m_activeMutex = h;
+        m_activeMutexOwnerTid = GetCurrentThreadId();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void RoundlyTapSite::release_singleton_mutex() noexcept {
+    try {
+        HANDLE h = nullptr;
+        DWORD ownerTid = 0u;
+        {
+            std::lock_guard<std::mutex> lock(m_singletonMutex);
+            h = m_activeMutex;
+            ownerTid = m_activeMutexOwnerTid;
+            m_activeMutex = nullptr;
+            m_activeMutexOwnerTid = 0u;
+        }
+        if (h) {
+            if (ownerTid == GetCurrentThreadId()) {
+                ReleaseMutex(h);
+            }
+            CloseHandle(h);
+        }
+    } catch (...) {
+    }
+}
+
 RoundlyTapSite::RoundlyTapSite()
     : m_rollback(&m_xamlBackend) {
     g_dllRefCount.fetch_add(1, std::memory_order_relaxed);
@@ -456,19 +520,43 @@ RoundlyTapSite::RoundlyTapSite()
     m_surfaceDrainEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
-RoundlyTapSite::~RoundlyTapSite() {
-    shutdown_internal();
-    if (m_stopEvent) {
-        CloseHandle(m_stopEvent);
-        m_stopEvent = nullptr;
-    }
-    if (m_sendEvent) {
-        CloseHandle(m_sendEvent);
-        m_sendEvent = nullptr;
-    }
-    if (m_surfaceDrainEvent) {
-        CloseHandle(m_surfaceDrainEvent);
-        m_surfaceDrainEvent = nullptr;
+RoundlyTapSite::~RoundlyTapSite() noexcept {
+    try {
+        shutdown_internal();
+        // Guarantee no std::thread remains joinable so std::terminate can never fire in explorer.exe.
+        auto ensure_thread_stopped = [](std::thread& t) noexcept {
+            try {
+                if (!t.joinable()) return;
+                if (t.get_id() != std::this_thread::get_id()) {
+                    t.join();
+                } else {
+                    t.detach();
+                }
+            } catch (...) {
+                try {
+                    if (t.joinable()) t.detach();
+                } catch (...) {
+                }
+            }
+        };
+        if (m_stopEvent) SetEvent(m_stopEvent);
+        if (m_sendEvent) SetEvent(m_sendEvent);
+        ensure_thread_stopped(m_inboundServerThread);
+        ensure_thread_stopped(m_outboundThread);
+        release_singleton_mutex();
+        if (m_stopEvent) {
+            CloseHandle(m_stopEvent);
+            m_stopEvent = nullptr;
+        }
+        if (m_sendEvent) {
+            CloseHandle(m_sendEvent);
+            m_sendEvent = nullptr;
+        }
+        if (m_surfaceDrainEvent) {
+            CloseHandle(m_surfaceDrainEvent);
+            m_surfaceDrainEvent = nullptr;
+        }
+    } catch (...) {
     }
     g_dllRefCount.fetch_sub(1, std::memory_order_relaxed);
 }
@@ -495,14 +583,19 @@ ULONG STDMETHODCALLTYPE RoundlyTapSite::Release() noexcept {
     long count = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (count == 0) {
         const DWORD uiTid = m_uiThreadId.load(std::memory_order_acquire);
-        if (uiTid != 0 && uiTid != GetCurrentThreadId() &&
+        if (!m_stoodDown.load(std::memory_order_acquire) &&
+            uiTid != 0 && uiTid != GetCurrentThreadId() &&
             !m_finalReleaseQueued.exchange(true, std::memory_order_acq_rel)) {
-            // The queue callback owns the only remaining reference and destroys the site.
-            const bool queued = dispatch_to_ui([this]() {
+            // Keep a temporary reference alive while dispatching so a failed
+            // dispatch_to_ui cannot trigger recursive deletion inside selfRef.
+            m_refCount.store(1, std::memory_order_release);
+            const bool queued = dispatch_to_ui([this]() noexcept {
                 shutdown_internal();
             }, true);
             if (!queued) {
-                m_shutdownDone.store(true, std::memory_order_release);
+                shutdown_internal();
+            }
+            if (m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1 == 0) {
                 delete this;
             }
             return 0;
@@ -516,9 +609,22 @@ ULONG STDMETHODCALLTYPE RoundlyTapSite::Release() noexcept {
 HRESULT STDMETHODCALLTYPE RoundlyTapSite::SetSite(IUnknown* pUnkSite) noexcept {
     try {
         if (!pUnkSite) {
+            if (m_stoodDown.load(std::memory_order_acquire)) {
+                m_shutdownDone.store(true, std::memory_order_release);
+                return S_OK;
+            }
             shutdown_internal();
             return S_OK;
         }
+
+        // Per-process singleton mutex: if another TAP instance is already active in
+        // this explorer.exe process, stand down cleanly as a no-op without mutating
+        // XAML, SetWindowRgn, or tearing down the active instance.
+        if (!acquire_singleton_mutex()) {
+            m_stoodDown.store(true, std::memory_order_release);
+            return S_OK;
+        }
+        m_stoodDown.store(false, std::memory_order_release);
 
         m_uiThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
@@ -565,7 +671,8 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::SetSite(IUnknown* pUnkSite) noexcept {
         // Reset all lifecycle flags and per-session state BEFORE AdviseVisualTreeChange:
         // XAML delivers the initial visual-tree snapshot synchronously from Advise, and
         // OnVisualTreeChange rejects Add events while stopping/unadvised.
-        perform_ui_teardown_on_current_thread();
+        // Keep the per-process singleton mutex held across same-instance re-attach.
+        perform_ui_teardown_on_current_thread(false, false);
         {
             std::lock_guard<std::mutex> lock(m_treeMutex);
             m_treeIndex.clear();
@@ -726,7 +833,13 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
     VisualElement element,
     VisualMutationType mutationType) noexcept {
     try {
-        if (m_stopping.load(std::memory_order_acquire) || m_unadvised.load(std::memory_order_acquire)) {
+        if (m_stoodDown.load(std::memory_order_acquire) ||
+            m_stopping.load(std::memory_order_acquire) ||
+            m_unadvised.load(std::memory_order_acquire)) {
+            return S_OK;
+        }
+
+        if (element.Handle == 0) {
             return S_OK;
         }
 
@@ -778,6 +891,19 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                     m_rootToHwnd[nodeRootH] = detectedRootHwnd;
                 }
                 role = SelectorEngine::classify_node_with_profile(info, m_treeIndex, m_selectorProfile);
+                if (auto prevIt = m_handleRole.find(info.handle); prevIt != m_handleRole.end()) {
+                    if (prevIt->second != role) {
+                        if (auto oldRoleIt = m_roleHandles.find(prevIt->second); oldRoleIt != m_roleHandles.end()) {
+                            oldRoleIt->second.erase(info.handle);
+                            if (oldRoleIt->second.empty()) {
+                                m_roleHandles.erase(oldRoleIt);
+                            }
+                        }
+                        if (role == TaskbarNodeRole::Unknown) {
+                            m_handleRole.erase(prevIt);
+                        }
+                    }
+                }
                 if (role != TaskbarNodeRole::Unknown) {
                     m_roleHandles[role].insert(info.handle);
                     m_handleRole[info.handle] = role;
@@ -795,6 +921,9 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                             auto rIt = m_roleHandles.find(oldRole);
                             if (rIt != m_roleHandles.end()) {
                                 rIt->second.erase(dh);
+                                if (rIt->second.empty()) {
+                                    m_roleHandles.erase(rIt);
+                                }
                             }
                             m_handleRole.erase(oldIt);
                         }
@@ -815,27 +944,29 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
 
             if (!needResolveHandles.empty()) {
                 auto descendantDiag = local_diag();
-                std::vector<std::pair<uint64_t, wux::DependencyObject>> resolvedDesc;
-                resolvedDesc.reserve(needResolveHandles.size());
-                for (uint64_t dh : needResolveHandles) {
-                    winrt::com_ptr<IInspectable> dInspAbi;
-                    if (SUCCEEDED(descendantDiag->GetIInspectableFromHandle(dh, dInspAbi.put())) && dInspAbi) {
-                        try {
-                            wf::IInspectable dInsp{ nullptr };
-                            winrt::attach_abi(dInsp, dInspAbi.detach());
-                            if (auto dDepObj = dInsp.try_as<wux::DependencyObject>()) {
-                                resolvedDesc.emplace_back(dh, std::move(dDepObj));
+                if (descendantDiag) {
+                    std::vector<std::pair<uint64_t, wux::DependencyObject>> resolvedDesc;
+                    resolvedDesc.reserve(needResolveHandles.size());
+                    for (uint64_t dh : needResolveHandles) {
+                        winrt::com_ptr<IInspectable> dInspAbi;
+                        if (SUCCEEDED(descendantDiag->GetIInspectableFromHandle(dh, dInspAbi.put())) && dInspAbi) {
+                            try {
+                                wf::IInspectable dInsp{ nullptr };
+                                winrt::attach_abi(dInsp, dInspAbi.detach());
+                                if (auto dDepObj = dInsp.try_as<wux::DependencyObject>()) {
+                                    resolvedDesc.emplace_back(dh, std::move(dDepObj));
+                                }
+                            } catch (...) {
                             }
-                        } catch (...) {
                         }
                     }
-                }
-                if (!resolvedDesc.empty()) {
-                    std::lock_guard<std::mutex> lock(m_treeMutex);
-                    for (auto& [dh, dDepObj] : resolvedDesc) {
-                        if (m_handleRole.find(dh) != m_handleRole.end()) {
-                            m_xamlBackend.register_element(dh, dDepObj);
-                            m_liveObjects.insert_or_assign(dh, std::move(dDepObj));
+                    if (!resolvedDesc.empty()) {
+                        std::lock_guard<std::mutex> lock(m_treeMutex);
+                        for (auto& [dh, dDepObj] : resolvedDesc) {
+                            if (m_handleRole.find(dh) != m_handleRole.end()) {
+                                m_xamlBackend.register_element(dh, dDepObj);
+                                m_liveObjects.insert_or_assign(dh, std::move(dDepObj));
+                            }
                         }
                     }
                 }
@@ -886,6 +1017,7 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                     m_rootToHwnd.erase(rhit);
                 }
                 m_liveObjects.erase(h);
+                m_profileDepartedHandles.erase(h);
                 auto it = m_handleRole.find(h);
                 if (it != m_handleRole.end()) {
                     wasTracked = true;
@@ -894,8 +1026,27 @@ HRESULT STDMETHODCALLTYPE RoundlyTapSite::OnVisualTreeChange(
                     auto rit = m_roleHandles.find(it->second);
                     if (rit != m_roleHandles.end()) {
                         rit->second.erase(h);
+                        if (rit->second.empty()) {
+                            m_roleHandles.erase(rit);
+                        }
                     }
                     m_handleRole.erase(it);
+                } else {
+                    // Defensive cleanup: remove any stale entry from role buckets even if m_handleRole missed it.
+                    for (auto rit = m_roleHandles.begin(); rit != m_roleHandles.end();) {
+                        if (rit->second.erase(h) > 0u) {
+                            wasTracked = true;
+                        }
+                        if (rit->second.empty()) {
+                            rit = m_roleHandles.erase(rit);
+                        } else {
+                            ++rit;
+                        }
+                    }
+                    if (wasTracked) {
+                        ++m_treeGeneration;
+                        genAfterRemove = m_treeGeneration;
+                    }
                 }
                 RoundlyRoleHealthPayload dummyHealth{};
                 signalHealth = queue_role_health_if_changed_locked(dummyHealth, false);
@@ -1118,7 +1269,9 @@ bool RoundlyTapSite::rollback_synthetic_handle(uint64_t handle) noexcept {
     return true;
 }
 
-void RoundlyTapSite::perform_ui_teardown_on_current_thread(bool drainSurfaceStates) noexcept {
+void RoundlyTapSite::perform_ui_teardown_on_current_thread(
+    bool drainSurfaceStates,
+    bool releaseSingleton) noexcept {
     flush_transition_trace_log();
     m_lastHrgnKeyByHwnd.clear();
     // Detach/reset must drop every tree's surface reference before Released is
@@ -1178,6 +1331,9 @@ void RoundlyTapSite::perform_ui_teardown_on_current_thread(bool drainSurfaceStat
         ++m_treeGeneration;
     }
     close_external_surface_handle();
+    if (releaseSingleton) {
+        release_singleton_mutex();
+    }
 }
 
 void CALLBACK RoundlyTapSite::daemon_exit_wait_cb(PVOID lpParameter, BOOLEAN /*timerOrWaitFired*/) noexcept {
@@ -1247,6 +1403,10 @@ void RoundlyTapSite::start_daemon_watcher(DWORD daemonPid) noexcept {
 
 void RoundlyTapSite::shutdown_internal() noexcept {
     try {
+        if (m_stoodDown.load(std::memory_order_acquire)) {
+            m_shutdownDone.store(true, std::memory_order_release);
+            return;
+        }
         if (m_shutdownDone.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
@@ -1315,7 +1475,9 @@ void RoundlyTapSite::shutdown_internal() noexcept {
         if (localVts && !m_unadvised.exchange(true, std::memory_order_acq_rel)) {
             localVts->UnadviseVisualTreeChange(this);
         }
+        release_singleton_mutex();
     } catch (...) {
+        release_singleton_mutex();
     }
 }
 
@@ -1408,7 +1570,16 @@ bool RoundlyTapSite::isPrimaryWindow(HWND hwnd) noexcept {
 
 void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
     try {
-        if (m_stopping.load(std::memory_order_acquire)) return;
+        if (m_stoodDown.load(std::memory_order_acquire) ||
+            m_stopping.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const uint32_t osBuild = SelectorEngine::query_current_os_build();
+        if (osBuild != 0u && !SelectorEngine::is_build_supported(osBuild)) {
+            apply_reset_on_ui_thread();
+            return;
+        }
 
         TapApplyPassContext pass{};
         {
@@ -1438,12 +1609,14 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
             std::lock_guard<std::mutex> lock(m_treeMutex);
             health = SelectorEngine::compute_role_health(m_roleHandles, m_treeIndex.size(), m_selectorProfile);
         }
-        if (decide_tap_config_apply(pass.cfg.enabled, health) == TapConfigApplyAction::HoldObservation) {
+        if (decide_tap_config_apply(pass.cfg.enabled, health) == TapConfigApplyAction::HoldObservation ||
+            health.stylingAllowed == 0u) {
             apply_reset_on_ui_thread();
             if (!m_loggedObserveHold.exchange(true, std::memory_order_acq_rel)) {
-                queue_tap_log(std::string("Observation mode holding style on profile ") +
+                queue_tap_log(std::string("RoleHealth gate holding style on profile ") +
                     ipc_fixed_string(health.profileId) + " (foundMask=" + std::to_string(health.foundRoleMask) +
-                    ", criticalMask=" + std::to_string(health.criticalRoleMask) + ")");
+                    ", criticalMask=" + std::to_string(health.criticalRoleMask) +
+                    ", obs=" + std::to_string(health.observationOnly) + ")");
             }
             return;
         }
@@ -1615,6 +1788,33 @@ void RoundlyTapSite::apply_current_config_on_ui_thread() noexcept {
                 continue;
             }
             m_loggedUnconfirmedRoots.erase(rootH);
+            const bool isSecondaryRoot = !isPrimaryWindow(tbHwnd);
+            RoundlyRoleHealthPayload rootHealth{};
+            {
+                std::lock_guard<std::mutex> lock(m_treeMutex);
+                rootHealth = SelectorEngine::compute_role_health(
+                    rolesMap, pass.treeSnap.size(), m_selectorProfile, isSecondaryRoot);
+            }
+            if (rootHealth.stylingAllowed == 0u) {
+                m_animGeometry.invalidate_root(rootH);
+                for (const auto& [h, fe] : pass.get_role_elements(rolesMap, TaskbarNodeRole::BackgroundControl)) {
+                    (void)fe;
+                    cleanup_persistent_tree_for_handle(h);
+                    m_rollback.rollback_element(h);
+                }
+                for (TaskbarNodeRole role : { TaskbarNodeRole::BackgroundFill, TaskbarNodeRole::BackgroundStroke, TaskbarNodeRole::ScreenEdgeStroke }) {
+                    for (const auto& [h, fe] : pass.get_role_elements(rolesMap, role)) {
+                        (void)fe;
+                        if (m_rollback.has_property(h, kPropOpacity)) {
+                            m_rollback.rollback_element(h);
+                        }
+                    }
+                }
+                if (tbHwnd) {
+                    m_rgnDedup.restore_hwnd(tbHwnd);
+                }
+                continue;
+            }
             anyConfirmedRoot = true;
 
             TapRootApplyContext ctx{};

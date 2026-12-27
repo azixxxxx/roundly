@@ -15,6 +15,20 @@ namespace roundly::tap {
 
 using roundly::TaskbarNodeRole;
 
+inline constexpr uint32_t kMinSupportedWin11Build = 26100u;
+
+inline constexpr uint32_t kPrimaryCriticalRoleMask =
+    kCriticalRoleMask |
+    kRoleBitStartButton |
+    kRoleBitSystemTrayFrame;
+
+struct TapBuildProfileDecision {
+    bool supported = false;
+    bool observationOnly = true;
+    bool stylingAllowed = false;
+    RoundlySelectorProfile profile{};
+};
+
 struct XamlNodeInfo {
     uint64_t handle = 0;
     uint64_t parentHandle = 0;
@@ -106,6 +120,18 @@ public:
     // Built-in fallback Windows 11 selector profile (used until daemon pushes SetSelectorProfile).
     static RoundlySelectorProfile make_builtin_default_profile() noexcept;
 
+    // Queries the real OS build number via RtlGetVersion (0 on failure).
+    static uint32_t query_current_os_build() noexcept;
+
+    static constexpr bool is_build_supported(uint32_t buildNumber) noexcept {
+        return buildNumber >= kMinSupportedWin11Build;
+    }
+
+    // Selects a profile for buildNumber with a hard refusal (< 26100) even when profiles is empty.
+    static TapBuildProfileDecision select_profile_for_build(
+        const std::vector<RoundlySelectorProfile>& profiles,
+        uint32_t buildNumber) noexcept;
+
     // Classifies a XAML node using an explicit selector profile received from the daemon.
     static TaskbarNodeRole classify_node_with_profile(
         const XamlNodeInfo& node,
@@ -117,6 +143,14 @@ public:
         const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& roleHandles,
         size_t totalNodes,
         const RoundlySelectorProfile& profile) noexcept;
+
+    // Primary/secondary-aware overload: primary taskbar additionally requires StartButton and
+    // SystemTrayFrame, while secondary taskbars legitimately omit them.
+    static RoundlyRoleHealthPayload compute_role_health(
+        const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& roleHandles,
+        size_t totalNodes,
+        const RoundlySelectorProfile& profile,
+        bool isSecondary) noexcept;
 
     using RootRoleMap = std::unordered_map<uint64_t, std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>>;
 

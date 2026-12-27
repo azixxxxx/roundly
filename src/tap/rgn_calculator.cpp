@@ -72,6 +72,41 @@ bool is_system_tray_kind(TaskbarElementKind kind) noexcept {
     }
 }
 
+bool is_required_coverage_kind(TaskbarElementKind kind) noexcept {
+    return kind == TaskbarElementKind::StartButton ||
+           kind == TaskbarElementKind::AppButton ||
+           is_system_tray_kind(kind);
+}
+
+bool shape_covers_element(const RoundlyShapeRect& s, const Box& vb, const Box& content) noexcept {
+    if (s.w <= 0.5f || s.h <= 0.5f || !vb.valid()) {
+        return false;
+    }
+    const float cx = vb.x + vb.w * 0.5f;
+    const float cy = vb.y + vb.h * 0.5f;
+    constexpr float kTol = 1.0f;
+    if (cx < s.x - kTol || cx > s.x + s.w + kTol ||
+        cy < s.y - kTol || cy > s.y + s.h + kTol) {
+        return false;
+    }
+    const float ovX = std::min(vb.x + vb.w, s.x + s.w) - std::max(vb.x, s.x);
+    const float ovY = std::min(vb.y + vb.h, s.y + s.h) - std::max(vb.y, s.y);
+    const float minW = std::min(vb.w, s.w);
+    const float minH = std::min(vb.h, s.h);
+    if (ovX < minW * 0.5f - kTol || ovY < minH * 0.5f - kTol) {
+        return false;
+    }
+    if (content.valid()) {
+        const float ccx = content.x + content.w * 0.5f;
+        const float ccy = content.y + content.h * 0.5f;
+        if (ccx < s.x - kTol || ccx > s.x + s.w + kTol ||
+            ccy < s.y - kTol || ccy > s.y + s.h + kTol) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool is_element_on_screen(
     const MeasuredElement& el,
     bool vertical,
@@ -855,6 +890,7 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
                 s.flags = isl.flags;
                 append_shape(s);
             }
+            rgn_ensure_covers_required_elements(input, frame);
             return frame;
         }
 
@@ -886,6 +922,7 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         s.groupId = 0;
         s.flags = kShapeFlagIsland;
         append_shape(s);
+        rgn_ensure_covers_required_elements(input, frame);
         return frame;
     }
 
@@ -916,6 +953,7 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
                 }
             }
         }
+        rgn_ensure_covers_required_elements(input, frame);
         mark_tight_neighbor_bleed_flags(frame, vertical, plan.scale, input.layout.clickThroughBetweenIcons != 0);
         return frame;
     }
@@ -939,8 +977,149 @@ RoundlyLayoutFrame RgnCalculator::compute_layout_frame(const LayoutCalcInput& in
         }
     }
 
+    rgn_ensure_covers_required_elements(input, frame);
     mark_tight_neighbor_bleed_flags(frame, vertical, plan.scale, input.layout.clickThroughBetweenIcons != 0);
     return frame;
+}
+
+bool RgnCalculator::rgn_ensure_covers_required_elements(
+    const LayoutCalcInput& input,
+    RoundlyLayoutFrame& frame) noexcept {
+    try {
+        if (input.widthPx == 0 || input.heightPx == 0) {
+            return false;
+        }
+        const bool vertical = is_vertical_edge(input.edge);
+        const float mainSize = static_cast<float>(vertical ? input.heightPx : input.widthPx);
+        const float crossSize = static_cast<float>(vertical ? input.widthPx : input.heightPx);
+        const float winW = static_cast<float>(input.widthPx);
+        const float winH = static_cast<float>(input.heightPx);
+
+        if (frame.shapeCount > kMaxShapes) {
+            frame.shapeCount = kMaxShapes;
+        }
+
+        bool modified = false;
+        bool planReady = false;
+        ChromeFitPlan plan{};
+        float bandCrossStart = 0.0f;
+        float bandCrossEnd = crossSize;
+
+        auto ensure_plan = [&]() {
+            if (!planReady) {
+                plan = compute_plan_for_input(input, vertical, mainSize, crossSize);
+                compute_unified_cross_bounds(input, plan, vertical, mainSize, crossSize, bandCrossStart, bandCrossEnd);
+                planReady = true;
+            }
+        };
+
+        for (const auto& el : input.elements) {
+            if (!is_required_coverage_kind(el.kind)) continue;
+            if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
+
+            const Box rawVb = visual_box_of(el);
+            const float x0 = std::clamp(rawVb.x, 0.0f, winW);
+            const float y0 = std::clamp(rawVb.y, 0.0f, winH);
+            const float x1 = std::clamp(rawVb.x + rawVb.w, 0.0f, winW);
+            const float y1 = std::clamp(rawVb.y + rawVb.h, 0.0f, winH);
+            if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f) continue;
+
+            const Box clampedVb{ x0, y0, x1 - x0, y1 - y0 };
+            Box clampedContent{};
+            if (el.content.valid()) {
+                const float cx0 = std::clamp(el.content.x, 0.0f, winW);
+                const float cy0 = std::clamp(el.content.y, 0.0f, winH);
+                const float cx1 = std::clamp(el.content.x + el.content.w, 0.0f, winW);
+                const float cy1 = std::clamp(el.content.y + el.content.h, 0.0f, winH);
+                if (cx1 - cx0 > 0.5f && cy1 - cy0 > 0.5f) {
+                    clampedContent = Box{ cx0, cy0, cx1 - cx0, cy1 - cy0 };
+                }
+            }
+
+            bool covered = false;
+            for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                if (shape_covers_element(frame.shapes[i], clampedVb, clampedContent)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+
+            ensure_plan();
+            const auto [pLo, pHi] = protected_main_span(el, input.layout, plan, vertical);
+            const AxisSpan vbSpan = to_axis(clampedVb, vertical);
+            AxisSpan prot{};
+            prot.mainStart = std::clamp(std::min(pLo, vbSpan.mainStart), 0.0f, std::max(0.0f, mainSize - 1.0f));
+            prot.mainEnd = std::clamp(std::max(pHi, vbSpan.mainEnd), prot.mainStart + 1.0f, mainSize);
+            const float vbCrossCenter = (vbSpan.crossStart + vbSpan.crossEnd) * 0.5f;
+            prot.crossStart = std::clamp(std::min(bandCrossStart, vbCrossCenter - 1.0f), 0.0f, std::max(0.0f, crossSize - 1.0f));
+            prot.crossEnd = std::clamp(std::max(bandCrossEnd, vbCrossCenter + 1.0f), prot.crossStart + 1.0f, crossSize);
+            if (clampedContent.valid()) {
+                const AxisSpan cSpan = to_axis(clampedContent, vertical);
+                prot.crossStart = std::min(prot.crossStart, cSpan.crossStart);
+                prot.crossEnd = std::max(prot.crossEnd, cSpan.crossEnd);
+            }
+
+            RoundlyShapeRect recover{};
+            from_axis(prot, vertical, recover.x, recover.y, recover.w, recover.h);
+            recover.x = std::round(recover.x);
+            recover.y = std::round(recover.y);
+            recover.w = std::max(1.0f, std::round(recover.w));
+            recover.h = std::max(1.0f, std::round(recover.h));
+            recover.cornerRadius = std::clamp(
+                std::round(static_cast<float>(plan.islandRadiusPx)),
+                0.0f, std::min(recover.w, recover.h) * 0.5f);
+            recover.squircleExp = std::clamp(input.layout.squircleExp, 2.0f, 16.0f);
+            recover.groupId = element_group_id(el.kind);
+            recover.flags = kShapeFlagIsland | kShapeFlagElement;
+            if (is_system_tray_kind(el.kind)) {
+                recover.flags |= kShapeFlagTextCorridor;
+            }
+            if (el.hovered) recover.flags |= kShapeFlagHovered;
+            if (el.active) recover.flags |= kShapeFlagActive;
+
+            if (frame.shapeCount < kMaxShapes) {
+                frame.shapes[frame.shapeCount++] = recover;
+            } else if (frame.shapeCount > 0) {
+                uint32_t bestIdx = 0u;
+                float bestExtra = std::numeric_limits<float>::max();
+                for (uint32_t i = 0; i < frame.shapeCount; ++i) {
+                    const auto& s = frame.shapes[i];
+                    const float ux0 = std::min(s.x, recover.x);
+                    const float uy0 = std::min(s.y, recover.y);
+                    const float ux1 = std::max(s.x + s.w, recover.x + recover.w);
+                    const float uy1 = std::max(s.y + s.h, recover.y + recover.h);
+                    const float extra = (ux1 - ux0) * (uy1 - uy0) - s.w * s.h;
+                    if (extra < bestExtra) {
+                        bestExtra = extra;
+                        bestIdx = i;
+                    }
+                }
+                auto& dst = frame.shapes[bestIdx];
+                const float ux0 = std::min(dst.x, recover.x);
+                const float uy0 = std::min(dst.y, recover.y);
+                const float ux1 = std::max(dst.x + dst.w, recover.x + recover.w);
+                const float uy1 = std::max(dst.y + dst.h, recover.y + recover.h);
+                dst.x = ux0;
+                dst.y = uy0;
+                dst.w = std::max(1.0f, ux1 - ux0);
+                dst.h = std::max(1.0f, uy1 - uy0);
+                dst.cornerRadius = std::clamp(dst.cornerRadius, 0.0f, std::min(dst.w, dst.h) * 0.5f);
+                dst.flags |= (recover.flags & (kShapeFlagIsland | kShapeFlagHovered | kShapeFlagActive | kShapeFlagTextCorridor));
+            }
+            modified = true;
+        }
+
+        if (modified && frame.shapeCount >= 2u) {
+            std::sort(frame.shapes, frame.shapes + frame.shapeCount,
+                [vertical](const RoundlyShapeRect& a, const RoundlyShapeRect& b) {
+                    return vertical ? (a.y < b.y) : (a.x < b.x);
+                });
+        }
+        return modified;
+    } catch (...) {
+        return false;
+    }
 }
 
 RgnResult RgnCalculator::compute_window_rgn(const LayoutCalcInput& input, const RoundlyLayoutFrame& frame) {

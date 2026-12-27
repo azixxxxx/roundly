@@ -143,6 +143,14 @@ public:
     // Computes RoundlyLayoutFrame (clamped to kMaxShapes == 64).
     static RoundlyLayoutFrame compute_layout_frame(const LayoutCalcInput& input);
 
+    // Fail-open coverage invariant: ensures every structurally visible StartButton,
+    // AppButton, and SystemTray element is covered by at least one shape in frame
+    // so SetWindowRgn can never clip away live apps, Start, or the system tray.
+    // Returns true if frame was modified to recover uncovered element(s).
+    static bool rgn_ensure_covers_required_elements(
+        const LayoutCalcInput& input,
+        RoundlyLayoutFrame& frame) noexcept;
+
     // Computes window HRGN for click-through + shadow margin + Fitts's Law edge extension across all 4 edges.
     static RgnResult compute_window_rgn(const LayoutCalcInput& input, const RoundlyLayoutFrame& frame);
 
@@ -157,5 +165,11 @@ public:
     // Evaluates whether a window-local pixel (x, y) is clickable (true) or click-through (false).
     static bool hit_test(const RgnResult& rgn, int x, int y, uint32_t widthPx, uint32_t heightPx) noexcept;
 };
+
+inline bool rgn_ensure_covers_required_elements(
+    const LayoutCalcInput& input,
+    RoundlyLayoutFrame& frame) noexcept {
+    return RgnCalculator::rgn_ensure_covers_required_elements(input, frame);
+}
 
 } // namespace roundly::tap

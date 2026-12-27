@@ -552,6 +552,71 @@ TaskbarNodeRole SelectorEngine::classify_node_with_profile(
     return TaskbarNodeRole::Unknown;
 }
 
+uint32_t SelectorEngine::query_current_os_build() noexcept {
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return 0u;
+    auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+    if (!fn) return 0u;
+    OSVERSIONINFOW osvi{};
+    osvi.dwOSVersionInfoSize = sizeof(osvi);
+    if (fn(&osvi) != 0) return 0u;
+    return static_cast<uint32_t>(osvi.dwBuildNumber);
+}
+
+TapBuildProfileDecision SelectorEngine::select_profile_for_build(
+    const std::vector<RoundlySelectorProfile>& profiles,
+    uint32_t buildNumber) noexcept {
+    TapBuildProfileDecision decision{};
+    if (buildNumber < kMinSupportedWin11Build) {
+        decision.supported = false;
+        decision.observationOnly = true;
+        decision.stylingAllowed = false;
+        decision.profile = make_builtin_default_profile();
+        decision.profile.minBuild = buildNumber;
+        decision.profile.maxBuild = buildNumber;
+        decision.profile.flags = kProfileFlagObservationOnly;
+        copy_rule_cstr(decision.profile.profileId, "unsupported-legacy");
+        copy_rule_cstr(decision.profile.displayName, "Unsupported Windows Build");
+        return decision;
+    }
+
+    const RoundlySelectorProfile* best = nullptr;
+    uint32_t bestSpan = UINT32_MAX;
+    for (const auto& p : profiles) {
+        if (p.minBuild == 0u || p.maxBuild < p.minBuild || p.maxBuild < kMinSupportedWin11Build) {
+            continue;
+        }
+        if (buildNumber >= p.minBuild && buildNumber <= p.maxBuild) {
+            const uint32_t span = p.maxBuild - p.minBuild;
+            if (!best || span < bestSpan) {
+                best = &p;
+                bestSpan = span;
+            }
+        }
+    }
+
+    if (best) {
+        decision.supported = true;
+        decision.profile = *best;
+        decision.observationOnly = (best->flags & kProfileFlagObservationOnly) != 0u;
+        decision.stylingAllowed = !decision.observationOnly ||
+            ((best->flags & kProfileFlagAllowStyleOnHealthy) != 0u);
+        return decision;
+    }
+
+    decision.supported = true;
+    decision.observationOnly = true;
+    decision.stylingAllowed = false;
+    decision.profile = make_builtin_default_profile();
+    decision.profile.minBuild = buildNumber;
+    decision.profile.maxBuild = buildNumber;
+    decision.profile.flags = kProfileFlagObservationOnly | kProfileFlagAllowStyleOnHealthy;
+    copy_rule_cstr(decision.profile.profileId, "win11-unknown-observe");
+    copy_rule_cstr(decision.profile.displayName, "Windows 11 Unknown Build (Observe)");
+    return decision;
+}
+
 RoundlyRoleHealthPayload SelectorEngine::compute_role_health(
     const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& roleHandles,
     size_t totalNodes,
@@ -569,14 +634,36 @@ RoundlyRoleHealthPayload SelectorEngine::compute_role_health(
     }
     payload.foundRoleMask = foundMask;
 
+    // Hard-block builds below Windows 11 24H2 (26100) regardless of profile flags.
+    const bool buildBlocked =
+        (profile.maxBuild != 0u && profile.maxBuild < kMinSupportedWin11Build) ||
+        (profile.minBuild != 0u && profile.minBuild < kMinSupportedWin11Build &&
+         profile.maxBuild < kMinSupportedWin11Build);
+
     const bool allCritical = (foundMask & payload.criticalRoleMask) == payload.criticalRoleMask;
     const bool observe = (profile.flags & kProfileFlagObservationOnly) != 0;
     const bool allowOnHealthy = (profile.flags & kProfileFlagAllowStyleOnHealthy) != 0;
-    payload.observationOnly = observe ? 1u : 0u;
-    payload.stylingAllowed = observe ? ((allowOnHealthy && allCritical) ? 1u : 0u) : 1u;
+    const bool blockedByObserve = observe && !allowOnHealthy;
+
+    payload.observationOnly = (observe || buildBlocked) ? 1u : 0u;
+    // Enforce critical role health on ALL builds (including 26100..29999), not only observationOnly.
+    payload.stylingAllowed = (!buildBlocked && !blockedByObserve && allCritical) ? 1u : 0u;
 
     copy_rule_cstr(payload.profileId, profile.profileId);
     return payload;
+}
+
+RoundlyRoleHealthPayload SelectorEngine::compute_role_health(
+    const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& roleHandles,
+    size_t totalNodes,
+    const RoundlySelectorProfile& profile,
+    bool isSecondary) noexcept {
+    RoundlySelectorProfile effective = profile;
+    const uint32_t baseMask = effective.criticalRoleMask ? effective.criticalRoleMask : kCriticalRoleMask;
+    effective.criticalRoleMask = isSecondary
+        ? baseMask
+        : (baseMask | kRoleBitStartButton | kRoleBitSystemTrayFrame);
+    return compute_role_health(roleHandles, totalNodes, effective);
 }
 
 SelectorEngine::RootRoleMap SelectorEngine::group_roles_by_root(

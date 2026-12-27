@@ -1,6 +1,11 @@
 #include "property_rollback.h"
 
+#include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.UI.h>
+
 #include <algorithm>
+#include <cmath>
+#include <optional>
 
 namespace roundly::tap {
 
@@ -517,6 +522,39 @@ bool XamlPropertyRollbackBackend::set_child_visual(uint64_t elementHandle, const
     }
 }
 
+namespace {
+
+bool float_values_equal(float a, float b) noexcept {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    return a == b;
+}
+
+bool double_values_equal(double a, double b) noexcept {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    return a == b;
+}
+
+template <typename T, typename Eq>
+std::optional<bool> try_compare_boxed_ref(
+    const wf::IInspectable& a,
+    const wf::IInspectable& b,
+    Eq&& eq) noexcept {
+    try {
+        const auto ra = a.try_as<wf::IReference<T>>();
+        const auto rb = b.try_as<wf::IReference<T>>();
+        if (ra && rb) {
+            return eq(ra.Value(), rb.Value());
+        }
+        if (ra || rb) {
+            return false;
+        }
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 bool XamlPropertyRollbackBackend::values_equal(const PropertyValue& a, const PropertyValue& b) const noexcept {
     if (a.isUnset != b.isUnset || a.payload.type() != b.payload.type()) return false;
     if (a.isUnset) return true;
@@ -525,7 +563,114 @@ bool XamlPropertyRollbackBackend::values_equal(const PropertyValue& a, const Pro
     if (!ai || !bi) return false;
     try {
         if (!*ai || !*bi) return !*ai && !*bi;
-        return winrt::get_abi(*ai) == winrt::get_abi(*bi) || *ai == *bi;
+        if (winrt::get_abi(*ai) == winrt::get_abi(*bi)) return true;
+
+        // Compare boxed WinRT IPropertyValue scalars by actual value rather than COM pointer identity.
+        const auto pa = ai->try_as<wf::IPropertyValue>();
+        const auto pb = bi->try_as<wf::IPropertyValue>();
+        if (pa && pb) {
+            const auto ta = pa.Type();
+            const auto tb = pb.Type();
+            if (ta != tb) return false;
+            switch (ta) {
+                case wf::PropertyType::Empty:
+                    return true;
+                case wf::PropertyType::UInt8:
+                    return pa.GetUInt8() == pb.GetUInt8();
+                case wf::PropertyType::Int16:
+                    return pa.GetInt16() == pb.GetInt16();
+                case wf::PropertyType::UInt16:
+                    return pa.GetUInt16() == pb.GetUInt16();
+                case wf::PropertyType::Int32:
+                    return pa.GetInt32() == pb.GetInt32();
+                case wf::PropertyType::UInt32:
+                    return pa.GetUInt32() == pb.GetUInt32();
+                case wf::PropertyType::Int64:
+                    return pa.GetInt64() == pb.GetInt64();
+                case wf::PropertyType::UInt64:
+                    return pa.GetUInt64() == pb.GetUInt64();
+                case wf::PropertyType::Single:
+                    return float_values_equal(pa.GetSingle(), pb.GetSingle());
+                case wf::PropertyType::Double:
+                    return double_values_equal(pa.GetDouble(), pb.GetDouble());
+                case wf::PropertyType::Char16:
+                    return pa.GetChar16() == pb.GetChar16();
+                case wf::PropertyType::Boolean:
+                    return pa.GetBoolean() == pb.GetBoolean();
+                case wf::PropertyType::String:
+                    return pa.GetString() == pb.GetString();
+                case wf::PropertyType::Guid:
+                    return pa.GetGuid() == pb.GetGuid();
+                case wf::PropertyType::Point: {
+                    const auto va = pa.GetPoint();
+                    const auto vb = pb.GetPoint();
+                    return float_values_equal(va.X, vb.X) && float_values_equal(va.Y, vb.Y);
+                }
+                case wf::PropertyType::Size: {
+                    const auto va = pa.GetSize();
+                    const auto vb = pb.GetSize();
+                    return float_values_equal(va.Width, vb.Width) && float_values_equal(va.Height, vb.Height);
+                }
+                case wf::PropertyType::Rect: {
+                    const auto va = pa.GetRect();
+                    const auto vb = pb.GetRect();
+                    return float_values_equal(va.X, vb.X) &&
+                           float_values_equal(va.Y, vb.Y) &&
+                           float_values_equal(va.Width, vb.Width) &&
+                           float_values_equal(va.Height, vb.Height);
+                }
+                default:
+                    break;
+            }
+        }
+
+        // Common boxed WinRT structs and enums (IReference<T>) used across XAML DPs.
+        if (auto r = try_compare_boxed_ref<wux::Visibility>(*ai, *bi,
+                [](const wux::Visibility& x, const wux::Visibility& y) noexcept { return x == y; })) {
+            return *r;
+        }
+        if (auto r = try_compare_boxed_ref<wux::HorizontalAlignment>(*ai, *bi,
+                [](const wux::HorizontalAlignment& x, const wux::HorizontalAlignment& y) noexcept { return x == y; })) {
+            return *r;
+        }
+        if (auto r = try_compare_boxed_ref<wux::VerticalAlignment>(*ai, *bi,
+                [](const wux::VerticalAlignment& x, const wux::VerticalAlignment& y) noexcept { return x == y; })) {
+            return *r;
+        }
+        if (auto r = try_compare_boxed_ref<winrt::Windows::UI::Color>(*ai, *bi,
+                [](const winrt::Windows::UI::Color& x, const winrt::Windows::UI::Color& y) noexcept {
+                    return x.A == y.A && x.R == y.R && x.G == y.G && x.B == y.B;
+                })) {
+            return *r;
+        }
+        if (auto r = try_compare_boxed_ref<wux::Thickness>(*ai, *bi,
+                [](const wux::Thickness& x, const wux::Thickness& y) noexcept {
+                    return double_values_equal(x.Left, y.Left) &&
+                           double_values_equal(x.Top, y.Top) &&
+                           double_values_equal(x.Right, y.Right) &&
+                           double_values_equal(x.Bottom, y.Bottom);
+                })) {
+            return *r;
+        }
+        if (auto r = try_compare_boxed_ref<wux::CornerRadius>(*ai, *bi,
+                [](const wux::CornerRadius& x, const wux::CornerRadius& y) noexcept {
+                    return double_values_equal(x.TopLeft, y.TopLeft) &&
+                           double_values_equal(x.TopRight, y.TopRight) &&
+                           double_values_equal(x.BottomRight, y.BottomRight) &&
+                           double_values_equal(x.BottomLeft, y.BottomLeft);
+                })) {
+            return *r;
+        }
+        if (auto r = try_compare_boxed_ref<wfn::float3>(*ai, *bi,
+                [](const wfn::float3& x, const wfn::float3& y) noexcept {
+                    return float_values_equal(x.x, y.x) &&
+                           float_values_equal(x.y, y.y) &&
+                           float_values_equal(x.z, y.z);
+                })) {
+            return *r;
+        }
+
+        return *ai == *bi;
     } catch (...) {
         return false;
     }

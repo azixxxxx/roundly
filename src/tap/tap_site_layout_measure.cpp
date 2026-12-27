@@ -643,35 +643,24 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
     append_measured(TaskbarNodeRole::NotificationCenterButton, TaskbarElementKind::Clock, true);
     append_measured(TaskbarNodeRole::TrayIcon, TaskbarElementKind::TrayIcon, false);
     append_measured(TaskbarNodeRole::ShowDesktopButton, TaskbarElementKind::ShowDesktop, false);
-    // Mark AppButtons shrunk below 0.92x of the median app button main-axis extent
-    // (fallback to StartButton when only 1 app is open) as Hidden / in-transit.
+    // Mark AppButtons shrunk below 0.92x of the peer AppButton median main-axis extent
+    // as Hidden / in-transit (decorative glyph probe only). Never fall back to StartButton
+    // when fewer than 2 AppButtons exist: StartButton can be taller/wider on high-DPI
+    // taskbars, which would falsely hide the sole remaining open app.
     {
         std::vector<float> appMainExtents;
-        float startMainExtent = 0.0f;
         for (const auto& me : ctx.winElements) {
-            const float ext = ctx.vertical ? me.h : me.w;
             if (me.kind == TaskbarElementKind::AppButton) {
-                appMainExtents.push_back(ext);
-            } else if (me.kind == TaskbarElementKind::StartButton && startMainExtent <= 0.0f) {
-                startMainExtent = ext;
+                appMainExtents.push_back(ctx.vertical ? me.h : me.w);
             }
         }
-        float medianAppMainExtent = 0.0f;
-        if (appMainExtents.size() >= 2u) {
-            std::sort(appMainExtents.begin(), appMainExtents.end());
-            const size_t mid = appMainExtents.size() / 2u;
-            medianAppMainExtent = (appMainExtents.size() % 2u == 1u)
-                ? appMainExtents[mid]
-                : 0.5f * (appMainExtents[mid - 1u] + appMainExtents[mid]);
-        } else if (startMainExtent > 0.0f) {
-            medianAppMainExtent = startMainExtent;
-        }
+        const float medianAppMainExtent = anim_sync::compute_peer_app_median_extent(appMainExtents);
         if (medianAppMainExtent > 16.0f * ctx.dpiScale) {
             for (const auto& me : ctx.winElements) {
                 if (me.kind != TaskbarElementKind::AppButton || me.handle == 0) continue;
                 const float ext = ctx.vertical ? me.h : me.w;
                 // R14-W3 synchronous close: slot collapse below 0.92 * median means the
-                // native glyph is leaving, so drop the circle instead of lingering empty.
+                // native glyph is leaving, so drop the decorative orb instead of lingering empty.
                 if (ext < anim_sync::kSlotCollapseExtentRatio * medianAppMainExtent) {
                     ctx.glyphProbeByHandle[me.handle] = anim_sync::GlyphVisibility::Hidden;
                 }
@@ -851,13 +840,22 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             ++itR;
         }
     }
-    // Shift measured coordinates into BackgroundControl-local frame for layout & T1/T2
+    // Shift measured coordinates into BackgroundControl-local frame for layout & T1/T2.
+    // Strictly separate structural visibility (Islands/ChromebookPill/Docked) from
+    // decorative orb glyph visibility (Circles) so live arranged apps are never dropped.
     ctx.bgCalcInput.elements.clear();
     ctx.bgCalcInput.elements.reserve(ctx.winElements.size());
     for (MeasuredElement me : ctx.winElements) {
         const auto probe = ctx.glyphProbeByHandle.find(me.handle);
-        me.visible = tap_element_ready_for_layout(me, circlesMode,
-            probe != ctx.glyphProbeByHandle.end() ? probe->second : anim_sync::GlyphVisibility::Unknown);
+        const anim_sync::GlyphVisibility gv =
+            probe != ctx.glyphProbeByHandle.end() ? probe->second : anim_sync::GlyphVisibility::Unknown;
+        me.visible = anim_sync::element_visible_for_layout(
+            me.visible,
+            me.w > 0.5f && me.h > 0.5f,
+            me.content.valid(),
+            me.kind == TaskbarElementKind::AppButton,
+            circlesMode,
+            gv);
         me.x -= ctx.bgOriginX;
         me.y -= ctx.bgOriginY;
         if (me.chrome.valid()) {
@@ -872,6 +870,11 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
     }
 
     ctx.layoutFrame = RgnCalculator::compute_layout_frame(ctx.bgCalcInput);
+    if (RgnCalculator::rgn_ensure_covers_required_elements(ctx.bgCalcInput, ctx.layoutFrame)) {
+        queue_motion_log("[LAYOUT] mon=" + std::to_string(ctx.monitorKey) +
+            " rgn_failopen_recovered=1 frame=" + format_layout_frame_diag(ctx.layoutFrame),
+            ctx.monitorKey);
+    }
     bool animDockedContinuityViolation = false;
     if (pass.mode == LayoutMode::Docked) {
         std::vector<anim_sync::RectF> dockedRects;
@@ -954,9 +957,16 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             ctx.rootH, ctx.bgCalcInput.elements, ctx.animReadyTokens);
         const auto coverageSnapshot = make_tap_layout_snapshot(
             ctx.layoutFrame, coverageReadyElements, ctx.monitorKey, pass.mode == LayoutMode::Docked);
-        const auto previousCoverageIt = m_lastMotionLayoutByMonitor.find(ctx.monitorKey);
-        const TapLayoutSnapshot* previousCoverage = previousCoverageIt == m_lastMotionLayoutByMonitor.end()
-            ? nullptr : &previousCoverageIt->second;
+        std::optional<TapLayoutSnapshot> previousCoverageSnap;
+        {
+            std::lock_guard<std::mutex> mlock(m_motionMutex);
+            const auto previousCoverageIt = m_lastMotionLayoutByMonitor.find(ctx.monitorKey);
+            if (previousCoverageIt != m_lastMotionLayoutByMonitor.end()) {
+                previousCoverageSnap = previousCoverageIt->second;
+            }
+        }
+        const TapLayoutSnapshot* previousCoverage = previousCoverageSnap
+            ? &(*previousCoverageSnap) : nullptr;
         // Cold start / not yet settled external surface uses static geometry; once T2 is
         // settled the morph plan is validated at its final settled coverage only.
         const auto coverageRecords = build_tap_layout_motion_records(

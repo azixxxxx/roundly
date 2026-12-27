@@ -229,7 +229,9 @@ struct TapRootApplyContext {
 class RoundlyTapSite final : public IObjectWithSite, public IVisualTreeServiceCallback2 {
 public:
     RoundlyTapSite();
-    ~RoundlyTapSite();
+    ~RoundlyTapSite() noexcept;
+
+    static std::wstring make_active_mutex_name(DWORD pid = GetCurrentProcessId()) noexcept;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) noexcept override;
     ULONG STDMETHODCALLTYPE AddRef() noexcept override;
@@ -363,8 +365,10 @@ private:
     static void CALLBACK debounce_timer_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_TIMER) noexcept;
     void close_external_surface_handle() noexcept;
     winrt::com_ptr<IXamlDiagnostics> local_diag() noexcept;
+    bool acquire_singleton_mutex() noexcept;
+    void release_singleton_mutex() noexcept;
     bool rollback_synthetic_handle(uint64_t handle) noexcept;
-    void perform_ui_teardown_on_current_thread(bool drainSurfaceStates = false) noexcept;
+    void perform_ui_teardown_on_current_thread(bool drainSurfaceStates = false, bool releaseSingleton = true) noexcept;
     void queue_applied_appearance_if_changed(const RoundlyMonitorAppearancePayload& payload) noexcept;
     void queue_tap_log(const std::string& line) noexcept;
     void queue_motion_log(const std::string& line, uint32_t monitorKey = 0u) noexcept;
@@ -460,10 +464,11 @@ private:
             if (!allowWhenStopping && m_stopping.load(std::memory_order_acquire)) return false;
             winrt::com_ptr<RoundlyTapSite> selfRef;
             selfRef.copy_from(this);
-            auto wrapped = [selfRef, allowWhenStopping, f = std::forward<Fn>(fn)]() mutable noexcept {
+            auto sharedFn = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+            auto wrapped = [selfRef, allowWhenStopping, sharedFn]() mutable noexcept {
                 try {
                     if (allowWhenStopping || !selfRef->m_stopping.load(std::memory_order_acquire)) {
-                        f();
+                        (*sharedFn)();
                     }
                 } catch (...) {
                 }
@@ -479,18 +484,20 @@ private:
 
             if (coreDisp) {
                 try {
-                    coreDisp.RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Normal, std::move(wrapped));
+                    coreDisp.RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Normal, wrapped);
                     return true;
                 } catch (...) {
                 }
-            } else if (dq) {
+            }
+            if (dq) {
                 try {
-                    if (dq.TryEnqueue(std::move(wrapped))) {
+                    if (dq.TryEnqueue(wrapped)) {
                         return true;
                     }
                 } catch (...) {
                 }
-            } else if (allowWhenStopping) {
+            }
+            if (!coreDisp && !dq && allowWhenStopping) {
                 // No XAML dispatcher exists in isolated mocks. Teardown has no UI work to queue.
                 wrapped();
                 return true;
@@ -526,7 +533,12 @@ private:
     std::atomic<bool> m_unadvised{ false };
     std::atomic<bool> m_finalReleaseQueued{ false };
     std::atomic<bool> m_detachInProgress{ false };
+    std::atomic<bool> m_stoodDown{ false };
     std::atomic<DWORD> m_uiThreadId{ 0 };
+
+    std::mutex m_singletonMutex;
+    HANDLE m_activeMutex = nullptr;
+    DWORD m_activeMutexOwnerTid = 0u;
 
     std::mutex m_comMutex;
     winrt::com_ptr<IUnknown> m_site;

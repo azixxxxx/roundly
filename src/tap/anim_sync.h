@@ -236,6 +236,41 @@ inline GlyphVisibility evaluate_slot_glyph_visibility(
     return base;
 }
 
+// Computes the median main-axis extent across peer AppButtons.
+// Returns 0.0f when fewer than 2 AppButtons exist so a sole open app is never
+// compared against StartButton (which can be larger on vertical/high-DPI taskbars).
+inline float compute_peer_app_median_extent(const std::vector<float>& appMainExtents) noexcept {
+    if (appMainExtents.size() < 2u) {
+        return 0.0f;
+    }
+    std::vector<float> sorted = appMainExtents;
+    std::sort(sorted.begin(), sorted.end());
+    const size_t mid = sorted.size() / 2u;
+    return (sorted.size() % 2u == 1u)
+        ? sorted[mid]
+        : 0.5f * (sorted[mid - 1u] + sorted[mid]);
+}
+
+// Separates structural layout visibility (Islands / ChromebookPill / Docked) from
+// decorative glyph visibility (IndividualElements / Circles orbs).
+// A live arranged element with a valid non-zero outer box must never be dropped
+// from structural layout or clipped away by SetWindowRgn.
+inline bool element_visible_for_layout(
+    bool baseVisible,
+    bool validOuterBox,
+    bool validContentBox,
+    bool isAppButton,
+    bool circlesMode,
+    GlyphVisibility glyph) noexcept {
+    if (!baseVisible || !validOuterBox) {
+        return false;
+    }
+    if (circlesMode && isAppButton) {
+        return validContentBox && glyph == GlyphVisibility::Visible;
+    }
+    return true;
+}
+
 enum class BackingMode : uint8_t {
     Hidden = 0,         // space reserved, no active circle/backing
     NeutralCommon = 1,  // neutral shared backing while glyph signal unknown

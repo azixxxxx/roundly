@@ -8802,6 +8802,454 @@ void test_v13_surface_v2_site_delivery() {
     }
 }
 
+void test_ga1_tap_safety_p0_fixes() {
+    std::printf("--- test_ga1_tap_safety_p0_fixes ---\n");
+
+    // 1. P0-A1: Closing down to 1 single AppButton at 200% DPI vertical taskbar
+    //    must keep the app structurally visible and covered by shape + HRGN.
+    {
+        // Regression guard: sole remaining AppButton (88 px) is smaller than StartButton (96 px; 88 < 0.92 * 96).
+        // Peer median helper must return 0.0f for < 2 apps instead of falling back to StartButton.
+        CHECK(anim_sync::compute_peer_app_median_extent({}) == 0.0f);
+        CHECK(anim_sync::compute_peer_app_median_extent({ 88.0f }) == 0.0f);
+        CHECK(std::fabs(anim_sync::compute_peer_app_median_extent({ 88.0f, 88.0f }) - 88.0f) < 0.01f);
+
+        // Structural visibility vs decorative glyph visibility:
+        // In structural modes (Islands / ChromebookPill / Docked), a live arranged AppButton
+        // with a valid outer box is NEVER dropped even if decorative glyph probe reports Hidden/Unknown.
+        CHECK(anim_sync::element_visible_for_layout(
+            true, true, true, true, false, anim_sync::GlyphVisibility::Hidden));
+        CHECK(anim_sync::element_visible_for_layout(
+            true, true, false, true, false, anim_sync::GlyphVisibility::Unknown));
+        // In Circles mode (decorative orb), AppButton still requires confirmed Visible glyph.
+        CHECK(!anim_sync::element_visible_for_layout(
+            true, true, true, true, true, anim_sync::GlyphVisibility::Hidden));
+        CHECK(!anim_sync::element_visible_for_layout(
+            true, true, true, true, true, anim_sync::GlyphVisibility::Unknown));
+        CHECK(anim_sync::element_visible_for_layout(
+            true, true, true, true, true, anim_sync::GlyphVisibility::Visible));
+
+        // End-to-end vertical 200% DPI taskbar (Left, 96x2160) with Start (96px),
+        // sole remaining AppButton (88px), and Tray at bottom.
+        LayoutCalcInput v200{};
+        v200.monitorIndex = 1001u;
+        v200.edge = TaskbarEdge::Left;
+        v200.dpi = 192u;
+        v200.widthPx = 96u;
+        v200.heightPx = 2160u;
+        v200.layout = make_default_layout(LayoutMode::Islands);
+        v200.layout.clickThroughBetweenIslands = 1u;
+        v200.layout.clickThroughBetweenIcons = 0u;
+        v200.layout.fittsEdgeExtend = 1u;
+        v200.elements = {
+            { TaskbarElementKind::StartButton, 4.0f,   24.0f, 88.0f,  96.0f, true, false, false, Box{ 4.0f,   24.0f, 88.0f,  96.0f }, Box{ 24.0f,   48.0f, 48.0f, 48.0f } },
+            { TaskbarElementKind::AppButton,   4.0f,  260.0f, 88.0f,  88.0f, true, false, true,  Box{ 4.0f,  260.0f, 88.0f,  88.0f }, Box{ 24.0f,  280.0f, 48.0f, 48.0f } },
+            { TaskbarElementKind::TrayArea,    4.0f, 1880.0f, 88.0f, 240.0f, true, false, false, Box{ 4.0f, 1880.0f, 88.0f, 240.0f }, Box{ 20.0f, 1900.0f, 56.0f, 200.0f } },
+        };
+        // Apply the exact structural filter TAP uses for Islands mode (circlesMode = false).
+        for (auto& el : v200.elements) {
+            const auto gv = (el.kind == TaskbarElementKind::AppButton)
+                ? anim_sync::GlyphVisibility::Hidden
+                : anim_sync::GlyphVisibility::Visible;
+            el.visible = anim_sync::element_visible_for_layout(
+                el.visible, el.w > 0.5f && el.h > 0.5f, el.content.valid(),
+                el.kind == TaskbarElementKind::AppButton, false, gv);
+        }
+        const RoundlyLayoutFrame vFrame = RgnCalculator::compute_layout_frame(v200);
+        CHECK(vFrame.shapeCount == 3u); // Start + sole App + Tray (never collapsed to n=2)
+        const RgnResult vRgn = RgnCalculator::compute_window_rgn(v200, vFrame);
+        CHECK(vRgn.useCustomRgn && vRgn.hrgn != nullptr);
+        CHECK(RgnCalculator::hit_test(vRgn, 48, 72, v200.widthPx, v200.heightPx));   // Start
+        CHECK(RgnCalculator::hit_test(vRgn, 48, 304, v200.widthPx, v200.heightPx));  // Sole AppButton!
+        CHECK(RgnCalculator::hit_test(vRgn, 48, 2000, v200.widthPx, v200.heightPx)); // Tray
+        CHECK(!RgnCalculator::hit_test(vRgn, 48, 1000, v200.widthPx, v200.heightPx)); // Empty desktop gap stays click-through
+    }
+
+    // 2. P0-A2: Fail-open coverage invariant rgn_ensure_covers_required_elements
+    //    recovers an uncovered AppButton so SetWindowRgn never clips live apps.
+    {
+        LayoutCalcInput in = make_edge_input(TaskbarEdge::Bottom, LayoutMode::Islands);
+        // Simulate a corrupted candidate frame that only kept Start (shape 0) and Tray (shape 2), dropping Apps!
+        RoundlyLayoutFrame full = RgnCalculator::compute_layout_frame(in);
+        CHECK(full.shapeCount == 3u);
+        RoundlyLayoutFrame defective = full;
+        defective.shapes[1] = full.shapes[2];
+        defective.shapeCount = 2u;
+
+        // Before recovery, AppButton at x=794 is NOT hit-tested.
+        const RgnResult brokenRgn = RgnCalculator::compute_window_rgn(in, defective);
+        CHECK(!RgnCalculator::hit_test(brokenRgn, 794, 24, in.widthPx, in.heightPx));
+
+        // Fail-open recovery restores coverage for all uncovered AppButtons.
+        CHECK(RgnCalculator::rgn_ensure_covers_required_elements(in, defective));
+        CHECK(defective.shapeCount >= 3u);
+        // Calling a second time is an idempotent no-op.
+        CHECK(!RgnCalculator::rgn_ensure_covers_required_elements(in, defective));
+
+        const RgnResult recoveredRgn = RgnCalculator::compute_window_rgn(in, defective);
+        CHECK(recoveredRgn.useCustomRgn && recoveredRgn.hrgn != nullptr);
+        CHECK(RgnCalculator::hit_test(recoveredRgn, 44, 24, in.widthPx, in.heightPx));   // Start
+        CHECK(RgnCalculator::hit_test(recoveredRgn, 742, 24, in.widthPx, in.heightPx));  // App 0
+        CHECK(RgnCalculator::hit_test(recoveredRgn, 794, 24, in.widthPx, in.heightPx));  // App 1
+        CHECK(RgnCalculator::hit_test(recoveredRgn, 846, 24, in.widthPx, in.heightPx));  // App 2
+        CHECK(RgnCalculator::hit_test(recoveredRgn, 1700, 24, in.widthPx, in.heightPx)); // Tray
+        CHECK(!RgnCalculator::hit_test(recoveredRgn, 400, 24, in.widthPx, in.heightPx)); // Gap stays click-through
+
+        // At kMaxShapes cap, recovery expands an existing shape instead of exceeding kMaxShapes.
+        RoundlyLayoutFrame capped = full;
+        capped.shapeCount = kMaxShapes;
+        for (uint32_t i = 0; i < kMaxShapes; ++i) {
+            capped.shapes[i] = RoundlyShapeRect{ 20.0f + static_cast<float>(i) * 4.0f, 6.0f, 3.0f, 36.0f, 1.0f, 2.0f, 1u, kShapeFlagIsland };
+        }
+        CHECK(RgnCalculator::rgn_ensure_covers_required_elements(in, capped));
+        CHECK(capped.shapeCount == kMaxShapes);
+        CHECK(!RgnCalculator::rgn_ensure_covers_required_elements(in, capped));
+    }
+
+    // 3. P0-D1: XamlPropertyRollbackBackend::values_equal compares boxed WinRT value types
+    //    by value (not COM pointer identity) so scalar/struct/enum DPs restore cleanly.
+    {
+        XamlPropertyRollbackBackend backend;
+        auto box_pv = [](auto v) {
+            return PropertyValue::from(winrt::box_value(v));
+        };
+
+        // Distinctly boxed Doubles (including NaN for Auto Width/Height)
+        const PropertyValue d1 = box_pv(0.5);
+        const PropertyValue d2 = box_pv(0.5);
+        const PropertyValue d3 = box_pv(0.75);
+        CHECK(winrt::get_abi(std::any_cast<winrt::Windows::Foundation::IInspectable>(d1.payload)) !=
+              winrt::get_abi(std::any_cast<winrt::Windows::Foundation::IInspectable>(d2.payload)));
+        CHECK(backend.values_equal(d1, d2));
+        CHECK(!backend.values_equal(d1, d3));
+        CHECK(backend.values_equal(box_pv(std::numeric_limits<double>::quiet_NaN()),
+                                   box_pv(std::numeric_limits<double>::quiet_NaN())));
+
+        // Single, Boolean, Int32, UInt32, Int64, UInt64, String
+        CHECK(backend.values_equal(box_pv(1.25f), box_pv(1.25f)));
+        CHECK(!backend.values_equal(box_pv(1.25f), box_pv(2.5f)));
+        CHECK(backend.values_equal(box_pv(true), box_pv(true)));
+        CHECK(!backend.values_equal(box_pv(true), box_pv(false)));
+        CHECK(backend.values_equal(box_pv(int32_t{ -42 }), box_pv(int32_t{ -42 })));
+        CHECK(!backend.values_equal(box_pv(int32_t{ -42 }), box_pv(int32_t{ 42 })));
+        CHECK(backend.values_equal(box_pv(uint32_t{ 77u }), box_pv(uint32_t{ 77u })));
+        CHECK(backend.values_equal(box_pv(int64_t{ -9000000000LL }), box_pv(int64_t{ -9000000000LL })));
+        CHECK(backend.values_equal(box_pv(uint64_t{ 1234567890123ULL }), box_pv(uint64_t{ 1234567890123ULL })));
+        CHECK(backend.values_equal(box_pv(winrt::hstring(L"TaskbarFrame")), box_pv(winrt::hstring(L"TaskbarFrame"))));
+        CHECK(!backend.values_equal(box_pv(winrt::hstring(L"TaskbarFrame")), box_pv(winrt::hstring(L"Other"))));
+
+        // Common XAML structs & enums: Thickness, CornerRadius, Visibility, Color, Alignment, float3
+        CHECK(backend.values_equal(box_pv(wux::Thickness{ 1.0, 2.0, 3.0, 4.0 }),
+                                   box_pv(wux::Thickness{ 1.0, 2.0, 3.0, 4.0 })));
+        CHECK(!backend.values_equal(box_pv(wux::Thickness{ 1.0, 2.0, 3.0, 4.0 }),
+                                    box_pv(wux::Thickness{ 1.0, 2.0, 3.0, 5.0 })));
+        CHECK(backend.values_equal(box_pv(wux::CornerRadius{ 8.0, 8.0, 8.0, 8.0 }),
+                                   box_pv(wux::CornerRadius{ 8.0, 8.0, 8.0, 8.0 })));
+        CHECK(!backend.values_equal(box_pv(wux::CornerRadius{ 8.0, 8.0, 8.0, 8.0 }),
+                                    box_pv(wux::CornerRadius{ 4.0, 8.0, 8.0, 8.0 })));
+        CHECK(backend.values_equal(box_pv(wux::Visibility::Collapsed),
+                                   box_pv(wux::Visibility::Collapsed)));
+        CHECK(!backend.values_equal(box_pv(wux::Visibility::Visible),
+                                    box_pv(wux::Visibility::Collapsed)));
+        CHECK(backend.values_equal(box_pv(winrt::Windows::UI::Color{ 255, 10, 20, 30 }),
+                                   box_pv(winrt::Windows::UI::Color{ 255, 10, 20, 30 })));
+        CHECK(!backend.values_equal(box_pv(winrt::Windows::UI::Color{ 255, 10, 20, 30 }),
+                                    box_pv(winrt::Windows::UI::Color{ 128, 10, 20, 30 })));
+        CHECK(backend.values_equal(box_pv(wux::HorizontalAlignment::Center),
+                                   box_pv(wux::HorizontalAlignment::Center)));
+        CHECK(backend.values_equal(box_pv(wux::VerticalAlignment::Stretch),
+                                   box_pv(wux::VerticalAlignment::Stretch)));
+        CHECK(backend.values_equal(box_pv(winrt::Windows::Foundation::Numerics::float3{ 1.0f, 2.0f, 0.0f }),
+                                   box_pv(winrt::Windows::Foundation::Numerics::float3{ 1.0f, 2.0f, 0.0f })));
+
+        // Type mismatch must return false
+        CHECK(!backend.values_equal(box_pv(1.0), box_pv(1.0f)));
+        CHECK(!backend.values_equal(box_pv(wux::Visibility::Visible), box_pv(int32_t{ 0 })));
+
+        // Rollback journal integration: simulate XAML ReadLocalValue returning a fresh boxed copy
+        // on rollback (different COM ABI pointer, equal value) and verify properties restore!
+        class BoxedCopyBackend final : public IPropertyRollbackBackend {
+        public:
+            XamlPropertyRollbackBackend xamlEq;
+            std::unordered_map<std::wstring, PropertyValue> vals;
+            bool read_local_value(uint64_t h, const std::wstring& p, PropertyValue& out) noexcept override {
+                auto it = vals.find(std::to_wstring(h) + L"|" + p);
+                if (it == vals.end()) {
+                    out = PropertyValue::unset();
+                    return true;
+                }
+                // Re-box Double/Thickness/Visibility to simulate fresh WinRT ABI pointer from ReadLocalValue.
+                const auto* insp = std::any_cast<winrt::Windows::Foundation::IInspectable>(&it->second.payload);
+                if (insp && *insp) {
+                    if (auto pv = insp->try_as<winrt::Windows::Foundation::IPropertyValue>()) {
+                        if (pv.Type() == winrt::Windows::Foundation::PropertyType::Double) {
+                            out = PropertyValue::from(winrt::box_value(pv.GetDouble()));
+                            return true;
+                        }
+                    }
+                    if (auto tr = insp->try_as<winrt::Windows::Foundation::IReference<wux::Thickness>>()) {
+                        out = PropertyValue::from(winrt::box_value(tr.Value()));
+                        return true;
+                    }
+                    if (auto vr = insp->try_as<winrt::Windows::Foundation::IReference<wux::Visibility>>()) {
+                        out = PropertyValue::from(winrt::box_value(vr.Value()));
+                        return true;
+                    }
+                }
+                out = it->second;
+                return true;
+            }
+            bool set_value(uint64_t h, const std::wstring& p, const PropertyValue& v) noexcept override {
+                vals[std::to_wstring(h) + L"|" + p] = v;
+                return true;
+            }
+            bool clear_value(uint64_t h, const std::wstring& p) noexcept override {
+                vals.erase(std::to_wstring(h) + L"|" + p);
+                return true;
+            }
+            bool get_child_visual(uint64_t, std::any& out) noexcept override { out = std::any{}; return true; }
+            bool set_child_visual(uint64_t, const std::any&) noexcept override { return true; }
+            bool values_equal(const PropertyValue& a, const PropertyValue& b) const noexcept override {
+                return xamlEq.values_equal(a, b);
+            }
+        } boxedBackend;
+
+        PropertyRollbackJournal boxedJournal(&boxedBackend);
+        boxedBackend.vals[L"101|Opacity"] = box_pv(1.0);
+        boxedBackend.vals[L"101|Margin"] = box_pv(wux::Thickness{ 2.0, 2.0, 2.0, 2.0 });
+        boxedBackend.vals[L"101|Visibility"] = box_pv(wux::Visibility::Visible);
+        CHECK(boxedJournal.set_property(101, L"Opacity", box_pv(0.0)));
+        CHECK(boxedJournal.set_property(101, L"Margin", box_pv(wux::Thickness{ 0.0, 0.0, 0.0, 0.0 })));
+        CHECK(boxedJournal.set_property(101, L"Visibility", box_pv(wux::Visibility::Collapsed)));
+        const RollbackStats rstats = boxedJournal.rollback_all();
+        CHECK(rstats.restoredValues == 3u && rstats.failedOps == 0u);
+        CHECK(boxedBackend.xamlEq.values_equal(boxedBackend.vals[L"101|Opacity"], box_pv(1.0)));
+        CHECK(boxedBackend.xamlEq.values_equal(boxedBackend.vals[L"101|Margin"], box_pv(wux::Thickness{ 2.0, 2.0, 2.0, 2.0 })));
+        CHECK(boxedBackend.xamlEq.values_equal(boxedBackend.vals[L"101|Visibility"], box_pv(wux::Visibility::Visible)));
+    }
+
+    // 4. P0-D2: Per-process singleton mutex Local\RoundlyTAP.Active.<pid> prevents second
+    //    instance activation, plus OnVisualTreeChange null-diag / Remove cleanup safety.
+    {
+        const std::wstring expectedMutexName =
+            L"Local\\RoundlyTAP.Active." + std::to_wstring(GetCurrentProcessId());
+        CHECK(RoundlyTapSite::make_active_mutex_name(GetCurrentProcessId()) == expectedMutexName);
+
+        // 4a. Pre-held external mutex blocks SetSite cleanly (stands down as no-op).
+        HANDLE extMutex = CreateMutexW(nullptr, FALSE, expectedMutexName.c_str());
+        CHECK(extMutex != nullptr);
+        if (extMutex) {
+            winrt::com_ptr<RoundlyTapSite> blockedSite;
+            blockedSite.attach(new RoundlyTapSite());
+            const std::wstring blockedPipe =
+                L"\\\\.\\pipe\\RoundlyTapSingletonBlocked_" + std::to_wstring(GetCurrentProcessId());
+            winrt::com_ptr<IXamlDiagnostics> blockedDiag;
+            blockedDiag.attach(new MockXamlDiagnostics(
+                L"\\\\.\\pipe\\RoundlyTapSingletonDaemon_" + std::to_wstring(GetCurrentProcessId()) +
+                L"|pid=" + std::to_wstring(GetCurrentProcessId()) + L"|tappipe=" + blockedPipe));
+            CHECK(blockedSite->SetSite(blockedDiag.get()) == S_OK);
+            CHECK(blockedSite->m_stoodDown.load(std::memory_order_acquire));
+            CHECK(blockedSite->m_activeMutex == nullptr);
+            CHECK(!blockedSite->m_inboundServerThread.joinable());
+            CHECK(!blockedSite->m_outboundThread.joinable());
+            CHECK(blockedSite->SetSite(nullptr) == S_OK);
+            CloseHandle(extMutex);
+        }
+
+        // 4b. Active siteA holds the mutex; rival siteB stands down without disturbing siteA.
+        winrt::com_ptr<RoundlyTapSite> siteA;
+        siteA.attach(new RoundlyTapSite());
+        winrt::com_ptr<RoundlyTapSite> siteB;
+        siteB.attach(new RoundlyTapSite());
+
+        const std::wstring pipeA =
+            L"\\\\.\\pipe\\RoundlyTapSingletonA_" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring pipeB =
+            L"\\\\.\\pipe\\RoundlyTapSingletonB_" + std::to_wstring(GetCurrentProcessId());
+        winrt::com_ptr<IXamlDiagnostics> diagA;
+        diagA.attach(new MockXamlDiagnostics(
+            L"\\\\.\\pipe\\RoundlyTapSingletonDaemonA_" + std::to_wstring(GetCurrentProcessId()) +
+            L"|pid=" + std::to_wstring(GetCurrentProcessId()) + L"|tappipe=" + pipeA));
+        winrt::com_ptr<IXamlDiagnostics> diagB;
+        diagB.attach(new MockXamlDiagnostics(
+            L"\\\\.\\pipe\\RoundlyTapSingletonDaemonB_" + std::to_wstring(GetCurrentProcessId()) +
+            L"|pid=" + std::to_wstring(GetCurrentProcessId()) + L"|tappipe=" + pipeB));
+
+        CHECK(siteA->SetSite(diagA.get()) == S_OK);
+        CHECK(!siteA->m_stoodDown.load(std::memory_order_acquire));
+        CHECK(siteA->m_activeMutex != nullptr);
+
+        // Rival siteB must stand down without starting IPC threads or touching siteA.
+        CHECK(siteB->SetSite(diagB.get()) == S_OK);
+        CHECK(siteB->m_stoodDown.load(std::memory_order_acquire));
+        CHECK(siteB->m_activeMutex == nullptr);
+        CHECK(!siteB->m_inboundServerThread.joinable());
+        CHECK(!siteB->m_outboundThread.joinable());
+
+        // Rival OnVisualTreeChange is ignored while stood down.
+        {
+            ParentChildRelation rel{ 0, 5555, 0u };
+            VisualElement ve{};
+            ve.Handle = 5555;
+            ve.Type = SysAllocString(L"Taskbar.TaskbarFrame");
+            ve.Name = SysAllocString(L"TaskbarFrame");
+            CHECK(siteB->OnVisualTreeChange(rel, ve, Add) == S_OK);
+            SysFreeString(ve.Type);
+            SysFreeString(ve.Name);
+            std::lock_guard<std::mutex> tlock(siteB->m_treeMutex);
+            CHECK(siteB->m_treeIndex.size() == 0u);
+        }
+
+        // Rival SetSite(nullptr) must NOT release siteA's singleton mutex.
+        CHECK(siteB->SetSite(nullptr) == S_OK);
+        CHECK(siteA->m_activeMutex != nullptr);
+
+        // OnVisualTreeChange audit on active siteA:
+        // - handle == 0 is safely ignored
+        // - descendant re-classification with null m_diag does not crash
+        // - Remove cleans stale m_roleHandles and m_handleRole buckets
+        {
+            VisualElement zeroEl{};
+            zeroEl.Handle = 0;
+            CHECK(siteA->OnVisualTreeChange(ParentChildRelation{ 0, 0, 0u }, zeroEl, Add) == S_OK);
+
+            // Clear m_diag temporarily and trigger descendant re-classification
+            winrt::com_ptr<IXamlDiagnostics> savedDiag;
+            {
+                std::lock_guard<std::mutex> lock(siteA->m_comMutex);
+                savedDiag = std::move(siteA->m_diag);
+                siteA->m_diag = nullptr;
+            }
+            // Insert child before parent, then add parent -> triggers needResolveHandles with null diag
+            VisualElement childEl{};
+            childEl.Handle = 9102;
+            childEl.Type = SysAllocString(L"Windows.UI.Xaml.Shapes.Rectangle");
+            childEl.Name = SysAllocString(L"BackgroundFill");
+            CHECK(siteA->OnVisualTreeChange(ParentChildRelation{ 9101, 9102, 0u }, childEl, Add) == S_OK);
+            VisualElement parentEl{};
+            parentEl.Handle = 9101;
+            parentEl.Type = SysAllocString(L"Taskbar.TaskbarBackground");
+            parentEl.Name = SysAllocString(L"BackgroundControl");
+            CHECK(siteA->OnVisualTreeChange(ParentChildRelation{ 0, 9101, 0u }, parentEl, Add) == S_OK);
+            {
+                std::lock_guard<std::mutex> lock(siteA->m_treeMutex);
+                CHECK(siteA->m_handleRole.count(9102) == 1u);
+                CHECK(siteA->m_handleRole[9102] == TaskbarNodeRole::BackgroundFill);
+            }
+            CHECK(siteA->OnVisualTreeChange(ParentChildRelation{ 9101, 9102, 0u }, childEl, Remove) == S_OK);
+            {
+                std::lock_guard<std::mutex> lock(siteA->m_treeMutex);
+                CHECK(siteA->m_handleRole.count(9102) == 0u);
+                CHECK(siteA->m_roleHandles.find(TaskbarNodeRole::BackgroundFill) == siteA->m_roleHandles.end());
+            }
+            SysFreeString(childEl.Type);
+            SysFreeString(childEl.Name);
+            SysFreeString(parentEl.Type);
+            SysFreeString(parentEl.Name);
+            {
+                std::lock_guard<std::mutex> lock(siteA->m_comMutex);
+                siteA->m_diag = std::move(savedDiag);
+            }
+        }
+
+        // Shutdown siteA releases the singleton mutex so a subsequent instance can attach.
+        CHECK(siteA->SetSite(nullptr) == S_OK);
+        CHECK(siteA->m_activeMutex == nullptr);
+
+        winrt::com_ptr<RoundlyTapSite> siteC;
+        siteC.attach(new RoundlyTapSite());
+        CHECK(siteC->SetSite(diagB.get()) == S_OK);
+        CHECK(!siteC->m_stoodDown.load(std::memory_order_acquire));
+        CHECK(siteC->m_activeMutex != nullptr);
+        // Off-UI-thread Release without SetSite(nullptr) must cleanly shut down without std::terminate.
+        std::thread offUiRelease([raw = siteC.detach()]() {
+            raw->Release();
+        });
+        offUiRelease.join();
+    }
+
+    // 5. P0-D3: buildNumber < 26100 blocked even with empty profile DB, and
+    //    critical RoleHealth failure gates styling on 26100..29999 (primary & secondary).
+    {
+        // Hard block < 26100 even when profile list is completely empty
+        const std::vector<RoundlySelectorProfile> emptyDb;
+        const TapBuildProfileDecision legacy22631 = SelectorEngine::select_profile_for_build(emptyDb, 22631u);
+        CHECK(!legacy22631.supported);
+        CHECK(legacy22631.observationOnly);
+        CHECK(!legacy22631.stylingAllowed);
+
+        const TapBuildProfileDecision legacy22000 = SelectorEngine::select_profile_for_build(emptyDb, 22000u);
+        CHECK(!legacy22000.supported);
+        CHECK(!legacy22000.stylingAllowed);
+
+        std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>> fullPrimaryRoles;
+        fullPrimaryRoles[TaskbarNodeRole::TaskbarFrame].insert(1);
+        fullPrimaryRoles[TaskbarNodeRole::BackgroundControl].insert(2);
+        fullPrimaryRoles[TaskbarNodeRole::BackgroundFill].insert(3);
+        fullPrimaryRoles[TaskbarNodeRole::ItemsRepeater].insert(4);
+        fullPrimaryRoles[TaskbarNodeRole::StartButton].insert(5);
+        fullPrimaryRoles[TaskbarNodeRole::SystemTrayFrame].insert(6);
+
+        // Even with every role present, a < 26100 profile must NEVER allow styling!
+        const RoundlyRoleHealthPayload legacyHealth =
+            SelectorEngine::compute_role_health(fullPrimaryRoles, 20, legacy22631.profile);
+        CHECK(legacyHealth.stylingAllowed == 0u);
+        CHECK(legacyHealth.observationOnly == 1u);
+
+        // Matched Win11 26100 profile (non-observationOnly: flags = kProfileFlagAllowStyleOnHealthy)
+        RoundlySelectorProfile prof26100 = SelectorEngine::make_builtin_default_profile();
+        prof26100.minBuild = 26100u;
+        prof26100.maxBuild = 26199u;
+        prof26100.flags = kProfileFlagAllowStyleOnHealthy;
+        const TapBuildProfileDecision ok26100 = SelectorEngine::select_profile_for_build({ prof26100 }, 26100u);
+        CHECK(ok26100.supported);
+        CHECK(!ok26100.observationOnly);
+        CHECK(ok26100.stylingAllowed);
+
+        // Missing TaskbarFrame on 26100 MUST gate styling (stylingAllowed = 0) even when observationOnly == 0!
+        auto missingFrame = fullPrimaryRoles;
+        missingFrame.erase(TaskbarNodeRole::TaskbarFrame);
+        const RoundlyRoleHealthPayload hMissingFrame =
+            SelectorEngine::compute_role_health(missingFrame, 15, prof26100);
+        CHECK(hMissingFrame.observationOnly == 0u);
+        CHECK(hMissingFrame.stylingAllowed == 0u);
+
+        // Primary taskbar missing StartButton or SystemTrayFrame on 26100 MUST gate styling!
+        auto missingStart = fullPrimaryRoles;
+        missingStart.erase(TaskbarNodeRole::StartButton);
+        const RoundlyRoleHealthPayload hPrimaryMissingStart =
+            SelectorEngine::compute_role_health(missingStart, 15, prof26100, false);
+        CHECK(hPrimaryMissingStart.stylingAllowed == 0u);
+
+        auto missingTray = fullPrimaryRoles;
+        missingTray.erase(TaskbarNodeRole::SystemTrayFrame);
+        const RoundlyRoleHealthPayload hPrimaryMissingTray =
+            SelectorEngine::compute_role_health(missingTray, 15, prof26100, false);
+        CHECK(hPrimaryMissingTray.stylingAllowed == 0u);
+
+        // Primary taskbar with all critical + Start + SystemTray is allowed!
+        const RoundlyRoleHealthPayload hPrimaryHealthy =
+            SelectorEngine::compute_role_health(fullPrimaryRoles, 20, prof26100, false);
+        CHECK(hPrimaryHealthy.stylingAllowed == 1u);
+
+        // Secondary taskbar legitimately omits StartButton and SystemTrayFrame -> allowed!
+        std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>> secondaryRoles;
+        secondaryRoles[TaskbarNodeRole::TaskbarFrame].insert(11);
+        secondaryRoles[TaskbarNodeRole::BackgroundControl].insert(12);
+        secondaryRoles[TaskbarNodeRole::BackgroundFill].insert(13);
+        secondaryRoles[TaskbarNodeRole::ItemsRepeater].insert(14);
+        const RoundlyRoleHealthPayload hSecondaryHealthy =
+            SelectorEngine::compute_role_health(secondaryRoles, 10, prof26100, true);
+        CHECK(hSecondaryHealthy.stylingAllowed == 1u);
+
+        // Secondary taskbar missing TaskbarFrame -> still gated!
+        secondaryRoles.erase(TaskbarNodeRole::TaskbarFrame);
+        const RoundlyRoleHealthPayload hSecondaryBroken =
+            SelectorEngine::compute_role_health(secondaryRoles, 9, prof26100, true);
+        CHECK(hSecondaryBroken.stylingAllowed == 0u);
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -8845,6 +9293,7 @@ int wmain(int argc, wchar_t** argv) {
     test_v13_surface_v2_ttl_recovery();
     test_v13_surface_v2_site_delivery();
     test_v12_motion_composition_tree();
+    test_ga1_tap_safety_p0_fixes();
 #if defined(ROUNDLY_TAP_HAS_D3_MOTION_HOOK)
     run_composition_motion_cases();
 #endif
