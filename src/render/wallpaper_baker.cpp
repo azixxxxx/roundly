@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -38,6 +39,215 @@ struct ScopedComInit {
 };
 
 std::atomic<bool> g_forceWicScalerFailure{ false };
+std::mutex g_stripCacheDirMutex;
+std::wstring g_stripCacheDirOverride;
+
+constexpr uint32_t kStripCacheMagic = 0x52534331u; // 'RSC1'
+constexpr uint32_t kStripCacheVersion = 1u;
+constexpr uint64_t kStripCacheMaxFileBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr size_t kStripCacheMaxFiles = 16u;
+
+inline uint64_t fast_hash64_update(uint64_t seed, const void* data, size_t bytes) noexcept {
+    constexpr uint64_t kP1 = 11400714785074694791ULL;
+    constexpr uint64_t kP2 = 14029467366897019727ULL;
+    constexpr uint64_t kP3 = 1609587929392839161ULL;
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h0 = seed ^ (bytes * kP3);
+    uint64_t h1 = seed + kP1;
+    uint64_t h2 = seed - kP2;
+    uint64_t h3 = seed ^ kP3;
+
+    size_t i = 0u;
+    while (i + 32u <= bytes) {
+        uint64_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+        std::memcpy(&v0, p + i + 0u, 8u);
+        std::memcpy(&v1, p + i + 8u, 8u);
+        std::memcpy(&v2, p + i + 16u, 8u);
+        std::memcpy(&v3, p + i + 24u, 8u);
+        h0 = (h0 ^ (v0 * kP2)) * kP1;
+        h1 = (h1 ^ (v1 * kP2)) * kP1;
+        h2 = (h2 ^ (v2 * kP2)) * kP1;
+        h3 = (h3 ^ (v3 * kP2)) * kP1;
+        i += 32u;
+    }
+    uint64_t h = (h0 ^ (h1 >> 17) ^ (h2 << 13) ^ (h3 >> 29)) * kP1;
+    while (i + 8u <= bytes) {
+        uint64_t v = 0u;
+        std::memcpy(&v, p + i, 8u);
+        h = (h ^ (v * kP2)) * kP1;
+        i += 8u;
+    }
+    while (i < bytes) {
+        h ^= static_cast<uint64_t>(p[i++]);
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
+inline uint64_t fnv1a_update_bytes(uint64_t h, const void* data, size_t bytes) noexcept {
+    return fast_hash64_update(h, data, bytes);
+}
+
+template <typename T>
+inline uint64_t fnv1a_update_pod(uint64_t h, const T& value) noexcept {
+    return fnv1a_update_bytes(h, &value, sizeof(T));
+}
+
+bool ensure_directory_recursive(const std::wstring& dirPath) {
+    if (dirPath.empty()) return false;
+    DWORD attrs = GetFileAttributesW(dirPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        return true;
+    }
+    const size_t sep = dirPath.find_last_of(L"\\/");
+    if (sep != std::wstring::npos && sep > 0u) {
+        const std::wstring parent = dirPath.substr(0u, sep);
+        // Avoid recursing on drive root like "C:"
+        if (parent.size() > 2u || (parent.size() == 2u && parent[1] != L':')) {
+            if (!ensure_directory_recursive(parent)) {
+                return false;
+            }
+        }
+    }
+    if (CreateDirectoryW(dirPath.c_str(), nullptr)) {
+        return true;
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_ALREADY_EXISTS) {
+        attrs = GetFileAttributesW(dirPath.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    }
+    return false;
+}
+
+bool write_file_all(HANDLE hFile, const void* data, size_t bytes) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t writtenTotal = 0u;
+    while (writtenTotal < bytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes - writtenTotal, 4u * 1024u * 1024u));
+        DWORD written = 0u;
+        if (!WriteFile(hFile, p + writtenTotal, chunk, &written, nullptr) || written == 0u) {
+            return false;
+        }
+        writtenTotal += written;
+    }
+    return true;
+}
+
+bool read_file_all(HANDLE hFile, void* data, size_t bytes) noexcept {
+    auto* p = static_cast<uint8_t*>(data);
+    size_t readTotal = 0u;
+    while (readTotal < bytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes - readTotal, 4u * 1024u * 1024u));
+        DWORD rd = 0u;
+        if (!ReadFile(hFile, p + readTotal, chunk, &rd, nullptr) || rd == 0u) {
+            return false;
+        }
+        readTotal += rd;
+    }
+    return true;
+}
+
+void prune_old_strip_cache_files(const std::wstring& cacheDir, const std::wstring& keepFilePath) {
+    if (cacheDir.empty()) return;
+    struct CacheEntry {
+        std::wstring path;
+        uint64_t writeTime = 0u;
+    };
+    std::vector<CacheEntry> entries;
+    WIN32_FIND_DATAW fd{};
+    const std::wstring pattern = cacheDir + L"\\strip_cache_v1_*.bin";
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+        std::wstring fullPath = cacheDir + L"\\" + fd.cFileName;
+        const uint64_t wt = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+        entries.push_back({ std::move(fullPath), wt });
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    if (entries.size() <= kStripCacheMaxFiles) return;
+    std::sort(entries.begin(), entries.end(), [](const CacheEntry& a, const CacheEntry& b) {
+        return a.writeTime > b.writeTime;
+    });
+    for (size_t i = kStripCacheMaxFiles; i < entries.size(); ++i) {
+        if (_wcsicmp(entries[i].path.c_str(), keepFilePath.c_str()) != 0) {
+            DeleteFileW(entries[i].path.c_str());
+        }
+    }
+}
+
+struct StripCacheFileHeader {
+    uint32_t magic = 0u;
+    uint32_t version = 0u;
+    uint64_t keyHash = 0u;
+    uint64_t payloadBytes = 0u;
+    uint64_t payloadChecksum = 0u;
+};
+static_assert(sizeof(StripCacheFileHeader) == 32u, "StripCacheFileHeader must be 32 bytes with no padding");
+
+struct StripCachePayloadMeta {
+    uint64_t fileSize = 0u;
+    uint64_t lastWriteTime = 0u;
+    int32_t position = 0;
+    uint32_t bgColor = 0u;
+    int32_t monLeft = 0;
+    int32_t monTop = 0;
+    int32_t monRight = 0;
+    int32_t monBottom = 0;
+    int32_t virtLeft = 0;
+    int32_t virtTop = 0;
+    int32_t virtRight = 0;
+    int32_t virtBottom = 0;
+    uint32_t hasVirtualScreenRect = 0u;
+    uint32_t edge = 0u;
+    uint32_t taskbarWidthPx = 0u;
+    uint32_t taskbarHeightPx = 0u;
+    uint32_t blurMarginPx = 0u;
+    uint32_t lightweight = 0u;
+    uint32_t pathChars = 0u;
+    uint32_t reserved0 = 0u;
+
+    float monitorU0 = 0.0f;
+    float monitorV0 = 0.0f;
+    float monitorU1 = 1.0f;
+    float monitorV1 = 1.0f;
+    int32_t stripLeft = 0;
+    int32_t stripTop = 0;
+    int32_t stripRight = 0;
+    int32_t stripBottom = 0;
+    UvRect stripUvInTexture{};
+    UvRect monitorBackdropUv{};
+    uint32_t monitorKey = 0u;
+    uint32_t texWidth = 0u;
+    uint32_t texHeight = 0u;
+    uint32_t bw0 = 0u, bh0 = 0u;
+    uint32_t bw1 = 0u, bh1 = 0u;
+    uint32_t bw2 = 0u, bh2 = 0u;
+    uint32_t bw3 = 0u, bh3 = 0u;
+    uint32_t bw4 = 0u, bh4 = 0u;
+    uint32_t micaWidth = 0u;
+    uint32_t micaHeight = 0u;
+    uint32_t sharpCount = 0u;
+    uint32_t mip0Count = 0u;
+    uint32_t mip1Count = 0u;
+    uint32_t mip2Count = 0u;
+    uint32_t mip3Count = 0u;
+    uint32_t mip4Count = 0u;
+    uint32_t micaCount = 0u;
+    uint32_t stripBudgetLimited = 0u;
+    uint32_t stripResolutionReduced = 0u;
+    float stripTexelScale = 1.0f;
+    uint32_t usedRoiDecode = 0u;
+    uint32_t usedOverview = 0u;
+    uint32_t reserved1 = 0u;
+    roundly::WallpaperAnalysis analysis{};
+};
 
 double qpc_now_ms() noexcept {
     static const double freq = [] {
@@ -808,81 +1018,52 @@ HRESULT copy_bgra_blocks(
     std::vector<uint8_t>& outPixels,
     uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes);
 
-HRESULT decode_image_bgra_cpu(
-    const std::wstring& filePath,
+HRESULT decode_wic_frame_bgra_cpu(
+    IWICImagingFactory* wicFactory,
+    IWICBitmapFrameDecode* frame,
+    uint32_t origImgW,
+    uint32_t origImgH,
     uint32_t maxDim,
     std::vector<uint8_t>& outPixels,
-    uint32_t& outImgW,
-    uint32_t& outImgH,
     uint32_t& outTexW,
     uint32_t& outTexH,
     const std::atomic<bool>* cancelFlag = nullptr,
-    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes) {
-    if (filePath.empty()) return E_INVALIDARG;
+    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes,
+    bool* outUsedBlock = nullptr) {
+    if (outUsedBlock) *outUsedBlock = false;
+    if (!wicFactory || !frame || origImgW == 0u || origImgH == 0u) return E_INVALIDARG;
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
 
-    ScopedComInit comInit;
-    if (!comInit.ok()) {
-        return comInit.hr;
-    }
-
-    winrt::com_ptr<IWICImagingFactory> wicFactory;
-    HRESULT hr = CoCreateInstance(
-        CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wicFactory.put()));
-    if (FAILED(hr)) {
-        hr = CoCreateInstance(
-            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wicFactory.put()));
-    }
-    if (FAILED(hr)) return hr;
-    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
-
-    winrt::com_ptr<IWICBitmapDecoder> decoder;
-    hr = wicFactory->CreateDecoderFromFilename(
-        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put());
-    if (FAILED(hr)) return hr;
-    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
-
-    winrt::com_ptr<IWICBitmapFrameDecode> frame;
-    hr = decoder->GetFrame(0, frame.put());
-    if (FAILED(hr)) return hr;
-
-    UINT imgW = 0;
-    UINT imgH = 0;
-    hr = frame->GetSize(&imgW, &imgH);
-    if (FAILED(hr) || imgW == 0 || imgH == 0) return FAILED(hr) ? hr : E_FAIL;
-
-    outImgW = imgW;
-    outImgH = imgH;
-
-    UINT texW = imgW;
-    UINT texH = imgH;
-    winrt::com_ptr<IWICBitmapSource> source = frame;
+    UINT texW = origImgW;
+    UINT texH = origImgH;
+    winrt::com_ptr<IWICBitmapSource> source;
+    source.copy_from(frame);
     bool scalerFailed = false;
 
-    if (maxDim > 0 && (imgW > maxDim || imgH > maxDim)) {
+    if (maxDim > 0 && (origImgW > maxDim || origImgH > maxDim)) {
         const double scale = std::min(
-            static_cast<double>(maxDim) / static_cast<double>(imgW),
-            static_cast<double>(maxDim) / static_cast<double>(imgH));
-        texW = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(imgW) * scale)));
-        texH = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(imgH) * scale)));
+            static_cast<double>(maxDim) / static_cast<double>(origImgW),
+            static_cast<double>(maxDim) / static_cast<double>(origImgH));
+        texW = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(origImgW) * scale)));
+        texH = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(origImgH) * scale)));
 
         winrt::com_ptr<IWICBitmapScaler> scaler;
-        hr = wicFactory->CreateBitmapScaler(scaler.put());
+        HRESULT hr = wicFactory->CreateBitmapScaler(scaler.put());
         if (SUCCEEDED(hr)) {
             // Fault injection models Initialize() failure after scaler creation (returns original dims).
             hr = g_forceWicScalerFailure.load(std::memory_order_acquire)
                 ? E_FAIL
-                : scaler->Initialize(source.get(), texW, texH, WICBitmapInterpolationModeFant);
+                : scaler->Initialize(source.get(), texW, texH, WICBitmapInterpolationModeLinear);
             if (SUCCEEDED(hr)) {
                 source = scaler;
             } else {
-                texW = imgW;
-                texH = imgH;
+                texW = origImgW;
+                texH = origImgH;
                 scalerFailed = true;
             }
         } else {
-            texW = imgW;
-            texH = imgH;
+            texW = origImgW;
+            texH = origImgH;
             scalerFailed = true;
         }
     }
@@ -890,17 +1071,18 @@ HRESULT decode_image_bgra_cpu(
 
     if (scalerFailed) {
         // Bounded row-block fallback when WIC scaler is unavailable or Initialize fails.
-        HRESULT hrBlock = copy_bgra_blocks(wicFactory.get(), frame.get(), 0, 0, imgW, imgH, outPixels, maxBudgetBytes);
+        HRESULT hrBlock = copy_bgra_blocks(wicFactory, frame, 0, 0, origImgW, origImgH, outPixels, maxBudgetBytes);
         if (FAILED(hrBlock)) {
             return hrBlock;
         }
-        outTexW = imgW;
-        outTexH = imgH;
+        if (outUsedBlock) *outUsedBlock = true;
+        outTexW = origImgW;
+        outTexH = origImgH;
         return S_OK;
     }
 
     winrt::com_ptr<IWICFormatConverter> converter;
-    hr = wicFactory->CreateFormatConverter(converter.put());
+    HRESULT hr = wicFactory->CreateFormatConverter(converter.put());
     if (FAILED(hr)) return hr;
 
     hr = converter->Initialize(
@@ -972,6 +1154,64 @@ HRESULT decode_image_bgra_cpu(
     outTexW = texW;
     outTexH = texH;
     return S_OK;
+}
+
+HRESULT decode_image_bgra_cpu(
+    const std::wstring& filePath,
+    uint32_t maxDim,
+    std::vector<uint8_t>& outPixels,
+    uint32_t& outImgW,
+    uint32_t& outImgH,
+    uint32_t& outTexW,
+    uint32_t& outTexH,
+    const std::atomic<bool>* cancelFlag = nullptr,
+    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes) {
+    if (filePath.empty()) return E_INVALIDARG;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
+
+    ScopedComInit comInit;
+    if (!comInit.ok()) {
+        return comInit.hr;
+    }
+
+    winrt::com_ptr<IWICImagingFactory> wicFactory;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wicFactory.put()));
+    if (FAILED(hr)) {
+        hr = CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wicFactory.put()));
+    }
+    if (FAILED(hr)) return hr;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
+
+    winrt::com_ptr<IWICBitmapDecoder> decoder;
+    hr = wicFactory->CreateDecoderFromFilename(
+        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put());
+    if (FAILED(hr)) return hr;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return E_ABORT;
+
+    winrt::com_ptr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, frame.put());
+    if (FAILED(hr)) return hr;
+
+    UINT imgW = 0;
+    UINT imgH = 0;
+    hr = frame->GetSize(&imgW, &imgH);
+    if (FAILED(hr) || imgW == 0 || imgH == 0) return FAILED(hr) ? hr : E_FAIL;
+
+    outImgW = imgW;
+    outImgH = imgH;
+    return decode_wic_frame_bgra_cpu(
+        wicFactory.get(),
+        frame.get(),
+        imgW,
+        imgH,
+        maxDim,
+        outPixels,
+        outTexW,
+        outTexH,
+        cancelFlag,
+        maxBudgetBytes);
 }
 
 // Streams a rectangular region of the WIC frame into BGRA8 pixels in bounded row blocks.
@@ -1058,7 +1298,8 @@ HRESULT decode_region_scaled_or_blocked(
     uint32_t& outW,
     uint32_t& outH,
     bool& outUsedBlock,
-    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes) {
+    uint64_t maxBudgetBytes = WallpaperBaker::kScratchBudgetBytes,
+    WICBitmapInterpolationMode interpMode = WICBitmapInterpolationModeFant) {
     outW = 0;
     outH = 0;
     outUsedBlock = false;
@@ -1076,15 +1317,18 @@ HRESULT decode_region_scaled_or_blocked(
         bool ok = false;
         HRESULT hr = S_OK;
         winrt::com_ptr<IWICBitmapClipper> clipper;
-        winrt::com_ptr<IWICBitmapSource> regionSource;
-        regionSource.copy_from(frame);
-        if (regionL != 0 || regionT != 0 || regionW != imgW || regionH != imgH) {
+        // Never wrap the frame in IWICBitmapClipper when decoding the full frame (overview):
+        // passing the raw IWICBitmapFrameDecode directly to IWICBitmapScaler unlocks native
+        // JPEG DCT 1/8 downscale via IWICBitmapSourceTransform.
+        const bool needsClip = (regionL != 0 || regionT != 0 || regionW != imgW || regionH != imgH);
+        IWICBitmapSource* scaleInput = frame;
+        if (needsClip) {
             hr = wicFactory->CreateBitmapClipper(clipper.put());
             if (SUCCEEDED(hr)) {
                 WICRect rc{ static_cast<INT>(regionL), static_cast<INT>(regionT), static_cast<INT>(regionW), static_cast<INT>(regionH) };
                 hr = clipper->Initialize(frame, &rc);
                 if (SUCCEEDED(hr)) {
-                    regionSource.copy_from(clipper.get());
+                    scaleInput = clipper.get();
                 }
             }
         }
@@ -1095,7 +1339,7 @@ HRESULT decode_region_scaled_or_blocked(
                 // Fault injection models Initialize() failure after scaler creation.
                 hr = g_forceWicScalerFailure.load(std::memory_order_acquire)
                     ? E_FAIL
-                    : scaler->Initialize(regionSource.get(), targetW, targetH, WICBitmapInterpolationModeFant);
+                    : scaler->Initialize(scaleInput, targetW, targetH, interpMode);
             }
             if (SUCCEEDED(hr)) {
                 winrt::com_ptr<IWICFormatConverter> converter;
@@ -1156,7 +1400,7 @@ HRESULT open_wic_frame(
 
     winrt::com_ptr<IWICBitmapDecoder> decoder;
     hr = outFactory->CreateDecoderFromFilename(
-        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.put());
+        filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put());
     if (FAILED(hr)) return hr;
     hr = decoder->GetFrame(0, outFrame.put());
     if (FAILED(hr)) return hr;
@@ -1206,15 +1450,23 @@ void compute_monitor_uv_for_position(
     float& outU0,
     float& outV0,
     float& outU1,
-    float& outV1) {
+    float& outV1,
+    const RECT* virtualScreenRect = nullptr) {
     const int monW = std::max<int>(1, static_cast<int>(monRect.right - monRect.left));
     const int monH = std::max<int>(1, static_cast<int>(monRect.bottom - monRect.top));
 
     if (pos == DWPOS_SPAN) {
-        const int virtX = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int virtY = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int virtW = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-        const int virtH = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        const bool useOverride = virtualScreenRect != nullptr &&
+            (virtualScreenRect->right - virtualScreenRect->left) > 0 &&
+            (virtualScreenRect->bottom - virtualScreenRect->top) > 0;
+        const int virtX = useOverride ? static_cast<int>(virtualScreenRect->left) : GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int virtY = useOverride ? static_cast<int>(virtualScreenRect->top) : GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int virtW = useOverride
+            ? static_cast<int>(virtualScreenRect->right - virtualScreenRect->left)
+            : std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int virtH = useOverride
+            ? static_cast<int>(virtualScreenRect->bottom - virtualScreenRect->top)
+            : std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
         float vu0 = 0.0f, vv0 = 0.0f, vu1 = 1.0f, vv1 = 1.0f;
         WallpaperBaker::ComputeCropRect(
@@ -1282,19 +1534,23 @@ bool query_wallpaper_info_for_rect(
         RECT rc{};
     };
     std::vector<MonEntry> entries;
-    std::vector<RECT> rects;
+    std::vector<DesktopWallpaperMonitorCandidate> candidates;
     entries.reserve(monCount);
-    rects.reserve(monCount);
+    candidates.reserve(monCount);
 
     for (UINT i = 0; i < monCount; ++i) {
         LPWSTR monId = nullptr;
         if (SUCCEEDED(dw->GetMonitorDevicePathAt(i, &monId)) && monId) {
             RECT rc{};
-            if (FAILED(dw->GetMonitorRECT(monId, &rc)) || (rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0) {
-                rc = targetMonRect;
+            const bool rectOk = SUCCEEDED(dw->GetMonitorRECT(monId, &rc)) &&
+                (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0;
+            if (!rectOk) {
+                // GA-09 MM-02: never substitute targetMonRect for a failed/empty GetMonitorRECT.
+                CoTaskMemFree(monId);
+                continue;
             }
             entries.push_back({ monId, rc });
-            rects.push_back(rc);
+            candidates.push_back({ rc, true });
         }
     }
 
@@ -1302,9 +1558,13 @@ bool query_wallpaper_info_for_rect(
         return false;
     }
 
-    int idx = WallpaperBaker::MatchMonitorIndexByRect(rects, targetMonRect);
+    const int idx = WallpaperBaker::SelectWallpaperMonitorCandidate(candidates, targetMonRect);
     if (idx < 0 || idx >= static_cast<int>(entries.size())) {
-        idx = 0;
+        // GA-09 MM-02: never blindly fall back to idx = 0 when target monitor is unmatched.
+        for (auto& e : entries) {
+            if (e.id) CoTaskMemFree(e.id);
+        }
+        return false;
     }
 
     outResolvedRect = entries[static_cast<size_t>(idx)].rc;
@@ -1480,6 +1740,505 @@ int WallpaperBaker::MatchMonitorIndexByRect(const std::vector<RECT>& candidateRe
         }
     }
     return bestIdx;
+}
+
+int WallpaperBaker::SelectWallpaperMonitorCandidate(
+    const std::vector<DesktopWallpaperMonitorCandidate>& candidates,
+    const RECT& targetMonRect) {
+    std::vector<RECT> validRects;
+    std::vector<int> originalIndices;
+    validRects.reserve(candidates.size());
+    originalIndices.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        if (!c.rectValid || (c.rc.right - c.rc.left) <= 0 || (c.rc.bottom - c.rc.top) <= 0) {
+            continue;
+        }
+        validRects.push_back(c.rc);
+        originalIndices.push_back(static_cast<int>(i));
+    }
+    if (validRects.empty()) {
+        return -1;
+    }
+    const int matched = MatchMonitorIndexByRect(validRects, targetMonRect);
+    if (matched < 0 || matched >= static_cast<int>(originalIndices.size())) {
+        return -1;
+    }
+    return originalIndices[static_cast<size_t>(matched)];
+}
+
+uint64_t WallpaperBaker::ComputeStripCacheKeyHash(const StripCacheKey& key) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update_pod(h, kStripCacheVersion);
+    if (!key.wallpaperPath.empty()) {
+        h = fnv1a_update_bytes(h, key.wallpaperPath.data(), key.wallpaperPath.size() * sizeof(wchar_t));
+    }
+    h = fnv1a_update_pod(h, key.fileSize);
+    h = fnv1a_update_pod(h, key.lastWriteTime);
+    const int32_t pos = static_cast<int32_t>(key.position);
+    h = fnv1a_update_pod(h, pos);
+    const uint32_t bg = static_cast<uint32_t>(key.bgColor);
+    h = fnv1a_update_pod(h, bg);
+    h = fnv1a_update_pod(h, key.monitorRect);
+    const uint8_t hasVirt = key.hasVirtualScreenRect ? 1u : 0u;
+    h = fnv1a_update_pod(h, hasVirt);
+    if (key.hasVirtualScreenRect) {
+        h = fnv1a_update_pod(h, key.virtualScreenRect);
+    }
+    const uint32_t edgeU32 = static_cast<uint32_t>(key.edge);
+    h = fnv1a_update_pod(h, edgeU32);
+    h = fnv1a_update_pod(h, key.taskbarWidthPx);
+    h = fnv1a_update_pod(h, key.taskbarHeightPx);
+    h = fnv1a_update_pod(h, key.blurMarginPx);
+    const uint8_t lw = key.lightweight ? 1u : 0u;
+    h = fnv1a_update_pod(h, lw);
+    return h;
+}
+
+std::wstring WallpaperBaker::DefaultStripCacheDir() {
+    {
+        std::lock_guard<std::mutex> lock(g_stripCacheDirMutex);
+        if (!g_stripCacheDirOverride.empty()) {
+            return g_stripCacheDirOverride;
+        }
+    }
+    wchar_t buf[1024]{};
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+    std::wstring base;
+    if (len > 0u && len < std::size(buf)) {
+        base.assign(buf, len);
+    } else {
+        len = GetTempPathW(static_cast<DWORD>(std::size(buf)), buf);
+        if (len > 0u && len < std::size(buf)) {
+            base.assign(buf, len);
+        }
+    }
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    if (base.empty()) {
+        return {};
+    }
+    return base + L"\\Roundly\\cache";
+}
+
+void WallpaperBaker::SetStripCacheDirForTests(const std::wstring& dir) {
+    std::lock_guard<std::mutex> lock(g_stripCacheDirMutex);
+    g_stripCacheDirOverride = dir;
+}
+
+std::wstring WallpaperBaker::StripCachePathForKey(const StripCacheKey& key, const std::wstring& cacheDir) {
+    std::wstring dir = cacheDir.empty() ? DefaultStripCacheDir() : cacheDir;
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    if (dir.empty()) {
+        return {};
+    }
+    const uint64_t hash = ComputeStripCacheKeyHash(key);
+    wchar_t fileName[64]{};
+    std::swprintf(
+        fileName,
+        std::size(fileName),
+        L"strip_cache_v1_%016llX.bin",
+        static_cast<unsigned long long>(hash));
+    return dir + L"\\" + fileName;
+}
+
+bool WallpaperBaker::LoadStripCacheFile(
+    const std::wstring& cacheFilePath,
+    const StripCacheKey& expectedKey,
+    CpuBakedBackdrop& outCpu) {
+    outCpu = {};
+    if (cacheFilePath.empty() || expectedKey.wallpaperPath.empty()) {
+        return false;
+    }
+
+    HANDLE hFile = CreateFileW(
+        cacheFilePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    struct FileCloser {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~FileCloser() {
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+    } closer{ hFile };
+
+    LARGE_INTEGER fileSizeLi{};
+    if (!GetFileSizeEx(hFile, &fileSizeLi) || fileSizeLi.QuadPart <= 0) {
+        return false;
+    }
+    const uint64_t fileBytes = static_cast<uint64_t>(fileSizeLi.QuadPart);
+    if (fileBytes < sizeof(StripCacheFileHeader) + sizeof(StripCachePayloadMeta) ||
+        fileBytes > kStripCacheMaxFileBytes) {
+        return false;
+    }
+
+    StripCacheFileHeader hdr{};
+    if (!read_file_all(hFile, &hdr, sizeof(hdr))) {
+        return false;
+    }
+    if (hdr.magic != kStripCacheMagic || hdr.version != kStripCacheVersion) {
+        return false;
+    }
+    const uint64_t expectedHash = ComputeStripCacheKeyHash(expectedKey);
+    if (hdr.keyHash != expectedHash) {
+        return false;
+    }
+    if (hdr.payloadBytes != fileBytes - sizeof(hdr) || hdr.payloadBytes < sizeof(StripCachePayloadMeta)) {
+        return false;
+    }
+
+    StripCachePayloadMeta meta{};
+    if (!read_file_all(hFile, &meta, sizeof(meta))) {
+        return false;
+    }
+    if (meta.pathChars > 32768u) {
+        return false;
+    }
+    const size_t pathBytes = static_cast<size_t>(meta.pathChars) * sizeof(wchar_t);
+    if (hdr.payloadBytes - sizeof(meta) < pathBytes) {
+        return false;
+    }
+    std::wstring storedPath(meta.pathChars, L'\0');
+    if (pathBytes > 0u && !read_file_all(hFile, storedPath.data(), pathBytes)) {
+        return false;
+    }
+
+    StripCacheKey storedKey{};
+    storedKey.wallpaperPath = std::move(storedPath);
+    storedKey.fileSize = meta.fileSize;
+    storedKey.lastWriteTime = meta.lastWriteTime;
+    storedKey.position = static_cast<DESKTOP_WALLPAPER_POSITION>(meta.position);
+    storedKey.bgColor = static_cast<COLORREF>(meta.bgColor);
+    storedKey.monitorRect = RECT{ meta.monLeft, meta.monTop, meta.monRight, meta.monBottom };
+    storedKey.virtualScreenRect = RECT{ meta.virtLeft, meta.virtTop, meta.virtRight, meta.virtBottom };
+    storedKey.hasVirtualScreenRect = (meta.hasVirtualScreenRect != 0u);
+    storedKey.edge = static_cast<TaskbarEdge>(meta.edge);
+    storedKey.taskbarWidthPx = meta.taskbarWidthPx;
+    storedKey.taskbarHeightPx = meta.taskbarHeightPx;
+    storedKey.blurMarginPx = meta.blurMarginPx;
+    storedKey.lightweight = (meta.lightweight != 0u);
+    if (storedKey != expectedKey) {
+        return false;
+    }
+
+    const auto checkPixelCount = [](uint32_t w, uint32_t h, uint32_t count) noexcept -> bool {
+        if (count == 0u) return w == 0u && h == 0u;
+        if (w == 0u || h == 0u) return false;
+        const uint64_t prod = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        return prod == static_cast<uint64_t>(count);
+    };
+
+    if (!checkPixelCount(meta.micaWidth, meta.micaHeight, meta.micaCount) || meta.micaCount == 0u) {
+        return false;
+    }
+    if (!storedKey.lightweight) {
+        if (!checkPixelCount(meta.texWidth, meta.texHeight, meta.sharpCount) || meta.sharpCount == 0u) {
+            return false;
+        }
+        const uint64_t sharpBytes = static_cast<uint64_t>(meta.sharpCount) * 4ULL;
+        if (FAILED(ValidateStripBudget(sharpBytes))) {
+            return false;
+        }
+        if (!checkPixelCount(meta.bw0, meta.bh0, meta.mip0Count) || meta.mip0Count == 0u ||
+            !checkPixelCount(meta.bw1, meta.bh1, meta.mip1Count) || meta.mip1Count == 0u ||
+            !checkPixelCount(meta.bw2, meta.bh2, meta.mip2Count) || meta.mip2Count == 0u ||
+            !checkPixelCount(meta.bw3, meta.bh3, meta.mip3Count) || meta.mip3Count == 0u ||
+            !checkPixelCount(meta.bw4, meta.bh4, meta.mip4Count)) {
+            return false;
+        }
+        if (std::max(meta.bw0, meta.bh0) >= 16u && meta.mip4Count == 0u) {
+            return false;
+        }
+    } else {
+        if (meta.sharpCount != 0u || meta.mip0Count != 0u || meta.mip1Count != 0u ||
+            meta.mip2Count != 0u || meta.mip3Count != 0u || meta.mip4Count != 0u) {
+            return false;
+        }
+    }
+
+    const uint64_t totalU32 =
+        static_cast<uint64_t>(meta.sharpCount) +
+        static_cast<uint64_t>(meta.mip0Count) +
+        static_cast<uint64_t>(meta.mip1Count) +
+        static_cast<uint64_t>(meta.mip2Count) +
+        static_cast<uint64_t>(meta.mip3Count) +
+        static_cast<uint64_t>(meta.mip4Count) +
+        static_cast<uint64_t>(meta.micaCount);
+    const uint64_t pixelBytesNeeded = totalU32 * 4ULL;
+    if (hdr.payloadBytes - sizeof(meta) - pathBytes != pixelBytesNeeded) {
+        return false;
+    }
+
+    uint64_t actualChecksum = 14695981039346656037ULL;
+    actualChecksum = fnv1a_update_bytes(actualChecksum, &meta, sizeof(meta));
+    if (pathBytes > 0u) {
+        actualChecksum = fnv1a_update_bytes(actualChecksum, storedKey.wallpaperPath.data(), pathBytes);
+    }
+
+    CpuBakedBackdrop cpu{};
+    auto readPixels = [&](std::vector<uint32_t>& dst, uint32_t count) -> bool {
+        if (count == 0u) {
+            dst.clear();
+            return true;
+        }
+        dst.resize(count);
+        const size_t bytes = static_cast<size_t>(count) * 4u;
+        if (!read_file_all(hFile, dst.data(), bytes)) {
+            return false;
+        }
+        actualChecksum = fnv1a_update_bytes(actualChecksum, dst.data(), bytes);
+        return true;
+    };
+
+    if (!readPixels(cpu.sharpPixels, meta.sharpCount) ||
+        !readPixels(cpu.mip0, meta.mip0Count) ||
+        !readPixels(cpu.mip1, meta.mip1Count) ||
+        !readPixels(cpu.mip2, meta.mip2Count) ||
+        !readPixels(cpu.mip3, meta.mip3Count) ||
+        !readPixels(cpu.mip4, meta.mip4Count) ||
+        !readPixels(cpu.micaPixels, meta.micaCount)) {
+        return false;
+    }
+
+    if (actualChecksum != hdr.payloadChecksum) {
+        return false;
+    }
+
+    cpu.valid = true;
+    cpu.isTiled = false;
+    cpu.isSyntheticFallback = false;
+    cpu.isSolidFallback = false;
+    cpu.isPreCroppedStrip = true;
+    cpu.lightweight = storedKey.lightweight;
+    cpu.position = storedKey.position;
+    cpu.backgroundColor = storedKey.bgColor;
+    cpu.wallpaperPath = storedKey.wallpaperPath;
+    cpu.monitorRect = storedKey.monitorRect;
+    cpu.monitorU0 = meta.monitorU0;
+    cpu.monitorV0 = meta.monitorV0;
+    cpu.monitorU1 = meta.monitorU1;
+    cpu.monitorV1 = meta.monitorV1;
+    cpu.stripRectInMonitor = RECT{ meta.stripLeft, meta.stripTop, meta.stripRight, meta.stripBottom };
+    cpu.stripUvInTexture = meta.stripUvInTexture;
+    cpu.monitorBackdropUv = meta.monitorBackdropUv;
+    cpu.monitorKey = meta.monitorKey;
+    cpu.texWidth = meta.texWidth;
+    cpu.texHeight = meta.texHeight;
+    cpu.bw0 = meta.bw0; cpu.bh0 = meta.bh0;
+    cpu.bw1 = meta.bw1; cpu.bh1 = meta.bh1;
+    cpu.bw2 = meta.bw2; cpu.bh2 = meta.bh2;
+    cpu.bw3 = meta.bw3; cpu.bh3 = meta.bh3;
+    cpu.bw4 = meta.bw4; cpu.bh4 = meta.bh4;
+    cpu.micaWidth = meta.micaWidth;
+    cpu.micaHeight = meta.micaHeight;
+    cpu.analysis = meta.analysis;
+    cpu.signature = WallpaperSignature{
+        storedKey.wallpaperPath,
+        storedKey.fileSize,
+        storedKey.lastWriteTime,
+        storedKey.position,
+        storedKey.bgColor
+    };
+
+    cpu.timings.usedRoiDecode = (meta.usedRoiDecode != 0u);
+    cpu.timings.usedOverview = (meta.usedOverview != 0u);
+    cpu.timings.usedBlockFallback = false;
+    cpu.timings.usedDiskCache = true;
+    cpu.timings.stripVramBytes = cpu.lightweight ? 0ULL : static_cast<uint64_t>(cpu.texWidth) * cpu.texHeight * 4ULL;
+    cpu.timings.blurredVramBytes = cpu.lightweight ? 0ULL : ComputeBlurredPyramidBytes(cpu.texWidth, cpu.texHeight);
+    cpu.timings.micaVramBytes = static_cast<uint64_t>(cpu.micaWidth) * cpu.micaHeight * 4ULL;
+    cpu.timings.stripBudgetLimited = (meta.stripBudgetLimited != 0u);
+    cpu.timings.stripResolutionReduced = (meta.stripResolutionReduced != 0u);
+    cpu.timings.stripTexelScale = meta.stripTexelScale;
+    cpu.timings.scratchBytes = pixelBytesNeeded;
+    cpu.timings.peakScratchBytes = pixelBytesNeeded;
+
+    outCpu = std::move(cpu);
+    return true;
+}
+
+bool WallpaperBaker::SaveStripCacheFile(
+    const std::wstring& cacheFilePath,
+    const StripCacheKey& key,
+    const CpuBakedBackdrop& cpu) {
+    if (cacheFilePath.empty() || !cpu.valid || key.wallpaperPath.empty() ||
+        cpu.isSyntheticFallback || cpu.isSolidFallback || cpu.micaPixels.empty()) {
+        return false;
+    }
+    if (key.wallpaperPath.size() > 32768u) {
+        return false;
+    }
+    if (!cpu.lightweight && (cpu.sharpPixels.empty() || cpu.mip0.empty() ||
+                             cpu.mip1.empty() || cpu.mip2.empty() || cpu.mip3.empty())) {
+        return false;
+    }
+
+    const size_t sep = cacheFilePath.find_last_of(L"\\/");
+    std::wstring cacheDir;
+    if (sep != std::wstring::npos && sep > 0u) {
+        cacheDir = cacheFilePath.substr(0u, sep);
+        if (!ensure_directory_recursive(cacheDir)) {
+            return false;
+        }
+    }
+
+    StripCachePayloadMeta meta{};
+    std::memset(&meta, 0, sizeof(meta));
+    meta.fileSize = key.fileSize;
+    meta.lastWriteTime = key.lastWriteTime;
+    meta.position = static_cast<int32_t>(key.position);
+    meta.bgColor = static_cast<uint32_t>(key.bgColor);
+    meta.monLeft = key.monitorRect.left;
+    meta.monTop = key.monitorRect.top;
+    meta.monRight = key.monitorRect.right;
+    meta.monBottom = key.monitorRect.bottom;
+    meta.virtLeft = key.virtualScreenRect.left;
+    meta.virtTop = key.virtualScreenRect.top;
+    meta.virtRight = key.virtualScreenRect.right;
+    meta.virtBottom = key.virtualScreenRect.bottom;
+    meta.hasVirtualScreenRect = key.hasVirtualScreenRect ? 1u : 0u;
+    meta.edge = static_cast<uint32_t>(key.edge);
+    meta.taskbarWidthPx = key.taskbarWidthPx;
+    meta.taskbarHeightPx = key.taskbarHeightPx;
+    meta.blurMarginPx = key.blurMarginPx;
+    meta.lightweight = key.lightweight ? 1u : 0u;
+    meta.pathChars = static_cast<uint32_t>(key.wallpaperPath.size());
+
+    meta.monitorU0 = cpu.monitorU0;
+    meta.monitorV0 = cpu.monitorV0;
+    meta.monitorU1 = cpu.monitorU1;
+    meta.monitorV1 = cpu.monitorV1;
+    meta.stripLeft = cpu.stripRectInMonitor.left;
+    meta.stripTop = cpu.stripRectInMonitor.top;
+    meta.stripRight = cpu.stripRectInMonitor.right;
+    meta.stripBottom = cpu.stripRectInMonitor.bottom;
+    meta.stripUvInTexture = cpu.stripUvInTexture;
+    meta.monitorBackdropUv = cpu.monitorBackdropUv;
+    meta.monitorKey = cpu.monitorKey;
+    meta.texWidth = cpu.lightweight ? 0u : cpu.texWidth;
+    meta.texHeight = cpu.lightweight ? 0u : cpu.texHeight;
+    meta.bw0 = cpu.lightweight ? 0u : cpu.bw0; meta.bh0 = cpu.lightweight ? 0u : cpu.bh0;
+    meta.bw1 = cpu.lightweight ? 0u : cpu.bw1; meta.bh1 = cpu.lightweight ? 0u : cpu.bh1;
+    meta.bw2 = cpu.lightweight ? 0u : cpu.bw2; meta.bh2 = cpu.lightweight ? 0u : cpu.bh2;
+    meta.bw3 = cpu.lightweight ? 0u : cpu.bw3; meta.bh3 = cpu.lightweight ? 0u : cpu.bh3;
+    meta.bw4 = cpu.lightweight ? 0u : cpu.bw4; meta.bh4 = cpu.lightweight ? 0u : cpu.bh4;
+    meta.micaWidth = cpu.micaWidth;
+    meta.micaHeight = cpu.micaHeight;
+    meta.sharpCount = cpu.lightweight ? 0u : static_cast<uint32_t>(cpu.sharpPixels.size());
+    meta.mip0Count = cpu.lightweight ? 0u : static_cast<uint32_t>(cpu.mip0.size());
+    meta.mip1Count = cpu.lightweight ? 0u : static_cast<uint32_t>(cpu.mip1.size());
+    meta.mip2Count = cpu.lightweight ? 0u : static_cast<uint32_t>(cpu.mip2.size());
+    meta.mip3Count = cpu.lightweight ? 0u : static_cast<uint32_t>(cpu.mip3.size());
+    meta.mip4Count = cpu.lightweight ? 0u : static_cast<uint32_t>(cpu.mip4.size());
+    meta.micaCount = static_cast<uint32_t>(cpu.micaPixels.size());
+    meta.stripBudgetLimited = cpu.timings.stripBudgetLimited ? 1u : 0u;
+    meta.stripResolutionReduced = cpu.timings.stripResolutionReduced ? 1u : 0u;
+    meta.stripTexelScale = cpu.timings.stripTexelScale;
+    meta.usedRoiDecode = cpu.timings.usedRoiDecode ? 1u : 0u;
+    meta.usedOverview = cpu.timings.usedOverview ? 1u : 0u;
+    meta.analysis = cpu.analysis;
+
+    const size_t pathBytes = key.wallpaperPath.size() * sizeof(wchar_t);
+    const uint64_t pixelBytes =
+        (static_cast<uint64_t>(meta.sharpCount) +
+         static_cast<uint64_t>(meta.mip0Count) +
+         static_cast<uint64_t>(meta.mip1Count) +
+         static_cast<uint64_t>(meta.mip2Count) +
+         static_cast<uint64_t>(meta.mip3Count) +
+         static_cast<uint64_t>(meta.mip4Count) +
+         static_cast<uint64_t>(meta.micaCount)) * 4ULL;
+    const uint64_t payloadBytes = static_cast<uint64_t>(sizeof(meta)) + pathBytes + pixelBytes;
+    if (sizeof(StripCacheFileHeader) + payloadBytes > kStripCacheMaxFileBytes) {
+        return false;
+    }
+
+    uint64_t checksum = 14695981039346656037ULL;
+    checksum = fnv1a_update_bytes(checksum, &meta, sizeof(meta));
+    if (pathBytes > 0u) {
+        checksum = fnv1a_update_bytes(checksum, key.wallpaperPath.data(), pathBytes);
+    }
+    const auto hashVec = [&](const std::vector<uint32_t>& v, uint32_t count) {
+        if (count > 0u) {
+            checksum = fnv1a_update_bytes(checksum, v.data(), static_cast<size_t>(count) * 4u);
+        }
+    };
+    hashVec(cpu.sharpPixels, meta.sharpCount);
+    hashVec(cpu.mip0, meta.mip0Count);
+    hashVec(cpu.mip1, meta.mip1Count);
+    hashVec(cpu.mip2, meta.mip2Count);
+    hashVec(cpu.mip3, meta.mip3Count);
+    hashVec(cpu.mip4, meta.mip4Count);
+    hashVec(cpu.micaPixels, meta.micaCount);
+
+    StripCacheFileHeader hdr{};
+    hdr.magic = kStripCacheMagic;
+    hdr.version = kStripCacheVersion;
+    hdr.keyHash = ComputeStripCacheKeyHash(key);
+    hdr.payloadBytes = payloadBytes;
+    hdr.payloadChecksum = checksum;
+
+    wchar_t tmpSuffix[64]{};
+    std::swprintf(
+        tmpSuffix,
+        std::size(tmpSuffix),
+        L".tmp.%lu.%lu",
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long>(GetCurrentThreadId()));
+    const std::wstring tmpPath = cacheFilePath + tmpSuffix;
+
+    HANDLE hFile = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool ok = write_file_all(hFile, &hdr, sizeof(hdr)) &&
+              write_file_all(hFile, &meta, sizeof(meta)) &&
+              (pathBytes == 0u || write_file_all(hFile, key.wallpaperPath.data(), pathBytes));
+    const auto writeVec = [&](const std::vector<uint32_t>& v, uint32_t count) {
+        if (ok && count > 0u) {
+            ok = write_file_all(hFile, v.data(), static_cast<size_t>(count) * 4u);
+        }
+    };
+    writeVec(cpu.sharpPixels, meta.sharpCount);
+    writeVec(cpu.mip0, meta.mip0Count);
+    writeVec(cpu.mip1, meta.mip1Count);
+    writeVec(cpu.mip2, meta.mip2Count);
+    writeVec(cpu.mip3, meta.mip3Count);
+    writeVec(cpu.mip4, meta.mip4Count);
+    writeVec(cpu.micaPixels, meta.micaCount);
+
+    CloseHandle(hFile);
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    if (!MoveFileExW(tmpPath.c_str(), cacheFilePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    if (!cacheDir.empty()) {
+        prune_old_strip_cache_files(cacheDir, cacheFilePath);
+    }
+    return true;
 }
 
 WallpaperSignature WallpaperBaker::QueryFileSignature(
@@ -2029,14 +2788,11 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     CpuBakedBackdrop& outCpu,
     const std::atomic<bool>* cancelFlag,
     bool lightweight,
-    uint32_t artificialDelayMs) {
+    uint32_t artificialDelayMs,
+    const RECT* virtualScreenRect) {
     outCpu = {};
     if (filePath.empty()) {
         return E_INVALIDARG;
-    }
-    ScopedComInit comInit;
-    if (!comInit.ok()) {
-        return comInit.hr;
     }
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         return E_ABORT;
@@ -2048,6 +2804,61 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     const double tTotalStart = qpc_now_ms();
     const int monW = std::max<int>(1, static_cast<int>(monRect.right - monRect.left));
     const int monH = std::max<int>(1, static_cast<int>(monRect.bottom - monRect.top));
+
+    RECT effectiveVirtRect{};
+    const RECT* effectiveVirtPtr = nullptr;
+    if (pos == DWPOS_SPAN) {
+        if (virtualScreenRect &&
+            (virtualScreenRect->right - virtualScreenRect->left) > 0 &&
+            (virtualScreenRect->bottom - virtualScreenRect->top) > 0) {
+            effectiveVirtRect = *virtualScreenRect;
+        } else {
+            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            effectiveVirtRect = RECT{ vx, vy, vx + vw, vy + vh };
+        }
+        effectiveVirtPtr = &effectiveVirtRect;
+    }
+
+    const WallpaperSignature fileSig = QueryFileSignature(filePath, pos, bgColor);
+    const bool allowDiskCache =
+        !g_forceWicScalerFailure.load(std::memory_order_acquire) &&
+        artificialDelayMs == 0u &&
+        fileSig.fileSize > 0u &&
+        fileSig.lastWriteTime > 0u;
+    StripCacheKey cacheKey{};
+    std::wstring cacheFilePath;
+    if (allowDiskCache) {
+        cacheKey.wallpaperPath = filePath;
+        cacheKey.fileSize = fileSig.fileSize;
+        cacheKey.lastWriteTime = fileSig.lastWriteTime;
+        cacheKey.position = pos;
+        cacheKey.bgColor = bgColor;
+        cacheKey.monitorRect = monRect;
+        cacheKey.virtualScreenRect = effectiveVirtRect;
+        cacheKey.hasVirtualScreenRect = (effectiveVirtPtr != nullptr);
+        cacheKey.edge = edge;
+        cacheKey.taskbarWidthPx = taskbarWidthPx;
+        cacheKey.taskbarHeightPx = taskbarHeightPx;
+        cacheKey.blurMarginPx = blurMarginPx;
+        cacheKey.lightweight = lightweight;
+        cacheFilePath = StripCachePathForKey(cacheKey);
+        if (!cacheFilePath.empty() && LoadStripCacheFile(cacheFilePath, cacheKey, outCpu)) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                outCpu = {};
+                return E_ABORT;
+            }
+            outCpu.timings.decodeMs = qpc_now_ms() - tTotalStart;
+            return S_OK;
+        }
+    }
+
+    ScopedComInit comInit;
+    if (!comInit.ok()) {
+        return comInit.hr;
+    }
 
     const StripCropPlan plan = ComputeStripCropPlan(monRect, edge, taskbarWidthPx, taskbarHeightPx, blurMarginPx);
     if (!lightweight) {
@@ -2080,7 +2891,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     double resizeMsAccum = 0.0;
 
     float monU0 = 0.0f, monV0 = 0.0f, monU1 = 1.0f, monV1 = 1.0f;
-    compute_monitor_uv_for_position(pos, origImgW, origImgH, monRect, monU0, monV0, monU1, monV1);
+    compute_monitor_uv_for_position(pos, origImgW, origImgH, monRect, monU0, monV0, monU1, monV1, effectiveVirtPtr);
 
     const float uSpan = monU1 - monU0;
     const float vSpan = monV1 - monV0;
@@ -2200,7 +3011,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         return (liveScratchBytes < kScratchBudgetBytes) ? (kScratchBudgetBytes - liveScratchBytes) : 0ULL;
     };
 
-    // 1. Decode bounded overview for Mica and adaptive palette.
+    // 1. Decode bounded overview for Mica and adaptive palette using linear interpolation
+    //    directly on the WIC frame (unlocks JPEG DCT 1/8 downscale via IWICBitmapSourceTransform).
     std::vector<uint8_t> overviewBytes;
     uint32_t ovW = 0, ovH = 0;
     bool ovUsedBlock = false;
@@ -2221,7 +3033,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         ovW,
         ovH,
         ovUsedBlock,
-        remaining_budget());
+        remaining_budget(),
+        WICBitmapInterpolationModeLinear);
     decodeMsAccum += qpc_now_ms() - tDecodeStart;
     if (FAILED(hr) || ovW == 0 || ovH == 0) {
         return FAILED(hr) ? hr : E_FAIL;
@@ -2352,14 +3165,28 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             remove_scratch(static_cast<uint64_t>(roiBytes.size()));
             std::vector<uint8_t>().swap(roiBytes);
         } else {
+            // Reuse the already-open WIC factory & frame instead of reopening the file a second time.
             std::vector<uint8_t> srcPixels;
-            uint32_t origW2 = 0, origH2 = 0, srcTexW = 0, srcTexH = 0;
+            uint32_t srcTexW = 0, srcTexH = 0;
+            bool fullUsedBlock = false;
             tDecodeStart = qpc_now_ms();
-            hr = decode_image_bgra_cpu(filePath, 4096u, srcPixels, origW2, origH2, srcTexW, srcTexH, cancelFlag, remaining_budget());
+            hr = decode_wic_frame_bgra_cpu(
+                wicFactory.get(),
+                frame.get(),
+                origImgW,
+                origImgH,
+                4096u,
+                srcPixels,
+                srcTexW,
+                srcTexH,
+                cancelFlag,
+                remaining_budget(),
+                &fullUsedBlock);
             decodeMsAccum += qpc_now_ms() - tDecodeStart;
             if (FAILED(hr) || srcTexW == 0 || srcTexH == 0) {
                 return FAILED(hr) ? hr : E_FAIL;
             }
+            outCpu.timings.usedBlockFallback = outCpu.timings.usedBlockFallback || fullUsedBlock;
             add_scratch(static_cast<uint64_t>(srcPixels.size()));
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
                 return E_ABORT;
@@ -2413,7 +3240,8 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
         stripNoMarginView = make_strip_taskbar_view(
             plan.taskbarUvInStrip, plan.texWidth, plan.texHeight, stripPixels);
     } else {
-        // Lightweight path: derive taskbar strip luma from overview region.
+        // Lightweight path: derive taskbar strip luma using monitor-local UV bounds
+        // (accounts for DWPOS_FILL / DWPOS_SPAN / DWPOS_FIT / DWPOS_CENTER / DWPOS_TILE).
         float fx0 = 0.0f, fy0 = 0.0f, fx1 = 1.0f, fy1 = 1.0f;
         const float tbWF = std::clamp(
             static_cast<float>(taskbarWidthPx > 0 ? taskbarWidthPx : 48u) * invMonW, 0.0f, 1.0f);
@@ -2426,18 +3254,42 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
             case TaskbarEdge::Bottom:
             default:                  fy0 = 1.0f - tbHF; break;
         }
-        const uint32_t x0 = std::min(ovW - 1u, static_cast<uint32_t>(std::lround(fx0 * static_cast<float>(ovW))));
-        const uint32_t y0 = std::min(ovH - 1u, static_cast<uint32_t>(std::lround(fy0 * static_cast<float>(ovH))));
-        const uint32_t x1 = std::clamp(
-            static_cast<uint32_t>(std::lround(fx1 * static_cast<float>(ovW))), x0 + 1u, ovW);
-        const uint32_t y1 = std::clamp(
-            static_cast<uint32_t>(std::lround(fy1 * static_cast<float>(ovH))), y0 + 1u, ovH);
-        stripNoMarginView = roundly::BgraImageView{
-            overviewBytes.data() + static_cast<size_t>(y0) * ovW * 4u + static_cast<size_t>(x0) * 4u,
-            x1 - x0,
-            y1 - y0,
-            ovW * 4u
-        };
+        const float mappedU0 = monU0 + uSpan * fx0;
+        const float mappedU1 = monU0 + uSpan * fx1;
+        const float mappedV0 = monV0 + vSpan * fy0;
+        const float mappedV1 = monV0 + vSpan * fy1;
+        const bool overviewUvDirect =
+            !isTile &&
+            mappedU0 >= 0.0f && mappedU1 <= 1.0f && mappedU1 > mappedU0 &&
+            mappedV0 >= 0.0f && mappedV1 <= 1.0f && mappedV1 > mappedV0;
+        if (overviewUvDirect) {
+            const uint32_t x0 = std::min(ovW - 1u, static_cast<uint32_t>(std::lround(mappedU0 * static_cast<float>(ovW))));
+            const uint32_t y0 = std::min(ovH - 1u, static_cast<uint32_t>(std::lround(mappedV0 * static_cast<float>(ovH))));
+            const uint32_t x1 = std::clamp(
+                static_cast<uint32_t>(std::lround(mappedU1 * static_cast<float>(ovW))), x0 + 1u, ovW);
+            const uint32_t y1 = std::clamp(
+                static_cast<uint32_t>(std::lround(mappedV1 * static_cast<float>(ovH))), y0 + 1u, ovH);
+            stripNoMarginView = roundly::BgraImageView{
+                overviewBytes.data() + static_cast<size_t>(y0) * ovW * 4u + static_cast<size_t>(x0) * 4u,
+                x1 - x0,
+                y1 - y0,
+                ovW * 4u
+            };
+        } else {
+            // For tiled/letterboxed modes, micaPixels (unblurred here) already holds monitor-local pixels.
+            const uint32_t x0 = std::min(micaW - 1u, static_cast<uint32_t>(std::lround(fx0 * static_cast<float>(micaW))));
+            const uint32_t y0 = std::min(micaH - 1u, static_cast<uint32_t>(std::lround(fy0 * static_cast<float>(micaH))));
+            const uint32_t x1 = std::clamp(
+                static_cast<uint32_t>(std::lround(fx1 * static_cast<float>(micaW))), x0 + 1u, micaW);
+            const uint32_t y1 = std::clamp(
+                static_cast<uint32_t>(std::lround(fy1 * static_cast<float>(micaH))), y0 + 1u, micaH);
+            stripNoMarginView = roundly::BgraImageView{
+                reinterpret_cast<const uint8_t*>(micaPixels.data() + static_cast<size_t>(y0) * micaW + x0),
+                x1 - x0,
+                y1 - y0,
+                micaW * 4u
+            };
+        }
     }
 
     outCpu.analysis = roundly::analyze_wallpaper(monitorView, stripNoMarginView);
@@ -2504,7 +3356,7 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     outCpu.micaWidth = micaW;
     outCpu.micaHeight = micaH;
     outCpu.micaPixels = std::move(micaPixels);
-    outCpu.signature = QueryFileSignature(filePath, pos, bgColor);
+    outCpu.signature = fileSig;
 
     BakedWallpaper uvProbe{};
     uvProbe.monitorRect = monRect;
@@ -2530,6 +3382,9 @@ HRESULT WallpaperBaker::DecodeStripFromImageFileCpu(
     if (outCpu.timings.peakScratchBytes > kScratchBudgetBytes) {
         outCpu = {};
         return E_OUTOFMEMORY;
+    }
+    if (allowDiskCache && !cacheFilePath.empty()) {
+        SaveStripCacheFile(cacheFilePath, cacheKey, outCpu);
     }
     (void)tTotalStart;
     return S_OK;

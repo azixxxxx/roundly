@@ -1,6 +1,7 @@
 #include "roundly_render_api.h"
 #include "roundly_appearance.h"
 #include "roundly_ipc.h"
+#include "roundly_live_wallpaper.h"
 #include "roundly_preset_codec.h"
 #include "roundly_presets.h"
 #include "roundly_types.h"
@@ -8598,6 +8599,395 @@ bool test_ga2b_optics_shader_and_perf() {
     return true;
 }
 
+bool write_split_lr_bmp24(
+    const std::wstring& path,
+    uint32_t width,
+    uint32_t height,
+    uint8_t leftR, uint8_t leftG, uint8_t leftB,
+    uint8_t rightR, uint8_t rightG, uint8_t rightB) {
+    const uint32_t rowStride = ((width * 3u) + 3u) & ~3u;
+    const uint32_t imgBytes = rowStride * height;
+    const uint32_t fileBytes = 54u + imgBytes;
+    std::vector<uint8_t> buf(fileBytes, 0u);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    std::memcpy(buf.data() + 2, &fileBytes, 4);
+    const uint32_t pixOff = 54u;
+    std::memcpy(buf.data() + 10, &pixOff, 4);
+    const uint32_t bihSize = 40u;
+    std::memcpy(buf.data() + 14, &bihSize, 4);
+    const int32_t wSigned = static_cast<int32_t>(width);
+    const int32_t hSigned = -static_cast<int32_t>(height); // top-down
+    std::memcpy(buf.data() + 18, &wSigned, 4);
+    std::memcpy(buf.data() + 22, &hSigned, 4);
+    const uint16_t planes = 1u;
+    const uint16_t bpp = 24u;
+    std::memcpy(buf.data() + 26, &planes, 2);
+    std::memcpy(buf.data() + 28, &bpp, 2);
+    std::memcpy(buf.data() + 34, &imgBytes, 4);
+
+    const uint32_t splitX = width / 2u;
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t* row = buf.data() + 54u + static_cast<size_t>(y) * rowStride;
+        for (uint32_t x = 0; x < width; ++x) {
+            const bool isLeft = x < splitX;
+            row[x * 3u + 0u] = isLeft ? leftB : rightB;
+            row[x * 3u + 1u] = isLeft ? leftG : rightG;
+            row[x * 3u + 2u] = isLeft ? leftR : rightR;
+        }
+    }
+    std::ofstream f(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    return f.good();
+}
+
+bool test_ga3a_wgc_perf_hdr_and_cache() {
+    const char* kName = "test_ga3a_wgc_perf_hdr_and_cache";
+    using namespace roundly;
+    using namespace roundly::render;
+
+    const auto qpc_ms = []() noexcept -> double {
+        static const double freq = [] {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            return (f.QuadPart > 0) ? static_cast<double>(f.QuadPart) : 1.0;
+        }();
+        LARGE_INTEGER c{};
+        QueryPerformanceCounter(&c);
+        return static_cast<double>(c.QuadPart) * 1000.0 / freq;
+    };
+
+    // 1. Disk strip cache round-trip hit (< 10 ms), invalidation on key/mtime change, and corrupt-file rejection.
+    {
+        wchar_t tempDirBuf[MAX_PATH]{};
+        const DWORD len = GetTempPathW(MAX_PATH, tempDirBuf);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring pidStr = std::to_wstring(GetCurrentProcessId());
+        const std::wstring cacheDir = std::wstring(tempDirBuf) + L"roundly_ga3a_cache_" + pidStr;
+        const std::wstring imgPath = std::wstring(tempDirBuf) + L"roundly_ga3a_wp_" + pidStr + L".bmp";
+        struct TempCleanup {
+            std::wstring dir;
+            std::wstring img;
+            ~TempCleanup() {
+                WallpaperBaker::SetStripCacheDirForTests(L"");
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+                DeleteFileW(img.c_str());
+            }
+        } cleanup{ cacheDir, imgPath };
+
+        WallpaperBaker::SetStripCacheDirForTests(cacheDir);
+        CHECK(kName, write_split_lr_bmp24(imgPath, 1920u, 1080u, 220u, 190u, 140u, 24u, 48u, 96u),
+            "Failed to write test BMP for strip cache");
+
+        const RECT monRect{ 0, 0, 1920, 1080 };
+        CpuBakedBackdrop missCpu{};
+        const double tMiss0 = qpc_ms();
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            imgPath, DWPOS_FILL, RGB(18, 22, 30), monRect, TaskbarEdge::Bottom, 1920u, 48u, 48u, missCpu)),
+            "Cold strip decode failed");
+        const double missMs = qpc_ms() - tMiss0;
+        CHECK(kName, missCpu.valid && !missCpu.timings.usedDiskCache && !missCpu.sharpPixels.empty() && !missCpu.micaPixels.empty(),
+            "First cold decode must be a cache miss with valid sharp + mica pixels");
+
+        CpuBakedBackdrop hitCpu{};
+        const double tHit0 = qpc_ms();
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            imgPath, DWPOS_FILL, RGB(18, 22, 30), monRect, TaskbarEdge::Bottom, 1920u, 48u, 48u, hitCpu)),
+            "Warm strip cache decode failed");
+        const double hitMs = qpc_ms() - tHit0;
+        std::printf("[INFO] %s: Strip cache miss=%.2f ms, hit=%.2f ms (pixels=%zu, mips=%zu)\n",
+            kName, missMs, hitMs, hitCpu.sharpPixels.size(), hitCpu.mip0.size());
+        CHECK(kName, hitCpu.valid && hitCpu.timings.usedDiskCache,
+            "Second decode with identical key must hit disk strip cache");
+        CHECK(kName, hitMs < 10.0,
+            "Disk strip cache hit must complete in < 10 ms");
+        CHECK(kName, hitCpu.sharpPixels == missCpu.sharpPixels &&
+                     hitCpu.micaPixels == missCpu.micaPixels &&
+                     hitCpu.mip0 == missCpu.mip0 &&
+                     hitCpu.mip3 == missCpu.mip3 &&
+                     near_eq(hitCpu.analysis.stripLumaP50, missCpu.analysis.stripLumaP50, 1e-5f),
+            "Cached strip pixels, mips, and analysis must match cold decode bit-for-bit");
+
+        // Invalidation on key change (edge Top vs Bottom) must miss cache.
+        CpuBakedBackdrop topCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            imgPath, DWPOS_FILL, RGB(18, 22, 30), monRect, TaskbarEdge::Top, 1920u, 48u, 48u, topCpu)),
+            "Edge-changed strip decode failed");
+        CHECK(kName, topCpu.valid && !topCpu.timings.usedDiskCache,
+            "Changing taskbar edge must invalidate disk strip cache key");
+
+        // Direct file-level key/corrupt rejection checks.
+        const WallpaperSignature sig = WallpaperBaker::QueryFileSignature(imgPath, DWPOS_FILL, RGB(18, 22, 30));
+        StripCacheKey key{};
+        key.wallpaperPath = imgPath;
+        key.fileSize = sig.fileSize;
+        key.lastWriteTime = sig.lastWriteTime;
+        key.position = DWPOS_FILL;
+        key.bgColor = RGB(18, 22, 30);
+        key.monitorRect = monRect;
+        key.edge = TaskbarEdge::Bottom;
+        key.taskbarWidthPx = 1920u;
+        key.taskbarHeightPx = 48u;
+        key.blurMarginPx = 48u;
+        key.lightweight = false;
+        const std::wstring cachePath = WallpaperBaker::StripCachePathForKey(key, cacheDir);
+        CHECK(kName, !cachePath.empty() && std::filesystem::exists(std::filesystem::path(cachePath)),
+            "Expected cache file on disk after cold decode");
+
+        // Invalidation on mtime key mismatch.
+        StripCacheKey staleMtimeKey = key;
+        staleMtimeKey.lastWriteTime += 10000000ULL;
+        CpuBakedBackdrop rejected{};
+        CHECK(kName, !WallpaperBaker::LoadStripCacheFile(cachePath, staleMtimeKey, rejected),
+            "Cache loader must reject mismatched lastWriteTime key");
+
+        // Corrupt-file rejection: 1) bit-flip in payload (checksum failure), 2) bad magic, 3) truncated file.
+        std::vector<uint8_t> rawBytes;
+        {
+            std::ifstream in(std::filesystem::path(cachePath), std::ios::binary);
+            CHECK(kName, in.good(), "Failed to read cache file for corruption tests");
+            rawBytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        CHECK(kName, rawBytes.size() > 256u, "Cache file unexpectedly small");
+
+        const std::wstring corruptFlipPath = cacheDir + L"\\corrupt_flip.bin";
+        const std::wstring corruptMagicPath = cacheDir + L"\\corrupt_magic.bin";
+        const std::wstring corruptTruncPath = cacheDir + L"\\corrupt_trunc.bin";
+        {
+            auto flipped = rawBytes;
+            flipped[flipped.size() - 17u] ^= 0x5Au;
+            std::ofstream out(std::filesystem::path(corruptFlipPath), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(flipped.data()), static_cast<std::streamsize>(flipped.size()));
+        }
+        CHECK(kName, !WallpaperBaker::LoadStripCacheFile(corruptFlipPath, key, rejected),
+            "Corrupt bit-flipped cache file must be rejected by checksum");
+
+        {
+            auto badMagic = rawBytes;
+            badMagic[0] ^= 0xFFu;
+            std::ofstream out(std::filesystem::path(corruptMagicPath), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(badMagic.data()), static_cast<std::streamsize>(badMagic.size()));
+        }
+        CHECK(kName, !WallpaperBaker::LoadStripCacheFile(corruptMagicPath, key, rejected),
+            "Bad-magic cache file must be rejected");
+
+        {
+            std::ofstream out(std::filesystem::path(corruptTruncPath), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(rawBytes.data()), static_cast<std::streamsize>(rawBytes.size() / 2u));
+        }
+        CHECK(kName, !WallpaperBaker::LoadStripCacheFile(corruptTruncPath, key, rejected),
+            "Truncated cache file must be rejected");
+
+        // End-to-end mtime bump on disk invalidates DecodeStripFromImageFileCpu cache hit.
+        {
+            HANDLE hImg = CreateFileW(imgPath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(kName, hImg != INVALID_HANDLE_VALUE, "Failed to open BMP to bump mtime");
+            const uint64_t bumped = sig.lastWriteTime + 20000000ULL;
+            FILETIME ft{};
+            ft.dwLowDateTime = static_cast<DWORD>(bumped & 0xFFFFFFFFULL);
+            ft.dwHighDateTime = static_cast<DWORD>(bumped >> 32);
+            const BOOL okTime = SetFileTime(hImg, nullptr, nullptr, &ft);
+            CloseHandle(hImg);
+            CHECK(kName, okTime != FALSE, "SetFileTime failed");
+        }
+        CpuBakedBackdrop afterTouchCpu{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            imgPath, DWPOS_FILL, RGB(18, 22, 30), monRect, TaskbarEdge::Bottom, 1920u, 48u, 48u, afterTouchCpu)),
+            "Decode after mtime bump failed");
+        CHECK(kName, afterTouchCpu.valid && !afterTouchCpu.timings.usedDiskCache,
+            "Modifying wallpaper mtime must invalidate disk strip cache");
+    }
+
+    // 2. WallpaperBaker negative virtual coordinates (Left [-1920,0,0,1080] + Primary [0,0,2560,1440])
+    //    & GetMonitorRECT failure handling (GA-09 MM-02, MM-10, MM-11, MM-12).
+    {
+        const RECT leftMon{ -1920, 0, 0, 1080 };
+        const RECT primaryMon{ 0, 0, 2560, 1440 };
+        const RECT virtRect{ -1920, 0, 2560, 1440 };
+        const RECT unmatchedMon{ 3000, 0, 4920, 1080 };
+
+        // Candidate 0 failed GetMonitorRECT, Candidate 1 has empty rect, Candidate 2 = Left, Candidate 3 = Primary.
+        const std::vector<DesktopWallpaperMonitorCandidate> candidates = {
+            { RECT{ 0, 0, 0, 0 }, false },
+            { RECT{ 100, 100, 100, 100 }, true },
+            { leftMon, true },
+            { primaryMon, true }
+        };
+        CHECK(kName, WallpaperBaker::SelectWallpaperMonitorCandidate(candidates, leftMon) == 2,
+            "SelectWallpaperMonitorCandidate must skip invalid/empty rects and match negative Left monitor");
+        CHECK(kName, WallpaperBaker::SelectWallpaperMonitorCandidate(candidates, primaryMon) == 3,
+            "SelectWallpaperMonitorCandidate must match Primary monitor");
+        CHECK(kName, WallpaperBaker::SelectWallpaperMonitorCandidate(candidates, unmatchedMon) == -1,
+            "SelectWallpaperMonitorCandidate must return -1 for unmatched monitor (never fallback to idx 0)");
+
+        const std::vector<DesktopWallpaperMonitorCandidate> allInvalid = {
+            { RECT{ 0, 0, 1920, 1080 }, false },
+            { RECT{ 0, 0, 0, 0 }, true }
+        };
+        CHECK(kName, WallpaperBaker::SelectWallpaperMonitorCandidate(allInvalid, primaryMon) == -1,
+            "SelectWallpaperMonitorCandidate must return -1 when all GetMonitorRECT entries fail or are empty");
+
+        // Negative virtual coordinate DWPOS_SPAN + lightweight stripNoMarginView monitor-local UV bounds check.
+        wchar_t tempDirBuf[MAX_PATH]{};
+        const DWORD len = GetTempPathW(MAX_PATH, tempDirBuf);
+        CHECK(kName, len > 0 && len < MAX_PATH, "GetTempPathW failed");
+        const std::wstring pidStr = std::to_wstring(GetCurrentProcessId());
+        const std::wstring cacheDir = std::wstring(tempDirBuf) + L"roundly_ga3a_span_cache_" + pidStr;
+        const std::wstring spanPath = std::wstring(tempDirBuf) + L"roundly_ga3a_span_" + pidStr + L".bmp";
+        struct SpanCleanup {
+            std::wstring dir;
+            std::wstring img;
+            ~SpanCleanup() {
+                WallpaperBaker::SetStripCacheDirForTests(L"");
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+                DeleteFileW(img.c_str());
+            }
+        } spanCleanup{ cacheDir, spanPath };
+
+        WallpaperBaker::SetStripCacheDirForTests(cacheDir);
+        // Left half of image = bright warm white (245, 240, 235), Right half = deep dark navy (12, 18, 28).
+        CHECK(kName, write_split_lr_bmp24(spanPath, 1120u, 360u, 245u, 240u, 235u, 12u, 18u, 28u),
+            "Failed to write split-color DWPOS_SPAN test BMP");
+
+        CpuBakedBackdrop leftFull{}, primaryFull{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            spanPath, DWPOS_SPAN, RGB(0, 0, 0), leftMon, TaskbarEdge::Bottom, 1920u, 48u, 48u,
+            leftFull, nullptr, /*lightweight=*/false, 0u, &virtRect)),
+            "DWPOS_SPAN decode for negative Left monitor failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            spanPath, DWPOS_SPAN, RGB(0, 0, 0), primaryMon, TaskbarEdge::Bottom, 2560u, 48u, 48u,
+            primaryFull, nullptr, /*lightweight=*/false, 0u, &virtRect)),
+            "DWPOS_SPAN decode for Primary monitor failed");
+
+        CHECK(kName, leftFull.monitorU0 >= -1e-3f && leftFull.monitorU1 < 0.45f &&
+                     primaryFull.monitorU0 > 0.40f && primaryFull.monitorU1 <= 1.001f,
+            "DWPOS_SPAN UVs with negative Left monitor must map Left to [0..0.429] and Primary to [0.429..1.0]");
+        CHECK(kName, leftFull.analysis.stripLumaP50 > 0.75f && primaryFull.analysis.stripLumaP50 < 0.10f,
+            "DWPOS_SPAN full strip luma must reflect Left bright half vs Primary dark half");
+
+        // Lightweight path must ALSO crop stripNoMarginView in monitor-local UV coordinates!
+        CpuBakedBackdrop leftLight{}, primaryLight{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            spanPath, DWPOS_SPAN, RGB(0, 0, 0), leftMon, TaskbarEdge::Bottom, 1920u, 48u, 48u,
+            leftLight, nullptr, /*lightweight=*/true, 0u, &virtRect)),
+            "DWPOS_SPAN lightweight decode for negative Left monitor failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::DecodeStripFromImageFileCpu(
+            spanPath, DWPOS_SPAN, RGB(0, 0, 0), primaryMon, TaskbarEdge::Bottom, 2560u, 48u, 48u,
+            primaryLight, nullptr, /*lightweight=*/true, 0u, &virtRect)),
+            "DWPOS_SPAN lightweight decode for Primary monitor failed");
+        std::printf("[INFO] %s: DWPOS_SPAN lightweight stripLumaP50 left=%.3f primary=%.3f\n",
+            kName, leftLight.analysis.stripLumaP50, primaryLight.analysis.stripLumaP50);
+        CHECK(kName, leftLight.analysis.stripLumaP50 > 0.75f && primaryLight.analysis.stripLumaP50 < 0.10f,
+            "Lightweight stripNoMarginView must use monitor-local UV bounds under DWPOS_SPAN");
+    }
+
+    // 3. roundly_live_wallpaper denylist (Fences, Rainmeter, mpv.exe) + per-monitor live-wallpaper isolation.
+    {
+        const RECT leftMon{ -1920, 0, 0, 1080 };
+        const RECT primaryMon{ 0, 0, 2560, 1440 };
+
+        CHECK(kName, roundly::is_denied_live_wallpaper_overlay(L"Fences.exe", L"FencesDesktop"),
+            "Fences must be in desktop overlay denylist");
+        CHECK(kName, roundly::is_denied_live_wallpaper_overlay(L"Rainmeter.exe", L"RainmeterMeterWindow"),
+            "Rainmeter must be in desktop overlay denylist");
+        CHECK(kName, roundly::is_denied_live_wallpaper_overlay(L"mpv.exe", L"mpv"),
+            "mpv.exe must be in desktop overlay denylist");
+
+        // Denied overlays must NEVER be classified as live wallpapers, even as full-monitor desktop children.
+        std::wstring tag;
+        CHECK(kName, !roundly::classify_live_wallpaper_candidate(
+            L"Fences.exe", L"FencesDesktop", L"Fences", /*isDesktopChild=*/true, primaryMon, primaryMon, false, &tag),
+            "Fences desktop child must not be classified as live wallpaper");
+        CHECK(kName, !roundly::classify_live_wallpaper_candidate(
+            L"Rainmeter.exe", L"RainmeterMeterWindow", L"Clock", /*isDesktopChild=*/true, primaryMon, primaryMon, false, &tag),
+            "Rainmeter desktop child must not be classified as live wallpaper");
+        CHECK(kName, !roundly::classify_live_wallpaper_candidate(
+            L"mpv.exe", L"mpv", L"movie.mkv - mpv", /*isDesktopChild=*/false, primaryMon, primaryMon, false, &tag),
+            "Borderless fullscreen mpv.exe must not be classified as live wallpaper");
+        CHECK(kName, !roundly::classify_live_wallpaper_candidate(
+            L"mpv.exe", L"mpv", L"", /*isDesktopChild=*/true, primaryMon, primaryMon, false, &tag),
+            "mpv.exe child must not be classified as live wallpaper");
+
+        // Legitimate live wallpapers must match ONLY the monitor whose rect they cover (strict per-monitor isolation).
+        CHECK(kName, roundly::classify_live_wallpaper_candidate(
+            L"wallpaper64.exe", L"WPEVideoWallpaper", L"Wallpaper Engine", /*isDesktopChild=*/true, leftMon, leftMon, false, &tag),
+            "Wallpaper Engine on Left monitor must classify as live on Left monitor");
+        CHECK(kName, !roundly::classify_live_wallpaper_candidate(
+            L"wallpaper64.exe", L"WPEVideoWallpaper", L"Wallpaper Engine", /*isDesktopChild=*/true, leftMon, primaryMon, false, &tag),
+            "Wallpaper Engine on Left monitor must NOT classify as live on static Primary monitor");
+        CHECK(kName, roundly::classify_live_wallpaper_candidate(
+            L"lively.exe", L"LivelyHost", L"Lively", /*isDesktopChild=*/false, primaryMon, primaryMon, false, &tag),
+            "Borderless Lively on Primary monitor must classify as live on Primary monitor");
+        CHECK(kName, !roundly::classify_live_wallpaper_candidate(
+            L"lively.exe", L"LivelyHost", L"Lively", /*isDesktopChild=*/false, primaryMon, leftMon, false, &tag),
+            "Lively on Primary monitor must NOT classify as live on static Left monitor");
+    }
+
+    // 4. WGC dirty-region intersection helper, non-BGRA8 format guard, and dynamic MinUpdateInterval policy.
+    {
+        // Strip box at bottom of 2880x1800 monitor: y in [1688, 1800).
+        constexpr uint32_t kBoxL = 0u, kBoxT = 1688u, kBoxR = 2880u, kBoxB = 1800u;
+
+        // Empty dirty region list => treat as full-frame dirty.
+        CHECK(kName, WgcDirtyRegionsIntersectBox(nullptr, 0u, kBoxL, kBoxT, kBoxR, kBoxB),
+            "Empty WGC dirty region list must default to intersecting (full frame)");
+
+        // Dirty regions strictly above taskbar strip => skip Copy/Mips/Present!
+        const WgcDirtyRect aboveRects[2] = {
+            { 100, 50, 800, 600 },
+            { 0, 1000, 2880, 688 } // bottom == 1688 == kBoxT (non-overlapping boundary)
+        };
+        CHECK(kName, !WgcDirtyRegionsIntersectBox(aboveRects, 2u, kBoxL, kBoxT, kBoxR, kBoxB),
+            "Dirty regions strictly outside/adjacent to stripBox must not intersect");
+
+        // Dirty region overlapping stripBox by 1 px => must trigger update.
+        const WgcDirtyRect overlapRects[2] = {
+            { 100, 50, 200, 200 },
+            { 1200, 1680, 64, 9 } // bottom == 1689 > 1688
+        };
+        CHECK(kName, WgcDirtyRegionsIntersectBox(overlapRects, 2u, kBoxL, kBoxT, kBoxR, kBoxB),
+            "Dirty region overlapping stripBox by 1 px must intersect");
+
+        // Degenerate zero/negative rects ignored cleanly.
+        const WgcDirtyRect emptyRects[2] = {
+            { 500, 1700, 0, 50 },
+            { 500, 1700, 50, -10 }
+        };
+        CHECK(kName, !WgcDirtyRegionsIntersectBox(emptyRects, 2u, kBoxL, kBoxT, kBoxR, kBoxB),
+            "Empty/negative WGC dirty rects must be ignored");
+
+        // DX-01 non-BGRA8 format safe rejection guard.
+        CHECK(kName, IsSupportedWgcBackdropFormat(DXGI_FORMAT_B8G8R8A8_UNORM),
+            "DXGI_FORMAT_B8G8R8A8_UNORM must be accepted");
+        CHECK(kName, IsSupportedWgcBackdropFormat(DXGI_FORMAT_B8G8R8X8_UNORM),
+            "DXGI_FORMAT_B8G8R8X8_UNORM must be accepted");
+        CHECK(kName, !IsSupportedWgcBackdropFormat(DXGI_FORMAT_R16G16B16A16_FLOAT),
+            "HDR DXGI_FORMAT_R16G16B16A16_FLOAT must be safely rejected");
+        CHECK(kName, !IsSupportedWgcBackdropFormat(DXGI_FORMAT_R10G10B10A2_UNORM),
+            "10-bit WCG DXGI_FORMAT_R10G10B10A2_UNORM must be safely rejected");
+        CHECK(kName, !IsSupportedWgcBackdropFormat(DXGI_FORMAT_R8G8B8A8_UNORM),
+            "RGBA8 must be rejected when copy target is BGRA8");
+        CHECK(kName, !IsSupportedWgcBackdropFormat(DXGI_FORMAT_UNKNOWN),
+            "DXGI_FORMAT_UNKNOWN must be rejected");
+
+        // Dynamic WGC MinUpdateInterval policy: 33ms idle, 16ms motion/hover, 50ms battery saver.
+        CHECK(kName, ComputeWgcMinUpdateIntervalMs(false, false) == 33u,
+            "Idle live wallpaper WGC MinUpdateInterval must be 33 ms");
+        CHECK(kName, ComputeWgcMinUpdateIntervalMs(true, false) == 16u,
+            "Active motion/hover WGC MinUpdateInterval must be 16 ms");
+        CHECK(kName, ComputeWgcMinUpdateIntervalMs(false, true) == 50u &&
+                     ComputeWgcMinUpdateIntervalMs(true, true) == 50u,
+            "Battery saver WGC MinUpdateInterval must be 50 ms");
+    }
+
+    std::printf("[PASS] %s (disk strip cache <10ms/invalidation/corrupt-guard, negative-coord DWPOS_SPAN & GetMonitorRECT guard, live-wallpaper denylist & per-monitor isolation, WGC dirty-region & HDR format guard)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8643,6 +9033,7 @@ int main(int argc, char** argv) {
     test_pairwise_material_delta_e_and_swatch_export();
     test_ga1c_monotonic_surface_generation_and_invalidation();
     test_ga2b_optics_shader_and_perf();
+    test_ga3a_wgc_perf_hdr_and_cache();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

@@ -94,6 +94,7 @@ struct WallpaperStageTimings {
     bool usedRoiDecode = false;
     bool usedOverview = false;
     bool usedBlockFallback = false;
+    bool usedDiskCache = false;
     uint64_t stripVramBytes = 0;
     uint64_t blurredVramBytes = 0;
     uint64_t micaVramBytes = 0;
@@ -120,6 +121,8 @@ struct WallpaperJobSnapshot {
     uint32_t taskbarWidthPx = 0;
     uint32_t taskbarHeightPx = 0;
     uint32_t blurMarginPx = 48;
+    RECT virtualScreenRect{};
+    bool hasVirtualScreenRect = false;
 
     bool operator==(const WallpaperJobSnapshot& o) const noexcept {
         return monitorKey == o.monitorKey &&
@@ -141,9 +144,117 @@ struct WallpaperJobSnapshot {
             bgColor == o.bgColor &&
             taskbarWidthPx == o.taskbarWidthPx &&
             taskbarHeightPx == o.taskbarHeightPx &&
-            blurMarginPx == o.blurMarginPx;
+            blurMarginPx == o.blurMarginPx &&
+            hasVirtualScreenRect == o.hasVirtualScreenRect &&
+            (!hasVirtualScreenRect ||
+             (virtualScreenRect.left == o.virtualScreenRect.left &&
+              virtualScreenRect.top == o.virtualScreenRect.top &&
+              virtualScreenRect.right == o.virtualScreenRect.right &&
+              virtualScreenRect.bottom == o.virtualScreenRect.bottom));
     }
 };
+
+struct DesktopWallpaperMonitorCandidate {
+    RECT rc{};
+    bool rectValid = false;
+};
+
+struct StripCacheKey {
+    std::wstring wallpaperPath;
+    uint64_t fileSize = 0;
+    uint64_t lastWriteTime = 0;
+    DESKTOP_WALLPAPER_POSITION position = DWPOS_FILL;
+    COLORREF bgColor = 0;
+    RECT monitorRect{};
+    RECT virtualScreenRect{};
+    bool hasVirtualScreenRect = false;
+    TaskbarEdge edge = TaskbarEdge::Bottom;
+    uint32_t taskbarWidthPx = 0;
+    uint32_t taskbarHeightPx = 0;
+    uint32_t blurMarginPx = 48u;
+    bool lightweight = false;
+
+    bool operator==(const StripCacheKey& o) const noexcept {
+        return wallpaperPath == o.wallpaperPath &&
+            fileSize == o.fileSize &&
+            lastWriteTime == o.lastWriteTime &&
+            position == o.position &&
+            bgColor == o.bgColor &&
+            monitorRect.left == o.monitorRect.left &&
+            monitorRect.top == o.monitorRect.top &&
+            monitorRect.right == o.monitorRect.right &&
+            monitorRect.bottom == o.monitorRect.bottom &&
+            hasVirtualScreenRect == o.hasVirtualScreenRect &&
+            (!hasVirtualScreenRect ||
+             (virtualScreenRect.left == o.virtualScreenRect.left &&
+              virtualScreenRect.top == o.virtualScreenRect.top &&
+              virtualScreenRect.right == o.virtualScreenRect.right &&
+              virtualScreenRect.bottom == o.virtualScreenRect.bottom)) &&
+            edge == o.edge &&
+            taskbarWidthPx == o.taskbarWidthPx &&
+            taskbarHeightPx == o.taskbarHeightPx &&
+            blurMarginPx == o.blurMarginPx &&
+            lightweight == o.lightweight;
+    }
+    bool operator!=(const StripCacheKey& o) const noexcept { return !(*this == o); }
+};
+
+struct WgcDirtyRect {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+};
+
+inline bool IsSupportedWgcBackdropFormat(DXGI_FORMAT format) noexcept {
+    return format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           format == DXGI_FORMAT_B8G8R8X8_UNORM;
+}
+
+inline bool WgcDirtyRegionsIntersectBox(
+    const WgcDirtyRect* rects,
+    size_t count,
+    uint32_t boxLeft,
+    uint32_t boxTop,
+    uint32_t boxRight,
+    uint32_t boxBottom) noexcept {
+    if (!rects || count == 0u) {
+        return true;
+    }
+    if (boxRight <= boxLeft || boxBottom <= boxTop) {
+        return false;
+    }
+    const int64_t bL = static_cast<int64_t>(boxLeft);
+    const int64_t bT = static_cast<int64_t>(boxTop);
+    const int64_t bR = static_cast<int64_t>(boxRight);
+    const int64_t bB = static_cast<int64_t>(boxBottom);
+    for (size_t i = 0; i < count; ++i) {
+        const WgcDirtyRect& r = rects[i];
+        if (r.width <= 0 || r.height <= 0) {
+            continue;
+        }
+        const int64_t rL = static_cast<int64_t>(r.x);
+        const int64_t rT = static_cast<int64_t>(r.y);
+        const int64_t rR = rL + static_cast<int64_t>(r.width);
+        const int64_t rB = rT + static_cast<int64_t>(r.height);
+        if (rL < bR && rR > bL && rT < bB && rB > bT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline uint32_t ComputeWgcMinUpdateIntervalMs(
+    bool motionOrHoverActive,
+    bool batterySaverActive) noexcept {
+    if (batterySaverActive) {
+        return 50u;
+    }
+    if (motionOrHoverActive) {
+        return 16u;
+    }
+    return 33u;
+}
 
 struct BakedWallpaper {
     winrt::com_ptr<ID3D11Texture2D> texture;
@@ -293,6 +404,26 @@ public:
     // Returns -1 if no candidate matches or intersects.
     static int MatchMonitorIndexByRect(const std::vector<RECT>& candidateRects, const RECT& targetRect);
 
+    // Selects the matching IDesktopWallpaper candidate skipping invalid/empty GetMonitorRECT entries.
+    // Returns -1 when no valid candidate matches (never substitutes targetMonRect or defaults to 0).
+    static int SelectWallpaperMonitorCandidate(
+        const std::vector<DesktopWallpaperMonitorCandidate>& candidates,
+        const RECT& targetMonRect);
+
+    // Versioned binary disk strip cache helpers (%LOCALAPPDATA%\Roundly\cache\strip_cache_v1_<hash>.bin).
+    static uint64_t ComputeStripCacheKeyHash(const StripCacheKey& key) noexcept;
+    static std::wstring DefaultStripCacheDir();
+    static void SetStripCacheDirForTests(const std::wstring& dir);
+    static std::wstring StripCachePathForKey(const StripCacheKey& key, const std::wstring& cacheDir = {});
+    static bool LoadStripCacheFile(
+        const std::wstring& cacheFilePath,
+        const StripCacheKey& expectedKey,
+        CpuBakedBackdrop& outCpu);
+    static bool SaveStripCacheFile(
+        const std::wstring& cacheFilePath,
+        const StripCacheKey& key,
+        const CpuBakedBackdrop& cpu);
+
     // Queries file size + last write time without decoding image bytes.
     static WallpaperSignature QueryFileSignature(
         const std::wstring& path,
@@ -389,7 +520,8 @@ public:
         CpuBakedBackdrop& outCpu,
         const std::atomic<bool>* cancelFlag = nullptr,
         bool lightweight = false,
-        uint32_t artificialDelayMs = 0);
+        uint32_t artificialDelayMs = 0,
+        const RECT* virtualScreenRect = nullptr);
 
     // Bounded scratch budget for wallpaper CPU preparation (derived from v1.2 memory targets).
     static constexpr uint64_t kScratchBudgetBytes = 64ull * 1024ull * 1024ull;
