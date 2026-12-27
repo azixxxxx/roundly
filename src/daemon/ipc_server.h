@@ -51,6 +51,8 @@ public:
 
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     const std::wstring& pipe_name() const noexcept { return pipeName_; }
+    // F2/P1-1C: Win32 error code from the failed first CreateNamedPipeW (0 on success).
+    DWORD last_start_error() const noexcept { return lastStartError_.load(std::memory_order_acquire); }
 
 private:
     void server_loop();
@@ -63,6 +65,7 @@ private:
     HANDLE readyEvent_ = nullptr;
     std::atomic<bool> running_{ false };
     std::atomic<bool> startSucceeded_{ false };
+    std::atomic<DWORD> lastStartError_{ 0 };
     std::thread worker_;
 };
 

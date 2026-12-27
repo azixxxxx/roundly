@@ -10,6 +10,10 @@ void RoundlyTapSite::dump_visual_tree_snapshot_once(
     const std::unordered_map<TaskbarNodeRole, std::unordered_set<uint64_t>>& rolesMap,
     const std::unordered_map<uint64_t, wux::DependencyObject>& liveSnap) noexcept {
     try {
+        // P2-1: [TAPDUMP] tree dumps are Debug-level diagnostics; skip unless opted in.
+        if (!tap_debug_log_enabled()) {
+            return;
+        }
         if (!isPrimaryWindow(tbHwnd) || m_loggedVisualDump.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
@@ -1111,12 +1115,18 @@ void RoundlyTapSite::solve_root_layout_and_anim_sync_ui(TapRootApplyContext& ctx
             roundly::TransitionStage::GeometryCommitted,
             ctx.monitorKey, static_cast<uint32_t>(pass.treeGen), ctx.animTid, tap_qpc_now(),
             static_cast<float>(ctx.layoutCommit.committedFrame.shapeCount), roundly::kTraceFlagLocal);
+        const bool staticAppearance =
+            ctx.motionProfile == MotionProfile::Instant ||
+            effMaterial.material == static_cast<uint32_t>(MaterialKind::Solid) ||
+            effMaterial.material == static_cast<uint32_t>(MaterialKind::Clear) ||
+            (ctx.optApp.has_value() &&
+             ctx.optApp->effectiveTier == static_cast<uint32_t>(RenderTier::T0_Static));
         maybe_emit_motion_plan(
             ctx.monitorKey, ctx.rootH, ctx.animTid, ctx.animNewTransition,
             ctx.layoutCommit.committedFrame, ctx.bgCalcInput.elements, ctx.animReadyTokens,
             pass.mode == LayoutMode::Docked,
             ctx.externalTierRequested, surfaceV2Tracked ? false : ctx.prepareSurface,
-            ctx.motionProfile);
+            ctx.motionProfile, staticAppearance);
     }
     ctx.layoutFrame = ctx.layoutCommit.committedFrame;
     if (ctx.layoutCommit.accepted && pass.mode != LayoutMode::Docked) {

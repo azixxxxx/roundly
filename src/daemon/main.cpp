@@ -66,8 +66,10 @@ constexpr UINT_PTR kTruthWatchdogTimerId = 0x54525554u; // "TRUT"
 constexpr UINT_PTR kSessionResumeDebounceTimerId = 0x52534D45u; // "RSME"
 constexpr UINT_PTR kWerAttributionTimerId = 0x57455241u; // "WERA"
 constexpr UINT_PTR kTopologyDebounceTimerId = 0x544F504Fu; // "TOPO"
+constexpr UINT_PTR kRenderReadyReplayTimerId = 0x5252504Cu; // "RRPL"
 constexpr UINT kSessionResumeDebounceMs = 300u;
 constexpr UINT kTopologyDebounceMs = 200u;
+constexpr UINT kRenderReadyReplayMs = 250u;
 
 // GUID_DEVINTERFACE_MONITOR ({E6F07B5F-EE97-4A90-B076-33F57BF4EAA7})
 constexpr GUID kGuidDevInterfaceMonitor =
@@ -590,6 +592,14 @@ public:
 
         // 5. Start Named Pipe IPC server (kDaemonPipeName)
         if (!start_ipc_server()) {
+            // F2/P1-1C: log the Win32 error from the failed CreateNamedPipeW so fast
+            // daemon restarts (<500ms) no longer exit silently with code 4.
+            const DWORD ipcErr = ipcServer_.last_start_error();
+            roundly::log::global_logger().log(
+                roundly::log::LogLevel::Error,
+                "daemon",
+                "[ERR] Failed to start daemon IPC server (CreateNamedPipeW error=" +
+                    std::to_string(ipcErr) + ")");
             shutdown();
             return 4;
         }
@@ -702,6 +712,10 @@ private:
         if (hwnd_ && topologyDebounceTimerActive_) {
             KillTimer(hwnd_, kTopologyDebounceTimerId);
             topologyDebounceTimerActive_ = false;
+        }
+        if (hwnd_ && renderReadyReplayTimerActive_) {
+            KillTimer(hwnd_, kRenderReadyReplayTimerId);
+            renderReadyReplayTimerActive_ = false;
         }
         if (monitorDeviceNotify_) {
             UnregisterDeviceNotification(monitorDeviceNotify_);
@@ -1029,6 +1043,31 @@ private:
                     on_delayed_wer_attribution_timer();
                     return 0;
                 }
+                if (wParam == kRenderReadyReplayTimerId) {
+                    if (hwnd_ && renderReadyReplayTimerActive_) {
+                        KillTimer(hwnd_, kRenderReadyReplayTimerId);
+                        renderReadyReplayTimerActive_ = false;
+                    }
+                    if (!shuttingDown_.load(std::memory_order_acquire) &&
+                        renderWorkerActive_.load(std::memory_order_acquire)) {
+                        enqueue_motion_caps_if_needed();
+                        replay_effective_layout_all_monitors();
+                        // Single bounded follow-up replay if the newly spawned worker was still
+                        // opening its IPC pipe on the first 250ms tick.
+                        bool stillUnconverged = false;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            stillUnconverged = surfaceTruthWatchdog_.any_unconverged();
+                        }
+                        if (stillUnconverged && renderReadyReplayAttempts_ < 2u && hwnd_) {
+                            ++renderReadyReplayAttempts_;
+                            if (SetTimer(hwnd_, kRenderReadyReplayTimerId, kRenderReadyReplayMs, nullptr) != 0) {
+                                renderReadyReplayTimerActive_ = true;
+                            }
+                        }
+                    }
+                    return 0;
+                }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             case WM_DESTROY:
                 PostQuitMessage(0);
@@ -1266,6 +1305,8 @@ private:
         };
         h.onSetMonitorAppearance = [this](const RoundlyMonitorAppearancePayload& appearance) {
             AppliedAppearanceAction act{};
+            bool postBindPresentNudge = false;
+            RoundlyLayoutFrame nudgeFrame{};
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 act = coordinator_.on_tap_applied(appearance);
@@ -1277,6 +1318,14 @@ private:
                     if (exactTier && surfaceReady) {
                         coordinator_.clear_t1_fallback(act.monitorKey);
                         surfaceTruthWatchdog_.clear_t1_fallback(act.monitorKey);
+                        // Ensure at least one Present() occurs AFTER TAP binds the DComp surface
+                        // handle (fixes blank DWM swapchain when adopting an already-warm worker).
+                        if (tapSurfaceReadyMonitors_.insert(act.monitorKey).second &&
+                            sceneCache_.layout_frame(act.monitorKey, nudgeFrame)) {
+                            postBindPresentNudge = true;
+                        }
+                    } else if (!surfaceReady) {
+                        tapSurfaceReadyMonitors_.erase(act.monitorKey);
                     }
                     // R14-W2: TAP Applied confirmation feeds the surface-truth watchdog
                     // (converged when effectiveTier == desired && kAppearanceSurfaceReady).
@@ -1297,6 +1346,13 @@ private:
                 }
             }
             update_truth_watchdog_timer();
+            if (postBindPresentNudge) {
+                DispatchItem layoutItem{};
+                layoutItem.kind = DispatchKind::ForwardLayout;
+                layoutItem.monitorKey = act.monitorKey;
+                layoutItem.layout = nudgeFrame;
+                enqueue_dispatch(layoutItem);
+            }
             if (act.rerouteMonitorToT2) {
                 roundly::log::global_logger().log(
                     roundly::log::LogLevel::Warn,
@@ -3177,6 +3233,11 @@ private:
         return WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT;
     }
 
+    bool render_is_running() const noexcept {
+        if (!renderHandle_) return false;
+        return WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT;
+    }
+
     void schedule_render_lifecycle_eval() {
         if (shuttingDown_.load(std::memory_order_acquire)) return;
         if (hwnd_) {
@@ -3196,6 +3257,7 @@ private:
     void reset_surface_truth_state_locked() noexcept {
         surfaceTruthWatchdog_.reset();
         coordinator_.clear_all_t1_fallbacks();
+        tapSurfaceReadyMonitors_.clear();
     }
 
     // R14-W2: the 250 ms truth watchdog timer runs ONLY while at least one active monitor
@@ -3481,20 +3543,20 @@ private:
     void evaluate_render_lifecycle() {
         if (shuttingDown_.load(std::memory_order_acquire)) return;
         const bool needed = render_needed_now();
-        const bool running = render_is_owned_running();
+        // Use render_is_running() (owned OR adopted owned=0 peer) so an already-live adopted
+        // render worker does NOT keep returning LifecycleAction::StartRender in an infinite loop.
+        // Idle-stop actions still check ownedRunning (D09: never terminate an unowned peer).
+        const bool anyRunning = render_is_running();
+        const bool ownedRunning = render_is_owned_running();
         uint64_t remainingMs = 0;
         const RenderLifecycleController::LifecycleAction action =
-            renderLifecycle_.evaluate(needed, running, GetTickCount64(), &remainingMs);
+            renderLifecycle_.evaluate(needed, anyRunning, GetTickCount64(), &remainingMs);
         switch (action) {
             case RenderLifecycleController::LifecycleAction::StartRender:
                 ensure_render_helper_running();
-                if (renderWorkerActive_.load(std::memory_order_acquire)) {
-                    // Full scene replay (SetConfig + analysis/prep + cached layouts).
-                    replay_effective_layout_all_monitors();
-                }
                 break;
             case RenderLifecycleController::LifecycleAction::ScheduleIdleStop:
-                if (hwnd_ && running) {
+                if (hwnd_ && ownedRunning) {
                     UINT ms = (remainingMs > 0x7FFFFFFFull)
                         ? 0x7FFFFFFFu
                         : static_cast<UINT>(remainingMs);
@@ -3510,7 +3572,9 @@ private:
                 renderIdleTimerActive_ = false;
                 break;
             case RenderLifecycleController::LifecycleAction::StopRenderIdle:
-                stop_render_for_idle();
+                if (ownedRunning) {
+                    stop_render_for_idle();
+                }
                 break;
             case RenderLifecycleController::LifecycleAction::None:
             default:
@@ -4282,9 +4346,27 @@ private:
             // Already stopped and cleared by stop_render_for_idle() or shutdown(); ignore stale queued message.
             return;
         }
-        // Always read process exit code BEFORE clear_render_watch closes renderHandle_.
+
+        // F2/P1-1B(a): GetExitCodeProcess can return STILL_ACTIVE (259) when the wait
+        // callback fires spuriously or the process is still terminating. Do a bounded
+        // wait and re-read; if the process is genuinely still alive, treat this as a
+        // spurious callback and do NOT tear down the worker or consume crash budget.
         DWORD exitCode = 1u;
-        const bool gotExitCode = (GetExitCodeProcess(renderHandle_, &exitCode) != FALSE);
+        bool gotExitCode = (GetExitCodeProcess(renderHandle_, &exitCode) != FALSE);
+        if (gotExitCode && exitCode == STILL_ACTIVE) {
+            WaitForSingleObject(renderHandle_, 200);
+            gotExitCode = (GetExitCodeProcess(renderHandle_, &exitCode) != FALSE);
+            if (gotExitCode && exitCode == STILL_ACTIVE) {
+                roundly::log::global_logger().log(
+                    roundly::log::LogLevel::Warn,
+                    "daemon",
+                    "Ignoring spurious render exit callback: process still active (STILL_ACTIVE)");
+                return;
+            }
+        }
+
+        // Capture ownership BEFORE clear_render_watch resets renderOwned_.
+        const bool wasOwned = renderOwned_;
         clear_render_watch(false);
         if (renderIdleTimerActive_ && hwnd_) {
             KillTimer(hwnd_, kRenderIdleStopTimerId);
@@ -4293,10 +4375,6 @@ private:
         if (shuttingDown_.load(std::memory_order_acquire)) {
             return;
         }
-
-        // Immediately invalidate any bound external DComp surfaces in TAP so Explorer
-        // unbinds stale surfaces and falls back cleanly to T1 until the next valid Present.
-        enqueue_tap_surface_invalidation_all();
 
         const RenderLifecycleController::ExitClassification exitClass =
             renderLifecycle_.classify_exit(gotExitCode ? exitCode : 1u);
@@ -4313,6 +4391,23 @@ private:
             schedule_render_lifecycle_eval();
             return;
         }
+
+        // F2/P1-1B(b): A duplicate render instance exiting with code 2 (single-instance
+        // mutex already held by a sibling) is NOT a crash. Do not consume restart budget,
+        // do not tear down surface truth state, and do not disturb the active sibling.
+        if (exitClass == RenderLifecycleController::ExitClassification::DuplicateInstance) {
+            roundly::log::global_logger().log(
+                roundly::log::LogLevel::Info,
+                "daemon",
+                "Duplicate render instance exited (exitCode=2, single-instance mutex held by sibling); ignoring");
+            // The sibling worker is still alive and serving; just re-evaluate lifecycle.
+            schedule_render_lifecycle_eval();
+            return;
+        }
+
+        // Immediately invalidate any bound external DComp surfaces in TAP so Explorer
+        // unbinds stale surfaces and falls back cleanly to T1 until the next valid Present.
+        enqueue_tap_surface_invalidation_all();
 
         const bool isDeviceLost =
             (exitClass == RenderLifecycleController::ExitClassification::DeviceLost);
@@ -4348,6 +4443,7 @@ private:
                 (gotExitCode ? std::to_string(exitCode) : std::string("unknown")) +
                 ", class=" +
                 (isCleanExit ? "CleanExit" : (isDeviceLost ? "DeviceLost" : "Crash")) +
+                ", owned=" + (wasOwned ? "1" : "0") +
                 ", paused=" + (sessionPaused ? "1" : "0") + ")");
         update_truth_watchdog_timer();
         cancel_all_analysis_retries();
@@ -4367,6 +4463,9 @@ private:
             return;
         }
 
+        // F2/P1-1B(d): when an adopted (owned=0) worker exits unexpectedly, respawn an
+        // owned worker immediately. The spawn guard inside ensure_render_helper_running
+        // prevents double-spawn; no artificial backoff is needed on first exit.
         ensure_render_helper_running();
         enqueue_motion_caps_if_needed();
         // Full scene replay pushes the effective config to render+TAP and re-sends every
@@ -4431,12 +4530,38 @@ private:
     }
 
     void ensure_render_helper_running() {
+        // F2/P1-1B(c): prevent concurrent double-spawn of roundly_render.exe.
+        // Coalesces kMsgEnsureRender / schedule_render_lifecycle_eval bursts so the
+        // daemon NEVER launches two roundly_render.exe processes concurrently (the
+        // second would exit with code 2 on the single-instance mutex).
+        if (renderSpawnInFlight_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        struct SpawnInFlightGuard {
+            std::atomic<bool>& flag;
+            ~SpawnInFlightGuard() noexcept { flag.store(false, std::memory_order_release); }
+        } spawnGuard{ renderSpawnInFlight_ };
+
         if (renderHandle_) {
             if (WaitForSingleObject(renderHandle_, 0) == WAIT_TIMEOUT) {
                 renderWorkerActive_.store(true, std::memory_order_release);
                 return; // Already running (owned or adopted monitor handle)
             }
+            // Dead worker detected before on_render_exited ran: invalidate its pipe,
+            // surface ownership, and config gate so the newly spawned worker replays cleanly.
             clear_render_watch(false);
+            outboundIpcPool_.invalidate(kRenderPipeName);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                for (uint32_t key : coordinator_.tracked_monitor_keys()) {
+                    if (key != 0u) {
+                        coordinator_.mark_surface_transferred(key, false);
+                    }
+                }
+                renderConfigGate_.invalidate();
+                motionRouter_.note_delivery_failure(MotionPeer::Render);
+            }
+            enqueue_tap_surface_invalidation_all();
         }
 
         // Check if roundly_render.exe is already serving kRenderPipeName
@@ -4453,7 +4578,8 @@ private:
             facts.verifiedImageName = (serverPid != 0) &&
                 ipc_image_name_equals(ipc_process_image_name(serverPid), L"roundly_render.exe");
             const RenderPeerAction action = decide_render_peer_action(facts);
-            if (action == RenderPeerAction::AdoptMonitorOnly) {
+            const bool adopted = (action == RenderPeerAction::AdoptMonitorOnly);
+            if (adopted) {
                 adopt_render_process_for_monitoring(serverPid);
             } else if (action == RenderPeerAction::None && !facts.alreadyOwned) {
                 roundly::log::global_logger().log(
@@ -4471,6 +4597,14 @@ private:
             renderLifecycle_.note_process_started();
             enqueue_motion_caps_if_needed();
             enqueue_refresh_render_status();
+            // F2/P1-1A: when adopting an already-running roundly_render.exe (owned=0),
+            // the worker may be serving stale or no config/surfaces. Force a full scene
+            // replay (SetConfig + SetMonitorAppearance + cached LayoutUpdate frames +
+            // SyncPresentedSurface) so the adopted worker ALWAYS re-renders the current
+            // shapes & config onto its swap chain and publishes a fresh PresentedSurface.
+            if (adopted) {
+                replay_effective_layout_all_monitors();
+            }
             return;
         }
 
@@ -4542,6 +4676,11 @@ private:
                 }
                 enqueue_refresh_render_status();
                 enqueue_motion_caps_if_needed();
+                replay_effective_layout_all_monitors();
+                renderReadyReplayAttempts_ = 0u;
+                if (hwnd_ && SetTimer(hwnd_, kRenderReadyReplayTimerId, kRenderReadyReplayMs, nullptr) != 0) {
+                    renderReadyReplayTimerActive_ = true;
+                }
             } else {
                 // Owned child without a monitor is useless; terminate it cleanly.
                 TerminateProcess(pi.hProcess, 0);
@@ -4938,6 +5077,8 @@ private:
     HANDLE renderHandle_ = nullptr;
     HANDLE renderWait_ = nullptr;
     bool renderOwned_ = false;
+    // F2/P1-1B: guards ensure_render_helper_running against concurrent double-spawn.
+    std::atomic<bool> renderSpawnInFlight_{ false };
     RenderRestartBudget renderRestartBudget_;
     RenderLifecycleController renderLifecycle_;
     SessionPowerState sessionPowerState_{};
@@ -4949,6 +5090,9 @@ private:
     HDEVNOTIFY monitorDeviceNotify_ = nullptr;
     bool sessionResumeTimerActive_ = false;
     bool topologyDebounceTimerActive_ = false;
+    bool renderReadyReplayTimerActive_ = false;
+    uint32_t renderReadyReplayAttempts_ = 0u;
+    std::unordered_set<uint32_t> tapSurfaceReadyMonitors_;
     std::atomic<bool> attachInProgress_{ false };
     std::atomic<bool> renderWorkerActive_{ false };
     bool renderRetryTimerActive_ = false;

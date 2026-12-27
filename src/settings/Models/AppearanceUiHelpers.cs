@@ -87,6 +87,75 @@ public static class PreviewAppCountMath
     public static int Step(int count, int delta) => Clamp(count + delta);
 }
 
+/// <summary>
+/// Pure helper math for custom title bar right-inset floor preservation across SW_MINIMIZE/SW_RESTORE
+/// and DPI-scaled minimum window dimensions.
+/// </summary>
+public static class TitleBarLayoutMath
+{
+    public const double MinCaptionInsetDip = 138.0;
+    public const double ActionHorizontalPaddingDip = 12.0;
+    public const double ActionToggleSlotWidthDip = 48.0;
+    public const double LeftBrandMinWidthDip = 112.0;
+    public const double MinWindowWidthDip = 660.0;
+    public const double MinWindowHeightDip = 520.0;
+
+    public static double ConvertRawInsetToDip(int rawInsetPx, double dpiScale)
+    {
+        if (rawInsetPx <= 0 || !double.IsFinite(dpiScale) || dpiScale <= 0.01)
+        {
+            return 0.0;
+        }
+        return Math.Ceiling(rawInsetPx / dpiScale);
+    }
+
+    public static double ComputeSafeCaptionInsetDip(
+        double reportedInsetDip,
+        double lastKnownInsetDip,
+        bool customTitleBar)
+    {
+        double reported = double.IsFinite(reportedInsetDip) && reportedInsetDip > 0.0
+            ? reportedInsetDip
+            : 0.0;
+        if (!customTitleBar)
+        {
+            return reported;
+        }
+
+        double fallback = double.IsFinite(lastKnownInsetDip) && lastKnownInsetDip > 0.0
+            ? lastKnownInsetDip
+            : 0.0;
+        double candidate = reported > 0.0 ? reported : fallback;
+        return Math.Max(candidate, MinCaptionInsetDip);
+    }
+
+    public static double ComputeSafeRightPaddingDip(
+        double reportedInsetDip,
+        double lastKnownInsetDip,
+        bool customTitleBar)
+        => ComputeSafeCaptionInsetDip(reportedInsetDip, lastKnownInsetDip, customTitleBar) +
+           ActionHorizontalPaddingDip;
+
+    public static double ComputeRightColumnMinWidthDip(double safeRightPaddingDip)
+    {
+        double pad = double.IsFinite(safeRightPaddingDip) && safeRightPaddingDip > 0.0
+            ? safeRightPaddingDip
+            : (MinCaptionInsetDip + ActionHorizontalPaddingDip);
+        return pad + ActionToggleSlotWidthDip;
+    }
+
+    public static (int MinWidthPx, int MinHeightPx) ComputePreferredMinSizePx(
+        double dpiScale,
+        double minWidthDip = MinWindowWidthDip,
+        double minHeightDip = MinWindowHeightDip)
+    {
+        double safeScale = double.IsFinite(dpiScale) && dpiScale > 0.01 ? dpiScale : 1.0;
+        int minW = Math.Max(1, (int)Math.Round(minWidthDip * safeScale));
+        int minH = Math.Max(1, (int)Math.Round(minHeightDip * safeScale));
+        return (minW, minH);
+    }
+}
+
 public static class MaterialDensityMath
 {
     public static GlassMaterialParams Apply(in GlassMaterialParams material, float opacity)
@@ -1081,6 +1150,21 @@ public static class AppearanceResolver
 
 public readonly record struct PreviewRectDip(double X, double Y, double W, double H, double CornerRadius);
 
+public readonly record struct VerticalTrayPreviewPlan(
+    int GlyphColumns,
+    int GlyphRows,
+    int VisibleGlyphCount,
+    double GlyphFontSizeDip,
+    double ClockFontSizeDip,
+    double ColumnGapDip,
+    double RowGapDip,
+    double SectionGapDip,
+    double MaxContentWidthDip,
+    double MaxContentHeightDip,
+    double EstimatedWidthDip,
+    double EstimatedHeightDip,
+    double InsetMarginDip);
+
 public sealed record PreviewShapeLayoutResult(
     IReadOnlyList<PreviewRectDip> BgShapes,
     IReadOnlyList<PreviewRectDip> AppOrbRects,
@@ -1115,6 +1199,88 @@ public static class PreviewShapeLayoutHelper
     public static double ComputeAppGlyphFontSizeDip(double badgeSizeDip)
         => Math.Clamp(badgeSizeDip * 0.56, 8.0, 14.0);
 
+    public static VerticalTrayPreviewPlan ComputeVerticalTrayPlan(PreviewRectDip trayArea)
+    {
+        double safeW = Math.Max(16.0, trayArea.W);
+        double safeH = Math.Max(20.0, trayArea.H);
+        double inset = Math.Clamp(Math.Min(safeW, safeH) * 0.10, 2.5, 5.0);
+        double maxW = Math.Max(8.0, safeW - 2.0 * inset);
+        double maxH = Math.Max(10.0, safeH - 2.0 * inset);
+
+        double clockFont = Math.Clamp(Math.Min(maxW / 2.85, maxH * 0.27), 6.2, 9.0);
+        double clockHeight = clockFont * 1.28;
+        double clockWidth = Math.Min(maxW, clockFont * 2.68);
+        double sectionGap = maxH >= 32.0 ? 2.5 : 1.5;
+        double availGlyphH = Math.Max(6.0, maxH - clockHeight - sectionGap);
+
+        int cols;
+        int rows;
+        int count;
+        double colGap;
+        double rowGap;
+        double glyphFont;
+
+        if (availGlyphH >= 34.0)
+        {
+            // Tall vertical tray: single vertical column of 4 status/bell glyphs above clock.
+            cols = 1;
+            rows = 4;
+            count = 4;
+            colGap = 0.0;
+            rowGap = 2.0;
+            glyphFont = Math.Clamp(
+                Math.Min(maxW * 0.42, (availGlyphH - 3.0 * rowGap) / 4.2),
+                6.0,
+                9.0);
+        }
+        else if (availGlyphH >= 13.5 && maxW >= 14.5)
+        {
+            // Standard 180 DIP vertical preview tray: 2x2 grid (Wi-Fi, Volume / Battery, Bell) above clock.
+            cols = 2;
+            rows = 2;
+            count = 4;
+            colGap = maxW >= 20.0 ? 2.5 : 1.5;
+            rowGap = availGlyphH >= 16.0 ? 1.5 : 1.0;
+            glyphFont = Math.Clamp(
+                Math.Min((maxW - colGap) * 0.46, (availGlyphH - rowGap) * 0.46),
+                5.8,
+                8.5);
+        }
+        else
+        {
+            // Ultra-compact vertical tray: 2 glyphs (Wi-Fi + Bell) above clock.
+            cols = 2;
+            rows = 1;
+            count = 2;
+            colGap = 2.0;
+            rowGap = 0.0;
+            glyphFont = Math.Clamp(
+                Math.Min((maxW - colGap) * 0.46, availGlyphH * 0.88),
+                5.5,
+                8.0);
+        }
+
+        double glyphBlockW = cols * glyphFont + Math.Max(0, cols - 1) * colGap;
+        double glyphBlockH = rows * glyphFont + Math.Max(0, rows - 1) * rowGap;
+        double estW = Math.Min(maxW, Math.Max(glyphBlockW, clockWidth));
+        double estH = Math.Min(maxH, glyphBlockH + sectionGap + clockHeight);
+
+        return new VerticalTrayPreviewPlan(
+            cols,
+            rows,
+            count,
+            glyphFont,
+            clockFont,
+            colGap,
+            rowGap,
+            sectionGap,
+            maxW,
+            maxH,
+            estW,
+            estH,
+            inset);
+    }
+
     public static PreviewShapeLayoutResult Compute(
         in RoundlyConfigSnapshot cfg,
         TaskbarEdge edge,
@@ -1128,6 +1294,9 @@ public static class PreviewShapeLayoutHelper
         float hDip = (float)(heightPx / dpiScale);
         return ComputeFromDip(in cfg, edge, wDip, hDip, requestedAppCount);
     }
+
+    private static float SafeClamp(float value, float min, float max)
+        => Math.Clamp(value, min, Math.Max(min, max));
 
     public static PreviewShapeLayoutResult ComputeFromDip(
         in RoundlyConfigSnapshot cfg,
@@ -1156,25 +1325,25 @@ public static class PreviewShapeLayoutHelper
         float barThick;
         if (isVertical)
         {
-            baseThick = Math.Clamp(Math.Min(wDip, hDip) * 0.165f, 28.0f, 52.0f);
-            barThick = Math.Clamp(baseThick * sizeFactor, 26.0f, Math.Min(crossLen * 0.45f, 132.0f));
+            baseThick = SafeClamp(Math.Min(wDip, hDip) * 0.165f, 28.0f, 52.0f);
+            barThick = SafeClamp(baseThick * sizeFactor, 26.0f, Math.Min(crossLen * 0.45f, 132.0f));
         }
         else
         {
-            float dDip = Math.Clamp(wDip * 0.082f, 32.0f, 44.0f);
+            float dDip = SafeClamp(wDip * 0.082f, 32.0f, 44.0f);
             baseThick = Math.Min(dDip + 4.0f, hDip * 0.42f);
-            barThick = Math.Clamp(baseThick * sizeFactor, 30.0f, Math.Min(hDip * 0.45f, 56.0f));
+            barThick = SafeClamp(baseThick * sizeFactor, 30.0f, Math.Min(hDip * 0.45f, 56.0f));
         }
 
         float uiScale = isVertical
-            ? Math.Clamp(barThick / 48.0f, 0.72f, 1.35f)
+            ? SafeClamp(barThick / 48.0f, 0.72f, 1.35f)
             : 1.0f;
 
         float edgeInset = isDocked
             ? 0.0f
             : (isVertical
-                ? Math.Clamp(Math.Max(l.OuterMarginEdge, 3.0f) * uiScale * 1.4f, 6.0f, crossLen * 0.12f)
-                : Math.Clamp(Math.Max(l.OuterMarginEdge, 3.0f) * 2.0f, 12.0f, 16.0f));
+                ? SafeClamp(Math.Max(l.OuterMarginEdge, 3.0f) * uiScale * 1.4f, 6.0f, crossLen * 0.12f)
+                : SafeClamp(Math.Max(l.OuterMarginEdge, 3.0f) * 2.0f, 12.0f, 16.0f));
 
         float crossStart = edge switch
         {
@@ -1197,12 +1366,12 @@ public static class PreviewShapeLayoutHelper
         float endMargin = isDocked
             ? 0.0f
             : (isVertical
-                ? Math.Clamp(l.OuterMarginEnds * uiScale, 8.0f, mainLen * 0.10f)
-                : Math.Clamp(l.OuterMarginEnds, 10.0f, 18.0f));
+                ? SafeClamp(l.OuterMarginEnds * uiScale, 8.0f, mainLen * 0.10f)
+                : SafeClamp(l.OuterMarginEnds, 10.0f, 18.0f));
         float availMain = Math.Max(40.0f, mainLen - 2.0f * endMargin);
         float gap = isVertical
-            ? Math.Clamp(l.IslandGap * uiScale, 4.0f * uiScale, availMain * 0.055f)
-            : Math.Clamp(Math.Max(l.IslandGap, 6.0f), 6.0f, 10.0f);
+            ? SafeClamp(l.IslandGap * uiScale, 4.0f * uiScale, availMain * 0.055f)
+            : SafeClamp(Math.Max(l.IslandGap, 6.0f), 6.0f, 10.0f);
 
         var bgShapes = new List<PreviewRectDip>(12);
         var appOrbRects = new List<PreviewRectDip>(8);
@@ -1220,15 +1389,18 @@ public static class PreviewShapeLayoutHelper
             bgShapes.Add(bar);
             barBounds = bar;
 
-            float pad = Math.Clamp(barThick * 0.16f, 4.0f, 10.0f);
-            float startLen = isVertical ? barThick * 0.9f : Math.Clamp(barThick * 1.0f, 32.0f, availMain * 0.16f);
-            outTrayLen = isVertical ? barThick * 1.4f : Math.Clamp(barThick * 2.45f, 90.0f, 120.0f);
+            float pad = SafeClamp(barThick * 0.16f, 4.0f, 10.0f);
+            float startLen = isVertical ? barThick * 0.9f : SafeClamp(barThick * 1.0f, 32.0f, availMain * 0.16f);
+            outTrayLen = isVertical ? barThick * 1.4f : SafeClamp(barThick * 2.45f, 90.0f, 120.0f);
             startArea = MakeRect(pad, startLen, 0.0f);
             trayArea = MakeRect(mainLen - pad - outTrayLen, outTrayLen, 0.0f);
+            float maxDockedApps = Math.Max(barThick, mainLen - 2.0f * pad - startLen - outTrayLen - 2.0f * gap);
             float appsSpan = isVertical
-                ? barThick * 2.4f
-                : Math.Clamp(barThick * 4.8f, barThick * 3.2f, Math.Max(barThick * 3.2f, mainLen - 2.0f * pad - startLen - outTrayLen - 2.0f * gap));
-            float appsOrigin = Math.Clamp((mainLen - appsSpan) * 0.5f, pad + startLen + gap, mainLen - pad - outTrayLen - gap - appsSpan);
+                ? Math.Min(barThick * 2.4f, maxDockedApps)
+                : SafeClamp(barThick * 4.8f, barThick * 3.2f, Math.Max(barThick * 3.2f, maxDockedApps));
+            float minAppsOrigin = pad + startLen + gap;
+            float maxAppsOrigin = Math.Max(minAppsOrigin, mainLen - pad - outTrayLen - gap - appsSpan);
+            float appsOrigin = SafeClamp((mainLen - appsSpan) * 0.5f, minAppsOrigin, maxAppsOrigin);
             appsArea = MakeRect(appsOrigin, appsSpan, 0.0f);
         }
         else if (mode == LayoutMode.ChromebookPill && !isVertical)
@@ -1258,11 +1430,11 @@ public static class PreviewShapeLayoutHelper
                 ? (barThick * 0.5f)
                 : Math.Clamp(scaledCapsR, 0.0f, barThick * 0.5f);
             float startLen = isVertical
-                ? Math.Clamp(barThick * 0.88f, 22.0f, availMain * 0.18f)
-                : Math.Clamp(barThick * 1.10f, 28.0f, availMain * 0.20f);
+                ? SafeClamp(barThick * 0.88f, 22.0f, availMain * 0.18f)
+                : SafeClamp(barThick * 1.10f, 28.0f, availMain * 0.20f);
             outTrayLen = isVertical
-                ? Math.Clamp(availMain * 0.21f, barThick * 1.05f, barThick * 1.65f)
-                : Math.Clamp(barThick * 2.45f, 90.0f, 120.0f);
+                ? SafeClamp(availMain * 0.21f, barThick * 1.05f, barThick * 1.65f)
+                : SafeClamp(barThick * 2.45f, 90.0f, 120.0f);
             float maxApps = Math.Max(24.0f, availMain - startLen - outTrayLen - 2.0f * gap);
             float appsLen = isVertical
                 ? Math.Min(maxApps * 0.82f, availMain * 0.44f)
@@ -1288,28 +1460,28 @@ public static class PreviewShapeLayoutHelper
             float rawBtnSize = isVertical ? (barThick - 4.0f * uiScale) : (barThick - 4.0f);
             float btnSize = isVertical
                 ? (compactVertPreview
-                    ? Math.Clamp(rawBtnSize, 16.0f, (availMain * 0.84f) / 6.2f)
+                    ? SafeClamp(rawBtnSize, 16.0f, (availMain * 0.84f) / 6.2f)
                     : Math.Max(16.0f, rawBtnSize))
-                : Math.Clamp(rawBtnSize, 28.0f, 44.0f);
+                : SafeClamp(rawBtnSize, 28.0f, 44.0f);
             outBtnDip = btnSize;
 
             float btnCrossOff = (barThick - btnSize) * 0.5f;
             float btnGap = isVertical
                 ? (compactVertPreview
-                    ? Math.Clamp(l.AppButtons.Margin * 2.0f * uiScale, 3.5f * uiScale, 6.0f * uiScale)
+                    ? SafeClamp(l.AppButtons.Margin * 2.0f * uiScale, 3.5f * uiScale, 6.0f * uiScale)
                     : Math.Max(l.AppButtons.Margin * 2.0f * uiScale, 5.0f * uiScale))
-                : Math.Clamp(Math.Max(l.AppButtons.Margin * 2.0f, 6.0f), 6.0f, 8.0f);
+                : SafeClamp(Math.Max(l.AppButtons.Margin * 2.0f, 6.0f), 6.0f, 8.0f);
             outBtnGap = btnGap;
 
             float grpGap = isVertical
                 ? (compactVertPreview
-                    ? Math.Clamp(Math.Max(gap, btnGap), btnGap, 8.5f * uiScale)
+                    ? SafeClamp(Math.Max(gap, btnGap), btnGap, 8.5f * uiScale)
                     : Math.Max(gap, btnGap))
-                : Math.Clamp(Math.Max(l.IslandGap, btnGap), 6.0f, 10.0f);
+                : SafeClamp(Math.Max(l.IslandGap, btnGap), 6.0f, 10.0f);
 
             outTrayLen = isVertical
-                ? Math.Clamp(availMain * 0.21f, btnSize * 1.35f, btnSize * 1.75f)
-                : Math.Clamp(btnSize * 2.65f, 94.0f, 116.0f);
+                ? SafeClamp(availMain * 0.21f, btnSize * 1.35f, btnSize * 1.75f)
+                : SafeClamp(btnSize * 2.65f, 94.0f, 116.0f);
 
             PreviewRectDip MakeBtn(float mainStart, float cornerR)
             {

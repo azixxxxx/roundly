@@ -169,6 +169,10 @@ public:
         bool forceEmbeddedShader = false,
         bool loadDefaultBackdrop = true);
 
+    // Rebinds an active SurfaceHandleSwapChain pipeline to a brand-new DComp surface handle
+    // (preserving shared device, shaders, and all loaded wallpaper/blur SRVs).
+    HRESULT RebindCompositionSurfaceHandle(HANDLE dcompSurfaceHandle);
+
     // Initializes an offscreen pipeline sharing an existing D3D11 device/context (used in tests).
     HRESULT InitializeOffscreenWithSharedDevice(
         IDXGIAdapter1* adapter,
@@ -219,6 +223,7 @@ public:
     void SetPointerPosition(float x, float y, bool valid = true) noexcept;
     void ClearPointerPosition() noexcept;
     void SetPreviewEdge(TaskbarEdge edge);
+    void SetTaskbarEdge(TaskbarEdge edge) noexcept;
     void SetConfigForPreview(const RoundlyConfigSnapshot& cfg);
     // Applies material/config semantics for worker pipelines without enabling Settings preview background/shapes.
     void SetConfigForInitial(const RoundlyConfigSnapshot& cfg);
@@ -478,7 +483,10 @@ private:
     bool m_shapesDirty = true;
     bool m_hasPreviewConfig = false;
     bool m_previewBackdropMode = false;
+    bool m_isSwatchMode = false;
     TaskbarEdge m_previewEdge = TaskbarEdge::Bottom;
+    TaskbarEdge m_taskbarEdge = TaskbarEdge::Bottom;
+    bool m_hasExplicitTaskbarEdge = false;
     RoundlyConfigSnapshot m_previewConfig = make_default_config();
 
     bool m_systemLight = false;

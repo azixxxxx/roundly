@@ -1572,12 +1572,21 @@ void CALLBACK RoundlyTapSite::daemon_exit_wait_cb(PVOID lpParameter, BOOLEAN /*t
         self->m_detachInProgress.load(std::memory_order_acquire)) {
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(self->m_configMutex);
-        self->m_config.enabled = 0;
-    }
-    self->queue_tap_log("Daemon process terminated unexpectedly; reverting taskbar visual state");
-    self->dispatch_to_ui([self]() { self->apply_reset_on_ui_thread(); });
+    const uint64_t expectedGen = self->m_daemonWatcherGen.load(std::memory_order_acquire);
+    self->dispatch_to_ui([self, expectedGen]() {
+        // Ignore stale exit callbacks if a new daemon already reattached via Hello.
+        if (self->m_stopping.load(std::memory_order_acquire) ||
+            self->m_detachInProgress.load(std::memory_order_acquire) ||
+            self->m_daemonWatcherGen.load(std::memory_order_acquire) != expectedGen) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(self->m_configMutex);
+            self->m_config.enabled = 0;
+        }
+        self->queue_tap_log("Daemon process terminated unexpectedly; reverting taskbar visual state");
+        self->apply_reset_on_ui_thread();
+    });
 }
 
 void RoundlyTapSite::clear_daemon_watcher() noexcept {
@@ -1585,6 +1594,7 @@ void RoundlyTapSite::clear_daemon_watcher() noexcept {
     HANDLE procHandle = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_daemonMutex);
+        m_daemonWatcherGen.fetch_add(1u, std::memory_order_acq_rel);
         waitHandle = m_daemonWait;
         m_daemonWait = nullptr;
         procHandle = m_daemonHandle;

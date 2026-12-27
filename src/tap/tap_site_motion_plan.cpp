@@ -63,6 +63,23 @@ void RoundlyTapSite::queue_tap_log(const std::string& line) noexcept {
     }
 }
 
+bool tap_debug_log_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        wchar_t buf[16]{};
+        const DWORD n = GetEnvironmentVariableW(L"ROUNDLY_TAP_DEBUG_LOG", buf, 16);
+        if (n == 0u || n >= 16u) return false;
+        return buf[0] == L'1' || buf[0] == L't' || buf[0] == L'T' ||
+               buf[0] == L'y' || buf[0] == L'Y';
+    }();
+    return enabled;
+}
+
+void RoundlyTapSite::queue_tap_log_debug(const std::string& line) noexcept {
+    if (tap_debug_log_enabled()) {
+        queue_tap_log(line);
+    }
+}
+
 void RoundlyTapSite::queue_motion_log(const std::string& line, uint32_t monitorKey) noexcept {
     if (m_motionLogLimiter.allow(monitorKey, GetTickCount64())) {
         queue_tap_log(line);
@@ -377,8 +394,24 @@ void RoundlyTapSite::maybe_emit_motion_plan(
     bool docked,
     bool surfaceRequested,
     bool prepareSurface,
-    MotionProfile motionProfile) noexcept {
+    MotionProfile motionProfile,
+    bool staticAppearance) noexcept {
     try {
+        // P2-3: T0_Static (Solid/Clear) and Instant profiles never accept animated
+        // MotionPlans; clear any pending/retry plans instead of causing reject storms.
+        if (motionProfile == MotionProfile::Instant || staticAppearance) {
+            {
+                std::lock_guard<std::mutex> lock(m_outboundMutex);
+                m_pendingMotionPlans.erase(monitorKey);
+                m_retryMotionPlans.erase(monitorKey);
+            }
+            m_lastMotionSigByMonitor.erase(monitorKey);
+            {
+                std::lock_guard<std::mutex> lock(m_motionMutex);
+                m_motionSamplers.erase(monitorKey);
+            }
+            return;
+        }
         if (m_motionPlanResync.exchange(false, std::memory_order_acq_rel)) {
             m_lastMotionSigByMonitor.clear();
             m_lastMotionLayoutByMonitor.clear();
@@ -436,6 +469,10 @@ void RoundlyTapSite::maybe_emit_motion_plan(
         const uint64_t sig = motion_plan_records_signature(records);
         auto lastSigIt = m_lastMotionSigByMonitor.find(monitorKey);
         const bool sigChanged = (lastSigIt == m_lastMotionSigByMonitor.end()) || (lastSigIt->second != sig);
+        // P2-3: skip a no-op MotionPlan (all from == to, no appear/remove) when a settled
+        // plan for the same geometry was already sent.
+        const bool staticNoop = motion_plan_records_are_static_noop(records);
+        if (staticNoop && !sigChanged) return;
         if (!animNewTransition && !sigChanged) return;
         uint64_t transitionId = animNewTransition ? animTid : 0ull;
         uint64_t lastTid = 0ull;
@@ -621,6 +658,10 @@ uint64_t RoundlyTapSite::ensure_anim_transition_id(
 
 void RoundlyTapSite::flush_transition_trace_log() noexcept {
     try {
+        // P2-1: [TRACE] ring flushes are Debug-level diagnostics; keep Info logs clean.
+        if (!tap_debug_log_enabled()) {
+            return;
+        }
         const std::string tail = roundly::transition_trace().format_tail(64);
         size_t pos = 0;
         while (pos < tail.size()) {

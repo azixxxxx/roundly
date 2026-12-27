@@ -8988,6 +8988,288 @@ bool test_ga3a_wgc_perf_hdr_and_cache() {
     return true;
 }
 
+bool test_f3_docked_flush_bevel_and_opaque_solid_swatch() {
+    using namespace roundly;
+    using namespace roundly::render;
+    const char* kName = "TrackF3DockedFlushBevelAndOpaqueSolidSwatch";
+
+    const auto srgb_luma = [](uint32_t px) noexcept -> double {
+        const double r = static_cast<double>((px >> 16u) & 0xFFu);
+        const double g = static_cast<double>((px >> 8u) & 0xFFu);
+        const double b = static_cast<double>(px & 0xFFu);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+
+    // 1. Solid material swatch full opacity (zero wallpaper bleed-through in both GlassRenderer::SetSwatchShape
+    //    over contrasting #000000 vs #FFFFFF backdrops and RoundlyPreview_RenderMaterialSwatches).
+    {
+        constexpr uint32_t kSwW = 144u;
+        constexpr uint32_t kSwH = 76u;
+        GlassRenderer swRenderer;
+        CHECK(kName, SUCCEEDED(swRenderer.InitializeOffscreen(kSwW, kSwH, false)),
+            "F3 swatch offscreen renderer init failed");
+        swRenderer.SetPreviewBackdropMode(true);
+        swRenderer.SetDpi(96u);
+        swRenderer.SetCursor(-1000.0f, -1000.0f);
+
+        const float sw = static_cast<float>(kSwW), sh = static_cast<float>(kSwH);
+        const float pillW = sw * 0.78f, pillH = sh * 0.64f;
+        const RoundlyShapeRect pill{
+            (sw - pillW) * 0.5f, (sh - pillH) * 0.5f, pillW, pillH,
+            std::min(pillW, pillH) * 0.45f, 3.2f, 1u, 1u
+        };
+        swRenderer.SetSwatchShape(pill);
+
+        BakedWallpaper blackWp{}, whiteWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(
+            swRenderer.Device(), RGB(0, 0, 0), 640u, 360u, blackWp)), "F3 black backdrop failed");
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(
+            swRenderer.Device(), RGB(255, 255, 255), 640u, 360u, whiteWp)), "F3 white backdrop failed");
+
+        for (bool lightTheme : { false, true }) {
+            const GlassMaterialParams solidMat = make_material(MaterialId::Solid, 0u);
+            auto renderOnWp = [&](const BakedWallpaper& wp, std::vector<uint32_t>& outPx) -> bool {
+                AppearanceContext ctx{};
+                ctx.systemLight = lightTheme;
+                ctx.adaptiveWallpaperColor = true;
+                ctx.transparencyEnabled = true;
+                ctx.surfaceReady = true;
+                const ResolvedMaterialAppearance resolved = resolve_material_appearance(solidMat, wp.analysis, ctx);
+                RoundlyMonitorAppearancePayload ap{};
+                ap.version = kAppearancePayloadVersion;
+                ap.sizeBytes = sizeof(ap);
+                ap.effectiveTier = static_cast<uint32_t>(RenderTier::T2_BakedExact);
+                ap.flags = resolved.flags;
+                ap.analysis = analysis_to_payload(wp.analysis);
+                ap.material = solidMat;
+                ap.tintR = resolved.tint.r;
+                ap.tintG = resolved.tint.g;
+                ap.tintB = resolved.tint.b;
+                ap.tintOpacity = resolved.tintOpacity; // 0.96f factory input; swatch mode must render 1.0 opaque
+                ap.luminosityOpacity = resolved.luminosityOpacity;
+                ap.noiseOpacity = resolved.noiseOpacity;
+                ap.strokeR = resolved.stroke.r;
+                ap.strokeG = resolved.stroke.g;
+                ap.strokeB = resolved.stroke.b;
+                ap.strokeOpacity = resolved.strokeOpacity;
+                ap.minBackgroundY = resolved.minBackgroundY;
+                ap.maxBackgroundY = resolved.maxBackgroundY;
+
+                swRenderer.SetCustomBackdrop(
+                    wp.srv.get(), wp.stripUvInTexture, wp.backgroundColor, wp.isTiled,
+                    wp.blurredSrv.get(), wp.micaSrv.get(), wp.monitorBackdropUv);
+                swRenderer.SetMaterialAndAppearance(solidMat, ap);
+                if (FAILED(swRenderer.RenderFrame(nullptr, false))) return false;
+                uint32_t rw = 0u, rh = 0u;
+                return SUCCEEDED(swRenderer.ReadbackPixels(outPx, rw, rh)) && rw == kSwW && rh == kSwH;
+            };
+
+            std::vector<uint32_t> pxOnBlack, pxOnWhite;
+            CHECK(kName, renderOnWp(blackWp, pxOnBlack) && renderOnWp(whiteWp, pxOnWhite),
+                "F3 Solid swatch render on #000000/#FFFFFF failed");
+
+            const uint8_t expR = lightTheme ? 0xF3u : 0x18u;
+            const uint8_t expG = lightTheme ? 0xF5u : 0x1Bu;
+            const uint8_t expB = lightTheme ? 0xF8u : 0x22u;
+            for (uint32_t y = 30u; y <= 46u; ++y) {
+                for (uint32_t x = 52u; x <= 92u; ++x) {
+                    const uint32_t cb = pxOnBlack[static_cast<size_t>(y) * kSwW + x];
+                    const uint32_t cw = pxOnWhite[static_cast<size_t>(y) * kSwW + x];
+                    CHECK(kName, cb == cw,
+                        "Solid swatch interior must have zero wallpaper bleed-through (#000000 vs #FFFFFF)");
+                    const int r = static_cast<int>((cb >> 16u) & 0xFFu);
+                    const int g = static_cast<int>((cb >> 8u) & 0xFFu);
+                    const int b = static_cast<int>(cb & 0xFFu);
+                    const int a = static_cast<int>((cb >> 24u) & 0xFFu);
+                    CHECK(kName, a == 255 &&
+                                 std::abs(r - static_cast<int>(expR)) <= 1 &&
+                                 std::abs(g - static_cast<int>(expG)) <= 1 &&
+                                 std::abs(b - static_cast<int>(expB)) <= 1,
+                        "Solid swatch interior RGB mismatch");
+                }
+            }
+
+            // Also verify C ABI RoundlyPreview_RenderMaterialSwatches directly
+            RoundlyMaterialSwatchRequest req{ static_cast<uint32_t>(MaterialId::Solid), 0u, 1u, lightTheme ? 1u : 0u };
+            std::vector<uint8_t> abiBuf(kSwW * kSwH * 4u, 0u);
+            CHECK(kName, RoundlyPreview_RenderMaterialSwatches(
+                0u, 3u, 96u, kSwW, kSwH, &req, 1u, abiBuf.data(), static_cast<uint32_t>(abiBuf.size())) == S_OK,
+                "RoundlyPreview_RenderMaterialSwatches(Solid) failed");
+            uint8_t minR = 255u, maxR = 0u, minG = 255u, maxG = 0u, minB = 255u, maxB = 0u;
+            for (uint32_t y = 30u; y <= 46u; ++y) {
+                for (uint32_t x = 52u; x <= 92u; ++x) {
+                    const size_t off = (static_cast<size_t>(y) * kSwW + x) * 4u;
+                    minB = std::min(minB, abiBuf[off + 0u]); maxB = std::max(maxB, abiBuf[off + 0u]);
+                    minG = std::min(minG, abiBuf[off + 1u]); maxG = std::max(maxG, abiBuf[off + 1u]);
+                    minR = std::min(minR, abiBuf[off + 2u]); maxR = std::max(maxR, abiBuf[off + 2u]);
+                    CHECK(kName, abiBuf[off + 3u] == 255u, "Solid ABI swatch alpha must be 255");
+                }
+            }
+            CHECK(kName, minR == maxR && minG == maxG && minB == maxB,
+                "RoundlyPreview_RenderMaterialSwatches(Solid) must have zero spatial wallpaper bleed");
+        }
+        swRenderer.Shutdown();
+    }
+
+    // 2. Docked Liquid Glass [0, 0, 96x1800] (phase1_11_lg50_fullwidth_fluid reproduction) + all 4 edges:
+    //    zero 45-degree corner miter bevels and zero bright rims on the 3 screen-clipped borders,
+    //    while the 1 free desktop-facing edge retains its luminous Liquid Glass rim and floating shapes stay unchanged.
+    {
+        constexpr uint32_t kVertW = 96u;
+        constexpr uint32_t kVertH = 1800u;
+        GlassRenderer r;
+        CHECK(kName, SUCCEEDED(r.InitializeOffscreen(kVertW, kVertH, false)),
+            "F3 96x1800 Docked renderer init failed");
+        r.SetDpi(192u);
+        r.SetCursor(-1000.0f, -1000.0f);
+
+        BakedWallpaper darkWp{};
+        CHECK(kName, SUCCEEDED(WallpaperBaker::CreateSolidBackdrop(
+            r.Device(), RGB(12, 16, 24), 1920u, 1800u, darkWp)), "F3 dark backdrop failed");
+        r.SetCustomBackdrop(
+            darkWp.srv.get(), darkWp.stripUvInTexture, darkWp.backgroundColor, darkWp.isTiled,
+            darkWp.blurredSrv.get(), darkWp.micaSrv.get(), darkWp.monitorBackdropUv);
+
+        const RoundlyShapeRect dockedVert{ 0.0f, 0.0f, 96.0f, 1800.0f, 0.0f, 2.0f, 0u, 1u };
+        r.SetTaskbarEdge(TaskbarEdge::Left);
+        r.SetShapes(&dockedVert, 1u);
+        r.SetMaterial(make_liquid_glass_material(50u));
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "F3 Left Docked 96x1800 render failed");
+
+        std::vector<uint32_t> pxLeft;
+        uint32_t rw = 0u, rh = 0u;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxLeft, rw, rh)) && rw == kVertW && rh == kVertH,
+            "F3 Left Docked 96x1800 readback failed");
+
+        const auto pxAt = [&](const std::vector<uint32_t>& buf, uint32_t w, uint32_t x, uint32_t y) -> double {
+            return srgb_luma(buf[static_cast<size_t>(y) * w + x]);
+        };
+        // Average along a short segment parallel to the tested feature so zero-mean +/-1.9-code IGN silica dither
+        // cancels out while any 1px border rim or 45-degree corner miter remains at 100% amplitude.
+        const auto patchMean = [&](const std::vector<uint32_t>& buf, uint32_t w,
+                                   uint32_t x0, uint32_t y0, uint32_t nx, uint32_t ny) -> double {
+            double sum = 0.0;
+            for (uint32_t dy = 0u; dy < ny; ++dy) {
+                for (uint32_t dx = 0u; dx < nx; ++dx) {
+                    sum += pxAt(buf, w, x0 + dx, y0 + dy);
+                }
+            }
+            return sum / static_cast<double>(nx * ny);
+        };
+
+        const double lumaOuterLeftBezel = patchMean(pxLeft, kVertW, 0u, 600u, 1u, 8u);
+        const double lumaOuterLeft1     = patchMean(pxLeft, kVertW, 1u, 600u, 1u, 8u);
+        const double lumaInterior       = patchMean(pxLeft, kVertW, 32u, 600u, 2u, 4u);
+        const double lumaTopBezel       = patchMean(pxLeft, kVertW, 28u, 1u, 8u, 1u);
+        const double lumaBottomBezel    = patchMean(pxLeft, kVertW, 28u, 1798u, 8u, 1u);
+        const double lumaBotInterior    = patchMean(pxLeft, kVertW, 28u, 1700u, 8u, 1u);
+        const double lumaTopLeftCorner  = patchMean(pxLeft, kVertW, 1u, 1u, 2u, 2u);
+        const double lumaBotLeftCorner  = patchMean(pxLeft, kVertW, 1u, 1797u, 2u, 2u);
+        const double lumaDiagAbove      = patchMean(pxLeft, kVertW, 13u, 5u, 2u, 2u);
+        const double lumaDiagBelow      = patchMean(pxLeft, kVertW, 5u, 13u, 2u, 2u);
+        const double lumaFreeRightRim   = std::max(
+            patchMean(pxLeft, kVertW, 94u, 600u, 1u, 8u),
+            patchMean(pxLeft, kVertW, 95u, 600u, 1u, 8u));
+        const double lumaFreeRightTop   = std::max(
+            patchMean(pxLeft, kVertW, 94u, 1u, 1u, 4u),
+            patchMean(pxLeft, kVertW, 95u, 1u, 1u, 4u));
+
+        std::printf(
+            "[INFO] %s: Left Docked 96x1800 LG50 outerBezel=%.2f/%.2f topBezel=%.2f botBezel=%.2f "
+            "cornerTL=%.2f diag=(%.2f vs %.2f) interior=%.2f freeRightRim=%.2f (topEnd=%.2f)\n",
+            kName, lumaOuterLeftBezel, lumaOuterLeft1, lumaTopBezel, lumaBottomBezel,
+            lumaTopLeftCorner, lumaDiagAbove, lumaDiagBelow, lumaInterior, lumaFreeRightRim, lumaFreeRightTop);
+
+        CHECK(kName, std::fabs(lumaOuterLeftBezel - lumaInterior) <= 2.0 &&
+                     std::fabs(lumaOuterLeft1 - lumaInterior) <= 2.0,
+            "Left Docked outer display border (x=0..1) must be flush without bright rim/bevel");
+        CHECK(kName, std::fabs(lumaTopBezel - lumaInterior) <= 2.0 &&
+                     std::fabs(lumaBottomBezel - lumaBotInterior) <= 2.0,
+            "Left Docked top/bottom display borders (y=0, y=1800) must be flush without bright rim");
+        CHECK(kName, std::fabs(lumaTopLeftCorner - lumaInterior) <= 2.0 &&
+                     std::fabs(lumaBotLeftCorner - lumaBotInterior) <= 2.0 &&
+                     std::fabs(lumaDiagAbove - lumaDiagBelow) <= 1.5,
+            "Left Docked corners must have zero 45-degree picture-frame miter bevel");
+        CHECK(kName, lumaFreeRightRim > lumaInterior + 10.0,
+            "Left Docked free desktop-facing right edge (x=95) must retain its crisp glass rim");
+        CHECK(kName, std::fabs(lumaFreeRightTop - lumaFreeRightRim) <= 2.5,
+            "Free desktop-facing edge must continue uniformly to y=0 without a 45-degree corner miter");
+
+        // Right-docked 96x1800: free edge flips to x=0..1 while outer right bezel x=94..95 becomes flush!
+        r.SetTaskbarEdge(TaskbarEdge::Right);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "F3 Right Docked 96x1800 render failed");
+        std::vector<uint32_t> pxRight;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxRight, rw, rh)), "F3 Right Docked readback failed");
+        const double rightFreeLeftRim = std::max(
+            patchMean(pxRight, kVertW, 0u, 600u, 1u, 8u),
+            patchMean(pxRight, kVertW, 1u, 600u, 1u, 8u));
+        const double rightOuterBezel  = patchMean(pxRight, kVertW, 94u, 600u, 1u, 8u);
+        const double rightInterior    = patchMean(pxRight, kVertW, 62u, 600u, 2u, 4u);
+        CHECK(kName, rightFreeLeftRim > rightInterior + 10.0 &&
+                     std::fabs(rightOuterBezel - rightInterior) <= 2.0 &&
+                     std::fabs(patchMean(pxRight, kVertW, 88u, 5u, 2u, 2u) -
+                               patchMean(pxRight, kVertW, 80u, 13u, 2u, 2u)) <= 1.5,
+            "Right Docked must light only free left edge (x=0) and keep outer right bezel (x=95) & corners flush");
+
+        // Horizontal Bottom & Top Docked 1800x96:
+        CHECK(kName, SUCCEEDED(r.Resize(1800u, 96u)), "F3 Resize 1800x96 failed");
+        const RoundlyShapeRect dockedHoriz{ 0.0f, 0.0f, 1800.0f, 96.0f, 0.0f, 2.0f, 0u, 1u };
+        r.SetShapes(&dockedHoriz, 1u);
+
+        r.SetTaskbarEdge(TaskbarEdge::Bottom);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "F3 Bottom Docked 1800x96 render failed");
+        std::vector<uint32_t> pxBottom;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxBottom, rw, rh)) && rw == 1800u && rh == 96u,
+            "F3 Bottom Docked readback failed");
+        const double botFreeTopRim = std::max(
+            patchMean(pxBottom, 1800u, 600u, 0u, 8u, 1u),
+            patchMean(pxBottom, 1800u, 600u, 1u, 8u, 1u));
+        const double botOuterBezel = patchMean(pxBottom, 1800u, 600u, 94u, 8u, 1u);
+        const double botLeftBezel  = patchMean(pxBottom, 1800u, 1u, 62u, 1u, 8u);
+        const double botInterior   = patchMean(pxBottom, 1800u, 600u, 62u, 4u, 2u);
+        const double botDiagA      = patchMean(pxBottom, 1800u, 5u, 88u, 2u, 2u);
+        const double botDiagB      = patchMean(pxBottom, 1800u, 13u, 80u, 2u, 2u);
+        std::printf(
+            "[INFO] %s: Bottom Docked 1800x96 LG50 freeTopRim=%.2f outerBotBezel=%.2f leftBezel=%.2f "
+            "interior=%.2f diag=(%.2f vs %.2f)\n",
+            kName, botFreeTopRim, botOuterBezel, botLeftBezel, botInterior, botDiagA, botDiagB);
+        CHECK(kName, botFreeTopRim > botInterior + 10.0 &&
+                     std::fabs(botOuterBezel - botInterior) <= 2.0 &&
+                     std::fabs(botLeftBezel - botInterior) <= 2.0 &&
+                     std::fabs(botDiagA - botDiagB) <= 1.5,
+            "Bottom Docked must light only free top edge (y=0) and keep bottom/side bezels & corners flush");
+
+        r.SetTaskbarEdge(TaskbarEdge::Top);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "F3 Top Docked 1800x96 render failed");
+        std::vector<uint32_t> pxTop;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxTop, rw, rh)), "F3 Top Docked readback failed");
+        const double topFreeBotRim = std::max(
+            patchMean(pxTop, 1800u, 600u, 94u, 8u, 1u),
+            patchMean(pxTop, 1800u, 600u, 95u, 8u, 1u));
+        const double topOuterBezel = patchMean(pxTop, 1800u, 600u, 1u, 8u, 1u);
+        const double topInterior   = patchMean(pxTop, 1800u, 600u, 32u, 4u, 2u);
+        CHECK(kName, topFreeBotRim > topInterior + 10.0 &&
+                     std::fabs(topOuterBezel - topInterior) <= 2.0,
+            "Top Docked must light only free bottom edge (y=95) and keep top bezel flush");
+
+        // Control check: floating Island/Capsule with cornerRadius >= 1.0 keeps full 4-sided glass rim!
+        const RoundlyShapeRect floatingPill{ 200.0f, 12.0f, 400.0f, 72.0f, 20.0f, 4.2f, 1u, 1u };
+        r.SetShapes(&floatingPill, 1u);
+        CHECK(kName, SUCCEEDED(r.RenderFrame(nullptr, false)), "F3 floating control render failed");
+        std::vector<uint32_t> pxFloat;
+        CHECK(kName, SUCCEEDED(r.ReadbackPixels(pxFloat, rw, rh)), "F3 floating control readback failed");
+        const double floatInterior = pxAt(pxFloat, 1800u, 400u, 48u);
+        const double floatTopRim   = std::max(pxAt(pxFloat, 1800u, 400u, 12u), pxAt(pxFloat, 1800u, 400u, 13u));
+        const double floatLeftRim  = std::max(pxAt(pxFloat, 1800u, 200u, 48u), pxAt(pxFloat, 1800u, 201u, 48u));
+        CHECK(kName, floatTopRim > floatInterior + 5.0 && floatLeftRim > floatInterior + 4.0,
+            "Floating capsule (cornerRadius >= 1.0) must retain its full multi-sided glass rim");
+        r.Shutdown();
+    }
+
+    std::printf("[PASS] %s (Solid swatch 100%% opaque zero bleed, Docked 96x1800 & 1800x96 flush on all 4 edges with zero 45-deg corner bevels, floating rims preserved)\n", kName);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -9034,6 +9316,7 @@ int main(int argc, char** argv) {
     test_ga1c_monotonic_surface_generation_and_invalidation();
     test_ga2b_optics_shader_and_perf();
     test_ga3a_wgc_perf_hdr_and_cache();
+    test_f3_docked_flush_bevel_and_opaque_solid_swatch();
     {
         const unsigned workerMotionFailures = roundly::render::worker_motion_cases::run_worker_motion_cases();
         if (workerMotionFailures > 0u) {

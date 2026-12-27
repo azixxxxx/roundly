@@ -1521,6 +1521,8 @@ struct MonitorPipeline {
     WgcWindowBackdrop wgc;
     roundly::render::WallpaperSignature lastSignature{};
     bool hasExplicitLayout = false;
+    bool surfaceTransferredOnce = false;
+    ULONG lastTransferClientPid = 0;
     bool prepPending = false;
     bool idleReleased = false;
     bool hasWallpaperSourceKnown = false;
@@ -5038,6 +5040,34 @@ private:
                         break;
                     }
 
+                    // On re-transfer (e.g. daemon restart adopting live worker as owned=0, or
+                    // TAP re-binding after reset), dwmcore can present transparent when a
+                    // previously bound-and-released DCompositionCreateSurfaceHandle is reused.
+                    // Mint a virgin DComp surface handle + rebind swapchain (<2 ms, keeping
+                    // wallpaper/blur SRVs intact) and bump surfaceGeneration so TAP binds fresh.
+                    if (pipe->surfaceTransferredOnce &&
+                        pipe->lastTransferClientPid != 0 &&
+                        pipe->lastTransferClientPid != clientPid &&
+                        pipe->renderer.SwapChain() != nullptr) {
+                        HANDLE freshHandle = nullptr;
+                        const HRESULT hrFresh = DCompositionCreateSurfaceHandle(
+                            COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &freshHandle);
+                        if (SUCCEEDED(hrFresh) && freshHandle) {
+                            const HRESULT hrRebind = pipe->renderer.RebindCompositionSurfaceHandle(freshHandle);
+                            if (SUCCEEDED(hrRebind)) {
+                                configure_swapchain_sdr_colorspace(pipe->renderer.SwapChain());
+                                pipe->localSurface.reset(freshHandle);
+                                pipe->presentedTracker.set_surface_generation(
+                                    m_surfaceGenRegistry.next_generation(pipe->monitorKey));
+                                pipe->hasPresented = false;
+                                MarkDirty(*pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
+                                PresentPipeline(*pipe, worker_qpc_now(), /*force=*/true);
+                            } else {
+                                CloseHandle(freshHandle);
+                            }
+                        }
+                    }
+
                     uint64_t dupHandleVal = 0;
                     HRESULT hrDup = DuplicateSurfaceForProcess(*pipe, targetPid, dupHandleVal);
                     if (FAILED(hrDup)) {
@@ -5115,6 +5145,34 @@ private:
                         break;
                     }
 
+                    // On re-transfer (e.g. daemon restart adopting live worker as owned=0, or
+                    // TAP re-binding after reset), dwmcore can present transparent when a
+                    // previously bound-and-released DCompositionCreateSurfaceHandle is reused.
+                    // Mint a virgin DComp surface handle + rebind swapchain (<2 ms, keeping
+                    // wallpaper/blur SRVs intact) and bump surfaceGeneration so TAP binds fresh.
+                    if (pipe->surfaceTransferredOnce &&
+                        pipe->lastTransferClientPid != 0 &&
+                        pipe->lastTransferClientPid != clientPid &&
+                        pipe->renderer.SwapChain() != nullptr) {
+                        HANDLE freshHandle = nullptr;
+                        const HRESULT hrFresh = DCompositionCreateSurfaceHandle(
+                            COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &freshHandle);
+                        if (SUCCEEDED(hrFresh) && freshHandle) {
+                            const HRESULT hrRebind = pipe->renderer.RebindCompositionSurfaceHandle(freshHandle);
+                            if (SUCCEEDED(hrRebind)) {
+                                configure_swapchain_sdr_colorspace(pipe->renderer.SwapChain());
+                                pipe->localSurface.reset(freshHandle);
+                                pipe->presentedTracker.set_surface_generation(
+                                    m_surfaceGenRegistry.next_generation(pipe->monitorKey));
+                                pipe->hasPresented = false;
+                                MarkDirty(*pipe, static_cast<uint32_t>(roundly::WorkerDirtyFlag::Layout));
+                                PresentPipeline(*pipe, worker_qpc_now(), /*force=*/true);
+                            } else {
+                                CloseHandle(freshHandle);
+                            }
+                        }
+                    }
+
                     uint64_t dupHandleVal = 0;
                     HRESULT hrDup = DuplicateSurfaceForProcess(*pipe, targetPid, dupHandleVal);
                     if (FAILED(hrDup)) {
@@ -5147,6 +5205,8 @@ private:
                     if (ov_send_message(
                             hPipe, roundly::RoundlyIpcMsgType::TransferSurfaceV2, &resp, sizeof(resp), ioEvent, stopEvent, msgDeadline)) {
                         dupGuard.release();
+                        pipe->surfaceTransferredOnce = true;
+                        pipe->lastTransferClientPid = clientPid;
                     }
                     break;
                 }

@@ -864,9 +864,12 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderMaterialSwatches(
     const uint32_t strideBytes = static_cast<uint32_t>(strideBytes64);
     for (uint32_t i = 0u; i < requestCount; ++i) {
         const RoundlyMaterialSwatchRequest& req = requests[i];
-        const roundly::GlassMaterialParams mat = roundly::make_material(
-            static_cast<roundly::MaterialId>(req.materialId),
-            req.variant);
+        const auto matId = static_cast<roundly::MaterialId>(req.materialId);
+        const bool isSolidSwatch = (matId == roundly::MaterialId::Solid);
+        roundly::GlassMaterialParams mat = roundly::make_material(matId, req.variant);
+        if (isSolidSwatch) {
+            mat.tintOpacity = 1.0f;
+        }
 
         roundly::AppearanceContext ctx{};
         ctx.systemLight = (req.systemLight != 0u);
@@ -888,7 +891,7 @@ ROUNDLY_RENDER_API HRESULT __stdcall RoundlyPreview_RenderMaterialSwatches(
         ap.tintR = resolved.tint.r;
         ap.tintG = resolved.tint.g;
         ap.tintB = resolved.tint.b;
-        ap.tintOpacity = resolved.tintOpacity;
+        ap.tintOpacity = isSolidSwatch ? 1.0f : resolved.tintOpacity;
         ap.luminosityOpacity = resolved.luminosityOpacity;
         ap.noiseOpacity = resolved.noiseOpacity;
         ap.strokeR = resolved.stroke.r;

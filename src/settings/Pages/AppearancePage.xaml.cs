@@ -1208,7 +1208,9 @@ public sealed partial class AppearancePage : Page, IDisposable
         byte b = (byte)Math.Clamp((int)MathF.Round(ap.TintB * 255f), 0, 255);
         float alphaRatio = m.Material == (uint)MaterialKind.Clear
             ? Math.Clamp(ap.TintOpacity, 0.04f, 0.45f)
-            : Math.Clamp(ap.TintOpacity + 0.12f, 0.10f, 0.94f);
+            : (m.Material == (uint)MaterialKind.Solid && ap.TintOpacity >= 0.95f
+                ? 1.0f
+                : Math.Clamp(ap.TintOpacity + 0.12f, 0.10f, 0.94f));
         byte a = (byte)(alphaRatio * 255f);
 
         var fillBrush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
@@ -1381,41 +1383,63 @@ public sealed partial class AppearancePage : Page, IDisposable
         };
 
         FrameworkElement trayContent;
+        double trayInsetDip = 0.0;
         if (isVertical)
         {
-            double glyphPx = Math.Clamp(trayArea.W * 0.21, 7.0, 9.0);
-            double gap = trayArea.W < 38.0 ? 1.5 : 3.0;
-            var glyphRow = new StackPanel
+            VerticalTrayPreviewPlan plan = PreviewShapeLayoutHelper.ComputeVerticalTrayPlan(trayArea);
+            trayInsetDip = plan.InsetMarginDip;
+
+            string[] glyphs = plan.VisibleGlyphCount <= 2
+                ? ["\uE701", "\uEA8F"]
+                : ["\uE701", "\uE767", "\uE83F", "\uEA8F"];
+
+            var glyphGrid = new Grid
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = gap,
+                ColumnSpacing = plan.ColumnGapDip,
+                RowSpacing = plan.RowGapDip,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            glyphRow.Children.Add(MakeTrayGlyph("\uE701", glyphPx, dimInk));
-            glyphRow.Children.Add(MakeTrayGlyph("\uE767", glyphPx, dimInk));
-            glyphRow.Children.Add(MakeTrayGlyph("\uE83F", glyphPx, dimInk));
-            glyphRow.Children.Add(MakeTrayGlyph("\uEA8F", glyphPx, dimInk));
+            for (int c = 0; c < plan.GlyphColumns; c++)
+            {
+                glyphGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            }
+            for (int r = 0; r < plan.GlyphRows; r++)
+            {
+                glyphGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            }
+            for (int idx = 0; idx < glyphs.Length; idx++)
+            {
+                FontIcon icon = MakeTrayGlyph(glyphs[idx], plan.GlyphFontSizeDip, dimInk);
+                Grid.SetRow(icon, idx / plan.GlyphColumns);
+                Grid.SetColumn(icon, idx % plan.GlyphColumns);
+                glyphGrid.Children.Add(icon);
+            }
 
             var clockText = new TextBlock
             {
                 Text = "12:34",
-                FontSize = Math.Clamp(trayArea.W * 0.22, 7.5, 9.5),
+                FontSize = plan.ClockFontSizeDip,
                 FontWeight = MatCardLiquidText.FontWeight,
                 Foreground = primaryInk,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                TextAlignment = TextAlignment.Center
+                TextAlignment = TextAlignment.Center,
+                MaxWidth = plan.MaxContentWidthDip,
+                TextTrimming = TextTrimming.None
             };
 
             var stack = new StackPanel
             {
                 Orientation = Orientation.Vertical,
-                Spacing = 3,
+                Spacing = plan.SectionGapDip,
+                MaxWidth = plan.MaxContentWidthDip,
+                MaxHeight = plan.MaxContentHeightDip,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            stack.Children.Add(glyphRow);
+            stack.Children.Add(glyphGrid);
             stack.Children.Add(clockText);
+            stack.Measure(new Size(plan.MaxContentWidthDip, plan.MaxContentHeightDip));
             trayContent = stack;
         }
         else
@@ -1450,14 +1474,20 @@ public sealed partial class AppearancePage : Page, IDisposable
                 trayRow.Children.Remove(bellIcon);
                 trayRow.Spacing = 3.5;
             }
+            trayRow.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             trayContent = trayRow;
         }
 
-        trayContent.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         double tw = trayContent.DesiredSize.Width;
         double th = trayContent.DesiredSize.Height;
-        Canvas.SetLeft(trayContent, trayArea.X + Math.Max(0.0, trayArea.W - tw) * 0.5);
-        Canvas.SetTop(trayContent, trayArea.Y + Math.Max(0.0, trayArea.H - th) * 0.5);
+        double minLeft = trayArea.X + trayInsetDip;
+        double minTop = trayArea.Y + trayInsetDip;
+        double maxLeft = Math.Max(minLeft, trayArea.X + trayArea.W - trayInsetDip - tw);
+        double maxTop = Math.Max(minTop, trayArea.Y + trayArea.H - trayInsetDip - th);
+        double placedLeft = Math.Clamp(trayArea.X + (trayArea.W - tw) * 0.5, minLeft, maxLeft);
+        double placedTop = Math.Clamp(trayArea.Y + (trayArea.H - th) * 0.5, minTop, maxTop);
+        Canvas.SetLeft(trayContent, placedLeft);
+        Canvas.SetTop(trayContent, placedTop);
         target.Children.Add(trayContent);
     }
 

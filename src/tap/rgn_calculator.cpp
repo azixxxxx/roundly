@@ -211,26 +211,34 @@ void expand_cross_bounds_for_element(
     if (!is_system_tray_kind(el.kind) && !el.isText) {
         return;
     }
-    auto include_box = [&](const Box& b) noexcept {
+    const float padPx = 2.0f * plan.scale;
+    auto include_box = [&](const Box& b, float pad) noexcept {
         if (!b.valid()) return;
         const AxisSpan sp = to_axis(b, vertical);
         if (sp.crossEnd <= 0.5f || sp.crossStart >= crossSize - 0.5f) return;
-        const float lo = std::clamp(std::floor(sp.crossStart), 0.0f, crossSize);
-        const float hi = std::clamp(std::ceil(sp.crossEnd), 0.0f, crossSize);
+        const float lo = std::clamp(std::floor(sp.crossStart - pad), 0.0f, crossSize);
+        const float hi = std::clamp(std::ceil(sp.crossEnd + pad), 0.0f, crossSize);
         if (hi > lo) {
             ioCrossStart = std::min(ioCrossStart, lo);
             ioCrossEnd = std::max(ioCrossEnd, hi);
         }
     };
-    include_box(el.content);
+    include_box(el.content, padPx);
     // Protect fitted off-center tray/clock chrome without letting unfitted 40-DIP native
     // borders override the planned ChromebookPill / Islands band thickness before chrome_fit runs.
     if ((is_system_tray_kind(el.kind) || el.isText) && el.chrome.valid()) {
         const AxisSpan chSp = to_axis(el.chrome, vertical);
         if ((chSp.crossEnd - chSp.crossStart) <= static_cast<float>(plan.bandPx) + 0.5f) {
-            include_box(el.chrome);
+            include_box(el.chrome, 0.0f);
         }
     }
+    // P1-3: Symmetrize the expanded tray/clock cross bounds around the taskbar cross
+    // center (clamped to [2 DIP, crossSize - 2 DIP]) so an asymmetric vertical Tray
+    // (e.g. [8..80], center 44) becomes centered at 48 px with equal side breathing room.
+    const float center = crossSize * 0.5f;
+    const float halfSpan = std::max(center - ioCrossStart, ioCrossEnd - center);
+    ioCrossStart = std::max(padPx, center - halfSpan);
+    ioCrossEnd = std::min(crossSize - padPx, center + halfSpan);
 }
 
 void compute_unified_cross_bounds(
@@ -545,9 +553,11 @@ std::vector<IslandBox> build_islands(
             const bool isClockPair = (prev.groupId == 3u && cur.groupId == 4u) || (prev.groupId == 4u && cur.groupId == 3u);
             const bool isStartAppsPair =
                 (prev.groupId == 1u && cur.groupId == 2u) || (prev.groupId == 2u && cur.groupId == 1u);
-            const float pairThreshold = (isClockPair || isStartAppsPair)
+            const float pairThreshold = isClockPair
                 ? std::max(minGap, requestedGapPx * 0.85f)
-                : minGap;
+                : (isStartAppsPair
+                    ? std::max(minGap, requestedGapPx * 0.70f)
+                    : minGap);
             if ((cur.mainStart - prev.mainEnd) < pairThreshold) {
                 prev.mainEnd = std::max(prev.mainEnd, cur.mainEnd);
                 prev.crossStart = std::min(prev.crossStart, cur.crossStart);

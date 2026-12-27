@@ -7601,6 +7601,170 @@ void test_ga3b_fullscreen_multimon_and_throttle() {
     }
 }
 
+// F2: Daemon owned=0 Render Recovery, exitCode=259/2 classification,
+// CreateNamedPipeW restart retry, and Win11 26H2 StartOpen detection.
+void test_f2_daemon_render_recovery() {
+    std::printf("[TEST] F2: Daemon render recovery, exit classification, StartOpen 26H2...\n");
+
+    // 1. classify_exit(2) returns DuplicateInstance (non-crash, does NOT consume budget).
+    {
+        RenderLifecycleController lc;
+        lc.note_process_started();
+        const auto cls = lc.classify_exit(2u);
+        CHECK(cls == RenderLifecycleController::ExitClassification::DuplicateInstance);
+        CHECK(cls != RenderLifecycleController::ExitClassification::UnexpectedCrash);
+        CHECK(cls != RenderLifecycleController::ExitClassification::CleanExit);
+        CHECK(cls != RenderLifecycleController::ExitClassification::DeviceLost);
+        CHECK(cls != RenderLifecycleController::ExitClassification::IntentionalStop);
+
+        // DuplicateInstance must NOT consume restart budget.
+        RenderRestartBudget budget;
+        if (cls == RenderLifecycleController::ExitClassification::UnexpectedCrash) {
+            budget.record_restart(1000);
+        }
+        CHECK(budget.recent_count(1000) == 0u);
+
+        // Verify other exit codes still classify correctly.
+        RenderLifecycleController lc2;
+        lc2.note_process_started();
+        CHECK(lc2.classify_exit(0u) == RenderLifecycleController::ExitClassification::CleanExit);
+        RenderLifecycleController lc3;
+        lc3.note_process_started();
+        CHECK(lc3.classify_exit(3u) == RenderLifecycleController::ExitClassification::DeviceLost);
+        RenderLifecycleController lc4;
+        lc4.note_process_started();
+        CHECK(lc4.classify_exit(1u) == RenderLifecycleController::ExitClassification::UnexpectedCrash);
+        RenderLifecycleController lc5;
+        lc5.note_process_started();
+        CHECK(lc5.classify_exit(259u) == RenderLifecycleController::ExitClassification::UnexpectedCrash);
+
+        // Intentional stop still takes priority over exit code.
+        RenderLifecycleController lc6;
+        lc6.note_process_started();
+        lc6.mark_intentional_stop_started();
+        CHECK(lc6.classify_exit(2u) == RenderLifecycleController::ExitClassification::IntentionalStop);
+    }
+
+    // 2. StartOpen classification: ShellHost.exe + ShellUXFrameWindowClass (Win11 26H2)
+    //    and StartMenuExperienceHost.exe (classic) both recognized.
+    {
+        // Classic StartMenuExperienceHost.exe
+        CHECK(is_start_menu_host_process(L"startmenuexperiencehost.exe", L"Windows.UI.Core.CoreWindow"));
+        CHECK(is_start_menu_host_process(L"startmenuexperiencehost.exe", L""));
+        // Win11 26H2 ShellHost.exe + ShellUXFrameWindowClass
+        CHECK(is_start_menu_host_process(L"shellhost.exe", L"ShellUXFrameWindowClass"));
+        // ShellHost.exe with wrong class is NOT Start
+        CHECK(!is_start_menu_host_process(L"shellhost.exe", L"Windows.UI.Core.CoreWindow"));
+        CHECK(!is_start_menu_host_process(L"shellhost.exe", L""));
+        // Wrong process with ShellUXFrameWindowClass is NOT Start
+        CHECK(!is_start_menu_host_process(L"explorer.exe", L"ShellUXFrameWindowClass"));
+        CHECK(!is_start_menu_host_process(L"searchhost.exe", L"ShellUXFrameWindowClass"));
+        // Search hosts
+        CHECK(is_search_host_process(L"searchhost.exe"));
+        CHECK(is_search_host_process(L"searchapp.exe"));
+        CHECK(!is_search_host_process(L"shellhost.exe"));
+        CHECK(!is_search_host_process(L"startmenuexperiencehost.exe"));
+        // Shell host window class helper
+        CHECK(is_shell_host_window_class(L"ShellUXFrameWindowClass"));
+        CHECK(!is_shell_host_window_class(L"Shell_TrayWnd"));
+        CHECK(!is_shell_host_window_class(L"Windows.UI.Core.CoreWindow"));
+        CHECK(!is_shell_host_window_class(L""));
+    }
+
+    // 3. resolve_dynamic_state still prioritizes StartOpen correctly.
+    {
+        StateSignals s{};
+        s.startOpen = true;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::StartOpen);
+        // Fullscreen still beats StartOpen.
+        s.fullscreenApp = true;
+        CHECK(resolve_dynamic_state(s) == DynamicStateId::FullscreenApp);
+    }
+
+    // 4. Adopted-worker (owned=0) recovery contract:
+    //    decide_render_peer_action returns AdoptMonitorOnly for a verified peer,
+    //    and the RenderPeerFacts contract ensures adoption never claims ownership.
+    {
+        // Verified peer -> AdoptMonitorOnly (owned=0 monitoring, not SpawnOwned).
+        RenderPeerFacts verified{};
+        verified.pingOk = true;
+        verified.verifiedSameUserSession = true;
+        verified.verifiedImageName = true;
+        verified.alreadyOwned = false;
+        CHECK(decide_render_peer_action(verified) == RenderPeerAction::AdoptMonitorOnly);
+
+        // Already-owned peer -> None (no double-adopt, no double-spawn).
+        RenderPeerFacts owned = verified;
+        owned.alreadyOwned = true;
+        CHECK(decide_render_peer_action(owned) == RenderPeerAction::None);
+
+        // Unverified peer -> None (never adopt foreign process).
+        RenderPeerFacts foreign = verified;
+        foreign.verifiedImageName = false;
+        CHECK(decide_render_peer_action(foreign) == RenderPeerAction::None);
+
+        RenderPeerFacts wrongSession = verified;
+        wrongSession.verifiedSameUserSession = false;
+        CHECK(decide_render_peer_action(wrongSession) == RenderPeerAction::None);
+
+        // No peer at all -> SpawnOwned.
+        RenderPeerFacts none{};
+        CHECK(decide_render_peer_action(none) == RenderPeerAction::SpawnOwned);
+    }
+
+    // 5. RenderRestartBudget: DuplicateInstance exits must not burn budget.
+    //    Simulate the on_render_exited flow: only UnexpectedCrash consumes budget.
+    {
+        RenderRestartBudget budget;
+        RenderLifecycleController lc;
+
+        // Simulate: adopted worker killed -> classify as crash -> consumes budget.
+        lc.note_process_started();
+        auto cls1 = lc.classify_exit(1u); // generic crash
+        CHECK(cls1 == RenderLifecycleController::ExitClassification::UnexpectedCrash);
+        if (cls1 == RenderLifecycleController::ExitClassification::UnexpectedCrash) {
+            CHECK(budget.record_restart(1000));
+        }
+        CHECK(budget.recent_count(1000) == 1u);
+
+        // Simulate: double-spawn duplicate exits with code 2 -> NOT a crash, no budget.
+        lc.note_process_started();
+        auto cls2 = lc.classify_exit(2u);
+        CHECK(cls2 == RenderLifecycleController::ExitClassification::DuplicateInstance);
+        if (cls2 == RenderLifecycleController::ExitClassification::UnexpectedCrash) {
+            budget.record_restart(2000);
+        }
+        CHECK(budget.recent_count(2000) == 1u); // still 1, not 2
+
+        // Budget allows up to 3 restarts in the window.
+        CHECK(budget.record_restart(3000));
+        CHECK(budget.record_restart(4000));
+        CHECK(!budget.record_restart(5000)); // 4th would exceed kMaxRestarts=3
+        CHECK(budget.recent_count(5000) == 3u);
+    }
+
+    // 6. ConfigPushGate: renderConfigGate_ invalidate + should_push contract for
+    //    adopted-worker re-sync (P1-1A). After invalidate(), the next config must push.
+    {
+        ConfigPushGate gate;
+        RoundlyConfigSnapshot cfg = make_default_config();
+
+        // First push always goes through.
+        CHECK(gate.should_push(cfg));
+        gate.mark_pushed(cfg);
+        // Identical config is deduped.
+        CHECK(!gate.should_push(cfg));
+        // After invalidate() (simulating worker adoption/restart), push goes through again.
+        gate.invalidate();
+        CHECK(gate.should_push(cfg));
+        gate.mark_pushed(cfg);
+        CHECK(!gate.should_push(cfg));
+        // reset_for_attach() also forces a re-push.
+        gate.reset_for_attach();
+        CHECK(gate.should_push(cfg));
+    }
+}
+
 int main() {
     test_state_engine();
     test_watchdog();
@@ -7637,6 +7801,7 @@ int main() {
     test_r14w2_surface_v2_daemon();
     test_ga1c_ipc_surface_and_power_recovery();
     test_ga3b_fullscreen_multimon_and_throttle();
+    test_f2_daemon_render_recovery();
 
     std::printf("Roundly Daemon Tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

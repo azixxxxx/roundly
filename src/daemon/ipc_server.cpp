@@ -279,6 +279,7 @@ bool DaemonIpcServer::start(const std::wstring& pipeName, DaemonIpcHandlers hand
     }
 
     startSucceeded_.store(false, std::memory_order_release);
+    lastStartError_.store(0, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
     worker_ = std::thread(&DaemonIpcServer::server_loop, this);
@@ -348,10 +349,14 @@ void DaemonIpcServer::server_loop() {
         }
     };
 
+    // F2/P1-1C: when daemon restarts within <500ms, the old pipe instance may still be
+    // closing in explorer.exe (RoundlyTAP.dll client handle), causing CreateNamedPipeW
+    // with FILE_FLAG_FIRST_PIPE_INSTANCE to fail with ERROR_ACCESS_DENIED. Retry up to
+    // 30 times x 50ms (1500ms total), aborting immediately if stopEvent_ is signaled.
     auto create_pipe_instance = [&](bool firstInstance) -> HANDLE {
         const DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
             (firstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
-        return CreateNamedPipeW(
+        HANDLE pipe = CreateNamedPipeW(
             pipeName_.c_str(),
             openMode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
@@ -360,6 +365,36 @@ void DaemonIpcServer::server_loop() {
             65536,
             0,
             &secAttrs_.sa);
+        if (pipe != INVALID_HANDLE_VALUE || !firstInstance) {
+            return pipe;
+        }
+        // First-instance creation failed; retry on transient errors while a previous
+        // daemon instance's pipe handle is still draining in the client process.
+        DWORD lastErr = GetLastError();
+        for (uint32_t attempt = 0; attempt < 30u; ++attempt) {
+            if (lastErr != ERROR_ACCESS_DENIED && lastErr != ERROR_PIPE_BUSY) {
+                break;
+            }
+            if (stopEvent_ && WaitForSingleObject(stopEvent_, 50) == WAIT_OBJECT_0) {
+                lastStartError_.store(lastErr, std::memory_order_release);
+                return INVALID_HANDLE_VALUE;
+            }
+            pipe = CreateNamedPipeW(
+                pipeName_.c_str(),
+                openMode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                &secAttrs_.sa);
+            if (pipe != INVALID_HANDLE_VALUE) {
+                return pipe;
+            }
+            lastErr = GetLastError();
+        }
+        lastStartError_.store(lastErr, std::memory_order_release);
+        return INVALID_HANDLE_VALUE;
     };
 
     auto arm_slot = [&](ServerListenSlot& slot, bool firstInstance) -> bool {
@@ -414,6 +449,11 @@ void DaemonIpcServer::server_loop() {
     ServerListenSlot curSlot;
     ServerListenSlot nextSlot;
     if (!arm_slot(curSlot, true)) {
+        // F2/P1-1C: lastStartError_ was already set by create_pipe_instance when
+        // all retries were exhausted. If it is still 0, capture the current error.
+        if (lastStartError_.load(std::memory_order_acquire) == 0u) {
+            lastStartError_.store(GetLastError(), std::memory_order_release);
+        }
         SetEvent(readyEvent_);
         return;
     }

@@ -312,9 +312,10 @@ internal static partial class Program
               mainCs.Contains("InputNonClientPointerSource", StringComparison.Ordinal) &&
               mainCs.Contains("NonClientRegionKind.Passthrough", StringComparison.Ordinal) &&
               mainCs.Contains("RightInset", StringComparison.Ordinal) &&
-              !mainCs.Contains("138.0", StringComparison.Ordinal) &&
+              mainCs.Contains("TitleBarLayoutMath", StringComparison.Ordinal) &&
+              mainCs.Contains("PreferredMinimumWidth", StringComparison.Ordinal) &&
               mainCs.Contains("FallbackReason != 0u", StringComparison.Ordinal),
-            "MainWindow.xaml.cs must use SetTitleBar + Passthrough rects, dynamic RightInset (no 138.0 fallback), and FallbackReason banner");
+            "MainWindow.xaml.cs must use SetTitleBar + Passthrough rects, TitleBarLayoutMath safe RightInset + PreferredMinimumWidth, and FallbackReason banner");
 
         // R14-W4 Unified native swatch P/Invoke + deletion of fake CPU blur renderer
         Check(bridgeCs.Contains("struct RoundlyMaterialSwatchRequest", StringComparison.Ordinal) &&
@@ -2888,8 +2889,9 @@ internal static partial class Program
               mainCs.Contains("InputNonClientPointerSource.GetForWindowId(_appWindow.Id)", StringComparison.Ordinal) &&
               mainCs.Contains("SetRegionRects(NonClientRegionKind.Passthrough", StringComparison.Ordinal) &&
               !mainCs.Contains("SetDragRectangles", StringComparison.Ordinal) &&
-              !mainCs.Contains("138.0", StringComparison.Ordinal),
-            "MainWindow must use SetTitleBar + InputNonClientPointerSource Passthrough rects without 138.0 fallback");
+              mainCs.Contains("TitleBarLayoutMath.ComputeSafeRightPaddingDip", StringComparison.Ordinal) &&
+              mainCs.Contains("ScheduleDeferredTitleBarRefresh", StringComparison.Ordinal),
+            "MainWindow must use SetTitleBar + InputNonClientPointerSource Passthrough rects + TitleBarLayoutMath restore protection");
         Check(mainCs.Contains("_backendInitCompleted", StringComparison.Ordinal) &&
               mainCs.Contains("if (!_backendInitCompleted)", StringComparison.Ordinal),
             "MainWindow must suppress offline InfoBar until _backendInitCompleted is true");
@@ -3302,6 +3304,145 @@ internal static partial class Program
         }
     }
 
+    private static void TestTrackF3TitleBarMinSizeSwatchesAndVerticalTray(string repoRoot)
+    {
+        Console.WriteLine("[TEST] Track F3: TitleBarLayoutMath (RightInset==0 restore + 660x520 min size), Solid swatch opacity, and vertical preview tray bounds...");
+
+        // 1. TitleBarLayoutMath: RightInset == 0 during SW_MINIMIZE -> SW_RESTORE must NEVER collapse right padding to 12 DIP!
+        Check(Math.Abs(TitleBarLayoutMath.MinCaptionInsetDip - 138.0) < 1e-6, "MinCaptionInsetDip must be 138.0 DIP");
+        Check(Math.Abs(TitleBarLayoutMath.MinWindowWidthDip - 660.0) < 1e-6 &&
+              Math.Abs(TitleBarLayoutMath.MinWindowHeightDip - 520.0) < 1e-6,
+            "Minimum window dimensions must be 660x520 DIP");
+
+        Check(Math.Abs(TitleBarLayoutMath.ConvertRawInsetToDip(0, 1.5) - 0.0) < 1e-6 &&
+              Math.Abs(TitleBarLayoutMath.ConvertRawInsetToDip(-16, 1.25) - 0.0) < 1e-6 &&
+              Math.Abs(TitleBarLayoutMath.ConvertRawInsetToDip(207, 1.5) - 138.0) < 1e-6 &&
+              Math.Abs(TitleBarLayoutMath.ConvertRawInsetToDip(276, 2.0) - 138.0) < 1e-6,
+            "ConvertRawInsetToDip DPI conversion mismatch");
+
+        // Startup or SW_RESTORE with reportedInsetDip == 0 and no prior valid inset -> floors to 138 + 12 = 150 DIP
+        double coldZeroPad = TitleBarLayoutMath.ComputeSafeRightPaddingDip(0.0, 0.0, customTitleBar: true);
+        Check(Math.Abs(coldZeroPad - 150.0) < 1e-6,
+            $"Cold RightInset==0 must enforce 150.0 DIP padding (got {coldZeroPad})");
+
+        // SW_MINIMIZE -> SW_RESTORE transient RightInset == 0 after a valid 146 DIP DWM inset -> preserves 146 + 12 = 158 DIP
+        double restoredZeroPad = TitleBarLayoutMath.ComputeSafeRightPaddingDip(0.0, 146.0, customTitleBar: true);
+        Check(Math.Abs(restoredZeroPad - 158.0) < 1e-6,
+            $"Restored RightInset==0 must preserve last valid 146 DIP + 12 = 158.0 DIP (got {restoredZeroPad})");
+
+        // Partial transient DWM inset below 138 DIP -> clamped up to 138 + 12 = 150 DIP
+        double partialPad = TitleBarLayoutMath.ComputeSafeRightPaddingDip(72.0, 0.0, customTitleBar: true);
+        Check(Math.Abs(partialPad - 150.0) < 1e-6,
+            $"Partial <138 DIP inset must clamp to 150.0 DIP floor (got {partialPad})");
+
+        // Non-custom title bar fallback -> 0 + 12 = 12 DIP
+        double nonCustomPad = TitleBarLayoutMath.ComputeSafeRightPaddingDip(0.0, 146.0, customTitleBar: false);
+        Check(Math.Abs(nonCustomPad - 12.0) < 1e-6,
+            $"Non-custom title bar right padding expected 12.0 DIP (got {nonCustomPad})");
+
+        // DPI-scaled PreferredMinimumWidth / PreferredMinimumHeight (>= 660 * scale, >= 520 * scale)
+        foreach (double scale in new[] { 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5 })
+        {
+            var (minW, minH) = TitleBarLayoutMath.ComputePreferredMinSizePx(scale);
+            int expectedW = (int)Math.Round(660.0 * scale);
+            int expectedH = (int)Math.Round(520.0 * scale);
+            Check(minW == expectedW && minW >= (int)Math.Floor(660.0 * scale) &&
+                  minH == expectedH && minH >= (int)Math.Floor(520.0 * scale),
+                $"ComputePreferredMinSizePx({scale}) expected ({expectedW}, {expectedH}), got ({minW}, {minH})");
+        }
+        var (fallbackMinW, fallbackMinH) = TitleBarLayoutMath.ComputePreferredMinSizePx(double.NaN);
+        Check(fallbackMinW == 660 && fallbackMinH == 520, "NaN scale must fall back to 660x520 px");
+
+        // Verify narrow 660 DIP title bar column budget leaves room for RU segmented tabs without overlapping [-] or GlobalEffectsSwitch
+        double rightColMin = TitleBarLayoutMath.ComputeRightColumnMinWidthDip(coldZeroPad);
+        double availCenterTabsDip = TitleBarLayoutMath.MinWindowWidthDip - TitleBarLayoutMath.LeftBrandMinWidthDip - rightColMin;
+        Check(rightColMin >= 198.0 && availCenterTabsDip >= 340.0,
+            $"660 DIP title bar must reserve >=198 DIP right column and >=340 DIP center tabs slot (got right={rightColMin}, center={availCenterTabsDip})");
+
+        // 2. Vertical preview tray plan: bell glyph and clock must stay strictly inside TrayArea across Left/Right edges, all modes, and all sizes
+        TaskbarEdge[] vertEdges = [TaskbarEdge.Left, TaskbarEdge.Right];
+        LayoutMode[] allModes = [LayoutMode.Islands, LayoutMode.IndividualElements, LayoutMode.ChromebookPill, LayoutMode.Docked];
+        TaskbarSizeMode[] allSizes = [TaskbarSizeMode.Compact, TaskbarSizeMode.Standard, TaskbarSizeMode.Spacious];
+        (double W, double H)[] stages = [(772.0, 180.0), (580.0, 180.0), (772.0, 300.0)];
+        uint[] dpis = [96u, 144u, 192u];
+
+        foreach (TaskbarEdge edge in vertEdges)
+        {
+            foreach (LayoutMode mode in allModes)
+            {
+                foreach (TaskbarSizeMode sizeMode in allSizes)
+                {
+                    RoundlyConfigSnapshot cfg = PresetCatalog.MakeMaterialConfig(MaterialId.LiquidGlass, mode);
+                    cfg.BaseLayout.SizeMode = (uint)sizeMode;
+                    foreach (var (sw, sh) in stages)
+                    {
+                        foreach (uint dpi in dpis)
+                        {
+                            double scale = dpi / 96.0;
+                            PreviewShapeLayoutResult layout = PreviewShapeLayoutHelper.Compute(
+                                in cfg, edge, sw * scale, sh * scale, dpi);
+                            VerticalTrayPreviewPlan plan = PreviewShapeLayoutHelper.ComputeVerticalTrayPlan(layout.TrayArea);
+
+                            Check(plan.GlyphColumns is 1 or 2,
+                                $"Vertical tray must use 1 or 2 glyph columns (never 4-wide horizontal row), got {plan.GlyphColumns}");
+                            Check(plan.InsetMarginDip >= 2.5,
+                                $"Vertical tray inset margin too small: {plan.InsetMarginDip}");
+                            Check(plan.EstimatedWidthDip <= plan.MaxContentWidthDip + 1e-6 &&
+                                  plan.EstimatedHeightDip <= plan.MaxContentHeightDip + 1e-6,
+                                $"Vertical tray content ({plan.EstimatedWidthDip:F1}x{plan.EstimatedHeightDip:F1}) exceeded max slot ({plan.MaxContentWidthDip:F1}x{plan.MaxContentHeightDip:F1})");
+                            Check(plan.EstimatedWidthDip + 2.0 * plan.InsetMarginDip <= layout.TrayArea.W + 1e-5 &&
+                                  plan.EstimatedHeightDip + 2.0 * plan.InsetMarginDip <= layout.TrayArea.H + 1e-5,
+                                $"Vertical tray overflowed TrayArea ({layout.TrayArea.W:F1}x{layout.TrayArea.H:F1}) on {edge}/{mode}/{sizeMode}@{dpi}dpi");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Solid swatch full opacity (placeholder + native HLSL when roundly_render_core.dll is present)
+        foreach (bool sysLight in new[] { false, true })
+        {
+            (byte expR, byte expG, byte expB) = sysLight
+                ? ((byte)0xF3, (byte)0xF5, (byte)0xF8)
+                : ((byte)0x18, (byte)0x1B, (byte)0x22);
+
+            byte[] ph = MaterialCardThumbnailRenderer.BuildPlaceholderSwatch(MaterialId.Solid, 144, 76, sysLight);
+            int midOff = (38 * 144 + 72) * 4;
+            Check(ph[midOff + 2] == expR && ph[midOff + 1] == expG && ph[midOff + 0] == expB && ph[midOff + 3] == 255,
+                $"Placeholder Solid swatch center must be opaque #{expR:X2}{expG:X2}{expB:X2}");
+
+            if (MaterialCardThumbnailRenderer.TryRenderFlagshipSwatches(
+                    0u, (uint)TaskbarEdge.Bottom, 96u, adaptiveColor: true, systemLight: sysLight, out byte[][] nativeSwatches) &&
+                nativeSwatches.Length == 4)
+            {
+                byte[] solidPx = nativeSwatches[3];
+                byte minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0, minA = 255;
+                for (int y = 30; y <= 46; y++)
+                {
+                    for (int x = 52; x <= 92; x++)
+                    {
+                        int off = (y * 144 + x) * 4;
+                        byte b = solidPx[off + 0];
+                        byte g = solidPx[off + 1];
+                        byte r = solidPx[off + 2];
+                        byte a = solidPx[off + 3];
+                        if (r < minR) minR = r;
+                        if (r > maxR) maxR = r;
+                        if (g < minG) minG = g;
+                        if (g > maxG) maxG = g;
+                        if (b < minB) minB = b;
+                        if (b > maxB) maxB = b;
+                        if (a < minA) minA = a;
+                    }
+                }
+                Check(minA == 255 &&
+                      (maxR - minR) == 0 && (maxG - minG) == 0 && (maxB - minB) == 0 &&
+                      Math.Abs(minR - expR) <= 1 && Math.Abs(minG - expG) <= 1 && Math.Abs(minB - expB) <= 1,
+                    $"Native HLSL Solid swatch (light={sysLight}) leaked wallpaper: R=[{minR}..{maxR}] G=[{minG}..{maxG}] B=[{minB}..{maxB}] A>={minA}");
+            }
+        }
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -3330,6 +3471,7 @@ internal static partial class Program
         TestR14W4CrossFamilyReviewFixes(repoRoot);
         TestGa1AtomicSerializationDurability(repoRoot);
         TestGa4SettingsTrayParityAndHardening(repoRoot);
+        TestTrackF3TitleBarMinSizeSwatchesAndVerticalTray(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

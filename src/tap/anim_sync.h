@@ -337,6 +337,24 @@ inline DirectionalSlotGateResult evaluate_directional_slot_gate(
         curMainExtent < kSlotCollapseExtentRatio * in.peerAppMedianExtentPx;
 
     out.effectiveGlyph = out.collapsing ? GlyphVisibility::Hidden : in.rawGlyph;
+    // P2-4: Circles close: Win11 slides the exiting icon off-center along the cross-axis
+    // while the slot is still only partially shrunk. Hide the decorative orb immediately so
+    // no empty glass circle lingers 3-4 frames (66-82 ms) after the icon starts leaving.
+    // Structural visibility stays fail-open for the last remaining settled app.
+    if (in.circlesMode && in.isAppButton &&
+        out.effectiveGlyph != GlyphVisibility::Hidden &&
+        out.direction == SlotMotionDirection::Shrinking &&
+        validOuter && in.contentBox.valid()) {
+        const float outerCrossC = in.isVerticalEdge
+            ? (in.outerBox.x + in.outerBox.w * 0.5f)
+            : (in.outerBox.y + in.outerBox.h * 0.5f);
+        const float contentCrossC = in.isVerticalEdge
+            ? (in.contentBox.x + in.contentBox.w * 0.5f)
+            : (in.contentBox.y + in.contentBox.h * 0.5f);
+        if (std::fabs(contentCrossC - outerCrossC) > 3.5f * safeDpi) {
+            out.effectiveGlyph = GlyphVisibility::Hidden;
+        }
+    }
 
     if (!in.baseVisible || !validOuter) {
         out.structuralVisible = false;
@@ -847,7 +865,8 @@ inline bool is_icon_box_in_button_corridor(
     const RectF& iconBox,
     const RectF& outerBox,
     float edgeDistPx,
-    float dpiScale = 1.0f) noexcept {
+    float dpiScale = 1.0f,
+    bool verticalEdge = false) noexcept {
     if (!iconBox.valid() || !std::isfinite(edgeDistPx)) {
         return false;
     }
@@ -865,7 +884,130 @@ inline bool is_icon_box_in_button_corridor(
         iconBox.y + iconBox.h > outerBox.y + outerBox.h + tolPx) {
         return false;
     }
+    // Freeze when the icon is displaced along the cross-axis (mid-slide during Win11
+    // open/close animations) so the RunningIndicator never chases a moving icon.
+    const float outerCrossC = verticalEdge
+        ? (outerBox.x + outerBox.w * 0.5f)
+        : (outerBox.y + outerBox.h * 0.5f);
+    const float iconCrossC = verticalEdge
+        ? (iconBox.x + iconBox.w * 0.5f)
+        : (iconBox.y + iconBox.h * 0.5f);
+    if (std::fabs(iconCrossC - outerCrossC) > 3.0f * safeDpi) {
+        return false;
+    }
     return true;
+}
+
+// P2-2: Balanced RunningIndicator corridor placement. The pill must stay strictly
+// inside the glass edge (shapeEdgePx) and before the icon edge (iconEdgeDistPx).
+// Wide corridors keep native thickness near ideal; tight corridors (e.g. 4 DIP at
+// 200% DPI) thin the pill smoothly and center it in the corridor instead of rolling back.
+struct RunningIndicatorPlacement {
+    int targetPx = 0;
+    int thickPx = 0;
+    bool reducedThick = false;
+    bool impossibleOverlap = false;
+};
+
+inline RunningIndicatorPlacement resolve_running_indicator_corridor(
+    int idealPx,
+    int lowerPx,
+    float shapeEdgePx,
+    float iconEdgeDistPx,
+    int nativeThickPx,
+    float dpiScale,
+    bool hasIcon) noexcept {
+    RunningIndicatorPlacement out{};
+    const float safeDpi = (std::isfinite(dpiScale) && dpiScale >= 0.5f) ? dpiScale : 1.0f;
+    const int nativeThick = (std::max)(1, nativeThickPx);
+    out.thickPx = nativeThick;
+    out.targetPx = hasIcon ? idealPx : (std::max)(idealPx, lowerPx);
+    if (!hasIcon) {
+        return out;
+    }
+    if (!std::isfinite(shapeEdgePx) || !std::isfinite(iconEdgeDistPx)) {
+        out.impossibleOverlap = true;
+        return out;
+    }
+    const float corridorPx = iconEdgeDistPx - shapeEdgePx;
+    if (corridorPx < 3.0f) {
+        out.impossibleOverlap = true;
+        return out;
+    }
+    const float idealGapPx = std::ceil(1.5f * safeDpi);
+    const int minThickPx = (std::max)(2, static_cast<int>(std::lround(1.5f * safeDpi)));
+    const int minGapPx = (std::max)(1, static_cast<int>(std::lround(1.0f * safeDpi)));
+    if (corridorPx >= static_cast<float>(nativeThick) + 2.0f * idealGapPx) {
+        const float lo = shapeEdgePx + idealGapPx;
+        const float hi = iconEdgeDistPx - idealGapPx - static_cast<float>(nativeThick);
+        const float clamped = std::clamp(
+            static_cast<float>(idealPx), lo, (std::max)(lo, hi));
+        out.targetPx = static_cast<int>(std::lround(clamped));
+        out.thickPx = nativeThick;
+        out.reducedThick = false;
+        return out;
+    }
+    const int availThick = static_cast<int>(std::floor(corridorPx)) - 2 * minGapPx;
+    out.thickPx = std::clamp(availThick, minThickPx, nativeThick);
+    out.reducedThick = (out.thickPx != nativeThick);
+    int target = static_cast<int>(std::lround(
+        shapeEdgePx + (corridorPx - static_cast<float>(out.thickPx)) * 0.5f));
+    const int safeLo = static_cast<int>(std::ceil(shapeEdgePx + 1.0f));
+    const int safeHi = static_cast<int>(std::floor(
+        iconEdgeDistPx - static_cast<float>(out.thickPx) - 1.0f));
+    if (safeLo <= safeHi) {
+        target = std::clamp(target, safeLo, safeHi);
+    }
+    out.targetPx = target;
+    return out;
+}
+
+// P2-2 Circles: clamp pill main-axis length to the actual circle chord at the pill's
+// outer edge (fromCirclePx inside the rim), leaving a >= safetyPx margin at each end
+// so FITCHECK pip_circle corners always stay inside the circle arc.
+inline int compute_circle_pip_chord_len_px(
+    int circlePx,
+    int fromCirclePx,
+    int thickPx,
+    int requestedLenPx,
+    float safetyPx = 2.0f) noexcept {
+    const int safeCircle = (std::max)(8, circlePx);
+    const float r = static_cast<float>(safeCircle) * 0.5f;
+    const float fromEdge = std::clamp(static_cast<float>(fromCirclePx), 0.0f, r);
+    const float dx = r - fromEdge;
+    const float margin = (std::isfinite(safetyPx) && safetyPx > 0.0f) ? safetyPx : 2.0f;
+    const float halfChord = (dx < r)
+        ? std::sqrt((std::max)(0.0f, r * r - dx * dx))
+        : 0.0f;
+    const int usable = static_cast<int>(std::floor(
+        2.0f * (std::max)(0.0f, halfChord - margin)));
+    const int hi = (std::max)(4, (std::min)(requestedLenPx, (std::max)(4, safeCircle - 6)));
+    const int lo = (std::min)(hi, (std::max)(4, thickPx));
+    return std::clamp(usable, lo, hi);
+}
+
+// P2-2 FITCHECK: filter DWM close-animation frames where a button box or its icon
+// content is off-screen (x/y < 0) or displaced > 3 DIP from the settled slot center.
+inline bool fitcheck_box_settled(
+    const RectF& box,
+    const RectF& outerBox,
+    float dpiScale) noexcept {
+    if (!box.valid()) {
+        return true;
+    }
+    if (box.x < 0.0f || box.y < 0.0f) {
+        return false;
+    }
+    if (!outerBox.valid()) {
+        return true;
+    }
+    const float safeDpi = (std::isfinite(dpiScale) && dpiScale >= 0.5f) ? dpiScale : 1.0f;
+    const float ox = outerBox.x + outerBox.w * 0.5f;
+    const float oy = outerBox.y + outerBox.h * 0.5f;
+    const float bx = box.x + box.w * 0.5f;
+    const float by = box.y + box.h * 0.5f;
+    const float tolPx = 3.0f * safeDpi;
+    return std::fabs(bx - ox) <= tolPx && std::fabs(by - oy) <= tolPx;
 }
 
 struct GeometryRecord {

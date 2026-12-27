@@ -129,6 +129,11 @@ public sealed partial class MainWindow : Window
     private bool _isClosing;
     private bool _closeFlushDone;
     private bool _suppressHeaderEvents = true;
+    private double _lastValidRightInsetDip;
+    private int _lastMinWidthPx;
+    private int _lastMinHeightPx;
+    private bool _deferredTitleBarRefreshQueued;
+    private DispatcherQueueTimer? _titleBarRestoreSettleTimer;
 
     public MainWindow()
     {
@@ -235,6 +240,7 @@ public sealed partial class MainWindow : Window
 
         uint dpi = GetDpiForWindow(_hwnd);
         double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+        ApplyWindowMinimumSizeForScale(scale);
         DisplayArea displayArea = DisplayArea.GetFromWindowId(windowId, DisplayAreaFallback.Primary);
         RectInt32 workArea = displayArea.WorkArea;
         appWindow.MoveAndResize(ComputeInitialWindowRect(workArea, scale));
@@ -251,6 +257,7 @@ public sealed partial class MainWindow : Window
         }
 
         SetTitleBar(AppTitleBar);
+        UpdateTitleBarRightInset();
     }
 
     private void OnSystemColorValuesChanged(UISettings sender, object args)
@@ -280,8 +287,8 @@ public sealed partial class MainWindow : Window
         double scale,
         double desiredWidthDip = 960.0,
         double desiredHeightDip = 780.0,
-        double minWidthDip = 640.0,
-        double minHeightDip = 480.0)
+        double minWidthDip = TitleBarLayoutMath.MinWindowWidthDip,
+        double minHeightDip = TitleBarLayoutMath.MinWindowHeightDip)
     {
         double safeScale = scale > 0.01 ? scale : 1.0;
         int maxW = Math.Max(1, workArea.Width);
@@ -302,6 +309,7 @@ public sealed partial class MainWindow : Window
     private void RootGrid_Loaded(object sender, RoutedEventArgs e)
     {
         AttachXamlRootChanged();
+        UpdateWindowMinimumSize();
         UpdateTitleBarLayout();
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UncloakAndShowOnce);
     }
@@ -330,7 +338,9 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
+        UpdateWindowMinimumSize();
         UpdateTitleBarLayout();
+        ScheduleDeferredTitleBarRefresh();
     }
 
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
@@ -340,6 +350,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        bool restoredFromMinimized = false;
         if (args.DidVisibilityChange || args.DidPresenterChange || args.DidSizeChange)
         {
             bool minimizedOrHidden = !sender.IsVisible ||
@@ -349,6 +360,7 @@ public sealed partial class MainWindow : Window
 
             if (minimizedOrHidden != _isMinimizedOrHidden)
             {
+                bool wasMinimizedOrHidden = _isMinimizedOrHidden;
                 _isMinimizedOrHidden = minimizedOrHidden;
                 if (_isMinimizedOrHidden)
                 {
@@ -360,6 +372,7 @@ public sealed partial class MainWindow : Window
                 }
                 else
                 {
+                    restoredFromMinimized = wasMinimizedOrHidden;
                     if (_backendInitCompleted)
                     {
                         _syncPollTimer?.Start();
@@ -375,7 +388,12 @@ public sealed partial class MainWindow : Window
 
         if (args.DidSizeChange || args.DidPositionChange || args.DidPresenterChange || args.DidVisibilityChange)
         {
+            UpdateWindowMinimumSize();
             UpdateTitleBarLayout();
+            if (!_isMinimizedOrHidden && (restoredFromMinimized || args.DidPresenterChange || args.DidVisibilityChange || args.DidSizeChange))
+            {
+                ScheduleDeferredTitleBarRefresh();
+            }
         }
     }
 
@@ -400,6 +418,101 @@ public sealed partial class MainWindow : Window
         _ = AppStateService.Current.SyncFromDaemonIfIdleAsync();
     }
 
+    private double ResolveCurrentDpiScale()
+    {
+        double xamlScale = RootGrid.XamlRoot?.RasterizationScale ?? 0.0;
+        if (double.IsFinite(xamlScale) && xamlScale > 0.01)
+        {
+            return xamlScale;
+        }
+        if (_hwnd != 0)
+        {
+            uint dpi = GetDpiForWindow(_hwnd);
+            if (dpi > 0)
+            {
+                return dpi / 96.0;
+            }
+        }
+        return 1.0;
+    }
+
+    private void UpdateWindowMinimumSize()
+    {
+        ApplyWindowMinimumSizeForScale(ResolveCurrentDpiScale());
+    }
+
+    private void ApplyWindowMinimumSizeForScale(double scale)
+    {
+        if (_isClosing || _appWindow?.Presenter is not OverlappedPresenter overlapped)
+        {
+            return;
+        }
+
+        (int minWidthPx, int minHeightPx) = TitleBarLayoutMath.ComputePreferredMinSizePx(scale);
+        if (_lastMinWidthPx != minWidthPx)
+        {
+            _lastMinWidthPx = minWidthPx;
+            overlapped.PreferredMinimumWidth = minWidthPx;
+        }
+        if (_lastMinHeightPx != minHeightPx)
+        {
+            _lastMinHeightPx = minHeightPx;
+            overlapped.PreferredMinimumHeight = minHeightPx;
+        }
+    }
+
+    private void ScheduleDeferredTitleBarRefresh()
+    {
+        if (_isClosing || _deferredTitleBarRefreshQueued)
+        {
+            return;
+        }
+        _deferredTitleBarRefreshQueued = true;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            _deferredTitleBarRefreshQueued = false;
+            if (_isClosing)
+            {
+                return;
+            }
+            UpdateTitleBarRightInset();
+            UpdateTitleBarPassthroughRects();
+
+            // Enqueue a post-layout pass and a short DWM settle tick if RightInset is still 0 after SW_RESTORE.
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            {
+                if (_isClosing)
+                {
+                    return;
+                }
+                UpdateTitleBarLayout();
+                if (_appWindow is not null &&
+                    AppWindowTitleBar.IsCustomizationSupported() &&
+                    _appWindow.TitleBar.ExtendsContentIntoTitleBar &&
+                    _appWindow.TitleBar.RightInset <= 0)
+                {
+                    _titleBarRestoreSettleTimer ??= DispatcherQueue.CreateTimer();
+                    _titleBarRestoreSettleTimer.Stop();
+                    _titleBarRestoreSettleTimer.IsRepeating = false;
+                    _titleBarRestoreSettleTimer.Interval = TimeSpan.FromMilliseconds(60);
+                    _titleBarRestoreSettleTimer.Tick -= TitleBarRestoreSettleTimer_Tick;
+                    _titleBarRestoreSettleTimer.Tick += TitleBarRestoreSettleTimer_Tick;
+                    _titleBarRestoreSettleTimer.Start();
+                }
+            });
+        });
+    }
+
+    private void TitleBarRestoreSettleTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        sender.Stop();
+        if (_isClosing)
+        {
+            return;
+        }
+        UpdateTitleBarLayout();
+    }
+
     private void UpdateTitleBarLayout()
     {
         UpdateTitleBarRightInset();
@@ -408,32 +521,51 @@ public sealed partial class MainWindow : Window
 
     private void UpdateTitleBarRightInset()
     {
-        if (_appWindow is null || !AppWindowTitleBar.IsCustomizationSupported())
+        if (_isClosing || _appWindow is null || !AppWindowTitleBar.IsCustomizationSupported())
         {
             return;
         }
-        double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+        double scale = ResolveCurrentDpiScale();
         int rawInset = _appWindow.TitleBar.RightInset;
-        double insetDip = scale > 0.01 && rawInset > 0 ? Math.Ceiling(rawInset / scale) : 0.0;
-        double rightPad = insetDip + 12.0;
-        TitleBarActionsPanel.Padding = new Thickness(12, 0, rightPad, 0);
+        double reportedInsetDip = TitleBarLayoutMath.ConvertRawInsetToDip(rawInset, scale);
+        if (reportedInsetDip > 0.0)
+        {
+            _lastValidRightInsetDip = reportedInsetDip;
+        }
+        bool customTitleBar = _appWindow.TitleBar.ExtendsContentIntoTitleBar;
+        double rightPad = TitleBarLayoutMath.ComputeSafeRightPaddingDip(
+            reportedInsetDip,
+            _lastValidRightInsetDip,
+            customTitleBar);
+        TitleBarActionsPanel.Padding = new Thickness(
+            TitleBarLayoutMath.ActionHorizontalPaddingDip,
+            0,
+            rightPad,
+            0);
+        TitleBarRightColumn.MinWidth = customTitleBar
+            ? TitleBarLayoutMath.ComputeRightColumnMinWidthDip(rightPad)
+            : 0.0;
     }
 
     private void UpdateTitleBarPassthroughRects()
     {
-        if (_appWindow is null || !AppWindowTitleBar.IsCustomizationSupported() || !RootGrid.IsLoaded)
+        if (_isClosing || _appWindow is null || !AppWindowTitleBar.IsCustomizationSupported() || !RootGrid.IsLoaded)
         {
             return;
         }
 
-        double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
-        if (scale <= 0.01)
-        {
-            scale = 1.0;
-        }
-
+        double scale = ResolveCurrentDpiScale();
+        bool customTitleBar = _appWindow.TitleBar.ExtendsContentIntoTitleBar;
         int rawRightInset = Math.Max(0, _appWindow.TitleBar.RightInset);
-        int maxRightPx = Math.Max(0, (int)Math.Floor(RootGrid.ActualWidth * scale) - rawRightInset);
+        double reportedInsetDip = TitleBarLayoutMath.ConvertRawInsetToDip(rawRightInset, scale);
+        double safeInsetDip = TitleBarLayoutMath.ComputeSafeCaptionInsetDip(
+            reportedInsetDip,
+            _lastValidRightInsetDip,
+            customTitleBar);
+        int effectiveRightInsetPx = customTitleBar
+            ? Math.Max(rawRightInset, (int)Math.Ceiling(safeInsetDip * scale))
+            : rawRightInset;
+        int maxRightPx = Math.Max(0, (int)Math.Floor(RootGrid.ActualWidth * scale) - effectiveRightInsetPx);
         var passthroughRects = new List<RectInt32>(2);
 
         try
@@ -559,6 +691,8 @@ public sealed partial class MainWindow : Window
         _appWindow?.Show(true);
         Activate();
         _ = SetForegroundWindow(_hwnd);
+        UpdateTitleBarLayout();
+        ScheduleDeferredTitleBarRefresh();
     }
 
     private void SelectInitialPage(string initialTag)
@@ -941,6 +1075,12 @@ public sealed partial class MainWindow : Window
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _uncloakSafetyTimer?.Stop();
+        if (_titleBarRestoreSettleTimer is not null)
+        {
+            _titleBarRestoreSettleTimer.Stop();
+            _titleBarRestoreSettleTimer.Tick -= TitleBarRestoreSettleTimer_Tick;
+            _titleBarRestoreSettleTimer = null;
+        }
         if (_syncPollTimer is not null)
         {
             _syncPollTimer.Stop();

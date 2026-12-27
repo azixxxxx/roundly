@@ -52,7 +52,7 @@ cbuffer GlassParams : register(b0) {
     float4 gResolvedTintLinear; // precomputed srgbToLinear(gResolvedTint.rgb) + luma709 in w
     float4 gResolvedStrokeLinear; // precomputed srgbToLinear(gResolvedStroke.rgb) + strokeOpacity in w
     float4 gActiveBounds;       // union-AABB of active shapes + cullPad: minX, minY, maxX, maxY
-    float4 gBinAxisParams;      // x = 16.0 / majorDim, y = useYAxis (0/1), z = binMaskEnabled (0/1), w = 0
+    float4 gBinAxisParams;      // x = 16.0 / majorDim, y = useYAxis (0/1), z = binMaskEnabled (0/1), w = dockedEdgeHint (0:auto, 1:L, 2:T, 3:R, 4:B)
     uint4  gBinMaskLo0;         // 16-bin 64-bit active shape bitmask: bins 0..3 low 32 bits
     uint4  gBinMaskLo1;         // bins 4..7 low 32 bits
     uint4  gBinMaskLo2;         // bins 8..11 low 32 bits
@@ -194,6 +194,7 @@ struct SceneSample {
     float cornerRadius;
     float2 rectSize;
     float textCorridor;
+    float flushDocked;
 };
 
 // Single-pass L2 SDF with AABB cull preserving group boundaries, smin neighborhood, and endcap/corner bias.
@@ -212,6 +213,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
     float bestCornerRadius = 0.0f;
     float2 bestRectSize = float2(48.0f, 48.0f);
     float bestTextCorridor = 0.0f;
+    float bestFlushDocked = 0.0f;
     float bestPresence = 0.0f;
     float bestHoverWeight = 0.0f;
     float bestPressWeight = 0.0f;
@@ -232,6 +234,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
     float curCornerBias = 0.0f;
     float curCornerRadius = 0.0f;
     float curGroupTextCorridor = 0.0f;
+    float curFlushDocked = 0.0f;
     bool hasGroup = false;
 
     uint maskLo = 0u;
@@ -296,12 +299,64 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
         const float2 scaledRectSize = max(s.rect.zw * shapeScale, float2(0.5f, 0.5f));
         const float scaledMinSide = max(s.minSide * shapeScale, 0.5f);
         float2 nrm = float2(0.0f, -1.0f);
-        float d = sdSquircleL2Fast(offset, scaledInnerHalf, scaledRadius, s.squircleExp, nrm);
+        float d = 0.0f;
+        float shapeFlushDocked = 0.0f;
+        if (scaledRadius < 0.5f) {
+            const float2 halfExt = scaledInnerHalf + scaledRadius;
+            const float2 sMin = s.center - halfExt;
+            const float2 sMax = s.center + halfExt;
+            bool touchL = (sMin.x <= 1.0f);
+            bool touchT = (sMin.y <= 1.0f);
+            bool touchR = (sMax.x >= gViewportSize.x - 1.0f);
+            bool touchB = (sMax.y >= gViewportSize.y - 1.0f);
+            const int touchCount = (touchL ? 1 : 0) + (touchT ? 1 : 0) + (touchR ? 1 : 0) + (touchB ? 1 : 0);
+            if (touchCount >= 3) {
+                // Flush screen-edge Docked bar: evaluate SDF strictly against the 1 free desktop-facing edge
+                // so the 3 screen-clipped edges never form 45-degree corner miter bevels or bezel rims.
+                shapeFlushDocked = 1.0f;
+                if (touchCount == 4) {
+                    const int edgeHint = int(gBinAxisParams.w + 0.5f);
+                    const bool isVert = (scaledRectSize.y > scaledRectSize.x);
+                    if (isVert) {
+                        if (edgeHint == 3) {
+                            touchL = false; // Right-docked: left edge faces desktop
+                        } else {
+                            touchR = false; // Left-docked: right edge faces desktop
+                        }
+                    } else {
+                        if (edgeHint == 2) {
+                            touchB = false; // Top-docked: bottom edge faces desktop
+                        } else {
+                            touchT = false; // Bottom-docked: top edge faces desktop
+                        }
+                    }
+                }
+                if (!touchR) {
+                    d = px.x - sMax.x;
+                    nrm = float2(1.0f, 0.0f);
+                } else if (!touchL) {
+                    d = sMin.x - px.x;
+                    nrm = float2(-1.0f, 0.0f);
+                } else if (!touchB) {
+                    d = px.y - sMax.y;
+                    nrm = float2(0.0f, 1.0f);
+                } else {
+                    d = sMin.y - px.y;
+                    nrm = float2(0.0f, -1.0f);
+                }
+            } else {
+                d = sdSquircleL2Fast(offset, scaledInnerHalf, scaledRadius, s.squircleExp, nrm);
+            }
+        } else {
+            d = sdSquircleL2Fast(offset, scaledInnerHalf, scaledRadius, s.squircleExp, nrm);
+        }
         float2 localUv = saturate(0.5f + offset * (s.invSize / shapeScale));
-        float shapeCornerBias = smoothstep(
-            -max(scaledMinSide * 0.45f, scaledRadius + 8.0f * shapeScale),
-            max(2.0f * shapeScale, scaledRadius * 0.25f),
-            min(qShape.x, qShape.y));
+        float shapeCornerBias = (shapeFlushDocked > 0.5f)
+            ? 0.0f
+            : smoothstep(
+                -max(scaledMinSide * 0.45f, scaledRadius + 8.0f * shapeScale),
+                max(2.0f * shapeScale, scaledRadius * 0.25f),
+                min(qShape.x, qShape.y));
         const uint sFlags = shapeFlagBits(s.packedFlags);
         const float sHoverWeight = shapeHoverWeight(s.packedFlags);
         const float sPressWeight = shapePressWeight(s.packedFlags);
@@ -324,6 +379,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
             curCornerBias = shapeCornerBias;
             curCornerRadius = scaledRadius;
             curGroupTextCorridor = sTextCorridor;
+            curFlushDocked = shapeFlushDocked;
             hasGroup = true;
         } else if (abs(s.groupId - curGroupId) < 0.25f) {
             const uint curFlagBits = shapeFlagBits(curGroupFlags);
@@ -351,6 +407,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
             curOrbMask = lerp(s.orbMask, curOrbMask, h);
             curCornerBias = lerp(shapeCornerBias, curCornerBias, h);
             curGroupTextCorridor = lerp(sTextCorridor, curGroupTextCorridor, h);
+            curFlushDocked = lerp(shapeFlushDocked, curFlushDocked, h);
         } else {
             if (curGroupD < bestD) {
                 bestD = curGroupD;
@@ -366,6 +423,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
                 bestCornerRadius = curCornerRadius;
                 bestRectSize = curGroupRectSize;
                 bestTextCorridor = curGroupTextCorridor;
+                bestFlushDocked = curFlushDocked;
                 bestPresence = curGroupPresence;
                 bestHoverWeight = curGroupHoverWeight;
                 bestPressWeight = curGroupPressWeight;
@@ -386,6 +444,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
             curCornerBias = shapeCornerBias;
             curCornerRadius = scaledRadius;
             curGroupTextCorridor = sTextCorridor;
+            curFlushDocked = shapeFlushDocked;
         }
     }
 
@@ -403,6 +462,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
         bestCornerRadius = curCornerRadius;
         bestRectSize = curGroupRectSize;
         bestTextCorridor = curGroupTextCorridor;
+        bestFlushDocked = curFlushDocked;
         bestPresence = curGroupPresence;
         bestHoverWeight = curGroupHoverWeight;
         bestPressWeight = curGroupPressWeight;
@@ -422,6 +482,7 @@ SceneSample evalSceneSdf(float2 px, float cullLimit) {
     result.cornerRadius = bestCornerRadius;
     result.rectSize = bestRectSize;
     result.textCorridor = bestTextCorridor;
+    result.flushDocked = bestFlushDocked;
     result.presence = bestPresence;
     result.hoverWeight = bestHoverWeight;
     result.pressWeight = bestPressWeight;
@@ -750,6 +811,7 @@ LiquidOptics computeLiquidOptics(
     float2 rectSizePx,
     float cornerRadiusPx,
     float cornerBias,
+    float flushDocked,
     float presence,
     float hoverWeight,
     float pressWeight) {
@@ -791,6 +853,10 @@ LiquidOptics computeLiquidOptics(
     rawV.x *= lerp(1.0f, longAxisTaper, longXWeight);
     rawV.y *= lerp(1.0f, longAxisTaper, longYWeight);
     float2 v = capLength2(rawV, 1.0f);
+    if (flushDocked > 0.5f) {
+        const float freeRamp = saturate(0.5f + 0.5f * dot(v, grad));
+        v = grad * (freeRamp * freeRamp);
+    }
 
     const float edgeDev = clamp((gEdgeWidth - 10.0f) * 0.5f, -1.0f, 1.0f);
     o.w = min(13.0f, 0.54f * radius * (1.0f + 0.12f * edgeDev));
@@ -805,7 +871,9 @@ LiquidOptics computeLiquidOptics(
     const float2 qShape = abs(xDip) - inner;
     const float cornerZone = smoothstep(0.0f, max(cornerRadiusDip, 0.001f), min(qShape.x, qShape.y));
     const float smallRadius = 1.0f - smoothstep(0.0f, max(o.w, 0.001f), cornerRadiusDip);
-    const float cornerGuard = 1.0f - 0.45f * smallRadius * cornerZone;
+    const float cornerGuard = (flushDocked > 0.5f)
+        ? 1.0f
+        : (1.0f - 0.45f * smallRadius * cornerZone);
 
     // Continuous C2 meniscus-dome profile: s(uDeep) = u^3 * (3 - 2u) has zero value,
     // first and second derivatives at uDeep = 0 (z = wDeep), so there is no flat interior
@@ -1117,7 +1185,7 @@ float4 PSMain(VSOut inp) : SV_Target {
                 if (isLiquid) {
                     liquid = computeLiquidOptics(
                         inp.uv, d, grad, gradWeight, blendActivity, localUv, minDimPx, rectSizePx, cornerRadiusPx,
-                        cornerBias, presence, hoverWeight, pressWeight);
+                        cornerBias, scene.flushDocked, presence, hoverWeight, pressWeight);
                     // Text corridor: enforce a >= 4.5 DIP interior blur behind Clock/InputIndicator shapes,
                     // blended with the smooth-min weight so merged glyph/island shapes have no blur seam.
                     if (gShadowParams.w > 0.5f && liquid.blurPx > 0.001f) {
@@ -1375,7 +1443,7 @@ OpticsDiagnosticOut PSDiagnosticOpticsMain(VSOut inp) {
 
     LiquidOptics optics = computeLiquidOptics(
         inp.uv, scene.d, scene.nrm, scene.gradWeight, scene.blendActivity, scene.localUv, scene.minSide,
-        scene.rectSize, scene.cornerRadius, scene.cornerBias, scene.presence,
+        scene.rectSize, scene.cornerRadius, scene.cornerBias, scene.flushDocked, scene.presence,
         scene.hoverWeight, scene.pressWeight);
     const float dpiScale = max(gDpiScale, 0.5f);
     const uint shapeBits = shapeFlagBits(scene.flags);

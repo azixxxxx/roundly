@@ -10151,6 +10151,235 @@ void test_ga3b_autohide_multimon_dpi_and_perf() {
     }
 }
 
+void test_track_f1_pip_corridor_and_layout_hygiene() {
+    std::printf("--- test_track_f1_pip_corridor_and_layout_hygiene (P0-P2 Track F1) ---\n");
+
+    // 1. P0 RunningIndicator corridor centering: 200% DPI vertical taskbar tight 4 DIP corridor
+    //    (glass edge 16 px, icon edge 24 px, native 6 px) -> thinned 4 px centered at [18..22],
+    //    strictly inside glass edge and before icon, ZERO rollback.
+    {
+        const float dpi = 2.0f;
+        const auto pl = anim_sync::resolve_running_indicator_corridor(
+            /*ideal*/ 17, /*lower*/ 19, /*shapeEdge*/ 16.0f, /*iconEdge*/ 24.0f,
+            /*nativeThick*/ 6, dpi, /*hasIcon*/ true);
+        CHECK(!pl.impossibleOverlap);
+        CHECK(pl.reducedThick);
+        CHECK(pl.thickPx >= 3 && pl.thickPx <= 4);
+        CHECK(pl.thickPx == 4);
+        CHECK(pl.targetPx == 18);
+        CHECK(pl.targetPx >= 16 + 2);                  // strictly inside glass rim
+        CHECK(pl.targetPx + pl.thickPx <= 24 - 2);     // clean gap before icon
+
+        // Same corridor geometry across all 4 shapes/edges uses the identical edge-relative
+        // helper: Islands/Capsule (band edge 16) and Circles (fitted circle edge 16).
+        for (int edge = 0; edge < 4; ++edge) {
+            const auto e = anim_sync::resolve_running_indicator_corridor(
+                17, 19, 16.0f, 24.0f, 6, dpi, true);
+            CHECK(!e.impossibleOverlap && e.thickPx == 4 && e.targetPx == 18);
+        }
+
+        // Rollback ONLY when corridor < 3 px; 3 px corridor still places without rollback.
+        const auto tooTight = anim_sync::resolve_running_indicator_corridor(
+            17, 19, 16.0f, 18.5f, 6, dpi, true);
+        CHECK(tooTight.impossibleOverlap);
+        const auto corridor3 = anim_sync::resolve_running_indicator_corridor(
+            17, 19, 16.0f, 19.5f, 6, dpi, true);
+        CHECK(!corridor3.impossibleOverlap);
+
+        // 100% DPI tight corridor (8..12 px, native 3 px): thins to 2 px and centers at 9 px.
+        const auto p100 = anim_sync::resolve_running_indicator_corridor(
+            10, 11, 8.0f, 12.0f, 3, 1.0f, true);
+        CHECK(!p100.impossibleOverlap);
+        CHECK(p100.reducedThick && p100.thickPx == 2 && p100.targetPx == 9);
+        CHECK(p100.targetPx >= 8 + 1 && p100.targetPx + p100.thickPx <= 12 - 1);
+
+        // Wide Docked corridor keeps native thickness near ideal, clamped inside corridor.
+        const auto wide = anim_sync::resolve_running_indicator_corridor(
+            /*ideal*/ 7, /*lower*/ 3, /*shapeEdge*/ 0.0f, /*iconEdge*/ 24.0f,
+            /*nativeThick*/ 6, dpi, true);
+        CHECK(!wide.impossibleOverlap && !wide.reducedThick && wide.thickPx == 6);
+        CHECK(wide.targetPx >= 3 && wide.targetPx <= 24 - 3 - 6);
+
+        // No settled icon -> legacy ideal/lower placement with native thickness.
+        const auto noIcon = anim_sync::resolve_running_indicator_corridor(
+            17, 19, 16.0f, 0.0f, 6, dpi, false);
+        CHECK(!noIcon.impossibleOverlap && noIcon.thickPx == 6 && noIcon.targetPx == 19);
+    }
+
+    // 1b. P2-2 Circles chord MaxHeight clamp: 64 px circle, pill outer edge 2 px inside rim.
+    //     Active 32 px pill must be clamped so all corners stay inside the circle arc.
+    {
+        const int circlePx = 64;
+        const int fromCircle = 2;
+        const int thick = 4;
+        const int maxLen = anim_sync::compute_circle_pip_chord_len_px(
+            circlePx, fromCircle, thick, 32, 2.0f);
+        CHECK(maxLen < 32);
+        CHECK(maxLen >= 4);
+        CHECK(maxLen == 18);
+        const float r = static_cast<float>(circlePx) * 0.5f;
+        const float dx = r - static_cast<float>(fromCircle);
+        const float half = static_cast<float>(maxLen) * 0.5f;
+        const float cornerRadius = std::sqrt(dx * dx + half * half);
+        CHECK(cornerRadius <= r); // strictly inside actual circle -> FITCHECK pip_circle passes
+        // Short requested pill is preserved when it already fits.
+        CHECK(anim_sync::compute_circle_pip_chord_len_px(circlePx, fromCircle, thick, 8, 2.0f) == 8);
+        // Deeper placement (fromCircle 3) allows a longer chord.
+        const int deeper = anim_sync::compute_circle_pip_chord_len_px(circlePx, 3, 3, 32, 2.0f);
+        CHECK(deeper > maxLen && deeper <= 32);
+        // 100% DPI 38 px circle chord remains valid.
+        const int linuxMax = anim_sync::compute_circle_pip_chord_len_px(38, 2, 3, 16, 2.0f);
+        CHECK(linuxMax >= 4 && linuxMax <= 16);
+    }
+
+    // 1c. Icon corridor validation freezes on cross-axis displacement > 3 DIP.
+    {
+        const anim_sync::RectF outer{ 4.0f, 200.0f, 88.0f, 88.0f };
+        const anim_sync::RectF settledIcon{ 24.0f, 220.0f, 48.0f, 48.0f };
+        const anim_sync::RectF crossShifted{ 4.0f, 220.0f, 48.0f, 48.0f }; // vertical cross x center 28 vs 48
+        CHECK(anim_sync::is_icon_box_in_button_corridor(settledIcon, outer, 20.0f, 2.0f, true));
+        CHECK(!anim_sync::is_icon_box_in_button_corridor(crossShifted, outer, 20.0f, 2.0f, true));
+        // Horizontal edge: same icon is centered on cross-axis Y -> passes.
+        CHECK(anim_sync::is_icon_box_in_button_corridor(settledIcon, outer, 20.0f, 2.0f, false));
+    }
+
+    // 2. P1-3 Vertical Balanced Islands 200% DPI 96x1800 (outerMarginEdge=5, islandGap=8):
+    //    Start/Apps 13 px gap stays n=3 separate islands; asymmetric vertical Tray [8..80]
+    //    is symmetrized around 48 px ([8..88], width 80, >= 4 px edge margins).
+    {
+        LayoutCalcInput in{};
+        in.monitorIndex = 3001u;
+        in.edge = TaskbarEdge::Left;
+        in.dpi = 192u;
+        in.widthPx = 96u;
+        in.heightPx = 1800u;
+        in.shadowExpandPx = kVisualBleedDips;
+        in.layout = make_default_layout(LayoutMode::Islands); // outerMarginEdge=5, islandGap=8
+        MeasuredElement st{};
+        st.kind = TaskbarElementKind::StartButton;
+        st.visible = true;
+        st.x = 0.0f; st.y = 0.0f; st.w = 96.0f; st.h = 110.0f;
+        st.chrome = { 0.0f, 0.0f, 96.0f, 110.0f };
+        st.content = { 24.0f, 41.0f, 48.0f, 48.0f };
+        MeasuredElement app{};
+        app.kind = TaskbarElementKind::AppButton;
+        app.visible = true;
+        app.x = 0.0f; app.y = 123.0f; app.w = 96.0f; app.h = 88.0f; // 13.0 px slot gap
+        app.chrome = { 0.0f, 123.0f, 96.0f, 88.0f };
+        app.content = { 24.0f, 143.0f, 48.0f, 48.0f };
+        MeasuredElement tray{};
+        tray.kind = TaskbarElementKind::TrayArea;
+        tray.visible = true;
+        tray.x = 8.0f; tray.y = 1352.0f; tray.w = 72.0f; tray.h = 448.0f; // [8..80], center 44
+        tray.chrome = { 8.0f, 1352.0f, 72.0f, 448.0f };
+        tray.content = { 27.12f, 1370.0f, 40.0f, 400.0f };
+        in.elements = { st, app, tray };
+        const RoundlyLayoutFrame frame = RgnCalculator::compute_layout_frame(in);
+        CHECK(frame.shapeCount == 3u);
+        if (frame.shapeCount == 3u) {
+            CHECK(frame.shapes[0].groupId == 1u);
+            CHECK(frame.shapes[1].groupId == 2u);
+            CHECK(frame.shapes[2].groupId == 3u);
+            const float startAppGap = frame.shapes[1].y - (frame.shapes[0].y + frame.shapes[0].h);
+            CHECK(startAppGap >= 10.0f); // 13 px native gap is NOT force-merged
+            const RoundlyShapeRect& trayShape = frame.shapes[2];
+            const float crossCenter = trayShape.x + trayShape.w * 0.5f;
+            CHECK(std::fabs(crossCenter - 48.0f) <= 0.5f);
+            CHECK(trayShape.w >= 80.0f - 0.5f);
+            CHECK(trayShape.x >= 4.0f - 0.5f);                    // >= 2 DIP edge clamp
+            CHECK(trayShape.x + trayShape.w <= 96.0f - 4.0f + 0.5f);
+            // Equal breathing room around the asymmetric [8..80] tray box -> [8..88].
+            CHECK(trayShape.x <= 8.0f + 0.5f);
+            CHECK(trayShape.x + trayShape.w >= 80.0f - 0.5f);
+            // Right margin past 27.12 content edge is >= 4 px and symmetric with the left.
+            CHECK((trayShape.x + trayShape.w) - 27.12f >= 4.0f);
+            CHECK(trayShape.x <= tray.content.x - 4.0f + 0.5f);
+        }
+    }
+
+    // 3. P2-3 MotionPlan suppression: no-op From == To records and T0_Static/Instant clearing.
+    {
+        RoundlyMotionPlanRecord rec{};
+        rec.token = 1u;
+        rec.role = static_cast<uint32_t>(MotionRole::AppButton);
+        rec.action = static_cast<uint32_t>(MotionAction::Move);
+        rec.from = RoundlyShapeRect{ 10.0f, 6.0f, 36.0f, 36.0f, 18.0f, 2.0f, 2u, kShapeFlagElement };
+        rec.to = rec.from;
+        CHECK(motion_plan_records_are_static_noop({ rec }));
+        rec.to.x = 10.1f; // delta < 0.25 px
+        rec.to.cornerRadius = 18.2f;
+        CHECK(motion_plan_records_are_static_noop({ rec }));
+        rec.to.x = 14.0f; // real delta
+        CHECK(!motion_plan_records_are_static_noop({ rec }));
+        rec.to = rec.from;
+        rec.action = static_cast<uint32_t>(MotionAction::Appear);
+        CHECK(!motion_plan_records_are_static_noop({ rec }));
+        rec.action = static_cast<uint32_t>(MotionAction::Remove);
+        CHECK(!motion_plan_records_are_static_noop({ rec }));
+
+        // Instant / T0_Static appearance clears pending and retry MotionPlans for the monitor.
+        auto site = std::make_unique<RoundlyTapSite>();
+        RoundlyMotionPlanHeader ph{};
+        ph.monitorKey = 77u; ph.epoch = 1u; ph.generation = 1u;
+        ph.durationMs = 160u; ph.count = 1u; ph.transitionId = 9u;
+        RoundlyTapSite::PendingMotionPlan plan{};
+        plan.header = ph;
+        plan.records = { rec };
+        RoundlyLayoutFrame lf{};
+        site->m_pendingMotionPlans[77u] = plan;
+        site->m_retryMotionPlans[77u] = plan;
+        site->maybe_emit_motion_plan(
+            77u, 0ull, 0ull, false, lf, {}, {}, false, false, false,
+            MotionProfile::Instant, false);
+        CHECK(site->m_pendingMotionPlans.count(77u) == 0u);
+        CHECK(site->m_retryMotionPlans.count(77u) == 0u);
+        site->m_pendingMotionPlans[77u] = plan;
+        site->m_retryMotionPlans[77u] = plan;
+        site->maybe_emit_motion_plan(
+            77u, 0ull, 0ull, false, lf, {}, {}, false, false, false,
+            MotionProfile::Fluid, true); // T0_Static / Solid appearance
+        CHECK(site->m_pendingMotionPlans.count(77u) == 0u);
+        CHECK(site->m_retryMotionPlans.count(77u) == 0u);
+    }
+
+    // 4. P2-4 Circles close: shrinking AppButton whose icon slides > 3.5 DIP off the
+    //    cross-axis hides the decorative orb immediately while keeping structuralVisible.
+    {
+        anim_sync::DirectionalSlotGateInput in{};
+        in.baseVisible = true;
+        in.outerBox = anim_sync::RectF{ 0.0f, 400.0f, 96.0f, 88.0f };
+        in.contentBox = anim_sync::RectF{ 24.0f, 418.0f, 48.0f, 48.0f };
+        in.isAppButton = true;
+        in.circlesMode = true;
+        in.isVerticalEdge = true;
+        in.dpiScale = 2.0f;
+        in.peerAppMedianExtentPx = 88.0f;
+        in.rawGlyph = anim_sync::GlyphVisibility::Visible;
+        in.previous = anim_sync::SlotPresenceHistory{ 88.0f, true };
+        const auto stable = anim_sync::evaluate_directional_slot_gate(in);
+        CHECK(stable.direction == anim_sync::SlotMotionDirection::Stable);
+        CHECK(stable.effectiveGlyph == anim_sync::GlyphVisibility::Visible);
+        CHECK(stable.decorativeVisible);
+
+        in.outerBox = anim_sync::RectF{ 0.0f, 400.0f, 96.0f, 84.0f }; // shrinking 88 -> 84 (not < 0.92x)
+        in.contentBox = anim_sync::RectF{ 14.0f, 418.0f, 48.0f, 48.0f }; // cross center 38 vs 48 = 10 px > 7
+        const auto sliding = anim_sync::evaluate_directional_slot_gate(in);
+        CHECK(sliding.direction == anim_sync::SlotMotionDirection::Shrinking);
+        CHECK(!sliding.collapsing); // above 0.92 * 88 = 80.96
+        CHECK(sliding.effectiveGlyph == anim_sync::GlyphVisibility::Hidden);
+        CHECK(!sliding.decorativeVisible);
+        CHECK(sliding.structuralVisible); // GA-1A fail-open invariant intact
+        // Horizontal taskbar: cross-axis is Y (content y center 10+24=34 vs outer 48 = 14 px shift).
+        anim_sync::DirectionalSlotGateInput horiz = in;
+        horiz.isVerticalEdge = false;
+        horiz.outerBox = anim_sync::RectF{ 400.0f, 0.0f, 84.0f, 96.0f };
+        horiz.contentBox = anim_sync::RectF{ 418.0f, 10.0f, 48.0f, 48.0f };
+        const auto horizRes = anim_sync::evaluate_directional_slot_gate(horiz);
+        CHECK(horizRes.direction == anim_sync::SlotMotionDirection::Shrinking);
+        CHECK(horizRes.effectiveGlyph == anim_sync::GlyphVisibility::Hidden);
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -10197,6 +10426,7 @@ int wmain(int argc, wchar_t** argv) {
     test_ga1_tap_safety_p0_fixes();
     test_ga2_motion_geometry_p0_fixes();
     test_ga3b_autohide_multimon_dpi_and_perf();
+    test_track_f1_pip_corridor_and_layout_hygiene();
 #if defined(ROUNDLY_TAP_HAS_D3_MOTION_HOOK)
     run_composition_motion_cases();
 #endif

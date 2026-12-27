@@ -638,56 +638,34 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
             const int ideal = static_cast<int>(std::lround(dFittedChrome)) + pipFromEdgePx;
             const int minBandInsetPx = static_cast<int>(std::ceil(1.5f * ctx.dpiScale));
             const int lower = static_cast<int>(std::floor(dVisualBand)) + minBandInsetPx;
-            const int iconClearPx = static_cast<int>(std::ceil(roundly::kPipIconClearanceDips * ctx.dpiScale));
+            const float shapeEdgePx = isCircleApps ? dFittedChrome : dVisualBand;
 
-            // P0-C3: Validate live iconBox from TransformToVisual before computing upper bound.
-            // If the icon is mid-slide (edge_dist < 0 or outside the owning button's outerBox),
-            // freeze the current RunningIndicator corridor instead of rolling back and wiping
-            // m_pipOriginByHandle (which causes the pip to jump onto the exiting icon).
+            // P0-C3 + P2-2: Validate live iconBox from TransformToVisual before computing
+            // the corridor. If the icon is mid-slide (edge_dist < 0, cross-axis displaced,
+            // or outside the owning button's outerBox), freeze the current RunningIndicator
+            // instead of rolling back and wiping m_pipOriginByHandle.
+            bool hasSettledIcon = false;
+            float iconEdgeDistPx = 0.0f;
             if (iconBox.valid()) {
-                const float iconEdgeDist = edge_dist(iconBox);
+                iconEdgeDistPx = edge_dist(iconBox);
                 const anim_sync::RectF iconRect{ iconBox.x, iconBox.y, iconBox.w, iconBox.h };
                 const anim_sync::RectF outerRect = ownerMe
                     ? anim_sync::RectF{ ownerMe->x, ownerMe->y, ownerMe->w, ownerMe->h }
                     : anim_sync::RectF{ parentBox.x, parentBox.y, parentBox.w, parentBox.h };
-                if (!anim_sync::is_icon_box_in_button_corridor(iconRect, outerRect, iconEdgeDist, ctx.dpiScale)) {
+                if (!anim_sync::is_icon_box_in_button_corridor(
+                        iconRect, outerRect, iconEdgeDistPx, ctx.dpiScale, ctx.vertical)) {
                     continue;
                 }
+                hasSettledIcon = true;
             }
 
-            const int upper = iconBox.valid()
-                ? (static_cast<int>(std::floor(edge_dist(iconBox))) - iconClearPx - pipThickPx)
-                : 0x3fffffff;
-
-            int finalThickPx = pipThickPx;
-            bool applyReducedThick = false;
-            int target = ideal;
-            bool impossibleOverlap = false;
-
-            if (iconBox.valid() && lower > upper) {
-                // Priority 1: zero icon overlap — relax band edge inset toward 0 px first
-                const int relaxedLower = static_cast<int>(std::floor(dVisualBand));
-                if (relaxedLower <= upper) {
-                    target = std::clamp(ideal, relaxedLower, upper);
-                } else {
-                    // Priority 2: try thinner pip (down to min 2 DIP) to preserve 2 DIP icon clearance
-                    const int minThickPx = (std::max)(1, static_cast<int>(std::lround(2.0f * ctx.dpiScale)));
-                    const int upperThin = static_cast<int>(std::floor(edge_dist(iconBox))) - iconClearPx - minThickPx;
-                    if (relaxedLower <= upperThin) {
-                        applyReducedThick = true;
-                        finalThickPx = (std::max)(minThickPx, static_cast<int>(std::floor(edge_dist(iconBox))) - iconClearPx - relaxedLower);
-                        finalThickPx = (std::min)(pipThickPx, finalThickPx);
-                        const int adjUpper = static_cast<int>(std::floor(edge_dist(iconBox))) - iconClearPx - finalThickPx;
-                        target = std::clamp(ideal, relaxedLower, adjUpper);
-                    } else {
-                        impossibleOverlap = true;
-                    }
-                }
-            } else if (iconBox.valid()) {
-                target = std::clamp(ideal, lower, upper);
-            } else {
-                target = (std::max)(ideal, lower);
-            }
+            const anim_sync::RunningIndicatorPlacement placement =
+                anim_sync::resolve_running_indicator_corridor(
+                    ideal, lower, shapeEdgePx, iconEdgeDistPx, pipThickPx, ctx.dpiScale, hasSettledIcon);
+            const int finalThickPx = placement.thickPx;
+            const bool applyReducedThick = placement.reducedThick;
+            int target = placement.targetPx;
+            const bool impossibleOverlap = placement.impossibleOverlap;
 
             if (impossibleOverlap) {
                 anyPipImpossibleOverlap = true;
@@ -697,7 +675,8 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                 m_pipOriginByHandle.erase(h);
                 if (m_loggedPipOverlapHandles.insert(h).second) {
                     queue_tap_log("[PIP] Rolled back RunningIndicator h=" + std::to_string(h) +
-                        " due to lower > upper (" + std::to_string(lower) + " > " + std::to_string(upper) + ")");
+                        " due to corridor < 3px (" +
+                        std::to_string(static_cast<int>(std::floor(iconEdgeDistPx - shapeEdgePx))) + "px)");
                 }
                 continue;
             }
@@ -788,26 +767,15 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
                 double maxMainDips = owned
                     ? anim_sync::resolve_running_indicator_max_main(limit, limitKey, -1.0) : -1.0;
                 if (maxMainDips <= 0.0) {
-                    const int plannedFromCircle = (std::max)(0, target - static_cast<int>(std::lround(dFittedChrome)));
-                    int actualFromCircle = plannedFromCircle;
-                    if (curPip.valid() && chromeBox.valid()) {
-                        float measEdge = static_cast<float>(plannedFromCircle);
-                        switch (ctx.edge) {
-                            case TaskbarEdge::Left:   measEdge = curPip.x - chromeBox.x; break;
-                            case TaskbarEdge::Right:  measEdge = (chromeBox.x + chromeBox.w) - (curPip.x + curPip.w); break;
-                            case TaskbarEdge::Top:    measEdge = curPip.y - chromeBox.y; break;
-                            case TaskbarEdge::Bottom: measEdge = (chromeBox.y + chromeBox.h) - (curPip.y + curPip.h); break;
-                        }
-                        actualFromCircle = (std::max)(0, (std::min)(
-                            plannedFromCircle, static_cast<int>(std::floor(measEdge))));
-                    }
-                    const int chordMaxPx = roundly::compute_circle_pip_max_len_px(
-                        ctx.fitPlan.circlePx, actualFromCircle, finalThickPx, ctx.fitPlan.pipLenPx, ctx.dpiScale);
-                    int targetLenPx = chordMaxPx;
+                    // P2-2: clamp to the real circle chord at the pill's outer edge (target),
+                    // keeping >= 2 px safety margin inside the circle arc at both ends.
+                    const int fromCirclePx = (std::max)(0, target - static_cast<int>(std::lround(dFittedChrome)));
+                    int targetLenPx = anim_sync::compute_circle_pip_chord_len_px(
+                        ctx.fitPlan.circlePx, fromCirclePx, finalThickPx, ctx.fitPlan.pipLenPx, 2.0f);
                     if (deltaCenter > 0.5f) {
                         const float rOuter = static_cast<float>(ctx.fitPlan.circlePx) * 0.5f;
-                        const float rTarget = (std::max)(2.0f, rOuter - 0.5f * ctx.dpiScale);
-                        const float dxOuter = (std::max)(0.0f, rOuter - static_cast<float>(actualFromCircle));
+                        const float rTarget = (std::max)(2.0f, rOuter - 2.0f);
+                        const float dxOuter = (std::max)(0.0f, rOuter - static_cast<float>(fromCirclePx));
                         const float halfChordOuter = (rTarget > dxOuter) ? std::sqrt(rTarget * rTarget - dxOuter * dxOuter) : 0.0f;
                         const int safeSpan = (std::max)(4, static_cast<int>(std::floor(2.0f * (std::max)(2.0f, halfChordOuter - deltaCenter))));
                         targetLenPx = (std::min)(targetLenPx, safeSpan);
@@ -1004,7 +972,24 @@ void RoundlyTapSite::run_root_fitcheck_ui(TapRootApplyContext& ctx) {
             if (me.kind == TaskbarElementKind::ShowDesktop) {
                 continue;
             }
-            if (me.chrome.valid()) {
+            // P2-2: filter DWM close-animation frames (off-screen box or icon content
+            // displaced > 3 DIP from its settled slot) so FITCHECK stays viol=0.
+            if (me.x < 0.0f || me.y < 0.0f) {
+                continue;
+            }
+            const anim_sync::RectF outerR{ me.x, me.y, me.w, me.h };
+            if (!outerR.valid()) {
+                continue;
+            }
+            const bool chromeSettled = !me.chrome.valid() ||
+                anim_sync::fitcheck_box_settled(
+                    anim_sync::RectF{ me.chrome.x, me.chrome.y, me.chrome.w, me.chrome.h },
+                    outerR, ctx.dpiScale);
+            const bool contentSettled = !me.content.valid() ||
+                anim_sync::fitcheck_box_settled(
+                    anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h },
+                    outerR, ctx.dpiScale);
+            if (me.chrome.valid() && chromeSettled) {
                 if (const auto* sh = find_shape_for_box(me.chrome)) {
                     if (!anim_sync::fitcheck_box_within_shape(
                             anim_sync::RectF{ me.chrome.x, me.chrome.y, me.chrome.w, me.chrome.h },
@@ -1014,7 +999,7 @@ void RoundlyTapSite::run_root_fitcheck_ui(TapRootApplyContext& ctx) {
                     }
                 }
             }
-            if (me.content.valid()) {
+            if (me.content.valid() && contentSettled) {
                 if (const auto* sh = find_shape_for_box(me.content)) {
                     if (!anim_sync::fitcheck_box_within_shape(
                             anim_sync::RectF{ me.content.x, me.content.y, me.content.w, me.content.h },
@@ -1033,39 +1018,10 @@ void RoundlyTapSite::run_root_fitcheck_ui(TapRootApplyContext& ctx) {
             if (!ctx.is_effectively_visible(fe)) continue;
             const Box pb = ctx.measure_box_in_ref(fe);
             if (!pb.valid()) continue;
+            if (pb.x < 0.0f || pb.y < 0.0f) continue;
 
-            if (const auto* sh = find_shape_for_box(pb)) {
-                const Box sb{ sh->x, sh->y, sh->w, sh->h };
-                const float tolPx = anim_sync::fitcheck_tolerance_px(1.0f, ctx.dpiScale);
-                if (!anim_sync::fitcheck_box_within_shape(
-                        anim_sync::RectF{ pb.x, pb.y, pb.w, pb.h },
-                        anim_sync::RectF{ sh->x, sh->y, sh->w, sh->h },
-                        1.0f, ctx.dpiScale)) {
-                    record_viol("pip", -1, pb, sb);
-                } else if (sh->squircleExp <= 2.01f &&
-                           std::fabs(sh->w - sh->h) <= anim_sync::fitcheck_tolerance_px(2.0f, ctx.dpiScale) &&
-                           std::fabs(sh->cornerRadius - (std::min)(sh->w, sh->h) * 0.5f) <= anim_sync::fitcheck_tolerance_px(2.0f, ctx.dpiScale)) {
-                    const float cx = sh->x + sh->w * 0.5f;
-                    const float cy = sh->y + sh->h * 0.5f;
-                    const float rCircle = (std::min)(sh->w, sh->h) * 0.5f + tolPx;
-                    const float corners[4][2] = {
-                        { pb.x, pb.y },
-                        { pb.x + pb.w, pb.y },
-                        { pb.x, pb.y + pb.h },
-                        { pb.x + pb.w, pb.y + pb.h }
-                    };
-                    for (const auto& c : corners) {
-                        const float dx = c[0] - cx;
-                        const float dy = c[1] - cy;
-                        if (dx * dx + dy * dy > rCircle * rCircle) {
-                            record_viol("pip_circle", -1, pb, sb);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Verify 2 DIP icon clearance without badge overlap
+            // Resolve owning button first so sliding-out / off-screen buttons skip all
+            // FITCHECK checks (pip, pip_circle, pip_clr) during DWM close animations.
             const MeasuredElement* pipBtnMe = (pipTarget.ownerElemIndex < ctx.bgCalcInput.elements.size())
                 ? &ctx.bgCalcInput.elements[pipTarget.ownerElemIndex]
                 : nullptr;
@@ -1093,15 +1049,92 @@ void RoundlyTapSite::run_root_fitcheck_ui(TapRootApplyContext& ctx) {
                 } catch (...) {
                 }
             }
+            if (pipBtnMe) {
+                if (pipBtnMe->x < 0.0f || pipBtnMe->y < 0.0f) continue;
+                if (pipBtnMe->content.valid()) {
+                    const anim_sync::RectF btnOuter{
+                        pipBtnMe->x, pipBtnMe->y, pipBtnMe->w, pipBtnMe->h };
+                    if (!anim_sync::fitcheck_box_settled(
+                            anim_sync::RectF{ pipBtnMe->content.x, pipBtnMe->content.y, pipBtnMe->content.w, pipBtnMe->content.h },
+                            btnOuter, ctx.dpiScale)) {
+                        continue;
+                    }
+                }
+            }
+
+            const RoundlyShapeRect* pipShape = find_shape_for_box(pb);
+            if (pipShape) {
+                const RoundlyShapeRect& sh = *pipShape;
+                const Box sb{ sh.x, sh.y, sh.w, sh.h };
+                const float tolPx = anim_sync::fitcheck_tolerance_px(1.0f, ctx.dpiScale);
+                if (!anim_sync::fitcheck_box_within_shape(
+                        anim_sync::RectF{ pb.x, pb.y, pb.w, pb.h },
+                        anim_sync::RectF{ sh.x, sh.y, sh.w, sh.h },
+                        1.0f, ctx.dpiScale)) {
+                    record_viol("pip", -1, pb, sb);
+                } else if (sh.squircleExp <= 2.01f &&
+                           std::fabs(sh.w - sh.h) <= anim_sync::fitcheck_tolerance_px(2.0f, ctx.dpiScale) &&
+                           std::fabs(sh.cornerRadius - (std::min)(sh.w, sh.h) * 0.5f) <= anim_sync::fitcheck_tolerance_px(2.0f, ctx.dpiScale)) {
+                    const float cx = sh.x + sh.w * 0.5f;
+                    const float cy = sh.y + sh.h * 0.5f;
+                    const float rCircle = (std::min)(sh.w, sh.h) * 0.5f + tolPx;
+                    const float corners[4][2] = {
+                        { pb.x, pb.y },
+                        { pb.x + pb.w, pb.y },
+                        { pb.x, pb.y + pb.h },
+                        { pb.x + pb.w, pb.y + pb.h }
+                    };
+                    for (const auto& c : corners) {
+                        const float dx = c[0] - cx;
+                        const float dy = c[1] - cy;
+                        if (dx * dx + dy * dy > rCircle * rCircle) {
+                            record_viol("pip_circle", -1, pb, sb);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Verify balanced icon clearance without badge overlap. Tight corridors accept
+            // >= max(1, round(1 DIP)) while still flagging real overlaps and glass overhang.
             if (pipBtnMe && pipBtnMe->content.valid()) {
                 float clr = minPipClearPx;
+                float overhangPx = 1e9f;
+                float corridorPx = 1e9f;
+                const float shapeStartCross = pipShape ? (ctx.vertical ? pipShape->x : pipShape->y) : 0.0f;
+                const float shapeEndCross = pipShape
+                    ? (ctx.vertical ? (pipShape->x + pipShape->w) : (pipShape->y + pipShape->h))
+                    : (ctx.vertical ? ctx.bgWidthPx : ctx.bgHeightPx);
                 switch (ctx.edge) {
-                    case TaskbarEdge::Left:   clr = pipBtnMe->content.x - (pb.x + pb.w); break;
-                    case TaskbarEdge::Right:  clr = pb.x - (pipBtnMe->content.x + pipBtnMe->content.w); break;
-                    case TaskbarEdge::Top:    clr = pipBtnMe->content.y - (pb.y + pb.h); break;
-                    case TaskbarEdge::Bottom: clr = pb.y - (pipBtnMe->content.y + pipBtnMe->content.h); break;
+                    case TaskbarEdge::Left:
+                        clr = pipBtnMe->content.x - (pb.x + pb.w);
+                        overhangPx = pb.x - shapeStartCross;
+                        corridorPx = pipBtnMe->content.x - shapeStartCross;
+                        break;
+                    case TaskbarEdge::Right:
+                        clr = pb.x - (pipBtnMe->content.x + pipBtnMe->content.w);
+                        overhangPx = shapeEndCross - (pb.x + pb.w);
+                        corridorPx = shapeEndCross - (pipBtnMe->content.x + pipBtnMe->content.w);
+                        break;
+                    case TaskbarEdge::Top:
+                        clr = pipBtnMe->content.y - (pb.y + pb.h);
+                        overhangPx = pb.y - shapeStartCross;
+                        corridorPx = pipBtnMe->content.y - shapeStartCross;
+                        break;
+                    case TaskbarEdge::Bottom:
+                    default:
+                        clr = pb.y - (pipBtnMe->content.y + pipBtnMe->content.h);
+                        overhangPx = shapeEndCross - (pb.y + pb.h);
+                        corridorPx = shapeEndCross - (pipBtnMe->content.y + pipBtnMe->content.h);
+                        break;
                 }
-                if (clr < minPipClearPx - 1.0f) {
+                const float tightClearPx = (std::max)(1.0f, std::round(1.0f * ctx.dpiScale));
+                const float idealGapPx = std::ceil(1.5f * ctx.dpiScale);
+                const bool tightCorridor = corridorPx <
+                    static_cast<float>(ctx.fitPlan.pipThickPx) + 2.0f * idealGapPx;
+                const float requiredClearPx = tightCorridor ? tightClearPx : minPipClearPx;
+                const float clearTol = tightCorridor ? 0.25f : 1.0f;
+                if (clr <= 0.0f || overhangPx < 1.0f || clr < requiredClearPx - clearTol) {
                     record_viol("pip_clr", static_cast<int>(std::lround(clr)), pb, pipBtnMe->content);
                 }
             }

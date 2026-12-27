@@ -1652,9 +1652,16 @@ void RoundlyTapSite::handle_ipc_message(HANDLE pipe, const RoundlyIpcHeader& hdr
                         }
                         if (ok) {
                             const uint32_t monKey = ps.key.monitorKey;
-                            queue_motion_log("[MOTION] PresentedSurface recv mon=" + std::to_string(monKey) +
-                                " gen=" + std::to_string(ps.key.surfaceGeneration) +
-                                " present=" + std::to_string(ps.presentCount), monKey);
+                            if (stateChanged) {
+                                queue_motion_log("[MOTION] PresentedSurface recv mon=" + std::to_string(monKey) +
+                                    " gen=" + std::to_string(ps.key.surfaceGeneration) +
+                                    " present=" + std::to_string(ps.presentCount), monKey);
+                            } else {
+                                // P2-1: duplicate PresentedSurface frames are Debug-level only.
+                                queue_tap_log_debug("[MOTION] PresentedSurface duplicate mon=" + std::to_string(monKey) +
+                                    " gen=" + std::to_string(ps.key.surfaceGeneration) +
+                                    " present=" + std::to_string(ps.presentCount));
+                            }
                             if (stateChanged) {
                                 dispatch_to_ui([this]() { apply_current_config_on_ui_thread(); });
                             }

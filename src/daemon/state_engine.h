@@ -596,8 +596,14 @@ public:
         IntentionalStop = 0,
         UnexpectedCrash = 1,
         CleanExit = 2,
-        DeviceLost = 3
+        DeviceLost = 3,
+        // F2: duplicate render instance exited because another roundly_render holds the
+        // single-instance mutex (exitCode == 2). Non-crash: must NOT consume restart
+        // budget and must NOT tear down an active sibling worker.
+        DuplicateInstance = 4
     };
+
+    static constexpr DWORD kDuplicateInstanceExitCode = 2u;
 
     LifecycleAction evaluate(
         bool needed,
@@ -658,6 +664,14 @@ struct RenderPeerFacts {
 };
 
 RenderPeerAction decide_render_peer_action(const RenderPeerFacts& facts) noexcept;
+
+// F2/P1-2: pure Start-menu host classification. Recognizes both the classic
+// StartMenuExperienceHost.exe host and the Windows 11 26H2 ShellHost.exe host
+// (window class ShellUXFrameWindowClass). Used for StartOpen detection and for
+// excluding shell host windows from is_user_app_window().
+bool is_start_menu_host_process(const std::wstring& procBasename, const std::wstring& windowClass) noexcept;
+bool is_search_host_process(const std::wstring& procBasename) noexcept;
+bool is_shell_host_window_class(const std::wstring& windowClass) noexcept;
 
 // D11: pure foreground fullscreen candidate classification (filters hidden, cloaked and service windows).
 struct FullscreenWindowTraits {

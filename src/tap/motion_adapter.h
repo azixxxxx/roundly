@@ -1457,6 +1457,36 @@ inline uint64_t motion_plan_records_signature(const std::vector<RoundlyMotionPla
     return h;
 }
 
+// P2-3: true when every record is already at its final geometry (from == to within
+// 0.25 px on x/y/w/h/cornerRadius) and no shape appears or disappears.
+inline bool motion_shape_rect_close(
+    const RoundlyShapeRect& a,
+    const RoundlyShapeRect& b,
+    float tolerancePx = 0.25f) noexcept {
+    return std::fabs(a.x - b.x) < tolerancePx &&
+           std::fabs(a.y - b.y) < tolerancePx &&
+           std::fabs(a.w - b.w) < tolerancePx &&
+           std::fabs(a.h - b.h) < tolerancePx &&
+           std::fabs(a.cornerRadius - b.cornerRadius) < tolerancePx;
+}
+
+inline bool motion_plan_records_are_static_noop(
+    const std::vector<RoundlyMotionPlanRecord>& records) noexcept {
+    if (records.empty()) {
+        return true;
+    }
+    for (const auto& r : records) {
+        if (r.action == static_cast<uint32_t>(MotionAction::Appear) ||
+            r.action == static_cast<uint32_t>(MotionAction::Remove)) {
+            return false;
+        }
+        if (!motion_shape_rect_close(r.from, r.to, 0.25f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::vector<anim_sync::RectF> tap_collect_protected_boxes(
     const std::vector<MeasuredElement>& elements,
     const RoundlyLayoutFrame* clipFrame = nullptr) {

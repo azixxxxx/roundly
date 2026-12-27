@@ -22,9 +22,9 @@
             Grid.Row="0"
             Background="Transparent">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="TitleBarLeftColumn" Width="*" MinWidth="112" />
                 <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="TitleBarRightColumn" Width="*" MinWidth="198" />
             </Grid.ColumnDefinitions>
 
             <!-- Left: Brand logo + title (drag-safe) -->

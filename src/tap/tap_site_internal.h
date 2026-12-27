@@ -97,6 +97,10 @@ extern const std::wstring kPropBorderThickness;
 
 extern std::atomic<long> g_dllRefCount;
 
+// Debug-only log gate (opt-in via ROUNDLY_TAP_DEBUG_LOG=1). High-volume diagnostics
+// ([TRACE], [TAPDUMP], duplicate PresentedSurface) stay out of Info logs by default.
+bool tap_debug_log_enabled() noexcept;
+
 std::string format_shape_rect_diag(const RoundlyShapeRect& rect) noexcept;
 std::string format_layout_frame_diag(const RoundlyLayoutFrame& frame) noexcept;
 std::string format_motion_plan_diag(
@@ -403,6 +407,7 @@ private:
     void perform_ui_teardown_on_current_thread(bool drainSurfaceStates = false, bool releaseSingleton = true) noexcept;
     void queue_applied_appearance_if_changed(const RoundlyMonitorAppearancePayload& payload) noexcept;
     void queue_tap_log(const std::string& line) noexcept;
+    void queue_tap_log_debug(const std::string& line) noexcept;
     void queue_motion_log(const std::string& line, uint32_t monitorKey = 0u) noexcept;
     bool motion_plan_enabled() noexcept;
     bool motion_surface_enabled() noexcept;
@@ -435,7 +440,8 @@ private:
         bool docked,
         bool surfaceRequested,
         bool prepareSurface,
-        MotionProfile motionProfile) noexcept;
+        MotionProfile motionProfile,
+        bool staticAppearance = false) noexcept;
     void maybe_emit_static_surface_plan(
         uint32_t monitorKey,
         const RoundlyLayoutFrame& layoutFrame) noexcept;
@@ -712,6 +718,7 @@ private:
     DWORD m_daemonPid = 0;
     HANDLE m_daemonHandle = nullptr;
     HANDLE m_daemonWait = nullptr;
+    std::atomic<uint64_t> m_daemonWatcherGen{ 0 };
 
     HANDLE m_stopEvent = nullptr;
     HANDLE m_sendEvent = nullptr;

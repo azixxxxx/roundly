@@ -95,6 +95,17 @@ bool is_user_app_window(HWND hwnd) {
             return false;
         }
     }
+
+    // F2/P1-2: Win11 26H2 Start menu host (ShellHost.exe / ShellUXFrameWindowClass)
+    // must never be misclassified as a maximized user app window.
+    if (is_shell_host_window_class(cls)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        std::wstring proc = get_process_basename(pid);
+        if (proc == L"shellhost.exe") {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -244,6 +255,27 @@ bool read_reg_dword(HKEY key, const wchar_t* valueName, DWORD& outVal) noexcept 
 }
 
 } // namespace
+
+// F2/P1-2: Windows 11 26H2 hosts the native Start menu in ShellHost.exe with window
+// class ShellUXFrameWindowClass (previously StartMenuExperienceHost.exe).
+bool is_shell_host_window_class(const std::wstring& windowClass) noexcept {
+    return windowClass == L"ShellUXFrameWindowClass";
+}
+
+bool is_start_menu_host_process(const std::wstring& procBasename, const std::wstring& windowClass) noexcept {
+    if (procBasename == L"startmenuexperiencehost.exe") {
+        return true;
+    }
+    // Win11 26H2: Start menu foreground window is hosted by ShellHost.exe.
+    if (procBasename == L"shellhost.exe" && is_shell_host_window_class(windowClass)) {
+        return true;
+    }
+    return false;
+}
+
+bool is_search_host_process(const std::wstring& procBasename) noexcept {
+    return procBasename == L"searchhost.exe" || procBasename == L"searchapp.exe";
+}
 
 DynamicStateId resolve_dynamic_state(const StateSignals& signals) noexcept {
     if (signals.fullscreenApp) return DynamicStateId::FullscreenApp;
@@ -1134,9 +1166,10 @@ StateSignals collect_signals_impl(
         DWORD fgPid = 0;
         GetWindowThreadProcessId(fg, &fgPid);
         std::wstring proc = get_process_basename(fgPid);
-        if (proc == L"startmenuexperiencehost.exe") {
+        const std::wstring fgClass = get_window_class(fg);
+        if (is_start_menu_host_process(proc, fgClass)) {
             s.startOpen = true;
-        } else if (proc == L"searchhost.exe" || proc == L"searchapp.exe") {
+        } else if (is_search_host_process(proc)) {
             s.searchOpen = true;
         } else {
             uint32_t fgMonKey = 0u;
@@ -2054,6 +2087,12 @@ RenderLifecycleController::ExitClassification RenderLifecycleController::classif
     }
     if (exitCode == kDeviceLostExitCode) {
         return ExitClassification::DeviceLost;
+    }
+    // F2/P1-1B: exitCode == 2 means a duplicate roundly_render instance exited because
+    // another instance already holds the single-instance mutex. This is NOT a crash:
+    // it must not consume restart budget and must not tear down the active sibling.
+    if (exitCode == kDuplicateInstanceExitCode) {
+        return ExitClassification::DuplicateInstance;
     }
     return ExitClassification::UnexpectedCrash;
 }
