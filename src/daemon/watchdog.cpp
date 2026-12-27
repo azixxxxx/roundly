@@ -1,4 +1,5 @@
 #include "watchdog.h"
+#include "roundly_log.h"
 
 #include <Psapi.h>
 #include <ShlObj.h>
@@ -94,6 +95,21 @@ std::wstring sanitize_tag(const std::wstring& tag) {
     return out.empty() ? L"1.0.0" : out;
 }
 
+bool is_transient_move_error_wd(DWORD err, const std::wstring& targetPath) noexcept {
+    if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+        return true;
+    }
+    if (err == ERROR_ACCESS_DENIED) {
+        const DWORD attrs = GetFileAttributesW(targetPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            ((attrs & FILE_ATTRIBUTE_READONLY) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool write_small_file_atomic(const std::wstring& path, const std::string& content) {
     auto sep = path.find_last_of(L"\\/");
     if (sep != std::wstring::npos) {
@@ -124,7 +140,9 @@ bool write_small_file_atomic(const std::wstring& path, const std::string& conten
         if (written != content.size()) ok = FALSE;
     }
     if (ok) {
-        FlushFileBuffers(h);
+        if (!FlushFileBuffers(h)) {
+            ok = FALSE;
+        }
     }
     CloseHandle(h);
 
@@ -133,11 +151,19 @@ bool write_small_file_atomic(const std::wstring& path, const std::string& conten
         return false;
     }
 
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
+    constexpr int kMaxAttempts = 5;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (attempt + 1 >= kMaxAttempts || !is_transient_move_error_wd(err, path)) {
+            break;
+        }
+        Sleep(static_cast<DWORD>(10 + attempt * 5));
     }
-    return true;
+    DeleteFileW(tmpPath.c_str());
+    return false;
 }
 
 bool read_small_file(const std::wstring& path, std::string& out) {
@@ -199,26 +225,8 @@ bool delete_file_verified(const std::wstring& path) {
 } // namespace
 
 std::wstring default_roundly_data_dir() {
-    PWSTR localAppData = nullptr;
-    std::wstring base;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
-        base = localAppData;
-        CoTaskMemFree(localAppData);
-    } else {
-        wchar_t envBuf[MAX_PATH]{};
-        DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, static_cast<DWORD>(std::size(envBuf)));
-        if (len > 0 && len < std::size(envBuf)) {
-            base.assign(envBuf, len);
-        } else {
-            wchar_t tmp[MAX_PATH]{};
-            GetTempPathW(static_cast<DWORD>(std::size(tmp)), tmp);
-            base = tmp;
-        }
-    }
-    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
-        base.pop_back();
-    }
-    return base + L"\\Roundly";
+    // P1-13: single canonical resolver shared across logger, watchdog, and config_store.
+    return roundly::log::resolve_data_dir();
 }
 
 std::wstring default_stage_dir() {
@@ -376,10 +384,99 @@ std::wstring decode_xml_entities(std::wstring_view text) {
             if (text.substr(i, 5) == L"&amp;") { out.push_back(L'&'); i += 4; continue; }
             if (text.substr(i, 6) == L"&quot;") { out.push_back(L'"'); i += 5; continue; }
             if (text.substr(i, 6) == L"&apos;") { out.push_back(L'\''); i += 5; continue; }
+            if (i + 3 < text.size() && text[i + 1] == L'#') {
+                const size_t semi = text.find(L';', i + 2);
+                if (semi != std::wstring_view::npos && semi - i <= 10u) {
+                    const bool isHex = (text[i + 2] == L'x' || text[i + 2] == L'X');
+                    const size_t numStart = isHex ? (i + 3) : (i + 2);
+                    if (numStart < semi) {
+                        uint64_t codePoint = 0;
+                        bool valid = true;
+                        for (size_t k = numStart; k < semi; ++k) {
+                            const wchar_t ch = text[k];
+                            uint32_t digit = 0;
+                            if (ch >= L'0' && ch <= L'9') {
+                                digit = static_cast<uint32_t>(ch - L'0');
+                            } else if (isHex && ch >= L'a' && ch <= L'f') {
+                                digit = 10u + static_cast<uint32_t>(ch - L'a');
+                            } else if (isHex && ch >= L'A' && ch <= L'F') {
+                                digit = 10u + static_cast<uint32_t>(ch - L'A');
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                            codePoint = codePoint * (isHex ? 16ull : 10ull) + digit;
+                            if (codePoint > 0x10FFFFull) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if (valid && codePoint > 0 && codePoint <= 0xFFFFull) {
+                            out.push_back(static_cast<wchar_t>(codePoint));
+                            i = semi;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         out.push_back(text[i]);
     }
     return out;
+}
+
+std::wstring decode_xml_content_with_cdata(std::wstring_view content) {
+    constexpr std::wstring_view kCdataOpen = L"<![CDATA[";
+    constexpr std::wstring_view kCdataClose = L"]]>";
+
+    std::wstring out;
+    out.reserve(content.size());
+    size_t pos = 0;
+    while (pos < content.size()) {
+        const size_t cdataStart = content.find(kCdataOpen, pos);
+        if (cdataStart == std::wstring_view::npos) {
+            out += decode_xml_entities(content.substr(pos));
+            break;
+        }
+        if (cdataStart > pos) {
+            out += decode_xml_entities(content.substr(pos, cdataStart - pos));
+        }
+        const size_t payloadStart = cdataStart + kCdataOpen.size();
+        const size_t cdataEnd = content.find(kCdataClose, payloadStart);
+        if (cdataEnd == std::wstring_view::npos) {
+            out += decode_xml_entities(content.substr(cdataStart));
+            break;
+        }
+        out.append(content.data() + payloadStart, cdataEnd - payloadStart);
+        pos = cdataEnd + kCdataClose.size();
+    }
+    return out;
+}
+
+size_t find_closing_tag_skipping_cdata(
+    std::wstring_view xml,
+    std::wstring_view closeTag,
+    size_t startPos) {
+    constexpr std::wstring_view kCdataOpen = L"<![CDATA[";
+    constexpr std::wstring_view kCdataClose = L"]]>";
+
+    size_t pos = startPos;
+    while (pos < xml.size()) {
+        const size_t closePos = find_ci(xml, closeTag, pos);
+        if (closePos == std::wstring_view::npos) {
+            return std::wstring_view::npos;
+        }
+        const size_t cdataStart = xml.find(kCdataOpen, pos);
+        if (cdataStart == std::wstring_view::npos || cdataStart > closePos) {
+            return closePos;
+        }
+        const size_t cdataEnd = xml.find(kCdataClose, cdataStart + kCdataOpen.size());
+        if (cdataEnd == std::wstring_view::npos) {
+            return closePos;
+        }
+        pos = cdataEnd + kCdataClose.size();
+    }
+    return std::wstring_view::npos;
 }
 
 std::wstring extract_attr_ci(std::wstring_view tagAttrs, std::wstring_view attrName) {
@@ -405,21 +502,39 @@ std::wstring extract_attr_ci(std::wstring_view tagAttrs, std::wstring_view attrN
 }
 
 bool extract_event_id(std::wstring_view xml, uint32_t& outEventId) {
-    size_t open = find_ci(xml, L"<EventID");
-    if (open == std::wstring_view::npos) return false;
-    size_t gt = xml.find(L'>', open);
-    if (gt == std::wstring_view::npos) return false;
-    size_t close = find_ci(xml, L"</EventID>", gt + 1);
-    if (close == std::wstring_view::npos) return false;
-    std::wstring_view body = trim_wview(xml.substr(gt + 1, close - (gt + 1)));
-    if (body.empty()) return false;
-    uint32_t id = 0;
-    for (wchar_t c : body) {
-        if (c < L'0' || c > L'9') return false;
-        id = id * 10u + static_cast<uint32_t>(c - L'0');
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        const size_t open = find_ci(xml, L"<EventID", pos);
+        if (open == std::wstring_view::npos) return false;
+        const size_t afterTag = open + 8;
+        if (afterTag < xml.size() &&
+            !std::iswspace(xml[afterTag]) &&
+            xml[afterTag] != L'>' &&
+            xml[afterTag] != L'/') {
+            pos = afterTag;
+            continue;
+        }
+        const size_t gt = xml.find(L'>', afterTag);
+        if (gt == std::wstring_view::npos) return false;
+        if (gt > open && xml[gt - 1] == L'/') {
+            pos = gt + 1;
+            continue;
+        }
+        const size_t close = find_closing_tag_skipping_cdata(xml, L"</EventID>", gt + 1);
+        if (close == std::wstring_view::npos) return false;
+        const std::wstring decoded = decode_xml_content_with_cdata(xml.substr(gt + 1, close - (gt + 1)));
+        const std::wstring_view body = trim_wview(decoded);
+        if (body.empty()) return false;
+        uint64_t id = 0;
+        for (wchar_t c : body) {
+            if (c < L'0' || c > L'9') return false;
+            id = id * 10ull + static_cast<uint64_t>(c - L'0');
+            if (id > 0xFFFFFFFFull) return false;
+        }
+        outEventId = static_cast<uint32_t>(id);
+        return true;
     }
-    outEventId = id;
-    return true;
+    return false;
 }
 
 std::vector<XmlDataEntry> extract_event_data(std::wstring_view xml) {
@@ -445,11 +560,12 @@ std::vector<XmlDataEntry> extract_event_data(std::wstring_view xml) {
             pos = gt + 1;
             continue;
         }
-        size_t close = find_ci(xml, L"</Data>", gt + 1);
+        size_t close = find_closing_tag_skipping_cdata(xml, L"</Data>", gt + 1);
         if (close == std::wstring_view::npos) break;
         XmlDataEntry entry{};
         entry.nameLower = to_lower_copy(extract_attr_ci(xml.substr(afterTag, gt - afterTag), L"Name"));
-        entry.value = decode_xml_entities(trim_wview(xml.substr(gt + 1, close - (gt + 1))));
+        const std::wstring decoded = decode_xml_content_with_cdata(xml.substr(gt + 1, close - (gt + 1)));
+        entry.value = std::wstring(trim_wview(decoded));
         entries.push_back(std::move(entry));
         pos = close + 7;
     }
@@ -524,6 +640,22 @@ bool parse_event_system_time_unix(std::wstring_view xml, int64_t& outUnixSec) {
 
 } // namespace
 
+bool is_process_alive(DWORD pid) noexcept {
+    if (pid == 0) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return false;
+    }
+    DWORD exitCode = 0;
+    const BOOL ok = GetExitCodeProcess(hProc, &exitCode);
+    CloseHandle(hProc);
+    return ok != FALSE && exitCode == STILL_ACTIVE;
+}
+
+bool extract_event_id_from_xml(std::wstring_view eventXml, uint32_t& outEventId) {
+    return extract_event_id(eventXml, outEventId);
+}
+
 bool parse_explorer_crash_event_xml(
     std::wstring_view eventXml,
     DWORD expectedExplorerPid,
@@ -546,7 +678,11 @@ bool parse_explorer_crash_event_xml(
             hasNamedFields = true;
             if (entry.nameLower == L"appname") appName = entry.value;
             else if (entry.nameLower == L"modulename") moduleName = entry.value;
-            else if (entry.nameLower == L"processid") pidStr = entry.value;
+            else if (entry.nameLower == L"processid" ||
+                     entry.nameLower == L"pid" ||
+                     entry.nameLower == L"faultingprocessid") {
+                pidStr = entry.value;
+            }
         }
     }
 
@@ -557,6 +693,12 @@ bool parse_explorer_crash_event_xml(
     } else {
         if (appName.empty()) appName = data[0].value;
         if (moduleName.empty() && data.size() > 3) moduleName = data[3].value;
+        // P0-H2: positional ProcessId fallback when EventData mixes named and unnamed fields
+        // or uses generic positional Data names at index 8 (standard Event 1000 ProcessId slot).
+        if (pidStr.empty() && data.size() > 8 &&
+            (data[8].nameLower.empty() || data[8].nameLower == L"data" || data[8].nameLower == L"param9")) {
+            pidStr = data[8].value;
+        }
     }
 
     if (get_basename_lower(appName) != L"explorer.exe") {
@@ -992,21 +1134,34 @@ bool Watchdog::initialize(int64_t nowSec) {
 bool Watchdog::mark_injection_started(DWORD explorerPid, int64_t nowSec) {
     if (readOnly_) {
         inMemoryMarkerActive_ = true;
+        inMemoryMarkerPid_ = explorerPid;
         return true;
     }
     ensure_directory_exists(stateDir_);
     std::ostringstream oss;
     oss << "pid=" << explorerPid << "\nts=" << nowSec << "\n";
-    return write_small_file_atomic(marker_path(), oss.str());
+    if (!write_small_file_atomic(marker_path(), oss.str())) {
+        return false;
+    }
+    inMemoryMarkerPid_ = explorerPid;
+    return true;
 }
 
 bool Watchdog::clear_injection_marker() {
     if (readOnly_) {
         inMemoryMarkerActive_ = false;
+        inMemoryMarkerPid_ = 0;
         return true;
     }
-    if (!has_injection_marker()) return true;
-    return delete_file_verified(marker_path());
+    if (!has_injection_marker()) {
+        inMemoryMarkerPid_ = 0;
+        return true;
+    }
+    if (!delete_file_verified(marker_path())) {
+        return false;
+    }
+    inMemoryMarkerPid_ = 0;
+    return true;
 }
 
 bool Watchdog::has_injection_marker() const {
@@ -1014,6 +1169,50 @@ bool Watchdog::has_injection_marker() const {
         return inMemoryMarkerActive_;
     }
     return file_exists(marker_path());
+}
+
+DWORD Watchdog::active_injection_pid() const {
+    if (readOnly_) {
+        return inMemoryMarkerActive_ ? inMemoryMarkerPid_ : 0u;
+    }
+    if (!file_exists(marker_path())) {
+        return 0u;
+    }
+    std::string raw;
+    if (read_small_file(marker_path(), raw)) {
+        std::istringstream iss(raw);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.rfind("pid=", 0) == 0) {
+                uint32_t parsedPid = 0;
+                const char* start = line.data() + 4;
+                const char* end = line.data() + line.size();
+                while (end > start && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ')) --end;
+                auto [ptr, ec] = std::from_chars(start, end, parsedPid, 10);
+                if (ec == std::errc() && ptr == end) {
+                    return static_cast<DWORD>(parsedPid);
+                }
+            }
+        }
+    }
+    return inMemoryMarkerPid_;
+}
+
+bool Watchdog::on_injection_call_failed(DWORD explorerPid, bool explorerProcessAlive) {
+    if (!explorerProcessAlive) {
+        // P0-H2: explorer.exe died during InitializeXamlDiagnosticsEx; preserve injecting.marker
+        // so on_explorer_exited / startup recovery / delayed WER attribution catches the crash.
+        return false;
+    }
+    const DWORD markerPid = active_injection_pid();
+    if (explorerPid != 0 && markerPid != 0 && markerPid != explorerPid) {
+        return false;
+    }
+    return clear_injection_marker();
+}
+
+bool Watchdog::on_injection_call_failed(DWORD explorerPid) {
+    return on_injection_call_failed(explorerPid, is_process_alive(explorerPid));
 }
 
 bool Watchdog::on_explorer_exited(int64_t nowSec, CrashAttribution attribution) {
@@ -1028,6 +1227,88 @@ bool Watchdog::on_explorer_exited(int64_t nowSec, CrashAttribution attribution) 
         return record_crash(nowSec);
     }
     return safeModeActive_;
+}
+
+bool Watchdog::is_exit_attributed(DWORD exitedPid, uint64_t exitTickMs) const noexcept {
+    for (const auto& entry : attributedExits_) {
+        if (entry.pid == exitedPid && entry.exitTickMs == exitTickMs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Watchdog::mark_exit_attributed(DWORD exitedPid, uint64_t exitTickMs) {
+    if (exitedPid == 0 || is_exit_attributed(exitedPid, exitTickMs)) {
+        return;
+    }
+    constexpr size_t kMaxTrackedExits = 32;
+    if (attributedExits_.size() >= kMaxTrackedExits) {
+        attributedExits_.erase(attributedExits_.begin());
+    }
+    attributedExits_.push_back({ exitedPid, exitTickMs });
+}
+
+DelayedAttributionResult Watchdog::evaluate_delayed_wer_attribution(
+    DWORD exitedPid,
+    uint64_t exitTickMs,
+    uint64_t nowTickMs,
+    int64_t nowUnixSec,
+    const EventLogCrashCheck& crashCheck) {
+    DelayedAttributionResult out{};
+    out.safeModeActive = safeModeActive_;
+
+    if (exitedPid == 0) {
+        out.status = DelayedAttributionStatus::Expired;
+        return out;
+    }
+    if (is_exit_attributed(exitedPid, exitTickMs)) {
+        out.status = DelayedAttributionStatus::AlreadyAttributed;
+        return out;
+    }
+
+    if (crashCheck.roundlyTapFaulted) {
+        mark_exit_attributed(exitedPid, exitTickMs);
+        out.safeModeActive = record_crash(nowUnixSec);
+        out.crashRecorded = true;
+        out.faultingModule = crashCheck.faultingModule;
+        out.status = DelayedAttributionStatus::AttributedRoundlyTap;
+        return out;
+    }
+
+    if (crashCheck.foundExplorerCrash) {
+        mark_exit_attributed(exitedPid, exitTickMs);
+        if (active_injection_pid() == exitedPid) {
+            (void)clear_injection_marker();
+        }
+        out.faultingModule = crashCheck.faultingModule;
+        out.status = DelayedAttributionStatus::AttributedNonRoundly;
+        out.safeModeActive = safeModeActive_;
+        return out;
+    }
+
+    const uint64_t elapsedMs = (nowTickMs >= exitTickMs) ? (nowTickMs - exitTickMs) : 0ull;
+    if (elapsedMs > kWerAttributionMaxDelayMs) {
+        out.status = DelayedAttributionStatus::Expired;
+        return out;
+    }
+
+    out.status = DelayedAttributionStatus::Pending;
+    return out;
+}
+
+DelayedAttributionResult Watchdog::recheck_explorer_crash_attribution(
+    DWORD exitedPid,
+    uint64_t exitTickMs,
+    uint64_t nowTickMs,
+    int64_t nowUnixSec) {
+    if (exitedPid == 0 || is_exit_attributed(exitedPid, exitTickMs)) {
+        return evaluate_delayed_wer_attribution(exitedPid, exitTickMs, nowTickMs, nowUnixSec, EventLogCrashCheck{});
+    }
+    const uint64_t elapsedSec = (nowTickMs >= exitTickMs) ? ((nowTickMs - exitTickMs) / 1000ull) : 0ull;
+    const int64_t lookbackSec = (std::max)(kCrashWindowSeconds, static_cast<int64_t>(elapsedSec) + 30);
+    const EventLogCrashCheck check = check_application_log_for_tap_crash(exitedPid, lookbackSec);
+    return evaluate_delayed_wer_attribution(exitedPid, exitTickMs, nowTickMs, nowUnixSec, check);
 }
 
 bool Watchdog::record_crash(int64_t nowSec) {
@@ -1048,7 +1329,9 @@ bool Watchdog::reset_safe_mode() {
     if (readOnly_) {
         safeModeActive_ = false;
         inMemoryMarkerActive_ = false;
+        inMemoryMarkerPid_ = 0;
         crashTimestamps_.clear();
+        attributedExits_.clear();
         return true;
     }
     // D03: confirm on-disk deletion before leaving Safe Mode; uncertainty keeps Safe Mode active.
@@ -1067,7 +1350,9 @@ bool Watchdog::reset_safe_mode() {
         return false;
     }
     safeModeActive_ = false;
+    inMemoryMarkerPid_ = 0;
     crashTimestamps_.clear();
+    attributedExits_.clear();
     return true;
 }
 

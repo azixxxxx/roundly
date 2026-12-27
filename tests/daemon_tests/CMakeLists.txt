@@ -19,3 +19,14 @@ target_compile_definitions(roundly_daemon_tests PRIVATE
 )
 
 add_test(NAME roundly_daemon_tests COMMAND roundly_daemon_tests)
+
+add_executable(roundly_durability_tests
+    ga1_durability_tests.cpp
+)
+
+target_link_libraries(roundly_durability_tests PRIVATE
+    roundly_daemon_core
+    advapi32
+)
+
+add_test(NAME roundly_durability_tests COMMAND roundly_durability_tests)

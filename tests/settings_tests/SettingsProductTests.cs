@@ -2897,6 +2897,45 @@ internal static partial class Program
             "AppPage.xaml.cs must not mislabel T3_LiveExact as T2_BakedExact");
     }
 
+    private static void TestGa1AtomicSerializationDurability(string repoRoot)
+    {
+        Console.WriteLine("[TEST] GA-1B SettingsSerialization durable WriteAtomic (FlushToDisk + WriteThrough + 0-byte recovery)...");
+
+        string serPath = Path.Combine(repoRoot, "src", "settings", "Services", "SettingsSerialization.cs");
+        string serCs = File.ReadAllText(serPath, Encoding.UTF8);
+        Check(serCs.Contains("Flush(flushToDisk: true)", StringComparison.Ordinal),
+            "SettingsSerialization.cs must call FileStream.Flush(flushToDisk: true) before atomic move");
+        Check(serCs.Contains("FileOptions.WriteThrough", StringComparison.Ordinal),
+            "SettingsSerialization.cs must open temp FileStream with FileOptions.WriteThrough");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"roundly_ga1_atomic_{Environment.ProcessId}_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string mainPath = Path.Combine(tempDir, "config.json");
+            string cachePath = Path.Combine(tempDir, "settings_ui_cache.json");
+
+            // Pre-seed 0-byte files simulating interrupted write; TrySave must replace them cleanly.
+            File.WriteAllBytes(mainPath, Array.Empty<byte>());
+            File.WriteAllBytes(cachePath, Array.Empty<byte>());
+
+            RoundlyConfigSnapshot cfg = PresetCatalog.MakeDefaultConfig();
+            cfg.Revision = 42u;
+            LocalConfigCache.TrySave(in cfg, cachePath, mainPath);
+
+            Check(new FileInfo(mainPath).Length > 0, "config.json must be non-empty after durable TrySave");
+            Check(new FileInfo(cachePath).Length > 0, "settings_ui_cache.json must be non-empty after durable TrySave");
+            Check(Directory.GetFiles(tempDir, "*.tmp.*").Length == 0, "No stray .tmp.* files should remain after TrySave");
+
+            RoundlyConfigSnapshot? loaded = LocalConfigCache.TryLoad(mainPath, cachePath);
+            Check(loaded.HasValue && loaded.Value.Revision == 42u, "Durable TrySave output must round-trip via TryLoad");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     [STAThread]
     public static int Main()
     {
@@ -2923,6 +2962,7 @@ internal static partial class Program
         TestFix10SettingsResponsivenessAndAccessibility(repoRoot);
         TestRound13SettingsCraft(repoRoot);
         TestR14W4CrossFamilyReviewFixes(repoRoot);
+        TestGa1AtomicSerializationDurability(repoRoot);
 
         Console.WriteLine($"Roundly Settings Tests: {g_passed} passed, {g_failed} failed");
         return g_failed == 0 ? 0 : 1;

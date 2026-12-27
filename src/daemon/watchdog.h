@@ -10,6 +10,7 @@ namespace roundly::daemon {
 
 inline constexpr int64_t kCrashWindowSeconds = 60;
 inline constexpr size_t kSafeModeCrashThreshold = 2;
+inline constexpr uint64_t kWerAttributionMaxDelayMs = 10000ull;
 
 struct ConflictInfo {
     bool detected = false;
@@ -57,6 +58,28 @@ struct EventLogCrashCheck {
     bool roundlyTapFaulted = false;
     std::string faultingModule;
 };
+
+enum class DelayedAttributionStatus {
+    Pending = 0,
+    AttributedRoundlyTap = 1,
+    AttributedNonRoundly = 2,
+    AlreadyAttributed = 3,
+    Expired = 4
+};
+
+struct DelayedAttributionResult {
+    DelayedAttributionStatus status = DelayedAttributionStatus::Pending;
+    bool safeModeActive = false;
+    bool crashRecorded = false;
+    std::string faultingModule;
+};
+
+// Returns true if the Win32 process with pid is currently still running.
+bool is_process_alive(DWORD pid) noexcept;
+
+// Extracts <EventID> from an Application Event Log XML record with uint32_t overflow
+// protection and XML entity / CDATA handling.
+bool extract_event_id_from_xml(std::wstring_view eventXml, uint32_t& outEventId);
 
 // Pure conflict detector over a list of loaded module paths/names.
 // Detects: ExplorerTAP.dll (TranslucentTB), windhawk, taskbar-styler, ExplorerPatcher, StartAllBack.
@@ -150,12 +173,47 @@ public:
     // True if injection marker currently exists on disk.
     bool has_injection_marker() const;
 
+    // Returns the Explorer PID recorded in the active injecting.marker (0 if absent/unreadable).
+    DWORD active_injection_pid() const;
+
+    // Called when InitializeXamlDiagnosticsEx returns a failure HRESULT.
+    // Clears injecting.marker ONLY when explorerProcessAlive is true; preserves injecting.marker
+    // when explorer.exe died mid-injection so crash attribution / startup recovery catches it.
+    // Returns true if the marker was cleared, false if preserved (or deletion failed).
+    bool on_injection_call_failed(DWORD explorerPid, bool explorerProcessAlive);
+
+    // Convenience overload that checks live liveness via is_process_alive(explorerPid).
+    bool on_injection_call_failed(DWORD explorerPid);
+
     // Called when explorer.exe terminates unexpectedly.
     // Uses Application Event Log attribution when known; falls back to active injection marker when Unknown.
     // Returns true if Safe Mode became (or already is) active.
     bool on_explorer_exited(
         int64_t nowSec = current_unix_seconds(),
         CrashAttribution attribution = CrashAttribution::Unknown);
+
+    // Pure offline-testable evaluator for delayed WER Event ID 1000 attribution.
+    // Deduplicates by (exitedPid, exitTickMs) so repeated retries never double-count a single crash.
+    DelayedAttributionResult evaluate_delayed_wer_attribution(
+        DWORD exitedPid,
+        uint64_t exitTickMs,
+        uint64_t nowTickMs,
+        int64_t nowUnixSec,
+        const EventLogCrashCheck& crashCheck);
+
+    // Live Application Event Log recheck for delayed WER Event ID 1000 attribution
+    // (WER flushes .evtx 0.5-3.5s after explorer.exe exits). Queries Application log for
+    // Event ID 1000 matching exitedPid / explorer.exe / RoundlyTAP and delegates to
+    // evaluate_delayed_wer_attribution().
+    DelayedAttributionResult recheck_explorer_crash_attribution(
+        DWORD exitedPid,
+        uint64_t exitTickMs,
+        uint64_t nowTickMs = GetTickCount64(),
+        int64_t nowUnixSec = current_unix_seconds());
+
+    // Marks an exited Explorer instance as already attributed (e.g., when immediate
+    // on_explorer_exited() already counted it) so a later delayed WER retry will not double-count.
+    void mark_exit_attributed(DWORD exitedPid, uint64_t exitTickMs);
 
     // Directly record an injection crash at nowSec (used internally and in tests).
     // Returns true if Safe Mode is active after recording.
@@ -174,6 +232,12 @@ public:
     bool is_read_only() const noexcept { return readOnly_; }
 
 private:
+    struct AttributedExit {
+        DWORD pid = 0;
+        uint64_t exitTickMs = 0;
+    };
+
+    bool is_exit_attributed(DWORD exitedPid, uint64_t exitTickMs) const noexcept;
     void load_state();
     bool save_crash_history() const;
     bool write_safe_mode_flag() const;
@@ -182,8 +246,10 @@ private:
     std::wstring stateDir_;
     bool readOnly_ = false;
     bool inMemoryMarkerActive_ = false;
+    DWORD inMemoryMarkerPid_ = 0;
     bool safeModeActive_ = false;
     std::vector<int64_t> crashTimestamps_;
+    std::vector<AttributedExit> attributedExits_;
 };
 
 } // namespace roundly::daemon

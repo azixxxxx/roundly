@@ -19,9 +19,17 @@ enum class LogLevel : uint8_t {
     Error = 3
 };
 
+// Pure canonical data directory resolver (testable without mutating process env/package state).
+// Falls back to absolute tempDir\Roundly (or system Temp\Roundly), never relative ".".
+std::wstring resolve_data_dir_from_inputs(
+    const std::wstring& localAppData,
+    const std::wstring& tempDir,
+    const std::wstring& packageFamilyName,
+    bool packageRootExists);
+
 // Resolves physical writable Roundly data directory:
 // - Packaged MSIX: %LOCALAPPDATA%\Packages\<PFN>\LocalCache\Local\Roundly
-// - Unpackaged:    %LOCALAPPDATA%\Roundly
+// - Unpackaged:    %LOCALAPPDATA%\Roundly (fallback: absolute %TEMP%\Roundly, never ".")
 std::wstring resolve_data_dir();
 
 // Non-blocking rotating file logger (ring queue + background writer thread).
@@ -29,6 +37,8 @@ std::wstring resolve_data_dir();
 class FileLogger {
 public:
     static constexpr size_t kMaxQueuedLines = 1024;
+    static constexpr size_t kMaxLineBytes = 16u * 1024u;
+    static constexpr uint32_t kDefaultFlushTimeoutMs = 200u;
     static constexpr size_t kDefaultMaxFileBytes = 1024u * 1024u;
     static constexpr size_t kDefaultMaxFiles = 5;
 
@@ -48,9 +58,10 @@ public:
 
     void log(LogLevel level, const char* component, const std::string& utf8Msg);
     void log_raw_batch(const char* component, const std::string& utf8MultiLine);
-    bool flush();
+    bool flush(uint32_t timeoutMs = kDefaultFlushTimeoutMs);
 
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+    uint64_t dropped_lines() const noexcept { return droppedLines_.load(std::memory_order_relaxed); }
     std::wstring current_log_path() const;
 
 private:
@@ -58,10 +69,11 @@ private:
     void writer_main();
     void rotate_if_needed(size_t nextBytes);
     bool open_active_file();
+    bool truncate_active_file();
     void close_active_file();
 
 protected:
-    // Isolated I/O seams let offline tests exercise short writes and disk failures.
+    // Isolated I/O seams let offline tests exercise short writes, hangs, and disk failures.
     virtual bool write_bytes(const char* data, DWORD size, DWORD& written) noexcept;
     virtual bool flush_bytes() noexcept;
 
@@ -81,6 +93,7 @@ protected:
     uint64_t processedSeq_ = 0;
     uint64_t writtenSeq_ = 0;
     uint64_t failedSeq_ = 0;
+    std::atomic<uint64_t> droppedLines_{ 0 };
 
     std::atomic<bool> stop_{ false };
     std::atomic<bool> running_{ false };
@@ -89,8 +102,19 @@ protected:
 
 FileLogger& global_logger();
 
-// Installs process crash handlers (SetUnhandledExceptionFilter, terminate, purecall, invalid_parameter)
-// writing up to 5 MiniDumpWriteDump files into dumpDir. Never call inside RoundlyTAP.dll.
+// Installs process crash handlers (SetUnhandledExceptionFilter, terminate, purecall, invalid_parameter),
+// preloads dbghelp.dll / caches MiniDumpWriteDump, and prunes old dumps per component (keeping latest 5).
+// Never call inside RoundlyTAP.dll.
 void install_crash_handlers(const std::wstring& dumpDir, const std::wstring& componentName);
+
+// Returns true if dbghelp.dll and MiniDumpWriteDump were preloaded by install_crash_handlers().
+bool is_minidump_preloaded() noexcept;
+
+// Prunes old minidumps matching <componentName>_*.dmp in dumpDir, keeping the latest maxKeep files.
+// Returns the number of deleted dump files.
+size_t prune_old_dumps_for_component(
+    const std::wstring& dumpDir,
+    const std::wstring& componentName,
+    size_t maxKeep = 5);
 
 } // namespace roundly::log
