@@ -758,6 +758,61 @@ void test_rgn_calculator_all_4_edges() {
         CHECK(fVIslands.shapes[2].y + fVIslands.shapes[2].h >= 1796.0f);
     }
 
+    // Vertical Islands column width unification at 200% DPI (96x1800, Left/Right):
+    // When Tray expands wider (88px) than Start/Apps chrome (64px), all 3 vertical
+    // islands MUST share identical left edge and width while keeping Start separated from Apps.
+    for (TaskbarEdge vEdge : { TaskbarEdge::Left, TaskbarEdge::Right }) {
+        LayoutCalcInput vCol{};
+        vCol.edge = vEdge;
+        vCol.dpi = 192;
+        vCol.widthPx = 96;
+        vCol.heightPx = 1800;
+        vCol.layout = make_default_layout(LayoutMode::Islands);
+        vCol.layout.outerMarginEdge = 8.0f; // 64px chrome band vs 88px expanded Tray
+        vCol.layout.islandGap = 10.0f;
+        MeasuredElement startEl{ TaskbarElementKind::StartButton, 16.0f, 33.0f, 64.0f, 64.0f, true, false, false };
+        MeasuredElement app1El{ TaskbarElementKind::AppButton, 16.0f, 122.0f, 64.0f, 64.0f, true, false, false };
+        MeasuredElement app2El{ TaskbarElementKind::AppButton, 16.0f, 206.0f, 64.0f, 64.0f, true, false, false };
+        MeasuredElement trayEl{ TaskbarElementKind::Clock, 6.0f, 1640.0f, 84.0f, 96.0f, true, false, false };
+        trayEl.isText = true;
+        trayEl.content = { 8.0f, 1648.0f, 80.0f, 80.0f };
+        vCol.elements = { startEl, app1El, app2El, trayEl };
+
+        RoundlyLayoutFrame fCol = RgnCalculator::compute_layout_frame(vCol);
+        CHECK(fCol.shapeCount == 3);
+        if (fCol.shapeCount == 3) {
+            // Start, Apps, and Tray share exact unified column x & width (>= 84px)
+            CHECK(fCol.shapes[0].w >= 84.0f);
+            CHECK(std::fabs(fCol.shapes[0].x - fCol.shapes[2].x) < 0.5f);
+            CHECK(std::fabs(fCol.shapes[0].w - fCol.shapes[2].w) < 0.5f);
+            CHECK(std::fabs(fCol.shapes[1].x - fCol.shapes[2].x) < 0.5f);
+            CHECK(std::fabs(fCol.shapes[1].w - fCol.shapes[2].w) < 0.5f);
+            // Start and Apps remain cleanly separated along the vertical axis
+            CHECK(fCol.shapes[1].y - (fCol.shapes[0].y + fCol.shapes[0].h) >= 16.0f);
+        }
+
+        // Density presets (Airy ~66px / Balanced 76px / Compact 84px) MUST genuinely resize
+        // all 3 unified vertical islands when Tray glyphs fit inside the band (57px centered Clock).
+        const float margins[3] = { 8.0f, 5.0f, 3.0f };
+        const float gaps[3] = { 12.0f, 8.0f, 6.0f };
+        const float expectedWidths[3] = { 66.0f, 76.0f, 80.0f };
+        for (int di = 0; di < 3; ++di) {
+            LayoutCalcInput vDen = vCol;
+            vDen.layout.outerMarginEdge = margins[di];
+            vDen.layout.islandGap = gaps[di];
+            vDen.elements[0].y = 23.0f; // real Win11 vertical Start slot center ~55px
+            vDen.elements[3].content = { 19.5f, 1658.0f, 57.0f, 118.0f };
+            RoundlyLayoutFrame fDen = RgnCalculator::compute_layout_frame(vDen);
+            CHECK(fDen.shapeCount == 3);
+            if (fDen.shapeCount == 3) {
+                CHECK(std::fabs(fDen.shapes[0].w - expectedWidths[di]) < 1.0f);
+                CHECK(std::fabs(fDen.shapes[1].w - expectedWidths[di]) < 1.0f);
+                CHECK(std::fabs(fDen.shapes[2].w - expectedWidths[di]) < 1.0f);
+                CHECK(std::fabs(fDen.shapes[0].x - fDen.shapes[2].x) < 0.5f);
+            }
+        }
+    }
+
     // 64-shape cap test
     {
         LayoutCalcInput many = make_edge_input(TaskbarEdge::Bottom, LayoutMode::IndividualElements);
@@ -3439,9 +3494,21 @@ void test_islands_start_apps_tight_gap_merge() {
         if (vf.shapeCount == 3u) {
             CHECK(vf.shapes[0].groupId == 1u);
             CHECK(vf.shapes[1].groupId == 2u);
-            CHECK(vf.shapes[1].x >= 15.0f && vf.shapes[1].w <= 65.0f);
+            // Vertical Islands unify column width to the widest island (Tray), and sliding
+            // app2.content must never widen Apps beyond the unified column or merge Start+Apps.
+            CHECK(std::fabs(vf.shapes[0].x - vf.shapes[2].x) < 0.5f);
+            CHECK(std::fabs(vf.shapes[1].x - vf.shapes[2].x) < 0.5f);
+            CHECK(std::fabs(vf.shapes[1].w - vf.shapes[2].w) < 0.5f);
             CHECK(vf.shapes[1].y >= 121.0f);
             CHECK(vf.shapes[1].y - (vf.shapes[0].y + vf.shapes[0].h) >= 24.0f);
+        }
+        // When Tray fits within the 64px chrome band, sliding app2.content must NOT widen Apps at all.
+        tr.content = { 24.0f, 1620.0f, 48.0f, 80.0f };
+        v.elements = { st, app1, app2, tr };
+        const RoundlyLayoutFrame vfNarrow = RgnCalculator::compute_layout_frame(v);
+        CHECK(vfNarrow.shapeCount == 3u);
+        if (vfNarrow.shapeCount == 3u) {
+            CHECK(vfNarrow.shapes[1].x >= 15.0f && vfNarrow.shapes[1].w <= 65.0f);
         }
     }
 }

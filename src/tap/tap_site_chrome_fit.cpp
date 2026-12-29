@@ -612,6 +612,36 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
             const float btnCrossCenter = ownerMe
                 ? (ctx.vertical ? (ownerMe->x + ownerMe->w * 0.5f) : (ownerMe->y + ownerMe->h * 0.5f))
                 : (bgCrossPx * 0.5f);
+            float effBandCrossStart = bandCrossStart;
+            float effBandCrossEnd = bandCrossEnd;
+            if (!isCircleApps && pass.mode != LayoutMode::Docked &&
+                ctx.layoutCommit.accepted && ctx.layoutFrame.shapeCount > 0u) {
+                const Box& refBox = (ownerMe && ownerMe->w > 0.5f && ownerMe->h > 0.5f)
+                    ? Box{ ownerMe->x, ownerMe->y, ownerMe->w, ownerMe->h }
+                    : parentBox;
+                const float rcx = refBox.x + refBox.w * 0.5f;
+                const float rcy = refBox.y + refBox.h * 0.5f;
+                const RoundlyShapeRect* bestShape = nullptr;
+                float bestDist2 = 1e30f;
+                const float tolPx = anim_sync::fitcheck_tolerance_px(4.0f, ctx.dpiScale);
+                for (uint32_t si = 0u; si < ctx.layoutFrame.shapeCount; ++si) {
+                    const auto& s = ctx.layoutFrame.shapes[si];
+                    if (rcx >= s.x - tolPx && rcx <= s.x + s.w + tolPx &&
+                        rcy >= s.y - tolPx && rcy <= s.y + s.h + tolPx) {
+                        const float scx = s.x + s.w * 0.5f;
+                        const float scy = s.y + s.h * 0.5f;
+                        const float d2 = (rcx - scx) * (rcx - scx) + (rcy - scy) * (rcy - scy);
+                        if (d2 < bestDist2) {
+                            bestDist2 = d2;
+                            bestShape = &s;
+                        }
+                    }
+                }
+                if (bestShape) {
+                    effBandCrossStart = ctx.vertical ? bestShape->x : bestShape->y;
+                    effBandCrossEnd = ctx.vertical ? (bestShape->x + bestShape->w) : (bestShape->y + bestShape->h);
+                }
+            }
             const float fittedChromeStart = btnCrossCenter - static_cast<float>(fittedButtonPx) * 0.5f;
             const float fittedChromeEnd = btnCrossCenter + static_cast<float>(fittedButtonPx) * 0.5f;
             float dFittedChrome = (parentCrossPx - static_cast<float>(fittedButtonPx)) * 0.5f;
@@ -619,26 +649,26 @@ void RoundlyTapSite::apply_root_chrome_fit_ui(TapRootApplyContext& ctx) {
             switch (ctx.edge) {
                 case TaskbarEdge::Left:
                     dFittedChrome = fittedChromeStart - parentBox.x;
-                    dVisualBand = bandCrossStart - parentBox.x;
+                    dVisualBand = effBandCrossStart - parentBox.x;
                     break;
                 case TaskbarEdge::Right:
                     dFittedChrome = (parentBox.x + parentBox.w) - fittedChromeEnd;
-                    dVisualBand = (parentBox.x + parentBox.w) - bandCrossEnd;
+                    dVisualBand = (parentBox.x + parentBox.w) - effBandCrossEnd;
                     break;
                 case TaskbarEdge::Top:
                     dFittedChrome = fittedChromeStart - parentBox.y;
-                    dVisualBand = bandCrossStart - parentBox.y;
+                    dVisualBand = effBandCrossStart - parentBox.y;
                     break;
                 case TaskbarEdge::Bottom:
                     dFittedChrome = (parentBox.y + parentBox.h) - fittedChromeEnd;
-                    dVisualBand = (parentBox.y + parentBox.h) - bandCrossEnd;
+                    dVisualBand = (parentBox.y + parentBox.h) - effBandCrossEnd;
                     break;
             }
 
-            const int ideal = static_cast<int>(std::lround(dFittedChrome)) + pipFromEdgePx;
+            const float shapeEdgePx = isCircleApps ? dFittedChrome : dVisualBand;
+            const int ideal = static_cast<int>(std::lround(shapeEdgePx)) + pipFromEdgePx;
             const int minBandInsetPx = static_cast<int>(std::ceil(1.5f * ctx.dpiScale));
             const int lower = static_cast<int>(std::floor(dVisualBand)) + minBandInsetPx;
-            const float shapeEdgePx = isCircleApps ? dFittedChrome : dVisualBand;
 
             // P0-C3 + P2-2: Validate live iconBox from TransformToVisual before computing
             // the corridor. If the icon is mid-slide (edge_dist < 0, cross-axis displaced,

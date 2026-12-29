@@ -8,8 +8,8 @@ export interface RoundlyLinksConfig {
 
 // Release destinations are public. Support channels stay unavailable until agreed.
 export const ROUNDLY_LINKS: RoundlyLinksConfig = {
-  githubRelease: 'https://github.com/azixxxxx/roundly/releases/tag/v1.2.0.0',
-  download: 'https://github.com/azixxxxx/roundly/releases/download/v1.2.0.0/Roundly_1.2.0.0_x64_portable.zip',
+  githubRelease: 'https://github.com/azixxxxx/roundly/releases/tag/v1.3.0.0',
+  download: 'https://github.com/azixxxxx/roundly/releases/download/v1.3.0.0/Roundly_1.3.0.0_x64_portable.zip',
   supportBoosty: null,
   supportTribute: null,
   supportLava: null,

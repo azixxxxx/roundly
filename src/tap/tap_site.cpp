@@ -353,6 +353,75 @@ Box TapRootApplyContext::find_descendant_content_with_element(
             best = Box{ x0, y0, x1 - x0, y1 - y0 };
         }
     };
+    auto measure_content_box = [&](const wux::FrameworkElement& fe) -> Box {
+        Box b = measure_box_in_ref(fe);
+        if (!b.valid() || !vertical) {
+            return b;
+        }
+        // On vertical taskbars, SystemTray TextBlocks / Icons often arrange with
+        // HorizontalAlignment::Stretch across the full 48 DIP slot even when the
+        // rendered glyphs ("22:06", "РУС", icons) are much narrower. Tighten to
+        // the real glyph/intrinsic width (read-only, never mutating layout) so
+        // Airy / Balanced / Compact density presets genuinely control column width.
+        try {
+            if (auto tb = fe.try_as<wux::Controls::TextBlock>()) {
+                const float origCenterX = b.x + b.w * 0.5f;
+                const bool boxCenteredOnBar =
+                    bgWidthPx > 1.0f &&
+                    std::fabs(origCenterX - bgWidthPx * 0.5f) <= 4.0f * dpiScale;
+                bool tightenedByCharRect = false;
+                try {
+                    const auto sPtr = tb.ContentStart();
+                    const auto ePtr = tb.ContentEnd();
+                    if (sPtr && ePtr) {
+                        const wf::Rect sr = sPtr.GetCharacterRect(wux::Documents::LogicalDirection::Forward);
+                        const wf::Rect er = ePtr.GetCharacterRect(wux::Documents::LogicalDirection::Backward);
+                        if (std::isfinite(sr.X) && std::isfinite(sr.Width) &&
+                            std::isfinite(er.X) && std::isfinite(er.Width) &&
+                            std::isfinite(sr.Y) && std::isfinite(er.Y) &&
+                            std::fabs(sr.Y - er.Y) < 4.0f) {
+                            const float x0 = (std::min)(sr.X, er.X);
+                            const float x1 = (std::max)(sr.X + sr.Width, er.X + er.Width);
+                            const float glyphW = (x1 - x0) * dpiScale;
+                            if (glyphW > 2.0f && glyphW < b.w - 1.0f) {
+                                // If GetCharacterRect returned line-local 0-based bounds on a
+                                // taskbar-centered TextBlock, preserve its visual center on the bar.
+                                if (x0 <= 0.5f && boxCenteredOnBar) {
+                                    b.x = origCenterX - glyphW * 0.5f;
+                                } else {
+                                    b.x += x0 * dpiScale;
+                                }
+                                b.w = glyphW;
+                                tightenedByCharRect = true;
+                            }
+                        }
+                    }
+                } catch (...) {
+                }
+                if (!tightenedByCharRect) {
+                    const float desiredW = static_cast<float>(tb.DesiredSize().Width) * dpiScale;
+                    if (std::isfinite(desiredW) && desiredW > 2.0f && desiredW < b.w - 1.0f) {
+                        const float extra = b.w - desiredW;
+                        const auto align = tb.TextAlignment();
+                        if (align == wux::TextAlignment::Center || boxCenteredOnBar) {
+                            b.x += extra * 0.5f;
+                        } else if (align == wux::TextAlignment::Right) {
+                            b.x += extra;
+                        }
+                        b.w = desiredW;
+                    }
+                }
+            } else if (fe.HorizontalAlignment() == wux::HorizontalAlignment::Stretch) {
+                const float desiredW = static_cast<float>(fe.DesiredSize().Width) * dpiScale;
+                if (std::isfinite(desiredW) && desiredW > 2.0f && desiredW < b.w - 1.0f) {
+                    b.x += (b.w - desiredW) * 0.5f;
+                    b.w = desiredW;
+                }
+            }
+        } catch (...) {
+        }
+        return b;
+    };
     try {
         std::deque<std::pair<wux::DependencyObject, int>> q;
         q.emplace_back(rootObj, 0);
@@ -371,11 +440,11 @@ Box TapRootApplyContext::find_descendant_content_with_element(
                     }
                     if (preferText) {
                         if (cur.try_as<wux::Controls::TextBlock>()) {
-                            union_box(measure_box_in_ref(fe), fe);
+                            union_box(measure_content_box(fe), fe);
                         }
                     } else {
                         if (nm == L"Icon" || nm == L"AnimatedIcon") {
-                            Box ib = measure_box_in_ref(fe);
+                            Box ib = measure_content_box(fe);
                             if (ib.valid()) {
                                 outElement = fe;
                                 return ib;
@@ -384,7 +453,7 @@ Box TapRootApplyContext::find_descendant_content_with_element(
                         if (!hasFallbackIcon &&
                             (cur.try_as<wux::Controls::FontIcon>() ||
                              cur.try_as<wux::Controls::Image>())) {
-                            Box ib = measure_box_in_ref(fe);
+                            Box ib = measure_content_box(fe);
                             if (ib.valid()) {
                                 fallbackIcon = ib;
                                 fallbackElement = fe;

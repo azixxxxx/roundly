@@ -329,6 +329,7 @@ $hadPreExistingAutostart = $false
 $preExistingAutostartVal = $null
 $installedAutostartVal = $null
 $autostartTouched = $false
+$autostartUninstalledByRun = $false
 $userConfigPath = Join-Path $env:LOCALAPPDATA 'Roundly\config.json'
 $hadPreExistingConfig = Test-Path -LiteralPath $userConfigPath
 $preExistingConfigBytes = if ($hadPreExistingConfig) { [System.IO.File]::ReadAllBytes($userConfigPath) } else { $null }
@@ -386,6 +387,7 @@ try {
     if ($null -ne $regAfterUninstall) {
         throw "HKCU Run Roundly key was not removed by --uninstall-autostart"
     }
+    $autostartUninstalledByRun = $true
     Write-Host '  [OK] Autostart registry install/uninstall round-trip verified'
 
     # d) First-launch UX: start ONLY Roundly.Settings.exe --page=system -> verifies roundlyd auto-launches & attaches TAP
@@ -470,7 +472,10 @@ try {
     $env:PATH = $origPath
     $currentAutostart = Get-ItemProperty -Path $runRegPath -Name 'Roundly' -ErrorAction SilentlyContinue
     $currentAutostartVal = if ($null -ne $currentAutostart) { $currentAutostart.Roundly } else { $null }
-    if ($autostartTouched -and $currentAutostartVal -eq $installedAutostartVal) {
+    $autostartOwnedByRun =
+        ($currentAutostartVal -eq $installedAutostartVal) -or
+        ($autostartUninstalledByRun -and $null -eq $currentAutostartVal)
+    if ($autostartTouched -and $autostartOwnedByRun) {
         if ($hadPreExistingAutostart) {
             Set-ItemProperty -Path $runRegPath -Name 'Roundly' -Value $preExistingAutostartVal
         } elseif ($null -ne $currentAutostart) {

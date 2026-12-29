@@ -463,7 +463,32 @@ std::vector<IslandBox> build_islands(
         expand_cross_bounds_for_element(el, plan, vertical, crossSize, g.minCross, g.maxCross);
     }
 
+    // On vertical edges, align all Islands (Start, Apps, Tray) to one unified column
+    // width so the upper icon islands and lower SystemTray share identical left/right
+    // glass edges instead of stepping narrower -> wider.
+    if (vertical && groups.size() >= 2) {
+        float colMinCross = crossSize;
+        float colMaxCross = 0.0f;
+        for (const auto& [gid, acc] : groups) {
+            (void)gid;
+            if (!acc.hasAny) continue;
+            colMinCross = std::min(colMinCross, acc.minCross);
+            colMaxCross = std::max(colMaxCross, acc.maxCross);
+        }
+        if (colMaxCross > colMinCross) {
+            for (auto& [gid, acc] : groups) {
+                (void)gid;
+                if (!acc.hasAny) continue;
+                acc.minCross = colMinCross;
+                acc.maxCross = colMaxCross;
+            }
+        }
+    }
+
     // Pass 2: compute main-axis spans using each island's real cross-axis center & half-band.
+    // On vertical edges, cap non-tray main-axis half-band at the chrome band half-width so
+    // unifying Start/Apps to a wider Tray column never inflates their vertical span or
+    // collapses the Start <-> Apps island gap.
     for (const auto& el : input.elements) {
         if (!is_element_on_screen(el, vertical, mainSize, crossSize)) continue;
         uint32_t gid = RgnCalculator::element_group_id(el.kind);
@@ -473,8 +498,11 @@ std::vector<IslandBox> build_islands(
         auto& g = groups[gid];
         const float groupCrossCenter = (g.minCross + g.maxCross) * 0.5f;
         const float groupHalfBand = (g.maxCross - g.minCross) * 0.5f;
+        const float mainHalfBand = (vertical && gid != 3u && gid != 4u)
+            ? std::min(groupHalfBand, static_cast<float>(plan.bandPx) * 0.5f)
+            : groupHalfBand;
         const auto [pLo, pHi] = protected_main_span(
-            el, input.layout, plan, vertical, groupCrossCenter, groupHalfBand);
+            el, input.layout, plan, vertical, groupCrossCenter, mainHalfBand);
         g.minMain = std::min(g.minMain, pLo);
         g.maxMain = std::max(g.maxMain, pHi);
         g.hovered = g.hovered || el.hovered;

@@ -1,54 +1,95 @@
 <div align="center">
-  <img src="assets/logo.png" width="160" height="160" alt="Roundly logo">
-  <h1>Roundly</h1>
-  <p><strong>Free and open-source Windows 11 taskbar customization engine with Liquid Glass, Frosted, Mica, Solid materials, native shapes, live wallpaper refraction, and event-driven dynamic states.</strong></p>
-  <p>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
-    <img src="https://img.shields.io/badge/Version-1.3.0.0-0A84FF.svg" alt="Version 1.3.0.0">
-    <img src="https://img.shields.io/badge/Windows%2011-24H2%20%7C%2025H2%20%7C%2026H2%20%7C%2026H1-0078D4.svg" alt="Windows 11 24H2+">
-    <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%C2%B7%20HLSL%20%C2%B7%20WinUI%203%20(.NET%2010)-5C2D91.svg" alt="Stack">
-  </p>
+
+<br />
+
+<img src="assets/logo.png" width="136" height="136" alt="Roundly" />
+
+<h1>Roundly 1.3</h1>
+
+<p>
+  <strong>Light takes shape.</strong><br />
+  Hardware-accelerated Liquid Glass, native floating geometry, borderless live wallpaper refraction, and event-driven dynamic states for the Windows 11 taskbar.
+</p>
+
+<p>
+  <a href="https://github.com/azixxxxx/roundly/releases/latest"><img src="https://img.shields.io/badge/Release-v1.3.0.0-D9B889?style=flat-square&labelColor=0D0F14" alt="Release v1.3.0.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-4EA1FF?style=flat-square&labelColor=0D0F14" alt="License GPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/Windows%2011-24H2%20%C2%B7%2025H2%20%C2%B7%2026H2%20%C2%B7%2026H1-0078D4?style=flat-square&labelColor=0D0F14" alt="Windows 11 24H2+" />
+  <img src="https://img.shields.io/badge/GPU-0.197%20ms%20avg-3FB950?style=flat-square&labelColor=0D0F14" alt="0.197 ms GPU" />
+  <img src="https://img.shields.io/badge/Idle%20CPU-0.000%25-3FB950?style=flat-square&labelColor=0D0F14" alt="0.000% Idle CPU" />
+  <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-8B949E?style=flat-square&labelColor=0D0F14" alt="100% Offline" />
+</p>
+
+<p>
+  <a href="https://github.com/azixxxxx/roundly/releases/tag/v1.3.0.0"><strong>Download v1.3.0.0</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#whats-new-in-1300">What&rsquo;s New</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#verified-performance">Benchmarks</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#architecture">Architecture</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#ai-engineering-credits">Models &amp; Credits</a>
+  &nbsp;&middot;&nbsp;
+  <a href="PRIVACY.md">Privacy</a>
+</p>
+
+<br />
+
+<img src="website/public/media/workbench-dark-en.png" width="880" alt="Roundly 1.3 WinUI 3 Workbench — Liquid Glass Islands" />
+
+<br />
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="website/public/media/workbench-circles-dark.png" alt="Roundly Circles Dark Theme" /><br />
+      <sub><strong>Circles &middot; Dark Theme</strong> &mdash; Per-icon optical glass medallions</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="website/public/media/workbench-light-en.png" alt="Roundly Light Theme" /><br />
+      <sub><strong>Islands &middot; Light Theme</strong> &mdash; Adaptive luminance &amp; WCAG contrast</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
-
-Roundly shapes, rounds, and renders hardware-accelerated glass materials on the native Windows 11 taskbar (`Shell_TrayWnd` and secondary taskbars) using non-destructive XAML Diagnostics (`IVisualTreeServiceCallback2`), out-of-process Direct3D 11 / DirectComposition rendering, and a responsive WinUI 3 Settings Workbench that unloads completely when closed. Roundly operates 100% offline with zero telemetry.
-
-## What is new in 1.3.0.0
-
-- **4 Clean Materials & 4 Native Shapes:** Focused Material-First catalog (`Liquid Glass`, `Frosted`, `Mica`, `Solid`) paired with four native taskbar geometries (`Islands`, `Floating Bar`, `Circles`, `Docked`), removing legacy Compact Dock complexity.
-- **Borderless Live Wallpaper Support:** Automatic live wallpaper detection (Rastra, Wallpaper Engine, Lively Wallpaper) with strictly local in-GPU-memory taskbar strip sampling via `Windows.Graphics.Capture` (`uap11:Capability Name="graphicsCaptureWithoutBorder"`), zero disk recording, disableable via Pause or Balanced/Battery Saver render engine on the App page, and automatic pause in fullscreen apps/games.
-- **Zero-Install Safe Preview (`roundlyd.exe --try`):** Evaluate Roundly strictly in memory without writing `config.json` or modifying autostart registry keys, with instant taskbar restoration on exit.
-- **Upgraded Droplet Optics & Motion Gate:** Continuous Liquid Glass optics with linear blur pyramid, coupled droplet transitions, Calm/Fluid/Instant motion profiles, and automated 60/120 Hz CV motion regression gating (`scripts/capture_motion_gate.ps1` + `scripts/analyze_motion_gate.py`).
-- **Hardened Durability & Release Gates:** Dedicated durability suite (`roundly_durability_tests.exe`) covering corrupt config quarantine and atomic recovery, verified across all 6 test suites before packaging.
 
 ---
 
-## Features
+## Overview
 
-### 4 Clean Materials x 4 Native Shapes (Schema v4)
-Roundly `1.3.0.0` separates taskbar styling cleanly into **Materials** and **Shapes** encoded via `Schema v4`:
+Roundly brings physical **Liquid Glass optics** and **modular floating geometry** directly to the native Windows 11 taskbar (`Shell_TrayWnd` and secondary monitor taskbars). Instead of replacing Explorer or patching system binaries, Roundly attaches non-destructively via XAML Diagnostics (`IVisualTreeServiceCallback2`), renders refracted surfaces out-of-process in **Direct3D 11 + HLSL + DirectComposition**, and runs an on-demand **WinUI 3 (.NET 10)** Settings Workbench that unloads completely when closed.
 
-- **4 Clean Materials:**
-  - **Liquid Glass** (`0..100%` Frost, physical lens rim refraction, linear blur pyramid, contrast-clamped highlight optics)
-  - **Frosted** (WinUI Acrylic frost surface with balanced translucency and subtle grain)
-  - **Mica** (desktop-integrated opaque tint layer tuned for dark and light themes)
-  - **Solid** (clean high-contrast opaque surface)
-- **4 Native Shapes:**
-  - **Islands** (modular floating pills for Start, Apps, and System)
-  - **Floating Bar** (unified floating pill capsule)
-  - **Circles** (individual circular app tiles + rounded tray pill)
-  - **Docked** (classic edge-to-edge native bar)
-- **Live Wallpaper Support:** Automatically detects live wallpaper engines (Rastra, Wallpaper Engine, Lively Wallpaper) and samples only the taskbar strip in local GPU memory via borderless `Windows.Graphics.Capture` (`graphicsCaptureWithoutBorder`), with zero disk recording, zero network traffic, disableable via Pause or Balanced/Battery Saver render engine on the App page, and automatic pause during fullscreen apps/games.
-- **Wallpaper-Adaptive Color:** Extracts `OklabColor` and strip luminance percentiles from the active wallpaper (`GetWallpaperAnalysis` / `WallpaperAnalysisChanged`) and shifts surface tints harmoniously.
-- **Native Usability & Hit-Testing:** `SetWindowRgn` click-through gaps between floating elements, Fitts's Law edge reach down to screen borders, and preserved native Win11 flyout acrylic transparency (`styleTrayOverflow = 0`).
+**Zero shell replacements. Zero background polling timers. 100% offline with zero telemetry.**
 
-### Event-Driven Dynamic States Engine
-Zero background polling timers (`SetTimer` is avoided). State changes are driven by `RegisterShellHookWindow`, `SetWinEventHook`, and `RegisterPowerSettingNotification`, evaluated deterministically:
+---
 
-```
-FullscreenApp > BatterySaver > StartOpen > SearchOpen > MaximizedWindow > VisibleWindow > Desktop
-```
+## What&rsquo;s New in `1.3.0.0`
 
-Each state can override material parameters and layout geometry independently (for instance, automatically docking a floating taskbar when a window is maximized or pausing live glass under Fullscreen / Battery Saver).
+| Pillar | Highlights |
+|---|---|
+| **4 Materials &times; 4 Native Shapes** | Focused Material-First catalog (**Liquid Glass**, **Frosted**, **Mica**, **Solid**) paired with four native geometries (**Islands**, **Floating Bar**, **Circles**, **Docked**) across all **4 screen edges** (`Bottom`, `Top`, `Left`, `Right`). |
+| **Liquid Glass 2.1 Optics** | Unified 64-SDF HLSL shader (`roundly_glass.hlsl`) shared 1:1 between live taskbar and Settings preview, 5-mip linear blur pyramid, continuous `0..100%` frost, flush screen-edge `Docked` SDF, and wallpaper-adaptive `OklabColor` tinting. |
+| **Borderless Live Wallpapers** | Automatic detection for **Rastra**, **Wallpaper Engine**, and **Lively Wallpaper** with strictly local in-GPU taskbar strip sampling via `Windows.Graphics.Capture` (`graphicsCaptureWithoutBorder`), zero disk recording, and automatic pause in fullscreen apps/games. |
+| **Laptop Battery Saver &amp; Automation** | Zero-polling event-driven rule engine (`FullscreenApp > BatterySaver > StartOpen > SearchOpen > MaximizedWindow > VisibleWindow > Desktop`) that automatically lightens rendering on battery and pauses glass during gaming. |
+| **Zero-Install Safe Preview (`--try`)** | Test Roundly purely in memory (`roundlyd.exe --try`) without touching `config.json` or autostart keys, with instant taskbar rollback on exit. |
+| **Unbreakable Delivery &amp; Rollback** | Surface v2 (`SurfaceKey` + idempotent `PresentedSurface`), daemon-death auto-rollback, LIFO `PropertyRollbackJournal`, crash-isolated `Safe Mode`, and atomic config quarantine (`roundly_durability_tests.exe`). |
+
+---
+
+## Verified Performance
+
+Measured on Windows 11 x64 (`2880&times;1800`, 200% DPI, Intel Arc 140V) through the automated release &amp; performance gate (`scripts/perf_gate.ps1` and `scripts/verify_x64_release.ps1`):
+
+| Metric | Verified Result | Notes |
+|---|---|---|
+| **GPU Frame Time (24-SDF Liquid Glass)** | **`0.197 ms` avg** (`0.224 ms` p95) | Full `2880&times;96` taskbar strip, well below `0.28 ms` GA budget |
+| **Static Idle CPU** | **`0.000%`** | `QueryProcessCycleTime` single-core delta, zero polling timers |
+| **Strip VRAM Budget** | **`&le; 4 MB`** | Per-monitor strip crop with idle GPU surface release |
+| **Automated Verification Suites** | **6 / 6 PASS (`56,000+` checks)** | `contracts`, `tap`, `daemon`, `durability`, `render`, `settings` + `19/19` packed ABI |
+| **Live Soak Reliability** | **0 Explorer crashes** | 1-hour continuous stress test + abrupt worker kill recovery (`469 ms`) |
 
 ---
 
@@ -56,99 +97,93 @@ Each state can override material parameters and layout geometry independently (f
 
 ```mermaid
 flowchart LR
-    UI["Roundly.Settings (WinUI 3, .NET 10, on-demand)"] -->|"Named Pipe: RoundlyDaemonIpc"| Daemon["roundlyd.exe (Tray, Watchdog, State Engine, Profiles)"]
-    UI -.->|"C ABI in-process GPU preview"| RenderCore["roundly_render_core.dll (D3D11 + HLSL Shader)"]
-    Daemon -->|"InitializeXamlDiagnosticsEx + RoundlyTapIpc"| TAP["RoundlyTAP.dll (in explorer.exe: XAML, Rgn, Clip)"]
-    Daemon -->|"RoundlyRenderIpc"| RenderWorker["roundly_render.exe (D3D11 + DirectComposition Surface)"]
-    RenderWorker -->|"Shared Surface Handle (validated)"| TAP
+    UI["Roundly.Settings<br/>(WinUI 3 · .NET 10 · on-demand)"] -->|"Named Pipe: RoundlyDaemonIpc"| Daemon["roundlyd.exe<br/>(Tray · Watchdog · State Engine · Profiles)"]
+    UI -.->|"C ABI in-process GPU preview"| RenderCore["roundly_render_core.dll<br/>(D3D11 + Unified HLSL Shader)"]
+    Daemon -->|"InitializeXamlDiagnosticsEx + RoundlyTapIpc"| TAP["RoundlyTAP.dll<br/>(in explorer.exe: XAML · Rgn · Rollback)"]
+    Daemon -->|"RoundlyRenderIpc"| RenderWorker["roundly_render.exe<br/>(D3D11 · DirectComposition · WGC)"]
+    RenderWorker -->|"Shared Surface Handle (Surface v2)"| TAP
 ```
 
-| Component | Path | Role |
+| Component | Path | Responsibility |
 |---|---|---|
-| **Daemon** | [`src/daemon`](src/daemon) | Tray icon, WinUI IPC server, `--try` safe preview mode, atomic `config.json` persistence & quarantine, `win11_profiles.json` loader, conflict scanner, Safe Mode watchdog, event-driven state monitor |
-| **TAP Module** | [`src/tap`](src/tap) | COM `IObjectWithSite` + `IVisualTreeServiceCallback2` host inside `explorer.exe`, LIFO `PropertyRollbackJournal`, `FitSettleState`, `SquircleGeometrySource`, `RgnCalculator`, `RoleHealth` reporter |
-| **Render Engine** | [`src/render`](src/render) | Out-of-process D3D11/DirectComposition surface generator (`roundly_render.exe`), HLSL shader [`roundly_glass.hlsl`](src/render/shaders/roundly_glass.hlsl), wallpaper `OklabColor` strip analyzer, local in-GPU WGC live wallpaper strip sampler, shared C ABI library `roundly_render_core.dll` |
-| **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 Workbench (.NET 10, `{x:Bind}` AOT-ready, `Appearance`, `Behavior`, `App`), DIP-synced `SwapChainPanel` GPU preview, `Schema v4` `PresetCodec`, ABI verifier (`--verify-structs` `19/19`) |
-| **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC & appearance/preset/motion contracts (`roundly_types.h`, `roundly_ipc.h`, `roundly_appearance.h`, `roundly_preset_codec.h`, `roundly_motion.h`, `roundly_live_wallpaper.h`), rotating file logger & MiniDump crash handler (`roundly_log.{h,cpp}`) |
+| **Daemon** | [`src/daemon`](src/daemon) | Tray menu, WinUI IPC server, `--try` safe preview, atomic `config.json` durability &amp; quarantine, `win11_profiles.json` loader, conflict scanner, Safe Mode watchdog, event-driven state engine |
+| **TAP Module** | [`src/tap`](src/tap) | COM `IObjectWithSite` + `IVisualTreeServiceCallback2` host inside `explorer.exe`, LIFO `PropertyRollbackJournal`, `FitSettleState`, `SquircleGeometrySource`, 4-edge `RgnCalculator`, `HwndRgnDeduplicator`, `[FITCHECK]` corridor guard |
+| **Render Engine** | [`src/render`](src/render) | Out-of-process D3D11/DirectComposition surface generator (`roundly_render.exe`), unified HLSL shader [`roundly_glass.hlsl`](src/render/shaders/roundly_glass.hlsl), `OklabColor` strip analyzer, local in-GPU WGC live wallpaper sampler, shared C ABI `roundly_render_core.dll` |
+| **Settings UI** | [`src/settings`](src/settings) | Fluent 2 WinUI 3 Workbench (EN/RU), DPI-synced `SwapChainPanel` live GPU preview, `Schema v4` `PresetCodec`, ABI verifier (`--verify-structs` `19/19`) |
+| **Shared Contract** | [`src/shared`](src/shared) | Packed POD IPC, appearance/preset/motion contracts, live wallpaper detector, rotating logger &amp; MiniDump crash handler |
 
 ---
 
-## Safety, Privacy & Windows 11 Compatibility
+## Safety, Privacy &amp; Windows 11 Compatibility
 
-- **Zero-Install Safe Preview (`roundlyd.exe --try`):** Launches Roundly with read-only in-memory config and watchdog state. Never writes `config.json`, never touches autostart registry entries, and restores the native taskbar on exit.
-- **Non-Destructive Native Taskbar Styling:** Roundly never replaces the Windows shell and never deletes or reparents native Explorer XAML elements; it adjusts `Opacity` and logs every property and `ElementChildVisual` change in `PropertyRollbackJournal` for LIFO rollback.
-- **Daemon-Death Auto-Rollback:** `RoundlyTAP.dll` monitors the daemon PID via `RegisterWaitForSingleObject` and restores the native taskbar automatically if `roundlyd.exe` terminates.
-- **Version-Agnostic Upgrade Handover:** `Hello` and `Detach` control messages bypass protocol version lockouts so a newer daemon cleanly detaches a previous TAP instance.
-- **Safe Mode Crash Protection:** If `explorer.exe` exits with `RoundlyTAP*` blamed in Windows Event Log (`Application`, Event ID `1000`) or before `TapHeartbeat` twice within 60 seconds, Roundly enters Safe Mode (`safe_mode.flag`). Third-party `explorer.exe` crashes do not trigger Safe Mode.
-- **Conflict Detector:** Scans `explorer.exe` modules read-only for incompatible third-party taskbar hooks (`TranslucentTB` / `ExplorerTAP.dll`, `Windhawk` / `Taskbar Styler`, `ExplorerPatcher`, `StartAllBack`) before touching any UI.
-- **Build Profiles & Observation Mode:** `roundlyd.exe` selects local rules from [`profiles/win11_profiles.json`](profiles/win11_profiles.json) by Windows build and UBR. Newer unknown builds enter `win11-unknown-observe`, reporting `RoleHealth` and withholding styling unless all critical XAML roles are verified present.
-- **100% Offline & Zero Telemetry:** No outbound network connections, no analytics, no remote crash uploads. See [`PRIVACY.md`](PRIVACY.md) for full details including Windows Graphics Capture disclosure.
+- **Non-Destructive Native Styling:** Never patches system files and never deletes or reparents Explorer XAML nodes; every visual property change is recorded in `PropertyRollbackJournal` for LIFO restoration.
+- **Automatic Rollback &amp; Safe Mode:** `RoundlyTAP.dll` monitors the daemon PID via `RegisterWaitForSingleObject` and restores the taskbar immediately if `roundlyd.exe` terminates. If `explorer.exe` crashes with `RoundlyTAP*` blamed in Event ID `1000` twice within 60 seconds, Roundly enters Safe Mode (`safe_mode.flag`).
+- **Conflict Guard:** Scans `explorer.exe` read-only for conflicting taskbar hooks (`TranslucentTB`, `Windhawk`, `ExplorerPatcher`, `StartAllBack`) before applying styling.
+- **100% Offline &amp; Zero Telemetry:** No outbound network requests, no analytics, no disk recording of captured pixels. See [`PRIVACY.md`](PRIVACY.md).
 
 ### Supported Windows 11 Builds
 
-| Windows 11 Release | Build Range | Status |
+| Windows 11 Release | Build Range | Profile Status |
 |---|---|---|
-| **24H2** | `26100 - 26199` | Supported profile (`win11-24h2`) |
-| **25H2** | `26200 - 26299` | Supported profile (`win11-25h2`) |
+| **24H2** | `26100 - 26199` | Supported (`win11-24h2`) |
+| **25H2** | `26200 - 26299` | Supported (`win11-25h2`) |
 | **26H2** | `26300 - 27999` | Verified live (`win11-26h2`) |
-| **26H1** | `28000 - 29999` | Supported profile (`win11-26h1`) |
+| **26H1** | `28000 - 29999` | Supported (`win11-26h1`) |
 | **Future builds** | `30000+` | Observation mode + `RoleHealth` (`win11-unknown-observe`) |
 | **23H2 and older** | `< 26100` | Unsupported (styling disabled in observation mode) |
 
 ---
 
-## Build, Test & Packaging
+## Quick Start &amp; Build from Source
 
-### Prerequisites
-- Windows 11 (`10.0.26100.0` SDK or newer)
-- Visual Studio 2022 Build Tools (MSVC `x64`, CMake, Ninja)
-- .NET 10 SDK (`net10.0-windows10.0.26100.0`)
-
-### Safe Preview Without Installation
+### Try Without Installing
+Download `Roundly_1.3.0.0_x64_portable.zip` from [GitHub Releases](https://github.com/azixxxxx/roundly/releases/tag/v1.3.0.0), verify `SHA256SUMS.txt`, and run:
 
 ```powershell
-.\build\x64-release\bin\roundlyd.exe --try
+.\roundlyd.exe --try
 ```
 
-### Build All Binaries & Run All 6 Test Suites
+### Build &amp; Verify from Source
+
+**Prerequisites:** Windows 11 (`10.0.26100.0` SDK+), Visual Studio 2022 Build Tools (MSVC `x64`, CMake, Ninja), .NET 10 SDK (`net10.0-windows10.0.26100.0`).
 
 ```powershell
+# Build C++20, HLSL shaders, WinUI 3 Settings, and run all test suites
 powershell -ExecutionPolicy Bypass -File .\scripts\build_all.ps1 -Arch x64 -RunTests
 .\build\x64-release\tests\daemon_tests\roundly_durability_tests.exe
-```
 
-Optional CI/headless WARP test run, full x64 E2E release pipeline, live desktop soak, motion gate dry-run, and elevated WACK wrapper:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build_all.ps1 -Arch x64 -RunTests -AllowWarp
-powershell -ExecutionPolicy Bypass -File .\scripts\verify_x64_release.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\live_soak.ps1 -IdleSeconds 15
-powershell -ExecutionPolicy Bypass -File .\scripts\capture_motion_gate.ps1 -Scenario All -DryRun
-powershell -ExecutionPolicy Bypass -File .\scripts\run_wack_x64.ps1 -SelfSign
-```
-
-Run standalone self-checks, performance gate (includes `roundly_durability_tests.exe`), and ABI verification:
-
-```powershell
+# Standalone ABI, daemon, render, and performance gates
 .\src\settings\bin\x64\Release\net10.0-windows10.0.26100.0\Roundly.Settings.exe --verify-structs
 .\build\x64-release\bin\roundlyd.exe --self-check
 .\build\x64-release\bin\roundly_render.exe --self-test
 powershell -ExecutionPolicy Bypass -File .\scripts\perf_gate.ps1 -SkipBuild -IdleSeconds 5
-```
 
-Build the `.msix` package (`0` PDBs inside staging/layout, includes `graphicsCaptureWithoutBorder`), `.appxsym`, portable `.zip`, and verified `SHA256SUMS.txt`:
-
-```powershell
+# Package MSIX, symbols (.appxsym), Portable ZIP, and SHA256SUMS.txt
 powershell -ExecutionPolicy Bypass -File .\packaging\build_msix.ps1 -Arch x64
 powershell -ExecutionPolicy Bypass -File .\packaging\build_portable_zip.ps1 -Arch x64
 ```
 
 ---
 
-## Distribution & License
+## AI Engineering Credits
+
+Roundly `1.3.0.0` was designed, engineered, audited, and stress-tested through a multi-model collaborative workflow under human product direction:
+
+| Model / Family | Role in Roundly 1.3 |
+|---|---|
+| **Google Gemini (`Neon` &middot; `Carbon` &middot; `Helium`)** | Lead orchestration &amp; integration, unified HLSL Liquid Glass 2.1 shader &amp; swatch renderer, `Surface v2` / DirectComposition delivery, WinUI 3 Settings Workbench, Windows 11 internals research, and 1-hour live laptop stress QA |
+| **Anthropic Claude (`Opus`)** | Architecture council co-lead, adversarial security / race-condition / WGC borderless reviews, multi-wave diff audits, and GA release sign-off |
+| **OpenAI (`Astra` / Codex)** | Motion ownership architecture (`SceneSnapshot`, 0-frame `TapLayoutCommitGate`, `RunningIndicator` corridor choreography), and 30-second promo motion design direction |
+| **DeepSeek (`DS 1214`)** | C++20 `RoundlyTAP.dll` native layout engine, `HwndRgnDeduplicator`, 4-edge geometry polish, and deep static core audits |
+| **Mistral (`Mistral 5`)** | `roundlyd.exe` IPC &amp; tray refactoring, Schema v4 backward-compatible codec hardening, and durability test coverage |
+| **StepFun** | Parallel subsystem exploration and defect discovery during multi-agent GA audit sweeps |
+
+---
+
+## Distribution &amp; License
 
 `v1.3.0.0` is distributed as a free, open-source Windows x64 utility:
-- **GitHub Releases** (portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`)
-- **winget** (`azixxxxx.Roundly`, package publication follows moderation)
+- **GitHub Releases:** Portable `.zip`, `.msix`, `.appxsym`, `SHA256SUMS.txt`, and official 60 FPS promo showcase
+- **winget:** `azixxxxx.Roundly` *(package publication follows moderation)*
 
-Roundly is free software licensed under the **GNU General Public License v3.0** (GPL-3.0). See [`LICENSE`](LICENSE) and [`PRIVACY.md`](PRIVACY.md) for terms and privacy commitments.
+Roundly is free software licensed under the **GNU General Public License v3.0** (`GPL-3.0`). See [`LICENSE`](LICENSE) and [`PRIVACY.md`](PRIVACY.md).

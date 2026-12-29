@@ -1201,9 +1201,12 @@ public:
                     const UINT boxW = std::max<UINT>(1u, boxRight - boxLeft);
                     const UINT boxH = std::max<UINT>(1u, boxBottom - boxTop);
 
-                    // GA-13: Inspect Win11 24H2 DirtyRegions() when available. If DirtyRegions().Size() > 0
-                    // and no dirty rect intersects stripBox, skip CopySubresourceRegion, GenerateMips, and Present!
-                    if (m_dirtyRegionSupported && m_hasFrame && m_copyTex && m_copySrv &&
+                    // GA-13: Inspect Win11 24H2 DirtyRegions() when available. Only trust DirtyRegions()
+                    // for direct top-level captures (m_captureHwnd == m_targetHwnd): when capturing
+                    // Progman/WorkerW for a child DirectComposition/SwapChain wallpaper host (e.g. Rastra,
+                    // Wallpaper Engine), DWM can omit child swapchain dirty rects from the parent host.
+                    if (m_dirtyRegionSupported && m_captureHwnd == m_targetHwnd &&
+                        m_hasFrame && m_copyTex && m_copySrv &&
                         !needRecreate &&
                         m_copyW == boxW && m_copyH == boxH &&
                         m_copyBoxLeft == boxLeft && m_copyBoxTop == boxTop &&
@@ -1287,15 +1290,15 @@ public:
                                 m_copyW = boxW;
                                 m_copyH = boxH;
                                 m_canGenMips = canGenMips && actualDesc.MipLevels > 1u;
-                                // Hardware mip pyramid view starting at mip 2 (4x..64x downsampled),
-                                // matching roundly_glass.hlsl's 5-level samplePyramidWithTex for
-                                // Frosted/Acrylic, Blur, and Mica with zero CPU readback.
-                                if (m_canGenMips && actualDesc.MipLevels >= 3u) {
+                                // Hardware mip pyramid view starting at mip 1 (2x..32x downsampled),
+                                // matching WallpaperBaker's half-res 5-level blur pyramid for crisp
+                                // Liquid Glass, Acrylic, Blur, and Mica refraction with zero CPU readback.
+                                if (m_canGenMips && actualDesc.MipLevels >= 2u) {
                                     D3D11_SHADER_RESOURCE_VIEW_DESC blurDesc{};
                                     blurDesc.Format = actualDesc.Format;
                                     blurDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                                    blurDesc.Texture2D.MostDetailedMip = 2u;
-                                    blurDesc.Texture2D.MipLevels = actualDesc.MipLevels - 2u;
+                                    blurDesc.Texture2D.MostDetailedMip = 1u;
+                                    blurDesc.Texture2D.MipLevels = actualDesc.MipLevels - 1u;
                                     device->CreateShaderResourceView(m_copyTex.get(), &blurDesc, m_blurSrv.put());
                                 }
                             }
@@ -2992,6 +2995,19 @@ private:
         m_wallpaperDebounceDeadline = GetTickCount64() + kWallpaperDebounceMs;
     }
 
+    // Bounded one-shot re-probe for live wallpaper hosts (Rastra, Wallpaper Engine, Lively)
+    // that briefly tear down and recreate their child HWND during scene/wallpaper switches.
+    // Expires after a few attempts and never polls when idle.
+    void ScheduleLiveWallpaperReprobe(uint32_t attempts = 3u, ULONGLONG delayMs = 450ULL) {
+        if (attempts == 0u) return;
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG target = now + delayMs;
+        if (m_liveReprobeRemaining == 0u || m_liveReprobeDeadline == 0ULL || target < m_liveReprobeDeadline) {
+            m_liveReprobeDeadline = target;
+        }
+        m_liveReprobeRemaining = std::max(m_liveReprobeRemaining, attempts);
+    }
+
     bool HasAnyCrossfade() const {
         for (const auto& [k, pipe] : m_pipelines) {
             (void)k;
@@ -3021,6 +3037,12 @@ private:
         if (m_topologyCheckScheduled && m_topologyCheckDeadline != 0) {
             const int64_t remMs = (m_topologyCheckDeadline > now)
                 ? static_cast<int64_t>(m_topologyCheckDeadline - now)
+                : 0;
+            take(remMs * 10000);
+        }
+        if (m_liveReprobeRemaining > 0u && m_liveReprobeDeadline != 0ULL) {
+            const int64_t remMs = (m_liveReprobeDeadline > now)
+                ? static_cast<int64_t>(m_liveReprobeDeadline - now)
                 : 0;
             take(remMs * 10000);
         }
@@ -4083,12 +4105,30 @@ private:
     }
 
     void ReloadChangedWallpapers() {
+        const bool wasLiveAny = m_liveWallpaperDetected;
         const bool liveChanged = UpdateLiveWallpaperState();
+        if (wasLiveAny && !m_liveWallpaperDetected) {
+            ScheduleLiveWallpaperReprobe();
+        }
 
         for (auto& [key, pipePtr] : m_pipelines) {
             (void)key;
             if (!pipePtr) continue;
             MonitorPipeline& pipe = *pipePtr;
+
+            // Never stomp an active T3 WGC live-wallpaper capture with a static wallpaper
+            // bake when a live wallpaper host triggers WallpaperChanged / registry updates.
+            if (pipe.effectiveTier == roundly::RenderTier::T3_LiveExact &&
+                (pipe.wgc.IsCapturingValid() || pipe.liveWallpaperDetected)) {
+                roundly::render::WallpaperSignature curSig{};
+                if (roundly::render::WallpaperBaker::QueryCurrentWallpaperSignatureForRect(pipe.monitorRect, curSig)) {
+                    pipe.lastSignature = curSig;
+                }
+                if (!pipe.wgc.IsCapturingValid() || liveChanged) {
+                    RefreshBackdropAndRender(pipe);
+                }
+                continue;
+            }
 
             roundly::render::WallpaperSignature curSig{};
             if (!m_opt.testForceReload &&
@@ -4241,6 +4281,28 @@ private:
         if (m_topologyCheckScheduled && m_topologyCheckDeadline != 0 && GetTickCount64() >= m_topologyCheckDeadline) {
             ReconcileTopologyAndStale();
         }
+        if (m_liveReprobeRemaining > 0u && m_liveReprobeDeadline != 0ULL &&
+            GetTickCount64() >= m_liveReprobeDeadline) {
+            --m_liveReprobeRemaining;
+            m_liveReprobeDeadline = (m_liveReprobeRemaining > 0u) ? (GetTickCount64() + 1000ULL) : 0ULL;
+            const bool changed = UpdateLiveWallpaperState();
+            bool anyAttached = false;
+            for (auto& [key, pipePtr] : m_pipelines) {
+                (void)key;
+                if (!pipePtr) continue;
+                if (pipePtr->liveWallpaperDetected ||
+                    (changed && pipePtr->effectiveTier == roundly::RenderTier::T3_LiveExact)) {
+                    RefreshBackdropAndRender(*pipePtr, false);
+                    if (pipePtr->wgc.IsCapturingValid()) {
+                        anyAttached = true;
+                    }
+                }
+            }
+            if (anyAttached) {
+                m_liveReprobeRemaining = 0u;
+                m_liveReprobeDeadline = 0ULL;
+            }
+        }
         ProcessPendingLayouts();
         ProcessCompletedPreps();
         StepCrossfades();
@@ -4275,6 +4337,9 @@ private:
                     pipe.wgcGateQpc = 0u;
                     pipe.hasWgcCapture = false;
                     UpdateLiveWallpaperState();
+                    if (!pipe.liveWallpaperDetected) {
+                        ScheduleLiveWallpaperReprobe();
+                    }
                     RefreshBackdropAndRender(pipe, false);
                 } else {
                     const bool batterySaver = query_battery_saver_active() ||
@@ -4445,6 +4510,8 @@ private:
                     pipe.lastWgcCaptureQpc = nowQpc;
                     pipe.hasWgcCapture = true;
                     pipe.wgcGateQpc = 0u;
+                    m_liveReprobeRemaining = 0u;
+                    m_liveReprobeDeadline = 0ULL;
                     // GA-13: release unused static wallpaper GPU textures once T3 WGC is settled and live.
                     const auto& curWp = pipe.renderer.CurrentWallpaper();
                     if (curWp.texture || curWp.blurredTexture || curWp.micaTexture) {
@@ -4481,7 +4548,11 @@ private:
                 fallBackToStatic = true;
             }
             if (fallBackToStatic) {
+                const bool hadWgc = pipe.wgc.IsCapturing() || pipe.hasWgcCapture;
                 stopWgcAndTrim();
+                if (hadWgc || pipe.liveWallpaperDetected) {
+                    ScheduleLiveWallpaperReprobe();
+                }
                 const auto& wpNow = pipe.renderer.CurrentWallpaper();
                 if (!pipe.prepPending && (pipe.idleReleased || !wpNow.srv || wpNow.isLightweight)) {
                     RequestBackdropPrep(pipe, false);
@@ -5413,6 +5484,8 @@ private:
 
                 case roundly::RoundlyIpcMsgType::ResetTaskbar: {
                     m_prep.CancelAll();
+                    m_liveReprobeRemaining = 0u;
+                    m_liveReprobeDeadline = 0ULL;
                     if (m_opt.testPresentFailure) {
                         roundly::render::GlassRenderer::SetTestPresentFailureForTests(DXGI_ERROR_DEVICE_REMOVED, 1);
                     }
@@ -5519,6 +5592,8 @@ private:
     ULONGLONG m_wallpaperDebounceDeadline = 0;
     bool m_topologyCheckScheduled = false;
     ULONGLONG m_topologyCheckDeadline = 0;
+    uint32_t m_liveReprobeRemaining = 0u;
+    ULONGLONG m_liveReprobeDeadline = 0ULL;
     uint64_t m_topologyEpoch = 1;
     std::vector<uint32_t> m_knownMonitorKeys;
     std::unordered_map<uint32_t, ULONGLONG> m_staleFirstSeen;

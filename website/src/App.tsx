@@ -106,8 +106,8 @@ function Hero({locale, demo, update, setLocale}: ReturnType<typeof useDemo>) {
       <div className="actions">
         <a className="button" href="#download">
           {hasRelease
-            ? <><Download size={16}/>{ru ? 'Скачать v1.2.0.0' : 'Download v1.2.0.0'}</>
-            : <>{ru ? 'Статус выпуска' : 'Release status'}<span>·</span>v1.2.0.0</>}
+            ? <><Download size={16}/>{ru ? 'Скачать v1.3.0.0' : 'Download v1.3.0.0'}</>
+            : <>{ru ? 'Статус выпуска' : 'Release status'}<span>·</span>v1.3.0.0</>}
         </a>
         <a className="subtle" href="#optics">{ru ? 'Изучить оптику' : 'Explore optics'}<ArrowDown size={16}/></a>
       </div>

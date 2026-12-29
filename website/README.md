@@ -39,6 +39,6 @@ demo.reset();
 
 ## Release status
 
-The site targets `v1.2.0.0`. Release and portable download destinations are configured in [links.ts](src/config/links.ts) for GitHub Releases. The winget package `azixxxxx.Roundly` follows moderation. Support destinations remain null until agreed. The [repository license](../LICENSE) is GNU GPL v3.0.
+The site targets `v1.3.0.0`. Release and portable download destinations are configured in [links.ts](src/config/links.ts) for GitHub Releases. The winget package `azixxxxx.Roundly` follows moderation. Support destinations remain null until agreed. The [repository license](../LICENSE) is GNU GPL v3.0.
 
 Fonts, screenshots and [photography](public/backdrops/CREDITS.txt) are local. Vite emits relative paths for hosting under a subdirectory.

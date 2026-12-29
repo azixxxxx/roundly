@@ -87,6 +87,16 @@ li svg { color: #d0d0d1 }
 .channels a { gap: 4px; color: white }
 .pending, article .button { margin-top: auto }
 .pending { font-size: 14px; border-top: 1px solid var(--line); width: 100%; padding-top: 24px }
+.credits { margin-top: clamp(72px,8vw,132px); padding-top: clamp(56px,6vw,96px); border-top: 1px solid var(--line) }
+.credits-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 36px; margin-bottom: 40px }
+.credits-head h2 { font-size: clamp(36px,3.6vw,54px); line-height: 1.08 }
+.credits-head p { max-width: 420px; color: var(--soft); font-size: 15px; line-height: 1.6 }
+.credits-grid { display: grid; grid-template-columns: repeat(3,1fr); gap: 14px }
+.credit-card { background: #0d0d10; border: 1px solid var(--line); border-radius: 18px; padding: 22px 24px; display: flex; flex-direction: column; gap: 10px }
+.credit-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px }
+.credit-top strong { font-size: 17px; font-weight: 560; letter-spacing: -.03em; color: var(--white) }
+.credit-top span { font-size: 11px; padding: 4px 10px; border-radius: 40px; border: 1px solid #d9b88955; color: #e8d5b7; background: #d9b88912; white-space: nowrap }
+.credit-card p { font-size: 13.5px; line-height: 1.55; color: var(--soft); margin: 0 }
 #faq { display: grid; grid-template-columns: 1fr 2fr; margin-block: clamp(88px,10vw,160px) }
 details { border-top: 1px solid var(--line) }
 details:last-child { border-bottom: 1px solid var(--line) }
@@ -114,6 +124,7 @@ footer:before { content: ''; position: absolute; z-index: -1; inset: 0; backgrou
   .heading h2 { font-size: 42px }
   .readout { padding: 20px 15px }
   .readout p { min-height: 4.8em }
+  .credits-grid { grid-template-columns: repeat(2,1fr) }
 }
 @media(max-width:760px) {
   .architecture { grid-template-columns: 1fr; margin: 40px 0 80px; gap: 24px; padding: 30px 12px }
@@ -128,7 +139,10 @@ footer:before { content: ''; position: absolute; z-index: -1; inset: 0; backgrou
   .compare > span { top: 14px; left: 12px; font-size: 10px; padding: 6px 10px }
   .compare > span + span { right: 12px }
   .divider svg { height: 36px; width: 36px; padding: 8px }
-  .rules, .cards, #faq { grid-template-columns: 1fr; gap: 28px }
+  .rules, .cards, #faq, .credits-grid { grid-template-columns: 1fr; gap: 28px }
+  .credits-head { display: block; margin-bottom: 24px }
+  .credits-head p { margin-top: 12px }
+  .credits-grid { gap: 12px }
   .rule-list button { padding-block: 13px }
   .simulation { height: 230px }
   .gallery { padding: 16px 3% 0; border-radius: 15px }

@@ -579,6 +579,23 @@ void RoundlyTapSite::measure_root_elements_ui(TapRootApplyContext& ctx) {
                     wux::FrameworkElement contentFe{ nullptr };
                     const Box rawContent = ctx.find_descendant_content_with_element(obj, treatAsText, contentFe);
                     me.content = offset_box(rawContent, ctx.bgOriginX, ctx.bgOriginY);
+                    // On vertical taskbars (e.g. Windhawk taskbar-vertical), SystemTray Clock /
+                    // InputIndicator TextBlocks can report an asymmetric left-shifted X in
+                    // TransformToVisual (e.g. x=8, w=57) while the parent button & chrome border
+                    // are centered on the taskbar (center=48) and the rendered glyphs appear
+                    // centered inside the chrome. Re-anchor the measured glyph width onto the
+                    // centered chrome axis so a 57px Clock does not falsely blow up the column
+                    // to 88px and override Airy / Balanced / Compact density presets.
+                    if (ctx.vertical && treatAsText && me.content.valid() && me.chrome.valid()) {
+                        const float barMid = static_cast<float>(ctx.winW) * 0.5f;
+                        const float chromeMid = me.chrome.x + me.chrome.w * 0.5f;
+                        const float contentMid = me.content.x + me.content.w * 0.5f;
+                        if (std::fabs(chromeMid - barMid) <= 2.0f * ctx.dpiScale &&
+                            me.content.w <= me.w - 4.0f * ctx.dpiScale &&
+                            std::fabs(contentMid - chromeMid) > 3.0f * ctx.dpiScale) {
+                            me.content.x = chromeMid - me.content.w * 0.5f;
+                        }
+                    }
                     anim_sync::CompositorGlyphProbe probe{};
                     anim_sync::SlotGlyphGeometry slotGeom{};
                     slotGeom.outerBox = anim_sync::RectF{ outer.x, outer.y, outer.w, outer.h };

@@ -89,8 +89,8 @@ export function Settings({locale}: Props) {
   const labels = ru ? ['Тёмная · EN','Тёмная · RU','Светлая · EN','Круги'] : ['Dark · EN','Dark · RU','Light · EN','Circles'];
   const src = './media/workbench-' + shots[current] + '.png';
   const metrics = [
-    ['0.084%', ru ? 'CPU в простое¹' : 'Idle render CPU¹'],
-    ['0.74 ms', 'GPU p95¹'],
+    ['0.000%', ru ? 'CPU в статическом простое¹' : 'Static idle CPU¹'],
+    ['0.197 ms', ru ? 'GPU средн. · 24 SDF¹' : 'GPU avg · 24 SDF¹'],
     ['<= 4 MB', ru ? 'Бюджет VRAM на полосу' : 'VRAM budget per strip'],
     ['0', ru ? 'Таймеров опроса' : 'Polling timers'],
     ['24H2+', 'Windows 11'],
@@ -132,36 +132,45 @@ const faq = {
   en: [
     ['Why might SmartScreen show a warning?', 'Windows may not recognize a new download. Check the source and compare the file hash with the published release checksum before running it.'],
     ['How does Roundly interact with Explorer?', 'Roundly applies reversible changes to the taskbar through XAML Diagnostics. A watchdog can enter Safe Mode after repeated startup failures. Reset Taskbar restores the original styling.'],
-    ['What is the performance impact?', 'The renderer used 0.084% of one CPU core at idle in an isolated test. GPU time was 0.74 ms at the 95th percentile in the render test. Hardware, wallpaper and material affect the result.'],
+    ['What is the performance impact?', 'In isolated x64 release tests, static idle CPU is 0.000% (zero polling timers) and average 24-SDF Liquid Glass GPU time is 0.197 ms (0.224 ms p95) at 2880x96. Results vary by hardware, wallpaper, and material.'],
     ['Which versions of Windows are supported?', 'Windows 11 24H2 or newer, starting at build 26100. On unfamiliar builds, Roundly checks the taskbar structure before enabling effects.'],
     ['How do I restore the taskbar and uninstall?', 'Use Reset Taskbar in Roundly, then exit from the tray. Disable launch at sign-in if enabled. For a portable copy, remove the extracted app folder.'],
-    ['When and how will Roundly be released?', 'Roundly v1.2.0.0 is available on GitHub Releases. The winget package azixxxxx.Roundly follows moderation. Roundly is licensed under GPL-3.0.'],
+    ['When and how will Roundly be released?', 'Roundly v1.3.0.0 is available on GitHub Releases. The winget package azixxxxx.Roundly follows moderation. Roundly is licensed under GPL-3.0.'],
   ],
   ru: [
     ['Почему SmartScreen может показать предупреждение?', 'Windows может не распознать новый файл. Перед запуском проверьте источник и сверьте хеш файла с контрольной суммой релиза.'],
     ['Как Roundly взаимодействует с Проводником?', 'Roundly применяет обратимые изменения через XAML Diagnostics. При повторных сбоях запуска предусмотрен безопасный режим. Команда сброса возвращает стандартное оформление панели.'],
-    ['Какова нагрузка на систему?', 'В изолированном тесте рендерер в простое занимал 0,084% одного ядра. В тесте отрисовки 95-й процентиль времени GPU составил 0,74 мс. Результат зависит от оборудования, обоев и материала.'],
+    ['Какова нагрузка на систему?', 'В изолированном релизном тесте x64 нагрузка CPU в статическом простое составила 0,000% (без таймеров опроса), а среднее время GPU на кадр 24-SDF Liquid Glass — 0,197 мс (p95 0,224 мс) при 2880x96. Результат зависит от оборудования, обоев и материала.'],
     ['Какие версии Windows поддерживаются?', 'Windows 11 24H2 и новее, начиная со сборки 26100. На незнакомых сборках Roundly проверяет структуру панели перед включением эффектов.'],
     ['Как восстановить панель и удалить Roundly?', 'Сбросьте панель задач в настройках Roundly. Отключите автозапуск, если он включён, и закройте приложение через трей. Для портативной версии удалите папку с распакованными файлами.'],
-    ['Когда и как выйдет Roundly?', 'Roundly v1.2.0.0 доступен на GitHub Releases. Пакет winget azixxxxx.Roundly появится после модерации. Roundly распространяется под лицензией GPL-3.0.'],
+    ['Когда и как выйдет Roundly?', 'Roundly v1.3.0.0 доступен на GitHub Releases. Пакет winget azixxxxx.Roundly появится после модерации. Roundly распространяется под лицензией GPL-3.0.'],
   ],
 };
+
+const modelCredits: { name: string; tag: string; role: [string, string] }[] = [
+  {name:'Google Gemini', tag:'Neon · Carbon · Helium', role:['Orchestration, HLSL Liquid Glass 2.1, Surface v2, WinUI 3 Workbench & 1h live QA', 'Оркестрация, HLSL Liquid Glass 2.1, Surface v2, интерфейс WinUI 3 и 1-часовой стресс-QA']},
+  {name:'Anthropic Claude', tag:'Opus', role:['Architecture council, adversarial concurrency & WGC security reviews, GA sign-off', 'Архитектурный совет, аудит гонок и безопасности WGC, финальный релизный допуск']},
+  {name:'OpenAI', tag:'Astra · Codex', role:['Single-owner SceneSnapshot motion pipeline, corridor choreography & promo direction', 'Единый конвейер анимаций SceneSnapshot, хореография индикаторов и режиссура промо']},
+  {name:'DeepSeek', tag:'DS 1214', role:['C++20 RoundlyTAP native layout engine, 4-edge geometry & deep static core reviews', 'Ядро C++20 RoundlyTAP, геометрия 4 краёв экрана и глубокий статический аудит']},
+  {name:'Mistral', tag:'Mistral 5', role:['Daemon IPC refactoring, Schema v4 backward-compatible codec & durability suites', 'Рефакторинг IPC демона, совместимый кодек Schema v4 и тесты отказоустойчивости']},
+  {name:'StepFun', tag:'Audit Fleet', role:['Parallel subsystem exploration & multi-agent defect discovery across GA sweeps', 'Параллельное исследование подсистем и поиск дефектов в мультиагентном аудите']},
+];
 
 export function Distribution({locale}: Props) {
   const ru = locale === 'ru';
   const release = links.download || links.githubRelease;
   const support = [['Boosty',links.supportBoosty],['Tribute',links.supportTribute],['Lava',links.supportLava]] as const;
-  const features = ru ? ['Приложение для Windows 11', '5 материалов и 4 формы','Компактный док и адаптивный цвет','Лицензия GPL-3.0'] :
-    ['Native Windows 11 app','All 5 materials and 4 shapes','Compact Dock and Adaptive Color','GPL-3.0 license'];
+  const features = ru ? ['Приложение для Windows 11 (все 4 края экрана)', '4 материала и 4 нативные формы','Живые обои WGC и режим экономии батареи','Лицензия GPL-3.0'] :
+    ['Native Windows 11 app (all 4 screen edges)','4 clean materials and 4 native shapes','Live wallpaper refraction and Battery Saver','GPL-3.0 license'];
   return <section className="wrap block distribution" id="download">
     <h2>{release ? (ru ? 'Скачать' : 'Get') : (ru ? 'Выпуск' : 'Release')} <em>Roundly.</em></h2>
     <div className="cards">
       <article>
-        <div className="card-title"><h3>{ru ? 'Релиз v1.2.0.0' : 'v1.2.0.0 release'}</h3><span>GitHub Releases</span></div>
-        <strong>v1.2.0.0</strong>
+        <div className="card-title"><h3>{ru ? 'Релиз v1.3.0.0' : 'v1.3.0.0 release'}</h3><span>GitHub Releases</span></div>
+        <strong>v1.3.0.0</strong>
         <ul>{features.map(text => <li key={text}><Check size={16}/>{text}</li>)}</ul>
         {release ? <a href={release} className="button">{ru ? 'Скачать сборку' : 'Download build'}<ArrowDown size={16}/></a> :
-          <p className="pending">{ru ? 'Сборка v1.2.0.0 готовится к публикации' : 'Build v1.2.0.0 is being prepared for release'}</p>}
+          <p className="pending">{ru ? 'Сборка v1.3.0.0 готовится к публикации' : 'Build v1.3.0.0 is being prepared for release'}</p>}
         <p className="pending">{ru ? 'Portable x64 доступен на GitHub Releases. Пакет winget azixxxxx.Roundly появится после модерации.' :
           'Portable x64 is available on GitHub Releases. The winget package azixxxxx.Roundly follows moderation.'}</p>
       </article>
@@ -172,6 +181,21 @@ export function Distribution({locale}: Props) {
         <div className="channels">{support.map(([name,url]) => url ? <a key={name} href={url}>{name}<ArrowUpRight size={14}/></a> : <span key={name}>{name}</span>)}</div>
         {!support.some(([,url]) => url) && <p className="pending">{ru ? 'Ссылки для поддержки появятся позже' : 'Support links opening soon'}</p>}
       </article>
+    </div>
+    <div className="credits" id="models">
+      <div className="credits-head">
+        <h2>{ru ? 'Создано с помощью' : 'Crafted with'} <em>{ru ? 'ИИ-моделей.' : 'AI models.'}</em></h2>
+        <p>{ru ? 'Roundly 1.3 разработан, проверен и доведён до GA-релиза в мультиагентном конвейере под руководством автора.' :
+          'Roundly 1.3 was engineered, audited, and stress-tested through a multi-model AI pipeline under human direction.'}</p>
+      </div>
+      <div className="credits-grid">
+        {modelCredits.map(m => (
+          <div key={m.name} className="credit-card">
+            <div className="credit-top"><strong>{m.name}</strong><span>{m.tag}</span></div>
+            <p>{m.role[ru ? 1 : 0]}</p>
+          </div>
+        ))}
+      </div>
     </div>
     <div id="faq"><h2>FAQ</h2><div>{faq[locale].map(([q,a]) => <details key={q}><summary>{q}<Plus size={19}/></summary><p>{a}</p></details>)}</div></div>
     <div className="closing" style={{backgroundImage:'linear-gradient(#08080954,#08080988), url('+photoUrl('coral')+')'}}>
@@ -196,7 +220,7 @@ export function Footer({locale}: Props) {
         <a href="#optics">{ru ? 'Оптика' : 'Optics'}</a><a href="#behavior">{ru ? 'Поведение' : 'Behavior'}</a></div>
       <div><strong>{ru ? 'Ресурсы' : 'Resources'}</strong>
         <a href="#settings">{ru ? 'Настройки' : 'Settings'}</a><a href="#faq">FAQ</a></div>
-      <div><strong>{ru ? 'Релиз' : 'Release'}</strong><a href="#download">v1.2.0.0</a><a href="#support">{ru ? 'Поддержать' : 'Support'}</a></div>
+      <div><strong>{ru ? 'Релиз' : 'Release'}</strong><a href="#download">v1.3.0.0</a><a href="#support">{ru ? 'Поддержать' : 'Support'}</a></div>
     </div>
     <div className="wordmark" aria-hidden="true">Roundly</div>
   </footer>;
