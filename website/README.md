@@ -26,15 +26,15 @@ The console API is available as `window.__ROUNDLY_DEMO__` after the app mounts.
 const demo = window.__ROUNDLY_DEMO__;
 demo.setLocale('ru');
 demo.setBackdrop('coral');
-demo.setDemoState({shape:'circles', material:'acrylic', compact:true, adaptive:true, frost:65, density:80});
+demo.setDemoState({shape:'circles', material:'frosted', adaptive:true, frost:65, density:80});
 demo.getDemoState();
 demo.reset();
 ```
 
-- Materials include `liquid`, `mica`, `micaAlt`, `acrylic` and `blur`.
+- Materials include `liquid`, `frosted`, `mica` and `solid`.
 - Shapes include `islands`, `capsule`, `circles` and `full`.
 - Backdrops include `twilight`, `terraces`, `coral` and `dunes`.
-- Frost (Liquid Glass) and Density (Acrylic / Blur) are integers from 0 to 100. Reset restores the preview defaults. The selected language persists independently in `roundly.locale` and defaults to `en`.
+- Frost (Liquid Glass) and Density (Frosted) are integers from 0 to 100. Reset restores the preview defaults. The selected language persists independently in `roundly.locale` and defaults to `en`.
 - For deterministic captures emulate reduced motion and wait for `document.fonts.ready` and image decoding.
 
 ## Release status

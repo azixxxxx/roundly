@@ -37,13 +37,13 @@ export function Comparison({locale}: Props) {
 
 type Rule = { id: string; label: [string, string]; trigger: [string, string]; material: Demo['material'] | 'clear'; shape: Demo['shape'] };
 const rules: Rule[] = [
-  {id:'FullscreenApp', label:['Fullscreen App', 'Полноэкранное приложение'], trigger:['The highest-priority state when a full-screen window runs. If enabled, it switches the taskbar to Clear / T0.', 'Высший по приоритету режим при активном полноэкранном окне. Если правило включено, панель переходит в Clear / T0.'], material:'clear', shape:'islands'},
-  {id:'BatterySaver', label:['Battery Saver', 'Экономия заряда'], trigger:['Matched when Windows enables Energy Saver. Default rule disables glass blur; disabling the rule keeps base optics.', 'Срабатывает при экономии заряда Windows. По умолчанию отключает стекло; при выключенном правиле остаётся база.'], material:'clear', shape:'islands'},
-  {id:'StartOpen', label:['Start Open', 'Открыто меню «Пуск»'], trigger:['Active while the Start menu holds focus. Example override places a muted capsule beneath the menu.', 'Активно, пока меню «Пуск» в фокусе. В этом примере под меню выводится сдержанная капсула.'], material:'micaAlt', shape:'capsule'},
-  {id:'SearchOpen', label:['Search Open', 'Открыт поиск'], trigger:['Active when Windows Search is open. Example override wraps each icon in translucent Acrylic orbs.', 'Активно при открытом поиске Windows. В этом примере под значками появляются акриловые круги.'], material:'acrylic', shape:'circles'},
-  {id:'MaximizedWindow', label:['Maximized Window', 'Развёрнутое окно'], trigger:['Matched when the foreground window is maximized. Example rule docks full-width and keeps Liquid Glass.', 'Срабатывает при развёрнутом окне на мониторе. В примере панель стыкуется на всю ширину с Liquid Glass.'], material:'liquid', shape:'full'},
-  {id:'VisibleWindow', label:['Visible Window', 'Открытое окно'], trigger:['Active when a normal window overlaps the desktop. Example uses a blurred capsule to anchor the icons.', 'Активно при наличии обычного окна на рабочем столе. В примере размытая капсула собирает значки.'], material:'blur', shape:'capsule'},
-  {id:'Desktop', label:['Desktop', 'Рабочий стол'], trigger:['Fallback baseline state when no higher-priority condition matches. Applies your chosen base material and shape.', 'Базовое состояние, если выше нет активных условий. Всегда применяет выбранные в настройках материал и форму.'], material:'liquid', shape:'islands'},
+  {id:'FullscreenApp', label:['Fullscreen / Games', 'Полный экран / игра'], trigger:['Highest priority when a game or fullscreen app runs. Automatically pauses live glass and WGC capture for zero FPS loss.', 'Высший приоритет в играх и полноэкранных приложениях. Автоматически ставит стекло и захват живых обоев на паузу.'], material:'clear', shape:'islands'},
+  {id:'BatterySaver', label:['Laptop Battery Saver', 'Экономия заряда'], trigger:['Matched when Windows Energy Saver is active on battery. Switches to lightweight Clear / T0 rendering automatically.', 'Срабатывает при включённой экономии заряда на ноутбуке. Автоматически переводит панель на лёгкий рендер.'], material:'clear', shape:'islands'},
+  {id:'StartOpen', label:['Start Menu Open', 'Открыто меню «Пуск»'], trigger:['Active while the Start menu holds focus. Softens taskbar optics into a calm Mica capsule beneath the menu.', 'Активно, пока меню «Пуск» в фокусе. Переключает панель в мягкую капсулу Mica под меню.'], material:'mica', shape:'capsule'},
+  {id:'SearchOpen', label:['Search Open', 'Открыт поиск'], trigger:['Active when Windows Search is open. Example override wraps each icon in Frosted glass medallions.', 'Активно при открытом поиске Windows. В этом примере под значками появляются круги из матового стекла.'], material:'frosted', shape:'circles'},
+  {id:'MaximizedWindow', label:['Maximized Window', 'Развёрнутое окно'], trigger:['Matched when a window is maximized on the monitor. Smoothly docks full-width with flush screen-edge SDF.', 'Срабатывает при развёрнутом окне на мониторе. Плавно стыкует панель во всю ширину без угловых фасок.'], material:'liquid', shape:'full'},
+  {id:'VisibleWindow', label:['Visible Window', 'Открытое окно'], trigger:['Active when a normal window overlaps the desktop. Anchors icons into a unified Floating Bar.', 'Активно при обычном окне на рабочем столе. Собирает значки в единую плавающую полосу.'], material:'frosted', shape:'capsule'},
+  {id:'Desktop', label:['Desktop (Live Wallpapers)', 'Рабочий стол и живые обои'], trigger:['Baseline state with full Liquid Glass 2.1 optics and automatic borderless WGC sampling for Rastra, Wallpaper Engine & Lively.', 'Базовое состояние с полной оптикой Liquid Glass 2.1 и автоподдержкой живых обоев (Rastra, Wallpaper Engine, Lively).'], material:'liquid', shape:'islands'},
 ];
 
 export function Behavior({locale}: Props) {
@@ -68,7 +68,7 @@ export function Behavior({locale}: Props) {
           </div>
           <Taskbar mode={material === 'clear' ? 'clear' : 'static'} demo={{...initial, shape, material: material === 'clear' ? 'liquid' : material}}/>
         </div>
-        <div className="readout"><h3>{material === 'clear' ? 'Clear / T0' : materialNames[material]} · {shapeNames[locale][shape]}</h3>
+        <div className="readout"><h3>{material === 'clear' ? 'Clear / T0' : materialNames[locale][material]} · {shapeNames[locale][shape]}</h3>
           <p>{trigger[ru ? 1 : 0]}</p></div>
       </div>
     </div>
@@ -81,13 +81,13 @@ function BatterySaverIcon() {
   </svg>;
 }
 
-const shots = ['dark-en','dark-ru','light-en','circles-dark'];
+const shots = ['v13-appearance-liquid','v13-shapes-circles','v13-edges-vertical','v13-automation-battery'];
 export function Settings({locale}: Props) {
   const ru = locale === 'ru';
-  const [choice, choose] = useState<number | null>(null);
-  const current = choice ?? (ru ? 1 : 0);
-  const labels = ru ? ['Тёмная · EN','Тёмная · RU','Светлая · EN','Круги'] : ['Dark · EN','Dark · RU','Light · EN','Circles'];
-  const src = './media/workbench-' + shots[current] + '.png';
+  const [choice, choose] = useState<number>(0);
+  const current = choice;
+  const labels = ru ? ['Жидкое стекло','Круги','Вертикальный край','Автоматика · Батарея'] : ['Liquid Glass','Circles','Vertical Edge','Automation · Battery'];
+  const src = './media/' + shots[current] + '.png';
   const metrics = [
     ['0.000%', ru ? 'CPU в статическом простое¹' : 'Static idle CPU¹'],
     ['0.197 ms', ru ? 'GPU средн. · 24 SDF¹' : 'GPU avg · 24 SDF¹'],
@@ -97,9 +97,9 @@ export function Settings({locale}: Props) {
     ['100%', ru ? 'Офлайн · без телеметрии' : 'Offline · zero telemetry'],
   ];
   const showcaseCards: { backdrop: 'terraces' | 'coral' | 'dunes'; material: Demo['material']; shape: Demo['shape']; caption: [string, string] }[] = [
-    {backdrop:'terraces', material:'liquid', shape:'islands', caption:['Liquid Glass · Islands', 'Liquid Glass · Островки']},
-    {backdrop:'coral', material:'liquid', shape:'circles', caption:['Liquid Glass · Circles', 'Liquid Glass · Круги']},
-    {backdrop:'dunes', material:'acrylic', shape:'capsule', caption:['Acrylic · Capsule', 'Acrylic · Капсула']},
+    {backdrop:'terraces', material:'liquid', shape:'islands', caption:['Liquid Glass · Islands', 'Жидкое стекло · Островки']},
+    {backdrop:'coral', material:'liquid', shape:'circles', caption:['Liquid Glass · Circles', 'Жидкое стекло · Круги']},
+    {backdrop:'dunes', material:'frosted', shape:'capsule', caption:['Frosted · Floating Bar', 'Матовое стекло · Полоса']},
   ];
   return <section id="settings" className="light"><div className="wrap block">
     <div className="heading">
@@ -217,9 +217,9 @@ export function Footer({locale}: Props) {
     <div className="wrap footer-links">
       <div><Brand/><p>© 2026 Roundly · {ru ? 'Работает офлайн' : 'Works offline'}</p></div>
       <div><strong>{ru ? 'Продукт' : 'Product'}</strong>
-        <a href="#optics">{ru ? 'Оптика' : 'Optics'}</a><a href="#behavior">{ru ? 'Поведение' : 'Behavior'}</a></div>
+        <a href="#optics">{ru ? 'Оптика' : 'Optics'}</a><a href="#behavior">{ru ? 'Автоматика' : 'Automation'}</a></div>
       <div><strong>{ru ? 'Ресурсы' : 'Resources'}</strong>
-        <a href="#settings">{ru ? 'Настройки' : 'Settings'}</a><a href="#faq">FAQ</a></div>
+        <a href="#settings">{ru ? 'Настройки' : 'Settings'}</a><a href="#models">{ru ? 'Модели' : 'Models'}</a><a href="#faq">FAQ</a></div>
       <div><strong>{ru ? 'Релиз' : 'Release'}</strong><a href="#download">v1.3.0.0</a><a href="#support">{ru ? 'Поддержать' : 'Support'}</a></div>
     </div>
     <div className="wordmark" aria-hidden="true">Roundly</div>

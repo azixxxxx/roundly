@@ -66,17 +66,15 @@ try {
   for (const width of [360,1440]) {
     await page.setViewportSize({width,height:960});
     for (const shape of ['islands','capsule','circles','full']) {
-      for (const compact of [true,false]) {
-        await page.evaluate(patch => window.__ROUNDLY_DEMO__.setDemoState(patch), {shape, compact});
-        await page.waitForSelector('.preview[data-shape="'+shape+'"][data-compact="'+compact+'"]');
-        const ok = await page.evaluate(() => {
-          const stage = document.querySelector('.desktop').getBoundingClientRect();
-          const rects = [...document.querySelectorAll('.preview .start,.preview .apps,.preview .tray')].map(el => el.getBoundingClientRect());
-          return rects.every((r,i) => r.left >= stage.left && r.right <= stage.right && (!i || rects[i-1].right <= r.left+.1));
-        });
-        assert.ok(ok, JSON.stringify({shape,compact,width}));
-        if (compact) await capture(shape+width);
-      }
+      await page.evaluate(patch => window.__ROUNDLY_DEMO__.setDemoState(patch), {shape});
+      await page.waitForSelector('.preview[data-shape="'+shape+'"]');
+      const ok = await page.evaluate(() => {
+        const stage = document.querySelector('.desktop').getBoundingClientRect();
+        const rects = [...document.querySelectorAll('.preview .start,.preview .apps,.preview .tray')].map(el => el.getBoundingClientRect());
+        return rects.every((r,i) => r.left >= stage.left && r.right <= stage.right && (!i || rects[i-1].right <= r.left+.1));
+      });
+      assert.ok(ok, JSON.stringify({shape,width}));
+      await capture(shape+width);
     }
   }
   const state = () => page.evaluate(() => window.__ROUNDLY_DEMO__.getDemoState());
@@ -102,12 +100,12 @@ try {
   }
   await page.evaluate(() => window.__ROUNDLY_DEMO__.setBackdrop('coral'));
   const appearances = new Set();
-  for (const [i,id] of ['liquid','mica','micaAlt','acrylic','blur'].entries()) {
+  for (const [i,id] of ['liquid','frosted','mica','solid'].entries()) {
     await page.locator('.materials button').nth(i).click();
     assert.equal((await state()).material,id);
     const hasInput = await page.locator('.quick input').count();
     const hasNote = await page.locator('.quick .material-note').count();
-    if (id === 'mica' || id === 'micaAlt') {
+    if (id === 'mica' || id === 'solid') {
       assert.equal(hasInput, 0, id + ' should hide range slider');
       assert.equal(hasNote, 1, id + ' should show material info note');
     } else {
@@ -116,21 +114,21 @@ try {
     appearances.add(await page.locator('.preview .apps > .lens').evaluate(el => getComputedStyle(el).backgroundImage));
     await capture(id);
   }
-  assert.equal(appearances.size, 5);
+  assert.equal(appearances.size, 4);
+  await page.locator('.materials button').nth(1).click();
   await page.locator('.quick input').press('End');
   assert.equal((await state()).density, 100);
-  assert.equal((await state()).frost, 35);
-  const blurMax = await page.locator('.preview .apps > .lens').evaluate(el => getComputedStyle(el).backdropFilter);
-  assert.ok(blurMax.includes('blur(24px)'), 'blur@100 should use 24px: ' + blurMax);
+  const frostedMax = await page.locator('.preview .apps > .lens').evaluate(el => getComputedStyle(el).backdropFilter);
+  assert.ok(frostedMax.includes('blur(24px)'), 'frosted@100 should use 24px: ' + frostedMax);
   await page.locator('.quick input').press('Home');
   assert.equal((await state()).density, 0);
-  const blurMin = await page.locator('.preview .apps > .lens').evaluate(el => getComputedStyle(el).backdropFilter);
-  assert.ok(blurMin.includes('blur(6px)'), 'blur@0 should use 6px: ' + blurMin);
+  const frostedMin = await page.locator('.preview .apps > .lens').evaluate(el => getComputedStyle(el).backdropFilter);
+  assert.ok(frostedMin.includes('blur(6px)'), 'frosted@0 should use 6px: ' + frostedMin);
   await page.locator('.materials button').nth(0).click();
   await page.locator('.quick input').press('Home');
   assert.equal((await state()).frost, 0);
   assert.equal((await state()).density, 0);
-  for (const [idx, m] of [[1, 'mica'], [2, 'micaAlt']]) {
+  for (const [idx, m] of [[2, 'mica'], [3, 'solid']]) {
     await page.locator('.materials button').nth(idx).click();
     await page.evaluate(() => window.__ROUNDLY_DEMO__.setDemoState({frost: 0, density: 0}));
     const low = await page.locator('.preview').evaluate(el =>
@@ -149,8 +147,9 @@ try {
     assert.deepEqual(low, high, m + ' must stay invariant across frost/density');
   }
   await page.locator('.materials button').nth(0).click();
+  const prevAdaptive = (await state()).adaptive;
   await page.locator('.quick button').first().click();
-  assert.equal((await state()).compact,false);
+  assert.equal((await state()).adaptive, !prevAdaptive);
   const slider = page.locator('.compare input');
   await slider.press('Home');
   assert.equal(await slider.inputValue(),'0');
@@ -168,9 +167,10 @@ try {
     assert.equal(await button.getAttribute('aria-pressed'),'true');
   }
   assert.equal(await page.locator('details').count(),6);
+  assert.equal(await page.locator('.credit-card').count(),6);
   assert.deepEqual(await page.locator('a').evaluateAll(anchors => anchors.filter(a => a.hash && !document.getElementById(a.hash.slice(1)) || a.getAttribute('href') === '#').map(a=>a.href)),[]);
   assert.deepEqual(errors,[]);
-  console.log('PASS: demo, gallery, priority states, comparison keyboard/mouse/touch, links, media and runtime');
+  console.log('PASS: v1.3 demo (4 materials x 4 shapes), gallery, priority states, model credits, comparison, links, media and runtime');
 } finally {
   await browser.close();
 }

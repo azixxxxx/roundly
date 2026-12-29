@@ -9,12 +9,15 @@ export const photos = {
 };
 export type Backdrop = keyof typeof photos;
 export const backdrops = Object.keys(photos) as Backdrop[];
-export const materials = ['liquid', 'mica', 'micaAlt', 'acrylic', 'blur'] as const;
+export const materials = ['liquid', 'frosted', 'mica', 'solid'] as const;
 export const shapes = ['islands', 'capsule', 'circles', 'full'] as const;
-export const materialNames = {liquid: 'Liquid Glass', mica: 'Mica', micaAlt: 'Mica Alt', acrylic: 'Acrylic', blur: 'Blur'};
-export const shapeNames = {
-  en: {islands: 'Islands', capsule: 'Capsule', circles: 'Circles', full: 'Full width'},
-  ru: {islands: 'Островки', capsule: 'Капсула', circles: 'Круги', full: 'Во всю ширину'},
+export const materialNames: Record<Locale, Record<typeof materials[number], string>> = {
+  en: {liquid: 'Liquid Glass', frosted: 'Frosted', mica: 'Mica', solid: 'Solid'},
+  ru: {liquid: 'Жидкое стекло', frosted: 'Матовое стекло', mica: 'Mica', solid: 'Сплошной'},
+};
+export const shapeNames: Record<Locale, Record<typeof shapes[number], string>> = {
+  en: {islands: 'Islands', capsule: 'Floating Bar', circles: 'Circles', full: 'Docked'},
+  ru: {islands: 'Островки', capsule: 'Плавающая полоса', circles: 'Круги', full: 'Во всю ширину'},
 };
 export const photoUrl = (id: Backdrop) => './backdrops/' + photos[id] + '.jpg';
 export const logo = './brand/StoreAppIcon300x300.png';
@@ -23,14 +26,13 @@ export interface Demo {
   shape: typeof shapes[number];
   material: typeof materials[number];
   backdrop: Backdrop;
-  compact: boolean;
   adaptive: boolean;
   frost: number;
   density: number;
 }
 export const initial: Demo = {
   shape: 'islands', material: 'liquid', backdrop: 'twilight',
-  compact: true, adaptive: false, frost: 35, density: 55,
+  adaptive: false, frost: 35, density: 55,
 };
 interface Bridge {
   setDemoState: (patch: Partial<Demo>) => void;
@@ -60,7 +62,7 @@ export function useDemo() {
   }, []);
   useEffect(() => {
     document.documentElement.lang = locale;
-    document.title = locale === 'ru' ? 'Roundly · Жидкое стекло для панели задач Windows 11' : 'Roundly · Liquid Glass for the Windows 11 taskbar';
+    document.title = locale === 'ru' ? 'Roundly 1.3 · Жидкое стекло для панели задач Windows 11' : 'Roundly 1.3 · Liquid Glass for the Windows 11 taskbar';
     try { localStorage.setItem(key, locale); } catch { /* Storage is optional. */ }
   }, [locale]);
   useEffect(() => {

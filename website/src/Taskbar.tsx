@@ -105,11 +105,11 @@ function useRimLight(enabled: boolean) {
 export function Taskbar({demo, mode = 'preview', tint}: {
   demo: Demo; mode?: 'preview' | 'stock' | 'clear' | 'static'; tint?: string;
 }) {
-  const {compact, shape, material, frost, density, adaptive} = demo;
+  const {shape, material, frost, density, adaptive} = demo;
   const ref = useRimLight(mode === 'preview');
   const style = {'--f': frost / 100, '--d': density / 100, '--pigment': adaptive && tint ? tint : '220 220 222'} as CSSProperties;
   return <div aria-hidden="true" ref={ref} style={style} className={'taskbar ' + mode}
-    data-shape={shape} data-material={material} data-compact={compact} data-adaptive={adaptive}>
+    data-shape={shape} data-material={material} data-adaptive={adaptive}>
     <div className="cluster">
       <Lens/>
       <div className="start"><Lens/><svg><use href="#windows"/></svg></div>

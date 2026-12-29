@@ -36,7 +36,7 @@
 
 <br />
 
-<img src="website/public/media/workbench-dark-en.png" width="880" alt="Roundly 1.3 WinUI 3 Workbench — Liquid Glass Islands" />
+<img src="website/public/media/v13-appearance-liquid.png" width="880" alt="Roundly 1.3 WinUI 3 Workbench — Liquid Glass Islands" />
 
 <br />
 <br />
@@ -44,12 +44,18 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="website/public/media/workbench-circles-dark.png" alt="Roundly Circles Dark Theme" /><br />
-      <sub><strong>Circles &middot; Dark Theme</strong> &mdash; Per-icon optical glass medallions</sub>
+      <img src="website/public/media/v13-shapes-circles.png" alt="Roundly 1.3 Circles" /><br />
+      <sub><strong>Circles &middot; Liquid Glass 2.1</strong> &mdash; Per-icon optical glass medallions</sub>
     </td>
     <td align="center" width="50%">
-      <img src="website/public/media/workbench-light-en.png" alt="Roundly Light Theme" /><br />
-      <sub><strong>Islands &middot; Light Theme</strong> &mdash; Adaptive luminance &amp; WCAG contrast</sub>
+      <img src="website/public/media/v13-edges-vertical.png" alt="Roundly 1.3 Vertical Edge" /><br />
+      <sub><strong>All 4 Screen Edges</strong> &mdash; Bottom, Top, Left &amp; Right native geometry</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="website/public/media/v13-automation-battery.png" width="760" alt="Roundly 1.3 Automation & Laptop Battery Saver" /><br />
+      <sub><strong>Automation &amp; Laptop Battery Saver</strong> &mdash; Event-driven rules with game auto-pause</sub>
     </td>
   </tr>
 </table>

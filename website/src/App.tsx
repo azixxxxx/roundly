@@ -15,8 +15,9 @@ function Navigation({locale, setLocale}: Pick<ReturnType<typeof useDemo>, 'local
     <Brand/>
     <nav id="navigation" className={open ? 'open' : ''} onClick={() => setOpen(false)}>
       <a href="#optics">{ru ? 'Оптика' : 'Optics'}</a>
-      <a href="#behavior">{ru ? 'Поведение' : 'Behavior'}</a>
+      <a href="#behavior">{ru ? 'Автоматика' : 'Automation'}</a>
       <a href="#settings">{ru ? 'Настройки' : 'Settings'}</a>
+      <a href="#models">{ru ? 'Модели' : 'Models'}</a>
       <a href="#faq">FAQ</a>
     </nav>
     <div className="language">
@@ -49,15 +50,15 @@ const diagrams = {
 
 function Controls({locale, demo, update}: Pick<ReturnType<typeof useDemo>, 'locale' | 'demo' | 'update'>) {
   const ru = locale === 'ru';
-  const isMica = demo.material === 'mica' || demo.material === 'micaAlt';
+  const hasSlider = demo.material === 'liquid' || demo.material === 'frosted';
   const isLiquid = demo.material === 'liquid';
   const sliderValue = isLiquid ? demo.frost : demo.density;
   const sliderLabel = isLiquid
     ? (ru ? 'Матовость' : 'Frost')
     : (ru ? 'Плотность' : 'Density');
-  const micaNote = demo.material === 'mica'
+  const materialNote = demo.material === 'mica'
     ? (ru ? 'Оттенок обоев · мягкий матовый' : 'Desktop tint · fixed matte')
-    : (ru ? 'Глубокий оттенок · выше контраст' : 'Deep tint · higher contrast');
+    : (ru ? 'Непрозрачное покрытие · максимум контраста' : 'Opaque surface · high contrast');
   return <div className="controls">
     <div className="shapes" role="group" aria-label={ru ? 'Форма' : 'Shape'}>
       {shapes.map(shape => {
@@ -70,18 +71,17 @@ function Controls({locale, demo, update}: Pick<ReturnType<typeof useDemo>, 'loca
       })}
     </div>
     <div className="quick">
-      {(['compact','adaptive'] as const).map(key =>
-        <button key={key} role="switch" aria-checked={demo[key]} onClick={() => update({[key]: !demo[key]})}>
-          <i/>{key === 'compact' ? (ru ? 'Компактный док' : 'Compact Dock') : (ru ? 'Адаптивный цвет' : 'Adaptive Tint')}
-        </button>)}
-      {isMica
-        ? <span className="material-note">{micaNote}</span>
-        : <label>{sliderLabel}
+      <button role="switch" aria-checked={demo.adaptive} onClick={() => update({adaptive: !demo.adaptive})}>
+        <i/>{ru ? 'Адаптивный цвет' : 'Adaptive Tint'}
+      </button>
+      {hasSlider
+        ? <label>{sliderLabel}
             <input aria-label={sliderLabel} type="range" min="0" max="100" value={sliderValue}
               style={{'--value': sliderValue + '%'} as CSSProperties}
               onChange={event => update(isLiquid ? {frost: event.target.valueAsNumber} : {density: event.target.valueAsNumber})}/>
             <output>{sliderValue}%</output>
-          </label>}
+          </label>
+        : <span className="material-note">{materialNote}</span>}
     </div>
   </div>;
 }
@@ -101,8 +101,8 @@ function Hero({locale, demo, update, setLocale}: ReturnType<typeof useDemo>) {
       <h1>{ru ? 'Панель задач Windows' : 'Your Windows taskbar,'}<br/>
         <em>{ru ? 'из жидкого стекла.' : 'in liquid glass.'}</em>
       </h1>
-      <p>{ru ? 'Выберите форму, оттенок и матовость для родной панели Windows 11.' :
-        'Shape, tint and frost the native Windows 11 taskbar.'}</p>
+      <p>{ru ? 'Четыре чистых материала, четыре формы на любом крае экрана, живые обои и экономный режим для ноутбуков.' :
+        'Four clean materials, four native shapes on any screen edge, live wallpaper refraction, and laptop Battery Saver.'}</p>
       <div className="actions">
         <a className="button" href="#download">
           {hasRelease
@@ -116,7 +116,7 @@ function Hero({locale, demo, update, setLocale}: ReturnType<typeof useDemo>) {
       <div className="materials" role="group" aria-label={ru ? 'Материал' : 'Material'}>
         {materials.map(material => <button key={material} aria-pressed={demo.material === material}
           onClick={() => update({material})}>
-          <i className={material}/>{materialNames[material]}
+          <i className={material}/>{materialNames[locale][material]}
         </button>)}
       </div>
       <div className="console">
@@ -125,7 +125,7 @@ function Hero({locale, demo, update, setLocale}: ReturnType<typeof useDemo>) {
           <div className="stage-head">
             <div className="stage-label"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
               <path fill="currentColor" d="M0 0h6.5v6.5H0zM7.5 0H14v6.5H7.5zM0 7.5h6.5V14H0zm7.5 0H14V14H7.5z"/>
-            </svg>Windows 11</div>
+            </svg>Windows 11 · {ru ? 'Все 4 края' : 'All 4 Edges'}</div>
             <div className="swatches" role="group" aria-label={ru ? 'Обои' : 'Wallpaper'}>
               {backdrops.map((backdrop,i) => <button key={backdrop} aria-label={wallpaperNames[locale][i]}
                 title={wallpaperNames[locale][i]} aria-pressed={backdrop === demo.backdrop} onClick={() => update({backdrop})}>
